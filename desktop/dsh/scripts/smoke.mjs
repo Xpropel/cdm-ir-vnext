@@ -86,7 +86,7 @@ async function waitForReply(origin, sessionId, timeoutMs = 120000) {
 function toolEvidence() {
   if (!existsSync(LOG_PATH)) return '(no dsh-host.log yet)'
   const log = readFileSync(LOG_PATH, 'utf8')
-  const match = log.match(/\[cad-tools\] frozen tools: [^\n]+/)
+  const match = log.match(/\[cad-tools\] frozen tools[^\n]+/)
   return match ? match[0] : '(cad-tools freeze line not in log)'
 }
 

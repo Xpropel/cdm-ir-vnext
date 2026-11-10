@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { restrictAllowList } from '../../plugins/cad-tools/src/catalog.ts'
+import { restrictAllowList, sanitizeToolName } from '../../plugins/cad-tools/src/catalog.ts'
 
 export const name = 'cdm-visible-tools'
 export const inject = ['tools']
@@ -22,13 +22,19 @@ function runtimeRoot(): string {
   return process.env.CADH_RUNTIME_DIR || process.env.CDM_IR_RUNTIME_DIR || join(REPO_ROOT, '.runtime')
 }
 
+/** Wire names of the frozen CAD tools; older freeze files only carry dotted `registered`. */
 function readFrozenNames(): string[] {
   const path = join(runtimeRoot(), 'cad-tools-frozen.json')
   if (!existsSync(path)) return []
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { registered?: unknown }
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { registered?: unknown; wireNames?: unknown }
+    if (parsed.wireNames && typeof parsed.wireNames === 'object' && !Array.isArray(parsed.wireNames)) {
+      return Object.keys(parsed.wireNames).filter((item) => item !== '')
+    }
     if (!Array.isArray(parsed.registered)) return []
-    return parsed.registered.filter((item): item is string => typeof item === 'string' && item !== '')
+    return parsed.registered
+      .filter((item): item is string => typeof item === 'string' && item !== '')
+      .map(sanitizeToolName)
   } catch {
     return []
   }
@@ -66,6 +72,7 @@ function writeSnapshot(
     intendedCount: intended.length,
     visible,
     visibleCount: visible.length,
+    intendedNotVisible: intended.filter((name) => !visible.includes(name)),
     deny: [],
     allowMask: false,
   }

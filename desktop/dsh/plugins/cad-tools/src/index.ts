@@ -1,8 +1,8 @@
 /**
  * @cdm-ir/dsh-cad-tools — host-plane dsh tools that POST to the Python bridge
- * invoke API. Registers the constitution llm-55 set (including enabled=false)
- * stubs). HTTP /capabilities is the primary catalog; the dump fixture is fallback.
- * Collection is frozen for the process.
+ * invoke API. Registers the constitution llm set (including enabled=false
+ * stubs) under wire names. HTTP /capabilities is the primary catalog; the dump
+ * fixture is fallback. Collection is frozen for the process.
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -13,11 +13,14 @@ import {
   ENVELOPE_SCHEMA,
   classifyExecutionMode,
   concurrencySafeClassifier,
+  createIdRewriter,
   describeTool,
   httpHasB2Schema,
   loadConstitutionIds,
   mergeCapabilityRows,
+  planWireNames,
   projectJsonSchema,
+  sanitizeToolName,
   selectLlmTools,
   shouldForceConstitution,
   type CapabilityRow,
@@ -26,7 +29,7 @@ import {
   dumpSearchPaths,
   fetchCapabilityRows,
   loadBridgeFile,
-  loadDumpRows,
+  loadDump,
   resolveProjectId,
   invokeCapability,
   renderEnvelope,
@@ -60,24 +63,29 @@ async function loadRows(bridge: ReturnType<typeof loadBridgeFile>, projectId: st
   rows: CapabilityRow[]
   source: string
   httpReady: boolean
+  httpError: string
+  dumpPath: string
 }> {
-  const dump = loadDumpRows(dumpSearchPaths(REPO_ROOT, runtimeRoot()))
+  const dump = loadDump(dumpSearchPaths(REPO_ROOT, runtimeRoot()))
   let http: Record<string, unknown>[] = []
   let httpError = ''
-  if (bridge?.origin && projectId) {
+  if (bridge?.origin) {
     try {
       http = await fetchCapabilityRows(bridge.origin, projectId)
     } catch (error) {
       httpError = error instanceof Error ? error.message : String(error)
-      console.warn(`[cad-tools] capabilities fetch skipped: ${httpError}`)
     }
+  } else {
+    httpError = 'desktop-bridge.json has no origin'
   }
+  const base = { httpError, dumpPath: dump.path }
   const httpReady = httpHasB2Schema(http)
-  if (http.length === 0 && dump.length === 0) {
-    return { rows: [], source: httpError === '' ? 'empty' : `http-error:${httpError}`, httpReady: false }
+  if (http.length === 0 && dump.rows.length === 0) {
+    return { ...base, rows: [], source: httpError === '' ? 'empty' : `http-error:${httpError}`, httpReady: false }
   }
   if (httpReady) {
     return {
+      ...base,
       rows: mergeCapabilityRows(http, []),
       source: 'http-b2',
       httpReady: true,
@@ -85,39 +93,53 @@ async function loadRows(bridge: ReturnType<typeof loadBridgeFile>, projectId: st
   }
   if (http.length === 0) {
     return {
-      rows: mergeCapabilityRows(dump, []),
+      ...base,
+      rows: mergeCapabilityRows(dump.rows, []),
       source: 'dump',
       httpReady: false,
     }
   }
   return {
-    rows: mergeCapabilityRows(http, dump),
+    ...base,
+    rows: mergeCapabilityRows(http, dump.rows),
     source: 'http+dump',
     httpReady: false,
   }
 }
 
-function sanitizeToolName(capabilityId: string): string {
-  return String(capabilityId).replace(/[^A-Za-z0-9_-]/g, '_')
+function warnSource(loaded: Awaited<ReturnType<typeof loadRows>>): void {
+  if (loaded.source === 'dump') {
+    console.warn(
+      `[cad-tools] WARNING: live capabilities catalog unavailable (${loaded.httpError || 'no rows'}); `
+      + `registering from dump ${loaded.dumpPath}. Capabilities added to Python after the dump was exported are missing; `
+      + 'regenerate with desktop/dsh/scripts/export-capabilities-dump.py and restart the agent host.',
+    )
+  } else if (loaded.source === 'http+dump') {
+    console.warn(`[cad-tools] live catalog rows lack schemas; merged with dump ${loaded.dumpPath}`)
+  } else if (loaded.source !== 'http-b2') {
+    console.warn(`[cad-tools] WARNING: no capabilities catalog (${loaded.source}); no CAD tools registered`)
+  }
 }
 
 function buildDefinition(
   row: CapabilityRow,
   bridge: ReturnType<typeof loadBridgeFile>,
+  rewrite: (text: string) => string,
 ): Record<string, unknown> {
   const rawHint = row.l2_hint.trim() !== '' ? row.l2_hint : readHintFile(row.capability_id)
   const hint = process.env.CDM_SKIP_TOOL_CONCURRENCY === '1'
     ? rawHint.replaceAll('只读可同轮并行。', '').replaceAll('独占执行。', '')
     : rawHint
+  const toolName = sanitizeToolName(row.capability_id)
   const definition: Record<string, unknown> = {
     // DeepSeek 等严格 provider 只接受 [a-zA-Z0-9_-]：对外注册名去掉点号。
-    name: sanitizeToolName(row.capability_id),
-    description: describeTool(row.purpose, hint),
+    name: toolName,
+    description: rewrite(describeTool(row.purpose, hint)),
     parameters: projectJsonSchema(row.input_schema),
     output: {
       schema: projectJsonSchema(ENVELOPE_SCHEMA),
       render(_args: unknown, value: unknown) {
-        return [{ type: 'text', text: renderEnvelope(value) }]
+        return [{ type: 'text', text: renderEnvelope(value, rewrite) }]
       },
     },
     timeoutMs: Math.max(1000, Math.round(row.timeout_seconds * 1000)),
@@ -133,6 +155,7 @@ function buildDefinition(
         origin: bridge.origin,
         token: typeof bridge.tool_invoke_token === 'string' ? bridge.tool_invoke_token : '',
         capabilityId: row.capability_id,
+        toolName,
         arguments: args && typeof args === 'object' ? args as Record<string, unknown> : {},
         sessionId,
         dshCallId: typeof exec.callId === 'string' ? exec.callId : '',
@@ -153,20 +176,39 @@ export async function apply(ctx: {
   const bridge = loadBridgeFile(runtimeDir)
   const projectId = resolveProjectId(bridge)
   const loaded = await loadRows(bridge, projectId)
+  warnSource(loaded)
   const forceConstitution = shouldForceConstitution(loaded.httpReady)
   const picked = selectLlmTools(loaded.rows, {
     constitutionIds: loadConstitutionIds(REPO_ROOT),
     forceConstitution,
   })
 
-  const registered: string[] = []
+  const plan = planWireNames(picked.selected.map((row) => row.capability_id))
+  const rewrite = createIdRewriter(plan.wireNames)
   const failed: { id: string; error: string }[] = []
+  for (const collision of plan.collisions) {
+    console.warn(
+      `[cad-tools] WARNING: tool-name collision on ${collision.name}: keeping ${collision.kept}, `
+      + `skipping ${collision.dropped.join(', ')}`,
+    )
+    for (const id of collision.dropped) {
+      failed.push({ id, error: `wire name ${collision.name} already taken by ${collision.kept}` })
+    }
+  }
+
+  const registered: string[] = []
+  const registeredRows: CapabilityRow[] = []
+  const wireNames: Record<string, string> = {}
   const descriptions: Record<string, string> = {}
   for (const row of picked.selected) {
+    const toolName = sanitizeToolName(row.capability_id)
+    if (plan.wireNames[toolName] !== row.capability_id || Object.hasOwn(wireNames, toolName)) continue
     try {
-      const definition = buildDefinition(row, bridge)
+      const definition = buildDefinition(row, bridge, rewrite)
       ctx.tools.register(definition)
       registered.push(row.capability_id)
+      registeredRows.push(row)
+      wireNames[toolName] = row.capability_id
       if (typeof definition.description === 'string') {
         descriptions[row.capability_id] = definition.description
       }
@@ -182,16 +224,20 @@ export async function apply(ctx: {
   const spotIds = ['ui.show_sheet', 'extract.axis_grid', 'view.object.browse']
   const parallel: string[] = []
   const exclusive: string[] = []
-  for (const row of picked.selected) {
+  for (const row of registeredRows) {
     if (classifyExecutionMode(row) === 'parallel') parallel.push(row.capability_id)
     else exclusive.push(row.capability_id)
   }
   writeFreeze(runtimeDir, {
     registered,
+    wireNames: Object.fromEntries(Object.entries(wireNames).sort(([left], [right]) => left.localeCompare(right))),
     skipped: picked.skipped,
     failed,
+    collisions: plan.collisions,
     source: loaded.source,
     httpReady: loaded.httpReady,
+    httpError: loaded.httpError,
+    dumpPath: loaded.dumpPath,
     forceConstitution,
     projectId,
     count: registered.length,
@@ -204,5 +250,5 @@ export async function apply(ctx: {
     ),
   })
 
-  console.log(`[cad-tools] frozen tools (${String(registered.length)}): ${registered.join(', ')}`)
+  console.log(`[cad-tools] frozen tools (${String(registered.length)}, source=${loaded.source}): ${registered.join(', ')}`)
 }

@@ -1,3 +1,3 @@
 name: 图纸会话
-description: 图纸 Agent 默认 preset：constitution 52 CAD 工具 + Cadh 全量原生工具（bash/fs/web/run_code/todo 等）。无 deny、无路径围栏。
+description: 图纸 Agent 默认 preset：constitution CAD 工具 + Cadh 全量原生工具（bash/fs/web/run_code/todo 等）。无 deny、无路径围栏。
 order: 0

@@ -514,6 +514,62 @@ else
   fi
 fi
 
+# cad-tools registers from this dump whenever the live catalog is unreachable,
+# so a stale one silently drops capabilities added to Python since the export.
+refresh_capabilities_dump() {
+  local exporter="$ROOT/desktop/dsh/scripts/export-capabilities-dump.py"
+  local out
+  [[ -f "$exporter" ]] || return 0
+  if [[ "${CADH_SKIP_DUMP_CHECK:-0}" == "1" ]]; then
+    launcher_log "capabilities dump check skipped (CADH_SKIP_DUMP_CHECK=1)"
+    return 0
+  fi
+  if out="$("$PY" "$exporter" --check 2>&1)"; then
+    launcher_log "capabilities dump current: ${out//$'\n'/ | }"
+    return 0
+  fi
+  if ! grep -q '^stale: ' <<<"$out"; then
+    echo "[dev.sh] warning: capabilities dump check failed; the agent may register from an outdated dump" >&2
+    launcher_log "warning: capabilities dump check failed: ${out//$'\n'/ | }"
+    return 0
+  fi
+  echo "[dev.sh] capabilities dump is stale; regenerating from the Python catalog"
+  if out="$("$PY" "$exporter" 2>&1)"; then
+    echo "[dev.sh] ${out}"
+    launcher_log "capabilities dump regenerated: ${out//$'\n'/ | }"
+  else
+    echo "[dev.sh] warning: capabilities dump regeneration failed; the agent may register from an outdated dump" >&2
+    launcher_log "warning: capabilities dump regeneration failed: ${out//$'\n'/ | }"
+  fi
+}
+
+# A reused agent keeps the CAD tools and persona it registered at boot.
+# ./cadh stop leaves an agent this launcher did not start running, so the
+# reliable restart is start-host.mjs --stop.
+check_agent_registration() {
+  local entry="$ROOT/desktop/dsh/scripts/start-host.mjs"
+  local out
+  [[ -f "$entry" ]] || return 0
+  if out="$(node "$entry" --check-registration 2>&1)"; then
+    launcher_log "dsh registration: ${out}"
+    return 0
+  fi
+  if [[ "${CADH_AGENT_RESTART_STALE:-0}" == "1" ]]; then
+    echo "[dev.sh] ${out}; restarting it (CADH_AGENT_RESTART_STALE=1)"
+    launcher_log "dsh stale, restarting: ${out}"
+    node "$entry" --stop >/dev/null 2>&1 || true
+    return 0
+  fi
+  echo "[dev.sh] warning: ${out}" >&2
+  echo "[dev.sh]   restart: node desktop/dsh/scripts/start-host.mjs --stop && ./cadh   (or CADH_AGENT_RESTART_STALE=1 ./cadh)" >&2
+  launcher_log "warning: dsh stale, reused anyway: ${out}"
+}
+
+refresh_capabilities_dump
+if dsh_health_ok; then
+  check_agent_registration
+fi
+
 if dsh_health_ok; then
   echo "[dev.sh] reusing healthy Cadh agent at $(dsh_origin)"
   launcher_log "dsh reused healthy at $(dsh_origin)"

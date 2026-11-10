@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dshRpc, hostDescribeOk, waitForHost } from './rpc.mjs'
 
@@ -28,6 +31,17 @@ const PORT = Number(process.env.CADH_AGENT_PORT || process.env.DSH_HOST_PORT || 
 const HOST = '127.0.0.1'
 const ORIGIN = `http://${HOST}:${String(PORT)}`
 const DSH_HOME = process.env.CADH_AGENT_HOME || process.env.DSH_HOME || join(homedir(), '.cdm-ir', 'dsh')
+
+// The host freezes its CAD tools, schemas, visibility and persona from these at boot.
+const REGISTRATION_INPUTS = [
+  process.env.CDM_CAPABILITIES_DUMP || '',
+  join(REPO_ROOT, 'desktop', 'dsh', 'fixtures', 'capabilities.dump.json'),
+  join(REPO_ROOT, 'cdm_ir', 'skills', 'specs', 'constitution.grounded.json'),
+  join(REPO_ROOT, 'desktop', 'dsh', 'plugins', 'cad-tools', 'src'),
+  join(REPO_ROOT, 'desktop', 'dsh', 'plugins', 'cad-persona', 'src'),
+  PROFILE_SRC,
+].filter((path) => path !== '')
+const RESTART_HINT = 'restart: node desktop/dsh/scripts/start-host.mjs --stop, then start Cadh again (or set CADH_AGENT_RESTART_STALE=1)'
 
 const QWEN_PROVIDERS = [
   { id: 'qwen38-max', displayName: 'Qwen 3.8 Max (DashScope)', model: 'qwen3.8-max', contextWindow: 262144, maxTokens: 8192, apiKeyEnv: 'DASHSCOPE_API_KEY', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
@@ -163,7 +177,7 @@ function readHostJson() {
   }
 }
 
-function writeHostJson(pid) {
+function writeHostJson(pid, { registration, startedAt } = {}) {
   mkdirSync(RUNTIME_DIR, { recursive: true })
   writeFileSync(HOST_JSON, `${JSON.stringify({
     host: HOST,
@@ -172,7 +186,57 @@ function writeHostJson(pid) {
     pid,
     profile: 'cdm-drawing',
     dshHome: DSH_HOME,
+    registration,
+    startedAt,
   }, null, 2)}\n`)
+}
+
+function registrationFiles() {
+  const files = []
+  for (const path of REGISTRATION_INPUTS) {
+    if (!existsSync(path)) continue
+    if (!statSync(path).isDirectory()) {
+      files.push(path)
+      continue
+    }
+    for (const name of readdirSync(path, { recursive: true })) {
+      const file = join(path, String(name))
+      if (/(^|[/\\])node_modules([/\\]|$)|\.test\.[cm]?[jt]s$/.test(file)) continue
+      if (statSync(file).isFile()) files.push(file)
+    }
+  }
+  return [...new Set(files)].sort()
+}
+
+function registrationFingerprint() {
+  const hash = createHash('sha256')
+  for (const file of registrationFiles()) {
+    hash.update(relative(REPO_ROOT, file)).update('\0').update(readFileSync(file)).update('\0')
+  }
+  return hash.digest('hex').slice(0, 16)
+}
+
+function staleRegistrationMessage(recorded) {
+  const since = typeof recorded?.startedAt === 'string' ? ` (started ${recorded.startedAt})` : ''
+  const why = typeof recorded?.registration === 'string'
+    ? 'CAD tool / persona inputs changed after it booted'
+    : 'it was started without a recorded registration'
+  return `Cadh agent pid=${String(recorded?.pid)}${since} is stale: ${why}; `
+    + 'new or changed CAD tools stay invisible to the model until it restarts'
+}
+
+function checkRegistration() {
+  const recorded = readHostJson()
+  if (!recorded || !pidAlive(Number(recorded.pid))) {
+    console.log(`no running Cadh agent recorded in ${HOST_JSON}`)
+    return 0
+  }
+  if (recorded.registration === registrationFingerprint()) {
+    console.log(`Cadh agent pid=${String(recorded.pid)} registration current (${recorded.registration})`)
+    return 0
+  }
+  console.log(staleRegistrationMessage(recorded))
+  return 3
 }
 
 async function stop() {
@@ -209,7 +273,9 @@ async function start() {
   }
   const recorded = readHostJson()
   if (recorded && pidAlive(Number(recorded.pid))) {
-    if (await hostDescribeOk(ORIGIN)) {
+    const current = recorded.registration === registrationFingerprint()
+    const restart = !current && process.env.CADH_AGENT_RESTART_STALE === '1'
+    if (!restart && await hostDescribeOk(ORIGIN)) {
       let version = '?'
       try {
         const describe = await dshRpc(ORIGIN, 'host.describe', {})
@@ -217,13 +283,16 @@ async function start() {
       } catch {
         /* already ok */
       }
-      writeHostJson(Number(recorded.pid))
+      writeHostJson(Number(recorded.pid), recorded)
       console.log(`Cadh agent already up on ${ORIGIN} pid=${String(recorded.pid)} version=${version}`)
+      if (!current) console.warn(`WARNING: ${staleRegistrationMessage(recorded)}\n  ${RESTART_HINT}`)
       return
     }
+    if (restart) console.log(`${staleRegistrationMessage(recorded)}; restarting (CADH_AGENT_RESTART_STALE=1)`)
     await stop()
   }
 
+  const registration = { registration: registrationFingerprint(), startedAt: new Date().toISOString() }
   syncProfile()
   ensureSettings()
   const dashscope = credentialKey('dashscope', 'DASHSCOPE_API_KEY')
@@ -265,16 +334,17 @@ async function start() {
     writeFileSync(logPath, `[exit] code=${String(code)} signal=${String(signal)}\n`, { flag: 'a' })
   })
 
-  writeHostJson(child.pid)
+  writeHostJson(child.pid, registration)
   const describe = await waitForHost(ORIGIN)
-  writeHostJson(child.pid)
-  console.log(`Cadh agent ready ${ORIGIN} pid=${String(child.pid)} version=${describe?.version || '?'}`)
+  writeHostJson(child.pid, registration)
+  console.log(`Cadh agent ready ${ORIGIN} pid=${String(child.pid)} version=${describe?.version || '?'} registration=${registration.registration}`)
 }
 
-const mode = process.argv.includes('--stop') ? 'stop' : 'start'
-if (mode === 'stop') {
+if (process.argv.includes('--stop')) {
   await stop()
   console.log('Cadh agent stopped')
+} else if (process.argv.includes('--check-registration')) {
+  process.exitCode = checkRegistration()
 } else {
   await start()
 }

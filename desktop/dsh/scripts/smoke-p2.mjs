@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { sanitizeToolName } from '../plugins/cad-tools/src/catalog.ts'
 import { waitForHost } from './rpc.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -54,6 +55,11 @@ async function bridge(method, path, body) {
 
 function toolCards(items) {
   return (items || []).filter((item) => item && item.kind === 'tool_card')
+}
+
+/** Wire form, so dotted ids from the bridge and underscore names from the host compare equal. */
+function cardTool(card) {
+  return sanitizeToolName(String(card.capability_id || card.name || ''))
 }
 
 function freezeInfo() {
@@ -153,8 +159,8 @@ while (Date.now() < deadline) {
   const result = snapshot?.result || {}
   const cards = toolCards(result.chat_items)
   const status = result.status
-  const show = cards.find((card) => card.capability_id === 'ui.show_sheet' && card.status === 'ok')
-  const catalog = cards.find((card) => card.capability_id === 'ui.catalog.sheets')
+  const show = cards.find((card) => cardTool(card) === 'ui_show_sheet' && card.status === 'ok')
+  const catalog = cards.find((card) => cardTool(card) === 'ui_catalog_sheets')
   if ((status === 'completed' || status === 'idle') && (show || catalog)) break
   if (status === 'completed' || status === 'idle') break
   await new Promise((resolve) => setTimeout(resolve, 2000))
@@ -162,8 +168,8 @@ while (Date.now() < deadline) {
 
 const items = snapshot?.result?.chat_items || []
 const cards = toolCards(items)
-const catalog = cards.filter((card) => card.capability_id === 'ui.catalog.sheets')
-const show = cards.filter((card) => card.capability_id === 'ui.show_sheet')
+const catalog = cards.filter((card) => cardTool(card) === 'ui_catalog_sheets')
+const show = cards.filter((card) => cardTool(card) === 'ui_show_sheet')
 const freeze = freezeInfo()
 const assistant = items.filter((item) => item.kind === 'assistant' && item.text).map((item) => item.text).join('\n')
 

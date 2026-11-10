@@ -13,6 +13,7 @@ import {
   NEVER_REGISTER_IDS,
   classifyExecutionMode,
   concurrencySafeClassifier,
+  createIdRewriter,
   describeTool,
   httpHasB2Schema,
   isNeverRegister,
@@ -20,12 +21,22 @@ import {
   loadConstitutionIds,
   mergeCapabilityRows,
   normalizeCapabilityRow,
+  planWireNames,
   projectJsonSchema,
   restrictAllowList,
+  sanitizeToolName,
   selectLlmTools,
   shouldForceConstitution,
   strippedKeywordList,
 } from './catalog.ts'
+
+const REVIEW_FINDINGS_IDS = [
+  'review.findings.record',
+  'review.findings.list',
+  'ui.reveal_findings',
+  'ui.catalog.documents',
+  'plan.locate',
+]
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(HERE, '..', '..', '..', '..', '..')
@@ -164,6 +175,66 @@ describe('selectLlmTools', () => {
     assert.ok(fromFile.includes('ui.show_plan_check'))
     assert.ok(!fromFile.includes('plan.intake'))
   })
+
+  it('carries the review-findings capabilities in the fallback list', () => {
+    for (const id of REVIEW_FINDINGS_IDS) {
+      assert.ok(CONSTITUTION_CAPABILITY_IDS.includes(id), id)
+      assert.equal(isNeverRegister(id), false, id)
+    }
+    assert.equal(new Set(CONSTITUTION_CAPABILITY_IDS).size, CONSTITUTION_CAPABILITY_IDS.length)
+  })
+})
+
+describe('wire names', () => {
+  it('sanitises ids to the provider charset', () => {
+    assert.equal(sanitizeToolName('ui.show_sheet'), 'ui_show_sheet')
+    assert.equal(sanitizeToolName('review.findings.record'), 'review_findings_record')
+    assert.equal(sanitizeToolName('a-b/c d'), 'a-b_c_d')
+    assert.equal(sanitizeToolName('bash'), 'bash')
+  })
+
+  it('gives every constitution id a distinct provider-safe name', () => {
+    const plan = planWireNames(CONSTITUTION_CAPABILITY_IDS)
+    assert.deepEqual(plan.collisions, [])
+    assert.equal(Object.keys(plan.wireNames).length, CONSTITUTION_CAPABILITY_IDS.length)
+    for (const [name, id] of Object.entries(plan.wireNames)) {
+      assert.match(name, /^[A-Za-z0-9_-]{1,64}$/, id)
+      assert.equal(name, sanitizeToolName(id))
+    }
+    for (const id of REVIEW_FINDINGS_IDS) {
+      assert.equal(plan.wireNames[sanitizeToolName(id)], id)
+    }
+  })
+
+  it('keeps the first id when sanitised names collide', () => {
+    const plan = planWireNames(['a.b_c', 'a_b.c', 'a.b.c', 'd.e'])
+    assert.deepEqual(plan.wireNames, { a_b_c: 'a.b_c', d_e: 'd.e' })
+    assert.deepEqual(plan.collisions, [{ name: 'a_b_c', kept: 'a.b_c', dropped: ['a_b.c', 'a.b.c'] }])
+  })
+
+  it('rewrites registered dotted ids only at id boundaries', () => {
+    const rewrite = createIdRewriter(
+      planWireNames(['plan.read', 'ui.show_sheet', 'review.findings.record', 'bash']).wireNames,
+    )
+    assert.equal(rewrite('先 plan.read，再调 ui.show_sheet.'), '先 plan_read，再调 ui_show_sheet.')
+    assert.equal(
+      rewrite('{"capability_id": "review.findings.record", "next_hints": [{"tool": "ui.show_sheet"}]}'),
+      '{"capability_id": "review_findings_record", "next_hints": [{"tool": "ui_show_sheet"}]}',
+    )
+    for (const untouched of [
+      'ground.plan.read:abc',
+      'artifacts/plan.read.md',
+      'xplan.read',
+      'plan.reader',
+      'plan.read_more',
+      'plan.read-only',
+      'plan.intake',
+      'bash',
+    ]) {
+      assert.equal(rewrite(untouched), untouched, untouched)
+    }
+    assert.equal(createIdRewriter({ bash: 'bash' })('plan.read'), 'plan.read')
+  })
 })
 
 describe('schema projector', () => {
@@ -237,9 +308,10 @@ describe('presets and merge', () => {
     const drawing = restrictAllowList(registered, 'drawing')
     const axis = restrictAllowList(registered, 'drawing-axis', AXIS_ANALYSIS_CAPABILITY_IDS)
     assert.deepEqual(drawing, axis)
-    for (const id of ['ui.catalog.sheets', 'extract.sheet_census', 'ground.query']) {
-      assert.ok(drawing.includes(id), id)
+    for (const name of ['ui_catalog_sheets', 'extract_sheet_census', 'ground_query']) {
+      assert.ok(drawing.includes(name), name)
     }
+    assert.equal(drawing.some((name) => name.includes('.')), false)
     assert.ok(DRAWING_NATIVE_TOOL_IDS.every((id) => drawing.includes(id)))
     assert.ok(DRAWING_NATIVE_TOOL_IDS.includes('read_image'))
     assert.ok(DRAWING_NATIVE_TOOL_IDS.includes('bash'))
@@ -254,6 +326,7 @@ describe('presets and merge', () => {
     )
     assert.deepEqual(drawingIntended, axisIntended)
     assert.equal(drawingIntended.length, CONSTITUTION_CAPABILITY_IDS.length + DRAWING_NATIVE_TOOL_IDS.length)
+    assert.ok(drawingIntended.includes('review_findings_record'))
     assert.ok(drawingIntended.includes('read_image'))
     assert.ok(drawingIntended.includes('bash'))
     assert.deepEqual(drawingIntended, [...drawingIntended].sort((left, right) => left.localeCompare(right)))
@@ -332,6 +405,13 @@ describe('dump fixture vs constitution intersection', () => {
       assertDshSubset(schema, row.capability_id)
       assert.ok(schema.type === 'object' || schema.oneOf !== undefined, row.capability_id)
     }
+  })
+
+  it('has a row for every constitution id', () => {
+    const parsed = JSON.parse(readFileSync(DUMP, 'utf8')) as { result: Record<string, unknown>[] }
+    const dumpIds = new Set(parsed.result.map((raw) => normalizeCapabilityRow(raw)?.capability_id))
+    const missing = CONSTITUTION_CAPABILITY_IDS.filter((id) => !dumpIds.has(id))
+    assert.deepEqual(missing, [], 'stale dump: run desktop/dsh/scripts/export-capabilities-dump.py')
   })
 })
 

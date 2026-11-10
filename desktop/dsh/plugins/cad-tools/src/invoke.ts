@@ -41,16 +41,20 @@ export function parseCapabilityEnvelope(text: string): Record<string, unknown>[]
   return rows.filter((row): row is Record<string, unknown> => row !== null && typeof row === 'object')
 }
 
-export function loadDumpRows(paths: readonly string[]): Record<string, unknown>[] {
+export function loadDump(paths: readonly string[]): { rows: Record<string, unknown>[]; path: string } {
   for (const path of paths) {
     if (!path || !existsSync(path)) continue
     try {
-      return parseCapabilityEnvelope(readFileSync(path, 'utf8'))
+      return { rows: parseCapabilityEnvelope(readFileSync(path, 'utf8')), path }
     } catch {
       continue
     }
   }
-  return []
+  return { rows: [], path: '' }
+}
+
+export function loadDumpRows(paths: readonly string[]): Record<string, unknown>[] {
+  return loadDump(paths).rows
 }
 
 export function dumpSearchPaths(repoRoot: string, runtimeDir: string): string[] {
@@ -63,18 +67,64 @@ export function dumpSearchPaths(repoRoot: string, runtimeDir: string): string[] 
   ].filter((path) => path !== '')
 }
 
+export const CAPABILITIES_FETCH_TIMEOUT_MS = 5000
+
+export interface FetchCapabilityOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+  retries?: number
+  retryDelayMs?: number
+  fetchImpl?: typeof fetch
+}
+
+/** Without project_id the bridge serves the project-independent registry the dump is built from. */
+export function capabilitiesUrl(origin: string, projectId = ''): string {
+  const base = `${origin.replace(/\/$/, '')}/api/v1/capabilities`
+  return projectId === '' ? base : `${base}?project_id=${encodeURIComponent(projectId)}`
+}
+
+function fetchErrorMessage(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const cause = (error as { cause?: { code?: unknown; message?: unknown } }).cause
+  const detail = typeof cause?.code === 'string' ? cause.code : typeof cause?.message === 'string' ? cause.message : ''
+  return detail === '' ? error.message : `${error.message} (${detail})`
+}
+
+/** Bounded so a cold bridge cannot stall host boot; 4xx is final, network errors and 5xx retry. */
 export async function fetchCapabilityRows(
   origin: string,
-  projectId: string,
-  signal?: AbortSignal,
+  projectId = '',
+  options: FetchCapabilityOptions = {},
 ): Promise<Record<string, unknown>[]> {
-  const url = `${origin.replace(/\/$/, '')}/api/v1/capabilities?project_id=${encodeURIComponent(projectId)}`
-  const response = await fetch(url, { signal, headers: { accept: 'application/json' } })
-  const text = await response.text()
-  if (!response.ok) {
-    throw new Error(`capabilities HTTP ${String(response.status)}`)
+  const fetchImpl = options.fetchImpl ?? fetch
+  const timeoutMs = options.timeoutMs ?? CAPABILITIES_FETCH_TIMEOUT_MS
+  const attempts = 1 + Math.max(0, options.retries ?? 1)
+  const url = capabilitiesUrl(origin, projectId)
+  let lastError = ''
+  let attempt = 0
+  while (attempt < attempts) {
+    attempt += 1
+    if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs ?? 300))
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+    let status = 0
+    let text = ''
+    try {
+      const response = await fetchImpl(url, { signal, headers: { accept: 'application/json' } })
+      status = response.status
+      text = await response.text()
+    } catch (error) {
+      if (options.signal?.aborted) throw error
+      lastError = timeout.aborted
+        ? `capabilities fetch timed out after ${String(timeoutMs)} ms`
+        : `capabilities fetch failed: ${fetchErrorMessage(error)}`
+      continue
+    }
+    if (status >= 200 && status < 300) return parseCapabilityEnvelope(text)
+    lastError = `capabilities HTTP ${String(status)}`
+    if (status < 500) break
   }
-  return parseCapabilityEnvelope(text)
+  throw new Error(attempt > 1 ? `${lastError} (${String(attempt)} attempts)` : lastError)
 }
 
 export interface ToolEnvelope {
@@ -137,9 +187,10 @@ export function slimEnvelope(value: ToolEnvelope): Record<string, unknown> {
   return out
 }
 
-export function renderEnvelope(value: unknown): string {
+/** `rewrite` maps dotted ids to wire names; the same text feeds the model and the renderer card. */
+export function renderEnvelope(value: unknown, rewrite: (text: string) => string = (text) => text): string {
   if (!isToolEnvelope(value)) {
-    return JSON.stringify(value, null, 2)
+    return rewrite(JSON.stringify(value, null, 2))
   }
   const lines = [value.summary]
   const hint = value.error?.recovery_hint
@@ -147,13 +198,15 @@ export function renderEnvelope(value: unknown): string {
     lines.push(hint)
   }
   lines.push(JSON.stringify(slimEnvelope(value), null, 2))
-  return lines.join('\n')
+  return rewrite(lines.join('\n'))
 }
 
 export async function invokeCapability(input: {
   origin: string
   token: string
   capabilityId: string
+  /** Name the model called; used in thrown errors, which bypass output.render. */
+  toolName?: string
   arguments: Record<string, unknown>
   sessionId: string
   dshCallId: string
@@ -181,6 +234,7 @@ export async function invokeCapability(input: {
     }),
   })
   const text = await response.text()
+  const label = input.toolName || input.capabilityId
   let body: {
     ok?: boolean
     is_error?: boolean
@@ -191,10 +245,10 @@ export async function invokeCapability(input: {
   try {
     body = JSON.parse(text) as typeof body
   } catch {
-    throw new Error(`invoke ${input.capabilityId} returned non-JSON HTTP ${String(response.status)}`)
+    throw new Error(`invoke ${label} returned non-JSON HTTP ${String(response.status)}`)
   }
   if (!response.ok) {
-    throw new Error(`invoke ${input.capabilityId} HTTP ${String(response.status)}: ${body.error?.message || text.slice(0, 200)}`)
+    throw new Error(`invoke ${label} HTTP ${String(response.status)}: ${body.error?.message || text.slice(0, 200)}`)
   }
   if (body.is_error) {
     const code = body.error?.code || 'internal'

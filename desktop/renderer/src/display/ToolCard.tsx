@@ -1,4 +1,5 @@
 import type { ChatItemToolCard } from "../api/bridge";
+import { toolTitle } from "../chat-dsh/envelopeView";
 
 export function ToolCard({ item }: { item: ChatItemToolCard }) {
   const extra = item.emitted_refs.length > 4 ? item.emitted_refs.length - 4 : 0;
@@ -7,7 +8,7 @@ export function ToolCard({ item }: { item: ChatItemToolCard }) {
     <div className="cdm-tool-card">
       <div className="cdm-tool-top">
         <span className="cdm-dot" data-status={item.status} />
-        <span className="cdm-tool-id">{item.capability_id}</span>
+        <span className="cdm-tool-id" title={item.capability_id}>{toolTitle(item.capability_id)}</span>
       </div>
       {shown.length > 0 ? (
         <div className="cdm-refs">

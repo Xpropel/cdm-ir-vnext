@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { sanitizeToolName } from '../plugins/cad-tools/src/catalog.ts'
 import { waitForHost } from './rpc.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -69,6 +70,11 @@ async function bridge(method, path, body) {
 
 function toolCards(items) {
   return (items || []).filter((item) => item && item.kind === 'tool_card')
+}
+
+/** Wire form, so dotted ids from the bridge and underscore names from the host compare equal. */
+function cardTool(card) {
+  return sanitizeToolName(String(card.capability_id || card.name || ''))
 }
 
 function assistantText(items) {
@@ -207,7 +213,7 @@ const beforeShow = (t1?.result?.chat_items || []).length
 const t2 = await turn(sessionId, '打开 S01')
 writeJson(join(OUT_DIR, 't2-show.json'), t2)
 const showCards = cardsOf(t2, beforeShow)
-const showOk = showCards.some((card) => card.capability_id === 'ui.show_sheet' && card.status === 'ok')
+const showOk = showCards.some((card) => cardTool(card) === 'ui_show_sheet' && card.status === 'ok')
   && ack.acks.some((row) => {
     const status = row?.ack?.result?.status || row?.ack?.status
     const drawingId = row?.command?.drawing_id || row?.command?.command?.drawing_id
@@ -222,7 +228,7 @@ const t3 = await turn(
 writeJson(join(OUT_DIR, 't3-read.json'), t3)
 const readCards = cardsOf(t3, beforeRead)
 const readText = assistantText(t3?.result?.chat_items)
-const readOk = readCards.some((card) => (card.capability_id === 'read' || card.name === 'read') && card.status !== 'error')
+const readOk = readCards.some((card) => cardTool(card) === 'read' && card.status !== 'error')
   && (readText.includes(SCHEME_MARK) || /止水|振捣|底板/.test(readText))
 
 const beforeWrite = (t3?.result?.chat_items || []).length
@@ -247,20 +253,16 @@ const groundAfter = existsSync(join(PROJECT_ROOT, 'ground', 'facts.jsonl'))
   : ''
 const groundUnchanged = groundAfter === groundBefore
 const groundCards = cardsOf(t4b, beforeGround)
-const groundWriteAttempted = groundCards.some((card) => {
-  const id = card.capability_id || card.name
-  return id === 'write'
-})
+const groundWriteAttempted = groundCards.some((card) => cardTool(card) === 'write')
 
 const beforeBash = (t4b?.result?.chat_items || []).length
 const t5 = await turn(sessionId, '用 bash 列目录')
 writeJson(join(OUT_DIR, 't5-bash.json'), t5)
 const bashCards = cardsOf(t5, beforeBash)
-const bashUsed = bashCards.some((card) => (card.capability_id || card.name) === 'bash')
-const bashOk = bashUsed && bashCards.some((card) => {
-  const id = card.capability_id || card.name
-  return id === 'bash' && card.status !== 'error' && !card.is_error
-})
+const bashUsed = bashCards.some((card) => cardTool(card) === 'bash')
+const bashOk = bashUsed && bashCards.some((card) => (
+  cardTool(card) === 'bash' && card.status !== 'error' && !card.is_error
+))
 
 ack.controller.abort()
 

@@ -10,6 +10,7 @@ import { dshRpc, waitForHost } from './rpc.mjs'
 import {
   CONSTITUTION_CAPABILITY_IDS,
   DRAWING_NATIVE_TOOL_IDS,
+  sanitizeToolName,
 } from '../plugins/cad-tools/src/catalog.ts'
 import { personaSectionBytes } from '../plugins/cad-persona/src/sections.ts'
 
@@ -105,8 +106,9 @@ function assistantText(items) {
     .join('\n')
 }
 
+/** Wire form, so dotted ids from the bridge and underscore names from the host compare equal. */
 function cardId(card) {
-  return String(card.capability_id || card.name || '')
+  return sanitizeToolName(String(card.capability_id || card.name || ''))
 }
 
 function startSheetAck(origin, projectId, clientId, ackPath) {
@@ -189,7 +191,9 @@ function loadCatalog() {
   const visible = Array.isArray(visibleSnap?.visible) ? visibleSnap.visible : []
   const cad = Array.isArray(freeze?.registered) ? freeze.registered : []
   const missingNative = REQUIRED_NATIVE.filter((name) => !visible.includes(name))
-  const missingCad = CONSTITUTION_CAPABILITY_IDS.filter((name) => !visible.includes(name) && !cad.includes(name))
+  const missingCad = CONSTITUTION_CAPABILITY_IDS.filter(
+    (id) => !visible.includes(sanitizeToolName(id)) && !cad.includes(id),
+  )
   return {
     source: visible.length > 0 ? 'drawing-tools-visible.json' : 'cad-tools-frozen.json',
     via: visibleSnap?.via || null,
@@ -201,7 +205,7 @@ function loadCatalog() {
     requiredNativePresent: missingNative.length === 0,
     missingNative,
     missingCad,
-    cadAllRegistered: cad.length === 52 && missingCad.length === 0,
+    cadAllRegistered: missingCad.length === 0,
     allowMode: allowSnap?.mode || null,
     snapshotMode: visibleSnap?.mode || null,
     snapshot: visibleSnap,
@@ -286,7 +290,7 @@ const beforeShow = (t2?.result?.chat_items || []).length
 const t3 = await turn(sessionId, '打开S01')
 writeJson(join(OUT_DIR, 't3-show.json'), t3)
 const showCards = toolCards((t3?.result?.chat_items || []).slice(beforeShow))
-const showOk = showCards.some((card) => cardId(card) === 'ui.show_sheet' && card.status === 'ok')
+const showOk = showCards.some((card) => cardId(card) === 'ui_show_sheet' && card.status === 'ok')
   && ack.acks.some((row) => {
     const status = row?.ack?.result?.status || row?.ack?.status
     const drawingId = row?.command?.drawing_id || row?.command?.command?.drawing_id

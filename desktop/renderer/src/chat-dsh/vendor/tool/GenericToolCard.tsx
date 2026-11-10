@@ -1,10 +1,14 @@
 import { memo, type ReactNode } from "react";
 import {
+  canonicalCapabilityId,
   compactArgs,
+  emptyCopyFor,
   formatEnvelopeOut,
   parseToolEnvelope,
   resolveCardSummary,
-  PLAN_EMPTY_COPY,
+  summarizeToolArgs,
+  toolTitle,
+  toolWireName,
   type EnvelopeStatus,
 } from "../../envelopeView";
 import type { Translate } from "../../t";
@@ -49,11 +53,25 @@ const TOOL_VARIANTS: Record<string, ToolRowVariant> = {
   "ground.search_text": "search",
   "ground.query": "search",
   "plan.list": "read",
+  "plan.read": "read",
   "plan.sections": "read",
   "plan.search": "search",
+  "plan.locate": "search",
   "plan.cross_check": "read",
+  "plan.annotate_review": "write",
+  "review.full_plan_against_drawings": "read",
+  "review.drawing_evidence_for_plan": "search",
+  "review.findings.record": "write",
+  "review.findings.list": "read",
   "ui.show_plan_check": "read",
+  "ui.reveal_findings": "read",
+  "ui.catalog.documents": "read",
 };
+
+/** The host reports wire names (ui_show_sheet); fixtures and envelopes may carry dotted ids. */
+const VARIANT_BY_WIRE_NAME = new Map(
+  Object.entries(TOOL_VARIANTS).map(([name, variant]) => [toolWireName(name), variant] as const),
+);
 
 const VARIANT_ICONS: Record<ToolRowVariant, ReactNode> = {
   search: <IconSearchOutline16 size={14} />,
@@ -66,7 +84,7 @@ const VARIANT_ICONS: Record<ToolRowVariant, ReactNode> = {
 };
 
 function classifyTool(toolName: string): ToolRowVariant {
-  return TOOL_VARIANTS[toolName] ?? "others";
+  return VARIANT_BY_WIRE_NAME.get(toolWireName(toolName)) ?? "others";
 }
 
 function firstLine(text: string): string {
@@ -119,13 +137,15 @@ export const GenericToolCard = memo(function GenericToolCard({
   state: ToolRowState;
   t: Translate;
 }) {
-  const variant = classifyTool(toolName);
-  const title = toolName || VARIANT_TITLES[variant];
   const envelope = parseToolEnvelope(output);
+  const capabilityId = envelope?.capabilityId || canonicalCapabilityId(toolName);
+  const variant = classifyTool(capabilityId);
+  const title = toolTitle(capabilityId) || VARIANT_TITLES[variant];
   const resolved = cardState(state, envelope?.status);
-  const argSummary = deriveSummary(variant, argsRaw);
-  const summary = resolved === "empty" && (toolName.startsWith("plan.") || toolName === "ui.show_plan_check")
-    ? (resolveCardSummary(envelope, PLAN_EMPTY_COPY) || PLAN_EMPTY_COPY)
+  const argSummary = summarizeToolArgs(capabilityId, argsRaw) || deriveSummary(variant, argsRaw);
+  const emptyCopy = emptyCopyFor(capabilityId);
+  const summary = resolved === "empty" && emptyCopy
+    ? (resolveCardSummary(envelope, emptyCopy) || emptyCopy)
     : resolveCardSummary(envelope, argSummary);
   const errorSummary = resolved === "error"
     ? [envelope?.errorCode, envelope?.recoveryHint].filter(Boolean).join(" · ") || firstLine(output ?? "")

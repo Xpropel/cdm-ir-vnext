@@ -1,6 +1,7 @@
 /**
- * Constitution extract 58, never-register denylist, dsh-subset schema projector,
- * and the llm selector (including enabled=false stubs). No dsh runtime imports.
+ * Constitution id list, never-register denylist, dsh-subset schema projector,
+ * the llm selector (including enabled=false stubs), and the dotted-id ↔ wire
+ * name map. No dsh runtime imports.
  */
 
 import { readFileSync } from 'node:fs'
@@ -44,6 +45,7 @@ export const CONSTITUTION_CAPABILITY_IDS: readonly string[] = [
   'extract.storey_elevation_system',
   'extract.column_schedule_table',
   'extract.section_index_reconcile',
+  'extract.structure_specialist_ground',
   'compute.measure_distance',
   'workspace.compose',
   'governance.validate',
@@ -73,9 +75,18 @@ export const CONSTITUTION_CAPABILITY_IDS: readonly string[] = [
   'ui.set_display_mode',
   'view.sheet.render',
   'plan.list',
+  'plan.read',
   'plan.sections',
   'plan.search',
   'plan.cross_check',
+  'review.full_plan_against_drawings',
+  'review.drawing_evidence_for_plan',
+  'plan.annotate_review',
+  'review.findings.record',
+  'review.findings.list',
+  'ui.reveal_findings',
+  'ui.catalog.documents',
+  'plan.locate',
 ]
 
 /** task.axis_analysis allowed_capabilities — skill grant, not a tool mask. */
@@ -265,6 +276,62 @@ export function isNeverRegister(name: string): boolean {
     if (NEVER_SEGMENTS.has(segment)) return true
   }
   return false
+}
+
+/** Wire name for a capability id. DeepSeek and other strict providers only accept [A-Za-z0-9_-]. */
+export function sanitizeToolName(capabilityId: string): string {
+  return String(capabilityId).replace(/[^A-Za-z0-9_-]/g, '_')
+}
+
+export interface WireNameCollision {
+  name: string
+  kept: string
+  dropped: string[]
+}
+
+export interface WireNamePlan {
+  /** Wire name → dotted capability id. */
+  wireNames: Record<string, string>
+  collisions: WireNameCollision[]
+}
+
+/**
+ * Single underscores cannot be reversed (ui_show_sheet could come from several
+ * dotted ids), so the map is built forward and the first id per name wins.
+ */
+export function planWireNames(capabilityIds: readonly string[]): WireNamePlan {
+  const wireNames: Record<string, string> = {}
+  const dropped = new Map<string, string[]>()
+  for (const id of capabilityIds) {
+    const name = sanitizeToolName(id)
+    if (!Object.hasOwn(wireNames, name)) {
+      wireNames[name] = id
+      continue
+    }
+    dropped.set(name, [...(dropped.get(name) ?? []), id])
+  }
+  return {
+    wireNames,
+    collisions: [...dropped].map(([name, ids]) => ({ name, kept: wireNames[name], dropped: ids })),
+  }
+}
+
+/**
+ * Rewrites registered dotted ids in model-facing text to their wire names.
+ * Unregistered ids are left alone: the model cannot call them in either form.
+ */
+export function createIdRewriter(wireNames: Record<string, string>): (text: string) => string {
+  const nameById = new Map<string, string>()
+  for (const [name, id] of Object.entries(wireNames)) {
+    if (name !== id) nameById.set(id, name)
+  }
+  if (nameById.size === 0) return (text) => text
+  const alternation = [...nameById.keys()]
+    .sort((left, right) => right.length - left.length)
+    .map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|')
+  const pattern = new RegExp(`(?<![A-Za-z0-9_.-])(?:${alternation})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_])`, 'g')
+  return (text) => text.replace(pattern, (id) => nameById.get(id) ?? id)
 }
 
 export function loadJsonIds(path: string, key: string, fallback: readonly string[]): string[] {
@@ -620,7 +687,7 @@ export function selectLlmTools(
       skipped.push({ id, reason: `disposition:${row.disposition}` })
       continue
     }
-    // Contract §7 P2: register the llm-55 set including enabled=false stubs.
+    // Contract §7 P2: register the llm set including enabled=false stubs.
     // Invoke returns not_enabled; do not skip stubs at registration time.
     selected.push(row)
   }
@@ -628,15 +695,13 @@ export function selectLlmTools(
   return { selected, skipped, forceConstitution }
 }
 
+/** Intended-visible names in wire form, comparable with `tools.schemas()` names. */
 export function restrictAllowList(
   registered: readonly string[],
   _preset: string = 'drawing',
   _axisIds: readonly string[] = AXIS_ANALYSIS_CAPABILITY_IDS,
 ): string[] {
-  const frozen = registered.filter((id) => !isNeverRegister(id))
-  const merged = [...frozen]
-  for (const id of DRAWING_NATIVE_TOOL_IDS) {
-    if (!merged.includes(id)) merged.push(id)
-  }
-  return merged.sort((left, right) => left.localeCompare(right))
+  const merged = new Set(registered.filter((id) => !isNeverRegister(id)).map(sanitizeToolName))
+  for (const id of DRAWING_NATIVE_TOOL_IDS) merged.add(id)
+  return [...merged].sort((left, right) => left.localeCompare(right))
 }

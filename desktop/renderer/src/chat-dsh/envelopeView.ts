@@ -105,15 +105,18 @@ export function extractJsonObject(text: string): Record<string, unknown> | null 
   } catch {
     /* renderEnvelope prefixes summary / recovery_hint */
   }
-  const start = trimmed.indexOf("{");
-  if (start < 0) return null;
-  try {
-    const parsed = JSON.parse(trimmed.slice(start)) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+  // The JSON starts its own line; a brace inside the summary must not be taken as its start.
+  const lineStart = trimmed.indexOf("\n{");
+  for (const start of [lineStart < 0 ? -1 : lineStart + 1, trimmed.indexOf("{")]) {
+    if (start < 0) continue;
+    try {
+      const parsed = JSON.parse(trimmed.slice(start)) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* next candidate */
     }
-  } catch {
-    return null;
   }
   return null;
 }
@@ -132,6 +135,8 @@ export function mapEnvelopeStatus(row: Record<string, unknown>): EnvelopeStatus 
   const data = asRecord(row.data);
   const inner = String(data.status ?? data.view_status ?? "").trim().toLowerCase();
   if (inner === "blocked" || inner === "unavailable") return "blocked";
+  const display = typeof data.display_state === "string" ? data.display_state.trim().toLowerCase() : "";
+  if (display === "blocked" || display === "unavailable") return "blocked";
   if (status === "ok" || status === "truncated" || status === "accepted") return "ok";
   if (row.ok === false) return "error";
   return "ok";
@@ -166,7 +171,7 @@ export function parseToolEnvelope(output: string | null): ParsedEnvelope | null 
     status,
     rawStatus: String(row.status ?? status),
     summary: String(row.summary ?? "").trim(),
-    capabilityId: String(row.capability_id ?? "").trim(),
+    capabilityId: canonicalCapabilityId(String(row.capability_id ?? "")),
     errorCode: String(error.code ?? "").trim(),
     recoveryHint: String(error.recovery_hint ?? "").trim(),
     data,
@@ -332,6 +337,296 @@ export function formatPlanHitLines(
   return [];
 }
 
+const REVIEW_CAPABILITIES = new Set([
+  "review.findings.record",
+  "review.findings.list",
+  "ui.reveal_findings",
+  "ui.catalog.documents",
+  "plan.locate",
+]);
+
+export const REVIEW_EMPTY_COPY: Readonly<Record<string, string>> = {
+  "review.findings.record": "没有记录或撤回问题",
+  "review.findings.list": "暂无已记录的审查问题",
+  "ui.reveal_findings": "没有可标出的问题",
+  "ui.catalog.documents": "尚未上传施工方案",
+  "plan.locate": "图纸中未找到候选证据",
+};
+
+const SEVERITY_LABELS: Readonly<Record<string, string>> = {
+  critical: "严重",
+  high: "高",
+  medium: "中",
+  low: "低",
+};
+
+const CATEGORY_LABELS: Readonly<Record<string, string>> = {
+  drawing_conflict: "与图纸冲突",
+  missing_in_plan: "图纸要求方案未写",
+  scope_mismatch: "适用范围不符",
+  plan_internal: "方案内部矛盾",
+  needs_confirmation: "证据不足，需人工确认",
+};
+
+const REASON_LABELS: Readonly<Record<string, string>> = {
+  quote_not_found: "方案原文未找到",
+  evidence_unresolved: "图纸证据无法定位",
+  frontend_not_connected: "界面未连接",
+};
+
+const INTAKE_LABELS: Readonly<Record<string, string>> = {
+  ingested: "已入库",
+  pending: "入库中",
+  failed: "入库失败",
+};
+
+const MATCH_LABELS: Readonly<Record<string, string>> = {
+  term: "术语命中",
+  literal: "原文命中",
+};
+
+const PLAN_TEXT_MAX = 40;
+
+function labelOf(labels: Readonly<Record<string, string>>, value: unknown): string {
+  const key = String(value ?? "").trim();
+  return labels[key] ?? key;
+}
+
+function textOf(...values: unknown[]): string {
+  return values.map((value) => String(value ?? "").trim()).filter(Boolean).join(" ");
+}
+
+function listLength(value: unknown): number {
+  return Array.isArray(value) ? value.length : 0;
+}
+
+function clip(text: string, max = PLAN_TEXT_MAX): string {
+  return text.length <= max ? text : `${text.slice(0, max)}…`;
+}
+
+function severityTally(
+  rows: Record<string, unknown>[],
+  counts?: unknown,
+): { total: number; text: string } {
+  const root = asRecord(counts);
+  const explicit = [root.by_severity, root.severity, root.severities, root]
+    .map(asRecord)
+    .find((rec) => Object.keys(SEVERITY_LABELS).some((key) => typeof rec[key] === "number"));
+  let total = 0;
+  const parts: string[] = [];
+  for (const [key, label] of Object.entries(SEVERITY_LABELS)) {
+    const count = explicit ? Number(explicit[key] ?? 0) : rows.filter((row) => row.severity === key).length;
+    if (!(count > 0)) continue;
+    total += count;
+    parts.push(`${label} ${count}`);
+  }
+  return { total: explicit ? total : rows.length, text: parts.join(" · ") };
+}
+
+function findingHead(row: Record<string, unknown>): string {
+  const severity = labelOf(SEVERITY_LABELS, row.severity);
+  return textOf(severity ? `[${severity}]` : "", row.label || row.title || row.finding_id);
+}
+
+function evidenceDrawings(evidence: unknown): string {
+  const titles = new Map<string, string>();
+  for (const item of Array.isArray(evidence) ? evidence : []) {
+    const rec = asRecord(item);
+    const id = String(rec.drawing_id ?? "").trim();
+    if (id && !titles.has(id)) titles.set(id, String(rec.drawing_title ?? "").trim());
+  }
+  return [...titles].map(([id, title]) => textOf(id, title)).join("、");
+}
+
+function undeliveredReason(data: Record<string, unknown>, warnings: readonly string[]): string | null {
+  const state = data.display_state;
+  const reason = String(data.reason_code ?? "").trim();
+  const blocked = typeof state === "string"
+    ? state === "blocked" || state === "unavailable"
+    : asRecord(state).delivered === false || reason === "frontend_not_connected";
+  if (!blocked) return null;
+  return labelOf(REASON_LABELS, reason || warnings.find((item) => item in REASON_LABELS) || "");
+}
+
+function formatRecordLines(data: Record<string, unknown>): string[] {
+  const recorded = asObjectList(data, ["recorded"]);
+  const rejected = asObjectList(data, ["rejected"]);
+  const withdrawn = listLength(data.withdrawn);
+  if (!recorded.length && !rejected.length && !withdrawn) return [];
+  const head = [`记录 ${recorded.length} 条`];
+  if (rejected.length) head.push(`拒绝 ${rejected.length} 条`);
+  if (withdrawn) head.push(`撤回 ${withdrawn} 条`);
+  const tally = severityTally(recorded).text;
+  if (tally) head.push(tally);
+  if (typeof data.open_count === "number") head.push(`未关闭共 ${data.open_count} 条`);
+  const lines = [head.join(" · ")];
+  for (const row of recorded) {
+    const drawings = (Array.isArray(row.drawing_ids) ? row.drawing_ids : []).map(String).join("、");
+    const unresolved = listLength(row.unresolved_handles);
+    lines.push([findingHead(row), drawings, unresolved ? `${unresolved} 个 handle 未定位` : ""]
+      .filter(Boolean).join(" · "));
+  }
+  for (const row of rejected) {
+    const which = typeof row.index === "number" ? `第 ${row.index + 1} 条` : "一条";
+    lines.push(`${which}未记录：${labelOf(REASON_LABELS, row.reason) || "原因未说明"}`);
+  }
+  return lines;
+}
+
+function formatFindingListLines(data: Record<string, unknown>): string[] {
+  const findings = asObjectList(data, ["findings", "items"]);
+  if (!findings.length) return [];
+  const tally = severityTally(findings, data.counts);
+  const lines = [[`共 ${tally.total} 条`, tally.text].filter(Boolean).join(" · ")];
+  for (const row of findings) {
+    lines.push([
+      findingHead(row),
+      labelOf(CATEGORY_LABELS, row.category),
+      evidenceDrawings(row.evidence),
+      row.status === "withdrawn" ? "已撤回" : "",
+    ].filter(Boolean).join(" · "));
+  }
+  return lines;
+}
+
+function formatRevealLines(data: Record<string, unknown>, warnings: readonly string[]): string[] {
+  const revealed = asObjectList(data, ["revealed"]);
+  const skipped = asObjectList(data, ["skipped"]);
+  const reason = undeliveredReason(data, warnings);
+  if (reason === null && !revealed.length && !skipped.length) return [];
+  const drawing = textOf(data.drawing_id, data.drawing_title);
+  const outcome = reason === null
+    ? `标出 ${revealed.length} 处`
+    : `未送达：${reason || "原因未说明"}，问题已在库中`;
+  const lines = [[drawing ? `图纸 ${drawing}` : "", outcome].filter(Boolean).join(" · ")];
+  for (const row of revealed) {
+    const boxes = Number(row.box_count ?? 0);
+    lines.push([findingHead(row), boxes > 0 ? `${boxes} 个框` : ""].filter(Boolean).join(" · "));
+  }
+  for (const row of skipped) {
+    lines.push(`跳过 ${textOf(row.finding_id) || "一条"}：${labelOf(REASON_LABELS, row.reason) || "原因未说明"}`);
+  }
+  return lines;
+}
+
+function formatDocumentLines(data: Record<string, unknown>): string[] {
+  const plans = asObjectList(data, ["plans"]);
+  const sheets = Number(asRecord(data.drawing_set).sheet_count ?? 0);
+  const sheetText = sheets > 0 ? `图纸 ${sheets} 张` : "";
+  if (!plans.length) {
+    return sheetText ? [`${REVIEW_EMPTY_COPY["ui.catalog.documents"]} · ${sheetText}`] : [];
+  }
+  const ingested = plans.filter((row) => row.intake_status === "ingested").length;
+  const lines = [[`方案文件 ${plans.length} 份`, `已入库 ${ingested} 份`, sheetText].filter(Boolean).join(" · ")];
+  for (const row of plans) {
+    const status = labelOf(INTAKE_LABELS, row.intake_status);
+    const error = String(row.intake_error ?? "").trim();
+    const images = Number(row.image_count ?? 0);
+    lines.push([
+      String(row.original_name || row.title || row.stored_name || row.inbox_entry_id || "").trim(),
+      error ? `${status || "入库失败"}：${error}` : status,
+      Number(row.section_count) > 0 ? `${String(row.section_count)} 节` : "",
+      Number(row.table_count) > 0 ? `${String(row.table_count)} 个表格` : "",
+      images > 0 && row.images_transcribed !== true ? `${images} 张图片未转写` : "",
+    ].filter(Boolean).join(" · "));
+  }
+  return lines;
+}
+
+function formatLocateLines(data: Record<string, unknown>): string[] {
+  const candidates = asObjectList(data, ["candidates", "items"]);
+  if (!candidates.length) return [];
+  const plan = asRecord(data.plan);
+  const anchor = formatPlanAnchor(plan.section ?? plan.section_path, clip(String(plan.text ?? "").trim()));
+  const lines = [[`候选图纸 ${candidates.length} 处`, anchor ? `方案 ${anchor}` : ""].filter(Boolean).join(" · ")];
+  for (const row of candidates) {
+    const raw = String(row.raw_text ?? "").trim();
+    lines.push([
+      textOf(row.drawing_id, row.drawing_title),
+      String(row.property ?? "").trim(),
+      formatPlanValue(row.value),
+      raw ? `图纸「${raw}」` : "",
+      labelOf(MATCH_LABELS, row.match),
+    ].filter(Boolean).join(" · "));
+  }
+  return lines;
+}
+
+/** Review-findings, reveal, document-catalog and plan.locate lines. Never emit fact_ref or coordinates. */
+export function formatReviewLines(
+  capabilityId: string,
+  data: Record<string, unknown> | null | undefined,
+  warnings: readonly string[] = [],
+): string[] {
+  if (!data) return [];
+  if (capabilityId === "review.findings.record") return formatRecordLines(data);
+  if (capabilityId === "review.findings.list") return formatFindingListLines(data);
+  if (capabilityId === "ui.reveal_findings") return formatRevealLines(data, warnings);
+  if (capabilityId === "ui.catalog.documents") return formatDocumentLines(data);
+  if (capabilityId === "plan.locate") return formatLocateLines(data);
+  return [];
+}
+
+const TOOL_TITLES: Readonly<Record<string, string>> = {
+  "plan.read": "阅读方案",
+  "plan.locate": "方案对应图纸",
+  "plan.annotate_review": "方案批注副本",
+  "review.full_plan_against_drawings": "全方案对图审查",
+  "review.drawing_evidence_for_plan": "方案相关图纸证据",
+  "review.findings.record": "记录审查问题",
+  "review.findings.list": "审查问题列表",
+  "ui.reveal_findings": "图上标出问题",
+  "ui.catalog.documents": "已上传资料",
+};
+
+/** Same rule as cad-tools sanitizeToolName; DSH transcripts and rendered envelopes carry this form. */
+export function toolWireName(name: string): string {
+  return String(name ?? "").replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+const KNOWN_BY_WIRE_NAME = new Map(
+  [...PLAN_CAPABILITIES, ...REVIEW_CAPABILITIES, ...Object.keys(TOOL_TITLES), "ui.selection.resolve"]
+    .map((id) => [toolWireName(id), id] as const),
+);
+
+/** Dotted id for capabilities this view formats; any other name passes through. */
+export function canonicalCapabilityId(name: string): string {
+  const trimmed = String(name ?? "").trim();
+  return KNOWN_BY_WIRE_NAME.get(toolWireName(trimmed)) ?? trimmed;
+}
+
+export function toolTitle(name: string): string {
+  return TOOL_TITLES[canonicalCapabilityId(name)] ?? name;
+}
+
+export function emptyCopyFor(name: string): string {
+  const capabilityId = canonicalCapabilityId(name);
+  if (PLAN_CAPABILITIES.has(capabilityId)) return PLAN_EMPTY_COPY;
+  return REVIEW_EMPTY_COPY[capabilityId] ?? "";
+}
+
+/** Collapsed-row text while a call runs, for tools whose arguments hold no telling string. */
+export function summarizeToolArgs(name: string, argsRaw: string): string {
+  let args: Record<string, unknown>;
+  try {
+    args = asRecord(JSON.parse(argsRaw) as unknown);
+  } catch {
+    return "";
+  }
+  const capabilityId = canonicalCapabilityId(name);
+  if (capabilityId === "review.findings.record") {
+    const findings = listLength(args.findings);
+    const withdraw = listLength(args.withdraw_finding_ids);
+    return [findings ? `记录 ${findings} 条` : "", withdraw ? `撤回 ${withdraw} 条` : ""].filter(Boolean).join(" · ");
+  }
+  if (capabilityId === "ui.reveal_findings") {
+    const findings = listLength(args.finding_ids);
+    return [args.drawing_id ? `图纸 ${String(args.drawing_id)}` : "", findings ? `${findings} 条问题` : ""]
+      .filter(Boolean).join(" · ");
+  }
+  return "";
+}
+
 export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
   const lines: string[] = [];
   if (parsed.errorCode) lines.push(parsed.errorCode);
@@ -346,9 +641,17 @@ export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
   const planLines = PLAN_CAPABILITIES.has(parsed.capabilityId)
     ? formatPlanHitLines(parsed.capabilityId, parsed.data)
     : [];
+  const reviewLines = REVIEW_CAPABILITIES.has(parsed.capabilityId)
+    ? formatReviewLines(parsed.capabilityId, parsed.data, parsed.warnings)
+    : [];
+  const reviewEmpty = REVIEW_CAPABILITIES.has(parsed.capabilityId) && parsed.status !== "error"
+    ? REVIEW_EMPTY_COPY[parsed.capabilityId]
+    : "";
   if (resolveLines.length) lines.push(...resolveLines);
   else if (planLines.length) lines.push(...planLines);
+  else if (reviewLines.length) lines.push(...reviewLines);
   else if (PLAN_CAPABILITIES.has(parsed.capabilityId)) lines.push(PLAN_EMPTY_COPY);
+  else if (reviewEmpty) lines.push(reviewEmpty);
   else if (parsed.dataPreview) lines.push(parsed.dataPreview);
   else if (parsed.status === "empty") lines.push("（空）");
   return lines.join("\n");
@@ -380,6 +683,11 @@ export function resolveCardSummary(parsed: ParsedEnvelope | null, fallback = "")
     const line = formatPlanHitLines(parsed.capabilityId, parsed.data)[0];
     if (line) return line;
     return PLAN_EMPTY_COPY;
+  }
+  if (REVIEW_CAPABILITIES.has(parsed.capabilityId)) {
+    const line = formatReviewLines(parsed.capabilityId, parsed.data, parsed.warnings)[0];
+    if (line) return line;
+    if (parsed.status === "empty") return REVIEW_EMPTY_COPY[parsed.capabilityId];
   }
   return parsed.summary || fallback;
 }

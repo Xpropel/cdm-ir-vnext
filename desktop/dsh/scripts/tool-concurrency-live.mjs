@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { sanitizeToolName } from '../plugins/cad-tools/src/catalog.ts'
 import { dshRpc, waitForHost } from './rpc.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -20,7 +21,7 @@ const BRIDGE_JSON = process.env.CDM_DESKTOP_BRIDGE_JSON
     : join(OUT_DIR, 'desktop-bridge.json'))
 const DEMO_PORTS = new Set([18765, 13080, 5173])
 const READ_PROMPT = '这个项目有几张图、当前界面什么状态、方案里有哪些文档？请在同一轮同时调用相互独立的只读查询，不要改界面，不要提取。'
-const WRITE_PROMPT = '请调用 extract.axis_grid 提取轴网，并在同一轮再读一次 ui.state.get。不要打开或切换图纸。'
+const WRITE_PROMPT = '请调用 extract_axis_grid 提取轴网，并在同一轮再读一次 ui_state_get。不要打开或切换图纸。'
 
 function readJson(path) {
   if (!existsSync(path)) return null
@@ -246,13 +247,12 @@ const allAfterWrite = await waitForReply(dsh, sessionId)
 const writeEvents = allAfterWrite.filter((entry) => Number(eventOf(entry)?.seq || 0) > readMaxSeq)
 const writeSpans = collectSpans(writeEvents)
 const writeOverlaps = overlapPairs(writeSpans)
-const exclusiveNames = writeSpans.filter((row) => (
-  row.name.startsWith('extract.') || row.name === 'ui.show_sheet' || row.name === 'workspace.compose'
-))
-const exclusiveOverlap = writeOverlaps.filter((pair) => (
-  pair.a.startsWith('extract.') || pair.b.startsWith('extract.')
-  || pair.a === 'ui.show_sheet' || pair.b === 'ui.show_sheet'
-))
+const isExclusive = (name) => {
+  const wire = sanitizeToolName(String(name || ''))
+  return wire.startsWith('extract_') || wire === 'ui_show_sheet' || wire === 'workspace_compose'
+}
+const exclusiveNames = writeSpans.filter((row) => isExclusive(row.name))
+const exclusiveOverlap = writeOverlaps.filter((pair) => isExclusive(pair.a) || isExclusive(pair.b))
 
 const after = {}
 for (const id of ['ui.catalog.sheets', 'ui.state.get', 'plan.list']) {
