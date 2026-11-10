@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/semantic-proposal.schema.json",
+  "title": "SemanticProposal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["task", "status", "proposals"],
+  "properties": {
+    "schema_version": {
+      "const": "0.3.0"
+    },
+    "object_type": {
+      "const": "SemanticProposal"
+    },
+    "semantic_proposal_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "derivation_run_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": ["resolved", "ambiguous", "conflict", "unknown", "unsupported"]
+    },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "value", "evidence_refs"],
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "value": {},
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "uniqueItems": true
+          },
+          "state": {
+            "enum": [
+              "candidate_high",
+              "candidate_low",
+              "conflict",
+              "unknown",
+              "unresolved",
+              "unsupported"
+            ]
+          },
+          "alternatives": {
+            "type": "array"
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

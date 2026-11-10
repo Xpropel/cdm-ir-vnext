@@ -1,0 +1,15 @@
+{
+  "name": "@cdm-ir/dsh-cad-persona",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Static Chinese CAD drawing persona sections for the cdm-drawing dsh profile",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./sections": "./src/sections.ts"
+  },
+  "files": [
+    "src"
+  ]
+}

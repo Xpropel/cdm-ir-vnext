@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/parser-pack-scope-map.schema.json",
+  "title": "Parser Pack Scope Map",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "mapping_type": {"const": "ParserPackScopeMap"},
+    "defaults": {"$ref": "#/$defs/scope"},
+    "records": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/scope"}
+    },
+    "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+  },
+  "required": ["schema_version", "mapping_type", "defaults", "records", "evidence_refs"],
+  "additionalProperties": false,
+  "$defs": {
+    "scope": {
+      "type": "object",
+      "properties": {
+        "drawing_ref": {"type": "string", "minLength": 1},
+        "sheet_ref": {"type": "string", "minLength": 1},
+        "region_ref": {"type": "string", "minLength": 1},
+        "building_ref": {"type": "string", "minLength": 1},
+        "storey_ref": {"type": "string", "minLength": 1},
+        "discipline": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    }
+  }
+}

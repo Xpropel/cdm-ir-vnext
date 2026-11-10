@@ -1,0 +1,14 @@
+{
+  "name": "@cdm-ir/dsh-docs-fs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Retired empty shell. Path fence removed 2026-08-22; ProjectLayout notes/uploads remain file space.",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ]
+}

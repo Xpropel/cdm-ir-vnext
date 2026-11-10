@@ -1,0 +1,539 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.shower3d_scene/1.1.0",
+  "title": "3D_Shower deterministic scene bundle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "scene_id",
+    "content_hash",
+    "complete",
+    "empty",
+    "request",
+    "objects",
+    "context_objects",
+    "omissions",
+    "counts"
+  ],
+  "properties": {
+    "schema_id": {
+      "const": "cdm.shower3d_scene/1.1.0"
+    },
+    "schema_version": {
+      "const": "1.1.0"
+    },
+    "scene_id": {
+      "type": "string",
+      "pattern": "^scene:[0-9a-f]{24}$"
+    },
+    "content_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "empty": {
+      "type": "boolean"
+    },
+    "request": {
+      "$ref": "#/$defs/request"
+    },
+    "objects": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/scene_object"
+      }
+    },
+    "context_objects": {
+      "type": "array",
+      "description": "Local context is never mixed into the selected object array.",
+      "items": {
+        "$ref": "#/$defs/scene_object"
+      }
+    },
+    "omissions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/omission"
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["objects", "context_objects", "omissions", "by_solid_type"],
+      "properties": {
+        "objects": {"type": "integer", "minimum": 0},
+        "context_objects": {"type": "integer", "minimum": 0},
+        "omissions": {"type": "integer", "minimum": 0},
+        "by_solid_type": {
+          "type": "object",
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "scope_kind",
+        "project_refs",
+        "disciplines",
+        "extractor_ids",
+        "solid_ids",
+        "candidate_group_ids",
+        "building_object_ids",
+        "storey_refs",
+        "storey_range"
+      ],
+      "properties": {
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(project|global|objects|discipline:(architecture|structure|electrical|hvac|plumbing)|storey:(?!\\.+$)[A-Za-z0-9._-]+|discipline:(architecture|structure|electrical|hvac|plumbing)\\+storey:(?!\\.+$)[A-Za-z0-9._-]+|object:(solid_id|candidate_group_id|building_object_id):((?![.]{2})(?!.*[\\\\/]).+))$"
+        },
+        "scope_kind": {
+          "enum": ["project", "discipline", "storey", "discipline_storey", "object"]
+        },
+        "project_refs": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "disciplines": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["architecture", "structure", "electrical", "hvac", "plumbing"]}
+        },
+        "extractor_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "solid_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "candidate_group_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "building_object_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "storey_refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^storey:(?!\\.+$)[A-Za-z0-9._-]+$"}
+        },
+        "storey_range": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["from_ref", "to_ref", "match"],
+              "properties": {
+                "from_ref": {"type": "string", "pattern": "^storey:(?!\\.+$)[A-Za-z0-9._-]+$"},
+                "to_ref": {"type": "string", "pattern": "^storey:(?!\\.+$)[A-Za-z0-9._-]+$"},
+                "match": {"const": "overlap"}
+              }
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"scope": {"pattern": "^(objects|object:)"}},
+            "required": ["scope"]
+          },
+          "then": {
+            "anyOf": [
+              {"properties": {"solid_ids": {"minItems": 1}}},
+              {"properties": {"candidate_group_ids": {"minItems": 1}}},
+              {"properties": {"building_object_ids": {"minItems": 1}}}
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {"scope": {"pattern": "^(project|global|discipline:|storey:)"}},
+            "required": ["scope"]
+          },
+          "then": {
+            "properties": {
+              "solid_ids": {"maxItems": 0},
+              "candidate_group_ids": {"maxItems": 0},
+              "building_object_ids": {"maxItems": 0}
+            }
+          }
+        }
+      ]
+    },
+    "dimension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "symbol",
+        "value",
+        "unit",
+        "status",
+        "evidence_refs",
+        "anchors",
+        "derivation"
+      ],
+      "properties": {
+        "kind": {"type": "string", "minLength": 1},
+        "symbol": {"type": "string", "minLength": 1},
+        "value": {"type": ["number", "null"]},
+        "unit": {"type": "string", "minLength": 1},
+        "status": {
+          "enum": [
+            "evidenced",
+            "derived_from_geometry",
+            "derived_from_storey_map",
+            "adopted",
+            "conflict",
+            "degraded",
+            "unresolved"
+          ]
+        },
+        "evidence_refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/evidence_ref"}
+        },
+        "anchors": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": {"type": "number"}
+          }
+        },
+        "derivation": {"type": "string", "minLength": 1}
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"value": {"type": "null"}},
+            "required": ["value"]
+          },
+          "then": {
+            "properties": {
+              "status": {"const": "unresolved"},
+              "anchors": {"maxItems": 0}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {"status": {"const": "unresolved"}},
+            "required": ["status"]
+          },
+          "then": {
+            "properties": {"value": {"type": "null"}}
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "evidenced",
+                  "derived_from_geometry",
+                  "derived_from_storey_map",
+                  "adopted",
+                  "conflict"
+                ]
+              }
+            },
+            "required": ["status"]
+          },
+          "then": {
+            "properties": {"evidence_refs": {"minItems": 1}}
+          }
+        },
+        {
+          "if": {
+            "properties": {"value": {"type": "number"}},
+            "required": ["value"]
+          },
+          "then": {
+            "properties": {"anchors": {"minItems": 1}}
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "value": {"type": "number"},
+              "kind": {
+                "not": {
+                  "enum": [
+                    "elevation",
+                    "level_elevation",
+                    "bottom_elevation",
+                    "top_elevation"
+                  ]
+                }
+              }
+            },
+            "required": ["value", "kind"]
+          },
+          "then": {
+            "properties": {"anchors": {"minItems": 2}}
+          }
+        }
+      ]
+    },
+    "scene_object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scene_object_id",
+        "project_ref",
+        "discipline",
+        "extractor_id",
+        "solid_id",
+        "solid_type",
+        "candidate_group_ids",
+        "building_object_ids",
+        "traceability",
+        "storey_refs",
+        "geometry",
+        "dimensions",
+        "z_bottom_m",
+        "z_top_m",
+        "geometry_status",
+        "z_status",
+        "identity_status",
+        "render_mode",
+        "status",
+        "evidence_refs",
+        "missing_fields",
+        "conflicts",
+        "display_clip",
+        "display"
+      ],
+      "properties": {
+        "scene_object_id": {"type": "string", "minLength": 1},
+        "project_ref": {"type": "string", "minLength": 1},
+        "discipline": {"enum": ["architecture", "structure", "electrical", "hvac", "plumbing"]},
+        "extractor_id": {"type": "string", "minLength": 1},
+        "solid_id": {"type": "string", "minLength": 1},
+        "solid_type": {"type": "string", "minLength": 1},
+        "candidate_group_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "building_object_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "traceability": {
+          "$ref": "#/$defs/traceability"
+        },
+        "storey_refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "geometry": {
+          "type": "object",
+          "required": ["length_unit"],
+          "properties": {
+            "length_unit": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": true
+        },
+        "dimensions": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/dimension"}
+        },
+        "z_bottom_m": {"type": ["number", "null"]},
+        "z_top_m": {"type": ["number", "null"]},
+        "geometry_status": {"type": "string", "minLength": 1},
+        "z_status": {"type": "string", "minLength": 1},
+        "identity_status": {"type": "string", "minLength": 1},
+        "render_mode": {
+          "enum": ["solid", "void", "outline", "ghost", "skip"]
+        },
+        "status": {
+          "enum": [
+            "evidenced",
+            "derived_from_geometry",
+            "derived_from_storey_map",
+            "adopted",
+            "conflict",
+            "degraded",
+            "unresolved"
+          ]
+        },
+        "evidence_refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/evidence_ref"}
+        },
+        "missing_fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["field", "status", "evidence_refs"],
+            "properties": {
+              "field": {"type": "string", "minLength": 1},
+              "status": {"const": "conflict"},
+              "evidence_refs": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {"$ref": "#/$defs/evidence_ref"}
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "display_clip": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["z_bottom_m", "z_top_m", "basis"],
+              "properties": {
+                "z_bottom_m": {"type": "number"},
+                "z_top_m": {"type": "number"},
+                "basis": {"type": "string", "minLength": 1},
+                "storey_refs": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {"$ref": "#/$defs/evidence_ref"}
+                },
+                "evidence_refs": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {"type": "string", "minLength": 1}
+                }
+              },
+              "additionalProperties": true
+            }
+          ]
+        },
+        "display": {"type": "object"}
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"z_status": {"const": "unresolved"}},
+            "required": ["z_status"]
+          },
+          "then": {
+            "properties": {
+              "z_bottom_m": {"type": "null"},
+              "z_top_m": {"type": "null"}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {"status": {"const": "conflict"}},
+            "required": ["status"]
+          },
+          "then": {
+            "properties": {"conflicts": {"minItems": 1}}
+          }
+        }
+      ]
+    },
+    "omission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "project_ref",
+        "namespace",
+        "object_ref",
+        "scene_object_id",
+        "detail"
+      ],
+      "properties": {
+        "reason": {"type": "string", "minLength": 1},
+        "project_ref": {"type": ["string", "null"]},
+        "namespace": {
+          "type": ["string", "null"],
+          "enum": ["solid_id", "candidate_group_id", "building_object_id", null]
+        },
+        "object_ref": {"type": ["string", "null"]},
+        "scene_object_id": {"type": ["string", "null"]},
+        "detail": {"type": "string"}
+      }
+    },
+    "evidence_ref": {
+      "type": "string",
+      "pattern": "^(source-record:|occurrence:|assertion:|observation:|assembly-edge:|storey:)"
+    },
+    "trace_axis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "refs"],
+      "properties": {
+        "status": {"enum": ["resolved", "missing"]},
+        "refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"status": {"const": "resolved"}},
+            "required": ["status"]
+          },
+          "then": {"properties": {"refs": {"minItems": 1}}}
+        },
+        {
+          "if": {
+            "properties": {"status": {"const": "missing"}},
+            "required": ["status"]
+          },
+          "then": {"properties": {"refs": {"maxItems": 0}}}
+        }
+      ]
+    },
+    "traceability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["solid", "candidate", "building", "complete"],
+      "properties": {
+        "solid": {
+          "allOf": [
+            {"$ref": "#/$defs/trace_axis"},
+            {"properties": {"status": {"const": "resolved"}}}
+          ]
+        },
+        "candidate": {"$ref": "#/$defs/trace_axis"},
+        "building": {"$ref": "#/$defs/trace_axis"},
+        "complete": {"type": "boolean"}
+      }
+    }
+  }
+}

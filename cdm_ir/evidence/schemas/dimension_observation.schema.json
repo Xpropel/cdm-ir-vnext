@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.dimension_observation/1.0.0",
+  "title": "DimensionObservation",
+  "description": "尺寸观察。宿主与轴端用 source_record_id+occurrence_id，禁止 host_index 列表下标（5-3）。usage 含 elevation_chain / detail_object_size；对不上保持 unclassified，不就近补类。现网建 unclassified 333/615，不是蓝图 ≤280。",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.dimension_observation/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "usage": {
+      "type": "string",
+      "enum": [
+        "axis_bay",
+        "object_size",
+        "offset",
+        "elevation_chain",
+        "detail_object_size",
+        "unclassified"
+      ]
+    },
+    "usage_refs": {
+      "$ref": "#/$defs/usageRefs"
+    },
+    "usage_counts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
+    "dimensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "usage": {
+            "type": "string",
+            "enum": [
+              "axis_bay",
+              "object_size",
+              "offset",
+              "elevation_chain",
+              "detail_object_size",
+              "unclassified"
+            ]
+          },
+          "usage_refs": {
+            "$ref": "#/$defs/usageRefs"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "identityRef": {
+      "type": "object",
+      "required": ["source_record_id", "occurrence_id"],
+      "properties": {
+        "source_record_id": { "type": "string" },
+        "occurrence_id": { "type": "string" },
+        "host_kind": {
+          "type": "string",
+          "enum": ["polygon", "beam", "wall_leaf", "window", "segment"]
+        },
+        "family": { "type": "string" },
+        "label": {}
+      },
+      "not": {
+        "required": ["host_index"]
+      }
+    },
+    "usageRefs": {
+      "type": "object",
+      "properties": {
+        "host": { "$ref": "#/$defs/identityRef" },
+        "axis": { "$ref": "#/$defs/identityRef" },
+        "start_axis": { "$ref": "#/$defs/identityRef" },
+        "end_axis": { "$ref": "#/$defs/identityRef" },
+        "adjacent": { "type": "boolean" },
+        "sheet_kind": { "type": "string" },
+        "chain_id": { "type": "string" },
+        "chain_size": { "type": "integer" },
+        "storey": { "type": "object" }
+      },
+      "not": {
+        "required": ["host_index"]
+      },
+      "additionalProperties": true
+    }
+  }
+}
+

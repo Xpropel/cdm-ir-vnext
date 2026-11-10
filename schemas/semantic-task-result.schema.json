@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/semantic-task-result.schema.json",
+  "title": "Title-block text SemanticProposal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "object_type",
+    "revision",
+    "semantic_proposal_id",
+    "task",
+    "title_block_ref",
+    "strategy",
+    "status",
+    "origin",
+    "provider_status",
+    "source_texts",
+    "proposals",
+    "evidence_refs",
+    "unassigned_evidence_refs",
+    "unknown",
+    "content_hash"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.3.0" },
+    "object_type": { "const": "SemanticProposal" },
+    "revision": { "type": "integer", "minimum": 1 },
+    "semantic_proposal_id": {
+      "type": "string",
+      "pattern": "^semantic-proposal:[a-f0-9]{24}$"
+    },
+    "task": { "const": "title_block_text_organization" },
+    "title_block_ref": { "type": "string", "minLength": 1 },
+    "strategy": { "enum": ["deterministic", "llm", "hybrid", "bypass"] },
+    "origin": { "enum": ["deterministic", "llm", "hybrid", "bypass"] },
+    "status": { "enum": ["resolved", "ambiguous", "unknown"] },
+    "provider_status": { "enum": ["not_called", "completed", "unavailable"] },
+    "source_texts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 96,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "evidence_ref"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "evidence_ref": { "type": "string", "minLength": 1 },
+          "tag": { "type": "string", "minLength": 1 },
+          "handle": { "type": "string", "minLength": 1 },
+          "point": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": { "type": "number" }
+          }
+        }
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "value", "evidence_refs", "proposal_origin"],
+        "properties": {
+          "field": {
+            "enum": [
+              "drawing_number",
+              "drawing_title",
+              "scale",
+              "project_name",
+              "subproject_name",
+              "discipline",
+              "revision",
+              "sheet_index",
+              "designer",
+              "checker",
+              "approver",
+              "date",
+              "unassigned_text"
+            ]
+          },
+          "value": {},
+          "evidence_refs": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 },
+            "uniqueItems": true
+          },
+          "reason": { "type": "string", "maxLength": 4096 },
+          "proposal_origin": { "enum": ["deterministic_tag", "llm"] }
+        }
+      }
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "unassigned_evidence_refs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "unknown": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message", "missing_fields"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1 },
+            "message": { "type": "string", "minLength": 1 },
+            "missing_fields": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true
+            }
+          }
+        }
+      ]
+    },
+    "content_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+  }
+}

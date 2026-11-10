@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.geometry.segment/1.0.0",
+  "title": "GeometrySegment",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "start",
+    "end"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.geometry.segment/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "handle": {
+      "type": "string"
+    },
+    "cad_object_ref": {
+      "type": "string"
+    },
+    "drawing_number": {
+      "type": "string"
+    },
+    "view_ref": {
+      "type": "string"
+    },
+    "coordinate_frame_ref": {
+      "type": "string"
+    },
+    "start": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 2
+    },
+    "end": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 2
+    },
+    "layer_name": {
+      "type": "string"
+    },
+    "linetype_resolved": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "byblock",
+            "layer",
+            "continuous_default"
+          ]
+        },
+        "dashes": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "line_kind": {
+          "type": "string",
+          "enum": [
+            "solid",
+            "dashed",
+            "center",
+            "phantom"
+          ]
+        }
+      }
+    }
+  }
+}

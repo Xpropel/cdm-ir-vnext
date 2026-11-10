@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/legacy-compatibility-manifest.schema.json",
+  "title": "Legacy Compatibility Root Manifest",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "legacy-compat-v1"},
+    "package_kind": {"const": "cdm-ir-l0-l8-compatibility-export"},
+    "packages": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "migration_report": {"const": "migration-report.json"},
+    "projection_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "legacy_compatibility": {"const": true},
+    "authority": {"const": "non-authoritative-read-only-projection"},
+    "write_back_allowed": {"const": false}
+  },
+  "required": ["schema_version", "package_kind", "packages", "migration_report", "projection_hash", "legacy_compatibility", "authority", "write_back_allowed"],
+  "additionalProperties": false
+}

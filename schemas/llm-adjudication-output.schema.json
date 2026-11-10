@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/llm-adjudication-output.schema.json",
+  "title": "LLMAdjudicationOutput",
+  "description": "Closed-set adjudication wire format. Independent of SemanticProposal value_json envelopes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdicts"],
+  "properties": {
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case_id", "option_id", "evidence_refs", "note"],
+        "properties": {
+          "case_id": {
+            "type": "string"
+          },
+          "option_id": {
+            "type": "string"
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "knowledge_entry_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": "string"
+          },
+          "value_text": {
+            "type": ["string", "null"]
+          }
+        }
+      }
+    }
+  }
+}

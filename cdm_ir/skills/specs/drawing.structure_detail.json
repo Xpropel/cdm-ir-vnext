@@ -1,0 +1,23 @@
+{
+  "skill_id": "drawing.structure_detail", "version": "1.0.0", "layer": "drawing_kind", "title": "Structural detail",
+  "applies_to": {"disciplines": ["structure"], "drawing_kinds": ["detail"]},
+  "instructions": ["Bind detail notes and dimensions only inside an evidenced detail region and preserve cross-reference alternatives."],
+  "required_evidence": ["detail region", "detail callout or explicit unresolved cross-reference"],
+  "allowed_capabilities": [
+    "ground.query",
+    "ground.expand",
+    "workspace.compose",
+    "governance.validate",
+    "ground.search_text",
+    "compute.measure_distance",
+    "extract.dimension_extractor",
+    "extract.annotation_extractor",
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.show_sheet"
+  ],
+  "forbidden_inferences": ["cross-drawing identity from similar shape", "dimension copied across details without reference"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"]},
+  "validators": ["detail_scope", "cross_reference", "evidence_closure"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required"]
+}

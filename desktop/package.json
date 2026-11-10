@@ -1,0 +1,39 @@
+{
+  "name": "cadh",
+  "productName": "Cadh",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@10.29.2",
+  "main": "./out/electron/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json && vite build --config renderer/vite.config.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev:vite": "vite --config renderer/vite.config.ts --host 127.0.0.1 --port 5173",
+    "dev:electron": "tsc -p tsconfig.electron.json && electron .",
+    "mock-bridge": "node scripts/mock-bridge.mjs"
+  },
+  "dependencies": {
+    "mdast-util-from-markdown": "^2.0.3",
+    "mdast-util-gfm": "^3.1.0",
+    "micromark-extension-gfm": "^3.0.0",
+    "micromark-util-sanitize-uri": "^2.0.1",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron",
+      "esbuild"
+    ]
+  },
+  "devDependencies": {
+    "@types/mdast": "^4.0.4",
+    "@types/node": "^24.3.0",
+    "@types/react": "^19.1.12",
+    "@types/react-dom": "^19.1.9",
+    "@vitejs/plugin-react": "^5.0.2",
+    "electron": "^37.3.1",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.3"
+  }
+}

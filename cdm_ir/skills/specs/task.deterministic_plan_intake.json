@@ -1,0 +1,32 @@
+{
+  "skill_id": "task.deterministic_plan_intake",
+  "version": "1.0.0",
+  "layer": "task",
+  "title": "Deterministic construction-plan intake",
+  "applies_to": {"projects": ["*"]},
+  "instructions": [
+    "Parse inbox plan documents into Ground plan_doc / plan_section / plan_param facts.",
+    "Do not invent member numbers or copy marks across bays.",
+    "Do not compose or commit."
+  ],
+  "required_evidence": ["inbox reference document"],
+  "allowed_capabilities": [
+    "plan.intake"
+  ],
+  "forbidden_inferences": [
+    "invented member mark",
+    "nearest-text mark assignment",
+    "LLM origin on a plan fact"
+  ],
+  "output_schema": {
+    "type": "object",
+    "required": ["status", "answer", "citations"],
+    "properties": {
+      "status": {"enum": ["completed", "unknown", "draft"]},
+      "answer": {"type": "string"},
+      "citations": {"type": "array", "items": {"type": "string"}}
+    }
+  },
+  "validators": ["schema", "scope"],
+  "stop_conditions": ["evidence_insufficient", "human_review_required", "tool_failed"]
+}

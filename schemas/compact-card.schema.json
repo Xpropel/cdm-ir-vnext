@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/compact-card.schema.json",
+  "title": "CDM-IR compact L8 card records",
+  "oneOf": [
+    { "$ref": "#/$defs/CompactCard" },
+    { "$ref": "#/$defs/EvidenceCard" }
+  ],
+  "$defs": {
+    "StringArray": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "InformationStatus": {
+      "enum": [
+        "complete",
+        "described",
+        "partial",
+        "conflict",
+        "unresolved",
+        "unsupported",
+        "unknown"
+      ]
+    },
+    "CompactCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "object_type",
+        "object_id",
+        "revision",
+        "card_id",
+        "subject_ref",
+        "title",
+        "summary",
+        "facts",
+        "relation_refs",
+        "evidence_refs",
+        "information_status",
+        "content_hash"
+      ],
+      "properties": {
+        "schema_version": { "const": "0.3.0" },
+        "object_type": {
+          "enum": [
+            "ProjectCard",
+            "SheetCard",
+            "ViewCard",
+            "RegionCard",
+            "TableCard",
+            "ColumnObjectCard",
+            "BeamObjectCard",
+            "SlabObjectCard",
+            "WallObjectCard",
+            "PileObjectCard",
+            "PileCapObjectCard",
+            "ObjectCard"
+          ]
+        },
+        "object_id": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "card_id": { "type": "string", "minLength": 1 },
+        "subject_ref": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "summary": { "type": "string" },
+        "facts": { "type": "object" },
+        "relation_refs": { "$ref": "#/$defs/StringArray" },
+        "evidence_refs": { "$ref": "#/$defs/StringArray" },
+        "information_status": { "$ref": "#/$defs/InformationStatus" },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "object_type": { "const": "RegionCard" } },
+            "required": ["object_type"]
+          },
+          "then": {
+            "properties": {
+              "facts": {
+                "type": "object",
+                "required": [
+                  "sheet_ref",
+                  "view_ref",
+                  "parent_region_ref",
+                  "region_type",
+                  "bbox",
+                  "bbox_basis",
+                  "contained_object_counts"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "object_type": { "const": "TableCard" } },
+            "required": ["object_type"]
+          },
+          "then": {
+            "properties": {
+              "facts": {
+                "type": "object",
+                "required": [
+                  "sheet_ref",
+                  "view_ref",
+                  "region_ref",
+                  "drawing_number",
+                  "table_type",
+                  "row_count",
+                  "column_count",
+                  "structure_status",
+                  "table_observation_ref",
+                  "field_observation_count"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "object_type": {
+                "enum": ["PileObjectCard", "PileCapObjectCard"]
+              }
+            },
+            "required": ["object_type"]
+          },
+          "then": {
+            "properties": {
+              "facts": {
+                "type": "object",
+                "required": [
+                  "element_family",
+                  "type_ref",
+                  "building_ref",
+                  "candidate_group_ref",
+                  "member_marks",
+                  "designations",
+                  "grid_location",
+                  "placement",
+                  "coordinate_frame_ref",
+                  "sheet_ref",
+                  "drawing_number",
+                  "view_ref",
+                  "profile",
+                  "material",
+                  "observation_refs",
+                  "assertion_refs",
+                  "conflict_refs",
+                  "property_selections",
+                  "decision_applications",
+                  "parameter_requirements",
+                  "missing_parameters",
+                  "completeness_status",
+                  "parametric_geometry_ref",
+                  "geometry_status"
+                ],
+                "properties": {
+                  "member_marks": { "$ref": "#/$defs/StringArray" },
+                  "designations": { "$ref": "#/$defs/StringArray" },
+                  "observation_refs": { "$ref": "#/$defs/StringArray" },
+                  "assertion_refs": { "$ref": "#/$defs/StringArray" },
+                  "conflict_refs": { "$ref": "#/$defs/StringArray" },
+                  "missing_parameters": { "$ref": "#/$defs/StringArray" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "EvidenceCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "object_type",
+        "evidence_id",
+        "evidence_kind",
+        "role",
+        "source_ref",
+        "sheet_ref",
+        "view_ref",
+        "display_text",
+        "source_summary"
+      ],
+      "properties": {
+        "schema_version": { "const": "0.3.0" },
+        "object_type": { "const": "EvidenceCard" },
+        "evidence_id": { "type": "string", "minLength": 1 },
+        "evidence_kind": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "minLength": 1 },
+        "source_ref": { "type": "string", "minLength": 1 },
+        "sheet_ref": { "type": ["string", "null"] },
+        "view_ref": { "type": ["string", "null"] },
+        "observation_ref": { "type": ["string", "null"] },
+        "display_text": { "type": ["string", "null"] },
+        "source_summary": { "type": ["object", "null"] }
+      }
+    }
+  }
+}

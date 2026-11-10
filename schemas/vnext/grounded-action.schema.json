@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/grounded-action.schema.json",
+  "title": "GroundedAction",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action_id", "goal", "capability_id", "capability_version", "parameters", "scope", "allowed_fact_refs", "allowed_object_types", "allowed_properties", "required_validators", "skill_ref", "skill_content_hash", "context_snapshot_hash", "schema_content_hashes", "model_version_hash", "permission_header_hash", "session_ref"],
+  "properties": {
+    "action_id": {"type": "string", "minLength": 1},
+    "goal": {"type": "string", "minLength": 1},
+    "capability_id": {"type": "string", "minLength": 1},
+    "capability_version": {"type": "string", "minLength": 1},
+    "parameters": {"type": "object"},
+    "scope": {"$ref": "#/$defs/scope"},
+    "allowed_fact_refs": {"$ref": "#/$defs/refs"},
+    "allowed_object_types": {"$ref": "#/$defs/refs"},
+    "allowed_properties": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/property_spec"}},
+    "required_validators": {"$ref": "#/$defs/refs"},
+    "skill_ref": {"type": "string", "minLength": 1},
+    "skill_content_hash": {"$ref": "#/$defs/hash"},
+    "context_snapshot_hash": {"$ref": "#/$defs/hash"},
+    "schema_content_hashes": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/hash"}},
+    "model_version_hash": {"$ref": "#/$defs/hash"},
+    "permission_header_hash": {"type": "string"},
+    "session_ref": {"type": "string"}
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "property_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value_kind", "semantic_role", "provenance", "unit", "allowed_values", "normalizer_operations"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "value_kind": {"enum": ["string", "number", "integer", "boolean", "enumeration"]},
+        "semantic_role": {"enum": ["identity", "numeric", "text", "enumeration"]},
+        "provenance": {"enum": ["evidence", "derivation", "either"]},
+        "unit": {"type": ["string", "null"]},
+        "allowed_values": {"type": "array", "uniqueItems": true, "items": {"type": ["string", "number", "integer", "boolean"]}},
+        "normalizer_operations": {"$ref": "#/$defs/refs"}
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_ref"],
+      "properties": {
+        "project_ref": {"type": "string", "minLength": 1},
+        "drawing_ref": {"type": "string", "minLength": 1},
+        "sheet_ref": {"type": "string", "minLength": 1},
+        "region_ref": {"type": "string", "minLength": 1},
+        "building_ref": {"type": "string", "minLength": 1},
+        "storey_ref": {"type": "string", "minLength": 1},
+        "discipline": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

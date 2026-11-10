@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.geometry.rect/1.0.0",
+  "title": "Rect",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "bbox"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.geometry.rect/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "handle": {
+      "type": "string"
+    },
+    "cad_object_ref": {
+      "type": "string"
+    },
+    "drawing_number": {
+      "type": "string"
+    },
+    "view_ref": {
+      "type": "string"
+    },
+    "coordinate_frame_ref": {
+      "type": "string"
+    },
+    "bbox": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "paper_bbox_mm": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 4,
+      "maxItems": 4
+    }
+  }
+}

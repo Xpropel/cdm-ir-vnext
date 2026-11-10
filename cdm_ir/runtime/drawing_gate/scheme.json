@@ -1,0 +1,10 @@
+{
+  "name": "drawing_gate",
+  "schema_version": "0.7.0",
+  "locked": true,
+  "detector": "yolo",
+  "imgsz": 1260,
+  "conf": 0.8,
+  "classes": ["主体", "表格", "说明", "图签", "详图"],
+  "notes": "Packaged knobs only. Weights and interpreter come from CDM_IR_YOLO_* or .drawing-gate.json; never vendor a training repo path."
+}

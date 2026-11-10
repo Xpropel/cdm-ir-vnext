@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/tool-call-record.schema.json",
+  "title": "ToolCallRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["record_id", "action_id", "capability_ref", "scope", "started_at", "finished_at", "outcome", "input_hash", "output_hash", "allowed_fact_refs", "context_snapshot_hash", "error_code", "error_message", "output"],
+  "properties": {
+    "record_id": {"type": "string", "minLength": 1},
+    "action_id": {"type": "string", "minLength": 1},
+    "capability_ref": {"type": "string", "minLength": 1},
+    "scope": {"type": "object"},
+    "started_at": {"type": "string", "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"},
+    "outcome": {"enum": ["succeeded", "failed", "denied"]},
+    "input_hash": {"type": "string", "minLength": 1},
+    "output_hash": {"type": ["string", "null"]},
+    "allowed_fact_refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "context_snapshot_hash": {"type": "string", "minLength": 1},
+    "error_code": {"type": ["string", "null"]},
+    "error_message": {"type": ["string", "null"]},
+    "output": {}
+  }
+}

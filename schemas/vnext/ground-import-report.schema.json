@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/ground-import-report.schema.json",
+  "title": "Ground Import Report",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "report_type": {"const": "GroundImportReport"},
+    "project_ref": {"type": "string", "minLength": 1},
+    "imported": {"type": "integer", "minimum": 0},
+    "mappable": {"type": "integer", "minimum": 0},
+    "lost": {"type": "integer", "minimum": 0},
+    "parser_facts": {"type": "integer", "minimum": 0},
+    "deterministic_facts": {"type": "integer", "minimum": 0},
+    "unavailable": {"type": "integer", "minimum": 0},
+    "unknown_references": {"type": "integer", "minimum": 0},
+    "conflicts": {"type": "integer", "minimum": 0},
+    "skipped": {"type": "integer", "minimum": 0},
+    "namespaces": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "fact_kinds": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "source_files": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "warnings": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+  },
+  "required": ["schema_version", "report_type", "project_ref", "imported", "mappable", "lost", "parser_facts", "deterministic_facts", "unavailable", "unknown_references", "conflicts", "skipped", "namespaces", "fact_kinds", "source_files", "warnings"],
+  "additionalProperties": false
+}

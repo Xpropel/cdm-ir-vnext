@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.axis_family/1.0.0",
+  "title": "AxisFamily",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.axis_family/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "handle": {
+      "type": "string"
+    },
+    "cad_object_ref": {
+      "type": "string"
+    },
+    "drawing_number": {
+      "type": "string"
+    },
+    "view_ref": {
+      "type": "string"
+    },
+    "coordinate_frame_ref": {
+      "type": "string"
+    },
+    "numeric_axes": {
+      "type": "array"
+    },
+    "letter_axes": {
+      "type": "array"
+    },
+    "index_circles": {
+      "type": "array"
+    }
+  }
+}

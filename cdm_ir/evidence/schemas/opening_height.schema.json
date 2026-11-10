@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.opening_height/0.1.0",
+  "title": "OpeningHeight",
+  "description": "已入座门窗的轴立面 Path A 窗台与墙上区间。无编号不成行。禁止 nearest / 900 / 墙中 / 贴地回退。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "candidate_group_id",
+    "mark",
+    "kind",
+    "drawing",
+    "storey",
+    "sill_mm",
+    "sill_status",
+    "height_mm",
+    "z_bottom",
+    "z_top",
+    "wall_z0",
+    "wall_z1",
+    "evidence"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.opening_height/0.1.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "candidate_group_id": {
+      "type": "string"
+    },
+    "mark": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["door", "window"]
+    },
+    "drawing": {
+      "type": "string"
+    },
+    "storey": {
+      "type": ["string", "null"]
+    },
+    "sill_mm": {
+      "type": ["number", "null"]
+    },
+    "sill_status": {
+      "type": "string",
+      "enum": ["evidenced", "unresolved"]
+    },
+    "height_mm": {
+      "type": ["number", "null"]
+    },
+    "z_bottom": {
+      "type": ["number", "null"]
+    },
+    "z_top": {
+      "type": ["number", "null"]
+    },
+    "wall_z0": {
+      "type": ["number", "null"]
+    },
+    "wall_z1": {
+      "type": ["number", "null"]
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

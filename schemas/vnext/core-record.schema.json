@@ -1,0 +1,307 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/core-record.schema.json",
+  "title": "CDM-IR vNext Core Record",
+  "oneOf": [
+    {"$ref": "#/$defs/GroundFact"},
+    {"$ref": "#/$defs/DeterministicDerivation"},
+    {"$ref": "#/$defs/Claim"},
+    {"$ref": "#/$defs/ObjectDraft"},
+    {"$ref": "#/$defs/RelationDraft"},
+    {"$ref": "#/$defs/PropertyHypothesis"},
+    {"$ref": "#/$defs/UnresolvedSlot"},
+    {"$ref": "#/$defs/Issue"},
+    {"$ref": "#/$defs/Decision"},
+    {"$ref": "#/$defs/CanonicalObjectRevision"},
+    {"$ref": "#/$defs/CanonicalRelationRevision"},
+    {"$ref": "#/$defs/PropertyRevision"},
+    {"$ref": "#/$defs/GeometryBinding"},
+    {"$ref": "#/$defs/DocumentBinding"}
+  ],
+  "$defs": {
+    "scope": {
+      "type": "object",
+      "properties": {
+        "project_ref": {"type": "string", "minLength": 1},
+        "drawing_ref": {"type": "string", "minLength": 1},
+        "sheet_ref": {"type": "string", "minLength": 1},
+        "region_ref": {"type": "string", "minLength": 1},
+        "building_ref": {"type": "string", "minLength": 1},
+        "storey_ref": {"type": "string", "minLength": 1},
+        "discipline": {"type": "string", "minLength": 1}
+      },
+      "required": ["project_ref"],
+      "additionalProperties": false
+    },
+    "refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "base": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"const": "1.0.0"},
+        "record_type": {"type": "string", "minLength": 1},
+        "record_id": {"type": "string", "minLength": 1},
+        "stable_key": {"type": "string", "minLength": 1},
+        "revision": {"type": "integer", "minimum": 1},
+        "origin": {"enum": ["parser", "deterministic", "code", "llm", "human", "commit", "migration"]},
+        "status": {"enum": ["observed", "proposed", "provisional", "validated", "committed", "unresolved", "rejected", "superseded"]},
+        "scope": {"$ref": "#/$defs/scope"},
+        "supersedes_refs": {"$ref": "#/$defs/refs"},
+        "content_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["schema_version", "record_type", "record_id", "stable_key", "revision", "origin", "status", "scope", "supersedes_refs", "content_hash"]
+    },
+    "GroundFact": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "GroundFact"},
+            "origin": {"enum": ["parser", "deterministic"]}, "status": {"const": "observed"},
+            "fact_kind": {"type": "string", "minLength": 1},
+            "value": true,
+            "producer": {"type": "string", "minLength": 1},
+            "producer_version": {"type": "string", "minLength": 1},
+            "source_revision_hash": {"type": "string", "minLength": 1},
+            "input_refs": {"$ref": "#/$defs/refs"},
+            "evidence_refs": {"$ref": "#/$defs/refs"},
+            "coordinate_system_ref": {"type": ["string", "null"]},
+            "unit": {"type": ["string", "null"]},
+            "invoked_by_action": {"type": "string"},
+            "session_ref": {"type": "string"}
+          },
+          "required": ["fact_kind", "value", "producer", "producer_version", "source_revision_hash", "input_refs", "evidence_refs", "coordinate_system_ref", "unit"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "DeterministicDerivation": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "DeterministicDerivation"},
+            "origin": {"const": "deterministic"}, "status": {"const": "observed"},
+            "operation": {"type": "string", "minLength": 1},
+            "result": true,
+            "producer": {"type": "string", "minLength": 1},
+            "producer_version": {"type": "string", "minLength": 1},
+            "input_refs": {"$ref": "#/$defs/refs", "minItems": 1},
+            "evidence_refs": {"$ref": "#/$defs/refs"},
+            "parameters": {"type": "object"},
+            "invoked_by_action": {"type": "string"},
+            "session_ref": {"type": "string"}
+          },
+          "required": ["operation", "result", "producer", "producer_version", "input_refs", "evidence_refs", "parameters"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "PropertyHypothesis": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "PropertyHypothesis"}, "origin": {"enum": ["code", "llm", "human"]}, "status": {"const": "proposed"},
+            "subject_ref": {"type": "string", "minLength": 1}, "property_name": {"type": "string", "minLength": 1},
+            "value": true, "value_state": {"type": "string", "minLength": 1}, "evidence_refs": {"$ref": "#/$defs/refs"},
+            "derivation_ref": {"type": ["string", "null"]}, "validator_refs": {"$ref": "#/$defs/refs"},
+            "alternatives": {"type": "array"}, "issue_refs": {"$ref": "#/$defs/refs"}
+          },
+          "required": ["subject_ref", "property_name", "value", "value_state", "evidence_refs", "derivation_ref", "validator_refs", "alternatives", "issue_refs"]
+        },
+        {"if": {"properties": {"origin": {"const": "llm"}}}, "then": {"properties": {"evidence_refs": {"minItems": 1}}}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "Claim": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "Claim"}, "origin": {"enum": ["code", "llm", "human"]}, "status": {"const": "proposed"},
+            "subject_ref": {"type": "string", "minLength": 1}, "predicate": {"type": "string", "minLength": 1},
+            "value": true, "basis": {"type": "string", "minLength": 1}, "evidence_refs": {"$ref": "#/$defs/refs"},
+            "derivation_ref": {"type": ["string", "null"]}, "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+            "validator_refs": {"$ref": "#/$defs/refs"}, "issue_refs": {"$ref": "#/$defs/refs"}
+          },
+          "required": ["subject_ref", "predicate", "value", "basis", "evidence_refs", "derivation_ref", "confidence", "validator_refs", "issue_refs"]
+        },
+        {"if": {"properties": {"origin": {"const": "llm"}}}, "then": {"properties": {"evidence_refs": {"minItems": 1}}}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "ObjectDraft": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "ObjectDraft"}, "origin": {"enum": ["code", "llm", "human"]}, "status": {"const": "proposed"},
+            "proposed_object_type": {"type": "string", "minLength": 1}, "property_hypothesis_refs": {"$ref": "#/$defs/refs"},
+            "evidence_refs": {"$ref": "#/$defs/refs"}, "geometry_fact_refs": {"$ref": "#/$defs/refs"},
+            "document_fact_refs": {"$ref": "#/$defs/refs"}, "relation_draft_refs": {"$ref": "#/$defs/refs"},
+            "unresolved_slot_refs": {"$ref": "#/$defs/refs"}, "assembly_rationale": {"type": "string"}
+          },
+          "required": ["proposed_object_type", "property_hypothesis_refs", "evidence_refs", "geometry_fact_refs", "document_fact_refs", "relation_draft_refs", "unresolved_slot_refs", "assembly_rationale"]
+        },
+        {"if": {"properties": {"origin": {"const": "llm"}}}, "then": {"properties": {"evidence_refs": {"minItems": 1}}}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "RelationDraft": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "RelationDraft"}, "origin": {"enum": ["code", "llm", "human"]}, "status": {"const": "proposed"},
+            "relation_type": {"type": "string", "minLength": 1}, "source_ref": {"type": "string", "minLength": 1},
+            "target_ref": {"type": "string", "minLength": 1}, "evidence_refs": {"$ref": "#/$defs/refs"},
+            "rationale": {"type": "string"}, "source_role": {"type": "string", "minLength": 1}, "target_role": {"type": "string", "minLength": 1},
+            "derivation_ref": {"type": ["string", "null"]}, "document_fact_refs": {"$ref": "#/$defs/refs"},
+            "validator_refs": {"$ref": "#/$defs/refs"}, "issue_refs": {"$ref": "#/$defs/refs"}
+          },
+          "required": ["relation_type", "source_ref", "target_ref", "evidence_refs", "rationale", "source_role", "target_role", "derivation_ref", "document_fact_refs", "validator_refs", "issue_refs"]
+        },
+        {"if": {"properties": {"origin": {"const": "llm"}}}, "then": {"properties": {"evidence_refs": {"minItems": 1}}}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "UnresolvedSlot": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "UnresolvedSlot"}, "origin": {"enum": ["code", "llm", "human"]}, "status": {"const": "unresolved"},
+            "subject_ref": {"type": "string", "minLength": 1}, "slot_name": {"type": "string", "minLength": 1},
+            "reason_code": {"type": "string", "minLength": 1}, "evidence_refs": {"$ref": "#/$defs/refs"},
+            "required_for_commit": {"type": "boolean"}
+          },
+          "required": ["subject_ref", "slot_name", "reason_code", "evidence_refs", "required_for_commit"]
+        },
+        {"if": {"properties": {"origin": {"const": "llm"}}}, "then": {"properties": {"evidence_refs": {"minItems": 1}}}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "Issue": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "Issue"}, "origin": {"enum": ["code", "llm", "human", "commit"]},
+            "status": {"enum": ["unresolved", "rejected", "superseded"]},
+            "issue_kind": {"type": "string", "minLength": 1}, "subject_refs": {"$ref": "#/$defs/refs"},
+            "reason_code": {"type": "string", "minLength": 1}, "description": {"type": "string"},
+            "evidence_refs": {"$ref": "#/$defs/refs"}, "validator_refs": {"$ref": "#/$defs/refs"}, "competing_refs": {"$ref": "#/$defs/refs"},
+            "payload": {"type": "object"}
+          },
+          "required": ["issue_kind", "subject_refs", "reason_code", "description", "evidence_refs", "validator_refs", "competing_refs"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Decision": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "Decision"}, "origin": {"enum": ["human", "commit"]}, "status": {"const": "validated"},
+            "target_refs": {"$ref": "#/$defs/refs"}, "action": {"type": "string", "minLength": 1},
+            "outcome": {"enum": ["accepted", "provisional", "rejected", "human_review"]}, "rationale": {"type": "string"},
+            "policy_ref": {"type": "string", "minLength": 1}, "actor_ref": {"type": "string", "minLength": 1},
+            "validator_refs": {"$ref": "#/$defs/refs"}, "evidence_refs": {"$ref": "#/$defs/refs"}, "issue_refs": {"$ref": "#/$defs/refs"},
+            "validation_report_hash": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+            "input_ground_hashes": {"$ref": "#/$defs/refs"}, "commit_receipt_ref": {"type": ["string", "null"]}
+          },
+          "required": ["target_refs", "action", "outcome", "rationale", "policy_ref", "actor_ref", "validator_refs", "evidence_refs", "issue_refs", "validation_report_hash", "input_ground_hashes", "commit_receipt_ref"]
+        },
+        {
+          "if": {"properties": {"origin": {"const": "commit"}}},
+          "then": {"properties": {"validation_report_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "input_ground_hashes": {"minItems": 1, "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}, "commit_receipt_ref": {"type": "string", "minLength": 1}}}
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "PropertyRevision": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "PropertyRevision"}, "origin": {"const": "commit"}, "status": {"enum": ["committed", "provisional"]},
+            "subject_ref": {"type": "string", "minLength": 1}, "property_name": {"type": "string", "minLength": 1},
+            "value": true, "value_state": {"type": "string", "minLength": 1}, "value_origin": {"type": "string", "minLength": 1},
+            "evidence_refs": {"$ref": "#/$defs/refs"}, "derivation_ref": {"type": ["string", "null"]},
+            "claim_refs": {"$ref": "#/$defs/refs"}, "validator_refs": {"$ref": "#/$defs/refs"},
+            "alternatives": {"type": "array"}, "issue_refs": {"$ref": "#/$defs/refs"}, "commit_receipt_ref": {"type": "string", "minLength": 1}
+          },
+          "required": ["subject_ref", "property_name", "value", "value_state", "value_origin", "evidence_refs", "derivation_ref", "claim_refs", "validator_refs", "alternatives", "issue_refs", "commit_receipt_ref"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "GeometryBinding": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "GeometryBinding"}, "origin": {"const": "commit"}, "status": {"enum": ["committed", "provisional"]},
+            "subject_ref": {"type": "string", "minLength": 1}, "geometry_fact_refs": {"$ref": "#/$defs/refs", "minItems": 1},
+            "coordinate_system_ref": {"type": "string", "minLength": 1}, "derivation_ref": {"type": ["string", "null"]},
+            "validator_refs": {"$ref": "#/$defs/refs"}, "issue_refs": {"$ref": "#/$defs/refs"}, "commit_receipt_ref": {"type": "string", "minLength": 1}
+          },
+          "required": ["subject_ref", "geometry_fact_refs", "coordinate_system_ref", "derivation_ref", "validator_refs", "issue_refs", "commit_receipt_ref"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "DocumentBinding": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "DocumentBinding"}, "origin": {"const": "commit"}, "status": {"enum": ["committed", "provisional"]},
+            "subject_ref": {"type": "string", "minLength": 1}, "document_fact_refs": {"$ref": "#/$defs/refs"},
+            "role": {"type": "string", "minLength": 1}, "evidence_refs": {"$ref": "#/$defs/refs"},
+            "validator_refs": {"$ref": "#/$defs/refs"}, "issue_refs": {"$ref": "#/$defs/refs"},
+            "source_draft_refs": {"$ref": "#/$defs/refs"}, "decision_refs": {"$ref": "#/$defs/refs"},
+            "derivation_ref": {"type": ["string", "null"]}, "commit_receipt_ref": {"type": "string", "minLength": 1}
+          },
+          "required": ["subject_ref", "document_fact_refs", "role", "evidence_refs", "validator_refs", "issue_refs", "source_draft_refs", "decision_refs", "derivation_ref", "commit_receipt_ref"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "CanonicalObjectRevision": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "CanonicalObjectRevision"}, "origin": {"const": "commit"}, "status": {"enum": ["committed", "provisional"]},
+            "canonical_object_type": {"type": "string", "minLength": 1},
+            "properties": {"type": "array", "items": {"$ref": "#/$defs/PropertyRevision"}},
+            "source_draft_refs": {"$ref": "#/$defs/refs"}, "decision_refs": {"$ref": "#/$defs/refs"},
+            "validator_refs": {"$ref": "#/$defs/refs"}, "geometry_binding_refs": {"$ref": "#/$defs/refs"},
+            "document_binding_refs": {"$ref": "#/$defs/refs"}, "relation_refs": {"$ref": "#/$defs/refs"}, "issue_refs": {"$ref": "#/$defs/refs"},
+            "commit_receipt_ref": {"type": "string", "minLength": 1}
+          },
+          "required": ["canonical_object_type", "properties", "source_draft_refs", "decision_refs", "validator_refs", "geometry_binding_refs", "document_binding_refs", "relation_refs", "issue_refs", "commit_receipt_ref"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "CanonicalRelationRevision": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {
+          "properties": {
+            "record_type": {"const": "CanonicalRelationRevision"}, "origin": {"const": "commit"}, "status": {"enum": ["committed", "provisional"]},
+            "relation_type": {"type": "string", "minLength": 1}, "source_ref": {"type": "string", "minLength": 1}, "target_ref": {"type": "string", "minLength": 1},
+            "evidence_refs": {"$ref": "#/$defs/refs"}, "derivation_ref": {"type": ["string", "null"]},
+            "source_draft_refs": {"$ref": "#/$defs/refs"}, "decision_refs": {"$ref": "#/$defs/refs"},
+            "validator_refs": {"$ref": "#/$defs/refs"}, "issue_refs": {"$ref": "#/$defs/refs"}, "commit_receipt_ref": {"type": "string", "minLength": 1}
+          },
+          "required": ["relation_type", "source_ref", "target_ref", "evidence_refs", "derivation_ref", "source_draft_refs", "decision_refs", "validator_refs", "issue_refs", "commit_receipt_ref"]
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

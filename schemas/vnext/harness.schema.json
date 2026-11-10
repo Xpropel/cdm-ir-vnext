@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/harness.schema.json",
+  "title": "CDM-IR vNext Drawing Harness",
+  "oneOf": [
+    {"$ref": "#/$defs/SessionEvent"},
+    {"$ref": "#/$defs/SkillSpec"},
+    {"$ref": "#/$defs/PermissionHeader"},
+    {"$ref": "#/$defs/StructuredPlan"},
+    {"$ref": "#/$defs/ToolAction"}
+  ],
+  "$defs": {
+    "refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "SessionEvent": {
+      "type": "object",
+      "properties": {
+        "event_id": {"type": "string", "minLength": 1},
+        "session_id": {"type": "string", "minLength": 1},
+        "sequence": {"type": "integer", "minimum": 1},
+        "turn_id": {"type": "string", "minLength": 1},
+        "step_id": {"type": "string", "minLength": 1},
+        "event_type": {
+          "enum": [
+            "request_header", "context_snapshot", "model_request", "model_response",
+            "tool_call", "tool_result", "draft_created", "validation", "decision",
+            "commit", "answer", "error", "compaction_checkpoint", "plan_created",
+            "stage_transition"
+          ]
+        },
+        "timestamp": {"type": "string", "format": "date-time"},
+        "payload": {"type": "object"},
+        "previous_event_hash": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "event_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["event_id", "session_id", "sequence", "turn_id", "step_id", "event_type", "timestamp", "payload", "previous_event_hash", "event_hash"],
+      "additionalProperties": false
+    },
+    "SkillSpec": {
+      "type": "object",
+      "properties": {
+        "skill_id": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "layer": {"enum": ["constitution", "discipline", "drawing_kind", "task"]},
+        "title": {"type": "string", "minLength": 1},
+        "applies_to": {"type": "object"},
+        "instructions": {"$ref": "#/$defs/refs"},
+        "required_evidence": {"$ref": "#/$defs/refs"},
+        "allowed_capabilities": {"$ref": "#/$defs/refs"},
+        "permission_header": {"type": "object", "required": ["header_hash"]},
+        "forbidden_inferences": {"$ref": "#/$defs/refs"},
+        "output_schema": {"type": "object"},
+        "validators": {"$ref": "#/$defs/refs"},
+        "stop_conditions": {"$ref": "#/$defs/refs", "minItems": 1},
+        "content_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["skill_id", "version", "layer", "title", "applies_to", "instructions", "required_evidence", "allowed_capabilities", "forbidden_inferences", "output_schema", "validators", "stop_conditions"],
+      "additionalProperties": false
+    },
+    "PermissionHeader": {
+      "type": "object",
+      "properties": {
+        "goal": {"type": "string", "minLength": 1},
+        "scope": {"type": "object", "required": ["project_ref"]},
+        "skill_ids": {"$ref": "#/$defs/refs"},
+        "allowed_capabilities": {"$ref": "#/$defs/refs"},
+        "allowed_fact_refs": {"$ref": "#/$defs/refs"},
+        "allowed_expansion_refs": {"$ref": "#/$defs/refs"},
+        "required_evidence": {"$ref": "#/$defs/refs"},
+        "required_validators": {"$ref": "#/$defs/refs"},
+        "header_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["goal", "scope", "skill_ids", "allowed_capabilities", "allowed_fact_refs", "allowed_expansion_refs", "required_evidence", "required_validators", "header_hash"],
+      "additionalProperties": false
+    },
+    "StructuredPlan": {
+      "type": "object",
+      "properties": {
+        "plan_id": {"type": "string", "minLength": 1},
+        "goal": {"type": "string", "minLength": 1},
+        "steps": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+        "permission_header_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "closed_policy": {"type": "object"},
+        "plan_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["plan_id", "goal", "steps", "permission_header_hash", "closed_policy", "plan_hash"],
+      "additionalProperties": false
+    },
+    "ToolAction": {
+      "type": "object",
+      "properties": {
+        "call": {"type": "object"},
+        "session_id": {"type": "string", "minLength": 1},
+        "turn_id": {"type": "string", "minLength": 1},
+        "step_id": {"type": "string", "minLength": 1},
+        "allowed_fact_refs": {"$ref": "#/$defs/refs"},
+        "goal": {"type": "string", "minLength": 1},
+        "scope": {"type": "object", "required": ["project_ref"]},
+        "allowed_object_types": {"$ref": "#/$defs/refs"},
+        "skill_ref": {"type": "string", "minLength": 1},
+        "context_snapshot_hash": {"type": "string", "minLength": 1},
+        "permission_header_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "allowed_capabilities": {"$ref": "#/$defs/refs"},
+        "action_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["call", "session_id", "turn_id", "step_id", "allowed_fact_refs", "goal", "scope", "allowed_object_types", "skill_ref", "context_snapshot_hash", "permission_header_hash", "allowed_capabilities", "permission_header", "action_hash"],
+      "additionalProperties": false
+    }
+  }
+}

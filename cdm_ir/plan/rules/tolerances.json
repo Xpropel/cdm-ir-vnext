@@ -1,0 +1,24 @@
+{
+  "version": "1.0.0",
+  "defaults": {
+    "concrete_grade": {"mode": "exact"},
+    "bar_grade": {"mode": "exact"},
+    "member_mark": {"mode": "exact"},
+    "axis_ref": {"mode": "set_equal"},
+    "section_mm": {"mode": "abs_mm", "plus": 5, "minus": 5},
+    "slab_thickness": {"mode": "abs_mm", "plus": 5, "minus": 5},
+    "span": {"mode": "abs_mm", "plus": 5, "minus": 5},
+    "stirrup": {
+      "mode": "stirrup",
+      "dia_plus": 1,
+      "dia_minus": 1,
+      "spacing_plus": 5,
+      "spacing_minus": 5
+    },
+    "top_elevation": {"mode": "abs_m", "plus": 0.005, "minus": 0.005},
+    "storey_height": {"mode": "abs_m", "plus": 0.02, "minus": 0.02},
+    "formwork_height": {"mode": "abs_m", "plus": 0.05, "minus": 0.05},
+    "prop_spacing": {"mode": "abs_mm", "plus": 20, "minus": 20},
+    "design_load": {"mode": "abs_kN_m2", "plus": 0.1, "minus": 0.1}
+  }
+}

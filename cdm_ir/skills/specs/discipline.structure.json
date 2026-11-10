@@ -1,0 +1,32 @@
+{
+  "skill_id": "discipline.structure",
+  "version": "1.0.0",
+  "layer": "discipline",
+  "title": "Structural drawing semantics",
+  "applies_to": {"disciplines": ["structure"]},
+  "instructions": ["Keep member identity, geometry, mark, and schedule properties as separately evidenced claims.", "Do not propagate a type property to an instance without an evidenced identity binding."],
+  "required_evidence": ["structural drawing scope", "member identity or explicit unresolved identity"],
+  "allowed_capabilities": [
+    "ground.search_text",
+    "ground.query",
+    "ground.expand",
+    "extract.axis_grid",
+    "extract.annotation_object_end",
+    "extract.pingfa_beam_mark",
+    "extract.storey_elevation_system",
+    "extract.column_schedule_table",
+    "extract.section_index_reconcile",
+    "extract.column_extractor",
+    "compute.measure_distance",
+    "workspace.compose",
+    "governance.validate",
+    "view.object.card",
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.show_sheet"
+  ],
+  "forbidden_inferences": ["member identity from proximity alone", "storey from drawing title alone"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"]},
+  "validators": ["member_identity", "scope", "evidence_closure"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required"]
+}

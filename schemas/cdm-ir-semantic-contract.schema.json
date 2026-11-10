@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/cdm-ir-semantic-contract.schema.json",
+  "title": "CDM-IR L0-L8 semantic contract catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "object_type",
+    "dependency_rule",
+    "schema_references",
+    "identity_version_policy",
+    "reference_policy",
+    "coordinate_unit_policy",
+    "provenance_policy",
+    "unknown_conflict_policy",
+    "layers",
+    "object_contracts",
+    "state_domains",
+    "relation_families",
+    "structural_families"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.3.0" },
+    "object_type": { "const": "CDMIRSemanticContract" },
+    "dependency_rule": {
+      "const": "upper_layers_reference_lower_layers_without_overwriting_them"
+    },
+    "schema_references": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 1 },
+      "required": [
+        "common_definitions",
+        "semantic_contract",
+        "human_decision_resolution",
+        "compact_card",
+        "semantic_proposal"
+      ]
+    },
+    "identity_version_policy": { "$ref": "#/$defs/PolicyObject" },
+    "reference_policy": { "$ref": "#/$defs/PolicyObject" },
+    "coordinate_unit_policy": { "$ref": "#/$defs/PolicyObject" },
+    "provenance_policy": { "$ref": "#/$defs/PolicyObject" },
+    "unknown_conflict_policy": { "$ref": "#/$defs/PolicyObject" },
+    "layers": {
+      "type": "array",
+      "minItems": 9,
+      "maxItems": 9,
+      "items": { "$ref": "#/$defs/Layer" }
+    },
+    "object_contracts": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/ObjectContract" }
+    },
+    "state_domains": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/StateDomain" }
+    },
+    "relation_families": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/RelationFamily" }
+    },
+    "structural_families": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/StructuralFamily" }
+    }
+  },
+  "$defs": {
+    "LayerId": {
+      "enum": ["L0", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8"]
+    },
+    "StringArray": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "PolicyObject": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": true
+    },
+    "Layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["layer_id", "name", "question", "object_types"],
+      "properties": {
+        "layer_id": { "$ref": "#/$defs/LayerId" },
+        "name": { "type": "string", "minLength": 1 },
+        "question": { "type": "string", "minLength": 1 },
+        "object_types": { "$ref": "#/$defs/StringArray" }
+      }
+    },
+    "ObjectContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "object_type",
+        "layer_ids",
+        "identity_field",
+        "maturity",
+        "required_references",
+        "optional_references",
+        "provenance_requirement",
+        "coordinate_requirement"
+      ],
+      "properties": {
+        "object_type": { "type": "string", "minLength": 1 },
+        "layer_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/LayerId" },
+          "uniqueItems": true
+        },
+        "identity_field": { "type": ["string", "null"] },
+        "maturity": {
+          "enum": [
+            "core",
+            "abstract",
+            "extension",
+            "compatibility",
+            "embedded_value_object"
+          ]
+        },
+        "required_references": { "$ref": "#/$defs/StringArray" },
+        "optional_references": { "$ref": "#/$defs/StringArray" },
+        "state_domain": { "type": "string", "minLength": 1 },
+        "provenance_requirement": { "type": "string", "minLength": 1 },
+        "coordinate_requirement": { "type": "string", "minLength": 1 },
+        "required_fact_fields": { "$ref": "#/$defs/StringArray" },
+        "note": { "type": "string", "minLength": 1 }
+      }
+    },
+    "StateDomain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domain", "values", "rule"],
+      "properties": {
+        "domain": { "type": "string", "minLength": 1 },
+        "values": { "$ref": "#/$defs/StringArray" },
+        "rule": { "type": "string", "minLength": 1 }
+      }
+    },
+    "RelationFamily": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["family", "relations"],
+      "properties": {
+        "family": { "type": "string", "minLength": 1 },
+        "relations": { "$ref": "#/$defs/StringArray" }
+      }
+    },
+    "StructuralFamily": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["family", "required_chain"],
+      "properties": {
+        "family": { "type": "string", "minLength": 1 },
+        "required_chain": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "true_3d_required_parameters": { "$ref": "#/$defs/StringArray" }
+      }
+    }
+  }
+}

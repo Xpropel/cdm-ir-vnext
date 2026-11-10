@@ -1,0 +1,490 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.solid_object/1.0.0",
+  "title": "SolidObject",
+  "description": "有资格进展示的构件固体或固体意图（含未挤出的显式降级行）。L7 ParametricGeometry 的证据化投影，不是第三套几何真相。confidence 禁止浮点。编造 z（如 900 mm 窗台）违宪。零高不得 complete/parameterized。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "solid_id",
+    "solid_type",
+    "candidate_group_id",
+    "footprint",
+    "z_bottom",
+    "z_top",
+    "z_status",
+    "geometry_status"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.solid_object/1.0.0"
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "solid_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "solid_type": {
+      "type": "string",
+      "description": "构件类闭集。墙用 wall_leaf（不是并段逻辑墙）。门窗洞是 void，不是填实体。桩/承台/space/MEP 本战役不立项。",
+      "enum": [
+        "wall_leaf",
+        "column",
+        "beam",
+        "slab",
+        "door_void",
+        "window_void",
+        "opening_void"
+      ]
+    },
+    "discipline": {
+      "type": "string",
+      "enum": [
+        "architecture",
+        "structure"
+      ]
+    },
+    "candidate_group_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "回溯到 L5 候选。并段墙可另写 candidate_group_ids[]，本字段仍必填（代表或首叶）。"
+    },
+    "candidate_group_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "assembly_edge_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "用过的装配边（可选）。无 AssemblyView 边时为 null。"
+    },
+    "assembly_edge_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "footprint": {
+      "$ref": "#/$defs/footprint"
+    },
+    "z_bottom": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "相对 ±0.000 的底标高（米）。unresolved 必须为 null。"
+    },
+    "z_top": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "相对 ±0.000 的顶标高（米）。unresolved 必须为 null。"
+    },
+    "z_status": {
+      "type": "string",
+      "description": "竖向证据档。evidenced=对象端或柱梯等直接证据；derived_from_storey_map=页→层表投影（须写证据链，不是编造）；unresolved=无证据、z 值必须 null；degraded=显式降级（禁止把假定窗台写成 evidenced）。",
+      "enum": [
+        "evidenced",
+        "derived_from_storey_map",
+        "unresolved",
+        "degraded"
+      ]
+    },
+    "storey_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "z 证据链：楼层 id，须存在于本盘 vertical_system.storeys。"
+    },
+    "datum_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "z 证据链：本盘 datum 记录（source_record_id 或 datum 行键）。禁止抄另一专业盘的绝对偏移。"
+    },
+    "absolute_offset_m": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "本盘 datum.absolute_of_zero_m。仅 status=resolved 时有数。不改写 z_bottom/z_top。"
+    },
+    "absolute_z": {
+      "description": "可选绝对叠合：relative + 本盘 datum。仅 datum.status=resolved 且相对 z 有数时填写。建筑盘必须为 null。",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "bottom": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "top": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "evidence_refs": {
+      "type": "array",
+      "description": "z 证据链：storey 行 / datum / sheet_storey_link 等规范键。",
+      "items": {
+        "type": "string",
+        "pattern": "^(source-record:|occurrence:|candidate-group:|storey:)"
+      }
+    },
+    "geometry_status": {
+      "type": "string",
+      "description": "挤出/记账态。complete 与 parameterized 表示可进网格；零高（z_bottom==z_top 且均为数）与二者互斥。recorded_plan=只记平面。skipped_legal=宪法允许跳过（无号、屋顶无高）。skipped_missing=缺宿主/缺截面等。",
+      "enum": [
+        "complete",
+        "parameterized",
+        "recorded_plan",
+        "skipped_legal",
+        "skipped_missing"
+      ]
+    },
+    "boolean_voids": {
+      "type": "array",
+      "description": "洞口布尔子对象。第一版只记账，applied_to_glb 恒为 false。",
+      "items": {
+        "$ref": "#/$defs/boolean_void"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "z_status=evidenced|derived_from_storey_map 时 z 证据链必填（storey_ref + datum_ref + evidence_refs）。",
+      "if": {
+        "properties": {
+          "z_status": {
+            "enum": [
+              "evidenced",
+              "derived_from_storey_map"
+            ]
+          }
+        },
+        "required": [
+          "z_status"
+        ]
+      },
+      "then": {
+        "required": [
+          "storey_ref",
+          "datum_ref",
+          "evidence_refs"
+        ],
+        "properties": {
+          "storey_ref": {
+            "type": "string",
+            "minLength": 1
+          },
+          "datum_ref": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence_refs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "unresolved 时 z_bottom/z_top 必须为 null，禁止带数值的 unresolved。",
+      "if": {
+        "properties": {
+          "z_status": {
+            "const": "unresolved"
+          }
+        },
+        "required": [
+          "z_status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "z_bottom": {
+            "type": "null"
+          },
+          "z_top": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "description": "建筑盘禁止带绝对叠合，不得抄结构 2.800。",
+      "if": {
+        "properties": {
+          "discipline": {
+            "const": "architecture"
+          }
+        },
+        "required": [
+          "discipline",
+          "absolute_z"
+        ]
+      },
+      "then": {
+        "properties": {
+          "absolute_z": {
+            "type": "null"
+          },
+          "absolute_offset_m": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "description": "零高不得 complete/parameterized：这两态要求 z_bottom 与 z_top 均为数且不相等（用 not const-equal 钉死同值，含 0=0 与 −0.15=−0.15）。",
+      "if": {
+        "properties": {
+          "geometry_status": {
+            "enum": [
+              "complete",
+              "parameterized"
+            ]
+          }
+        },
+        "required": [
+          "geometry_status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "z_bottom": {
+            "type": "number"
+          },
+          "z_top": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "z_bottom",
+          "z_top"
+        ],
+        "not": {
+          "$ref": "#/$defs/zero_height_pair"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "point2": {
+      "type": "array",
+      "description": "世界平面点，与 candidate_groups / PresenterView 同一编码（现网 length_unit=mm 的二维数组，不是独立像素系）。",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 2,
+      "maxItems": 3
+    },
+    "footprint": {
+      "type": "object",
+      "required": [
+        "kind",
+        "points"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "centerline_thickness",
+            "outline_polyline",
+            "profile_at_point"
+          ]
+        },
+        "points": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/point2"
+          }
+        },
+        "thickness": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "墙厚/板厚，单位与 points 相同（现网 mm）。centerline_thickness 必填且 >0。"
+        },
+        "profile": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "shape": {
+              "type": "string"
+            },
+            "width": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "depth": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "radius": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "length_unit": {
+          "type": "string",
+          "description": "与 candidate_groups.length_unit 同口径，现网为 mm。"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "centerline_thickness"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "thickness"
+            ],
+            "properties": {
+              "thickness": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "points": {
+                "minItems": 2
+              }
+            }
+          }
+        }
+      ]
+    },
+    "boolean_void": {
+      "type": "object",
+      "required": [
+        "applied_to_glb"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "solid_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opening_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "applied_to_glb": {
+          "type": "boolean",
+          "const": false,
+          "description": "第一版网格器不做布尔，恒 false。"
+        }
+      }
+    },
+    "zero_height_pair": {
+      "description": "z_bottom 与 z_top 同值。JSON Schema 不能直接比较两字段，用 anyOf 覆盖现网已见零高常数；lint 再兜底任意相等。",
+      "anyOf": [
+        {
+          "properties": {
+            "z_bottom": {
+              "const": 0
+            },
+            "z_top": {
+              "const": 0
+            }
+          },
+          "required": [
+            "z_bottom",
+            "z_top"
+          ]
+        },
+        {
+          "properties": {
+            "z_bottom": {
+              "const": 0.0
+            },
+            "z_top": {
+              "const": 0.0
+            }
+          },
+          "required": [
+            "z_bottom",
+            "z_top"
+          ]
+        },
+        {
+          "properties": {
+            "z_bottom": {
+              "const": -0.15
+            },
+            "z_top": {
+              "const": -0.15
+            }
+          },
+          "required": [
+            "z_bottom",
+            "z_top"
+          ]
+        },
+        {
+          "properties": {
+            "z_bottom": {
+              "const": -0.05
+            },
+            "z_top": {
+              "const": -0.05
+            }
+          },
+          "required": [
+            "z_bottom",
+            "z_top"
+          ]
+        }
+      ]
+    }
+  }
+}

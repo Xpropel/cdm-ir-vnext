@@ -1,0 +1,22 @@
+{
+  "skill_id": "drawing.structure_schedule", "version": "1.0.0", "layer": "drawing_kind", "title": "Structural schedule",
+  "applies_to": {"disciplines": ["structure"], "drawing_kinds": ["schedule"]},
+  "instructions": ["Preserve row, column, raw cell text, and table-region references for each interpreted schedule field."],
+  "required_evidence": ["table lattice or explicit unresolved table structure", "verbatim cell text"],
+  "allowed_capabilities": [
+    "ground.query",
+    "ground.expand",
+    "workspace.compose",
+    "governance.validate",
+    "ground.search_text",
+    "extract.table_extractor",
+    "extract.structure_schedule_row_extractor",
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.show_sheet"
+  ],
+  "forbidden_inferences": ["filled blank cell", "merged-row propagation without deterministic table evidence"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"]},
+  "validators": ["table_scope", "text_verbatim", "evidence_closure"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required"]
+}

@@ -1,0 +1,984 @@
+"""Read-only capability for a complete, drawing-governed plan review.
+
+The executor accepts only the identity of an already ingested plan.  Both
+scheme parameters and drawing candidates are loaded from Ground; callers
+cannot inject a file path or drawing value into the comparison.  Ground facts
+are adapted to the shared structure-candidate contract and passed to
+``full_plan_review`` without writing any verdict back to Ground.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from cdm_ir.capabilities.envelope import (
+    empty_counts,
+    empty_refs,
+    wrap_empty,
+    wrap_error,
+    wrap_ok,
+    wrap_truncated,
+)
+from cdm_ir.capabilities.plan_tools import (
+    IncompletePlanIndexError,
+    _context_scope,
+    _latest_facts,
+    _resolve_index,
+    _value,
+)
+from cdm_ir.disciplines.structure.extractors.contracts import (
+    CANDIDATE_SCHEMA_VERSION,
+    COVERAGE_SCHEMA_VERSION,
+    canonical_property,
+    make_candidate,
+    make_source,
+    validate_candidate,
+)
+from cdm_ir.plan.claims import _operator_modality, _scope_from_text, _subject_from_text
+from cdm_ir.review.full_audit import FINDING_CLASSES, full_plan_review
+
+
+CAPABILITY_ID = "review.full_plan_against_drawings"
+DRAWING_EVIDENCE_CAPABILITY_ID = "review.drawing_evidence_for_plan"
+MAX_FINDING_CARDS = 20
+MAX_EVIDENCE_CARDS = 50
+MAX_RETURNED_IDS = 20
+MAX_COVERAGE_DETAILS = 20
+ALLOWED_PARAMETERS = frozenset({"inbox_entry_id", "filters", "coverage"})
+PRIORITIES = frozenset({"P0", "P1", "insufficient"})
+PLAN_COVERAGE_STATUSES = frozenset({"complete", "partial"})
+
+# ``structure_extraction_candidate`` is the common contract name.  The two
+# additional names are accepted while P1/P2 extractors converge on that
+# publication kind; all payloads must still pass the exact common schema.
+DRAWING_CANDIDATE_FACT_KINDS = (
+    "structure_extraction_candidate",
+    "structure_fact_candidate",
+    "structure_review_candidate",
+)
+DRAWING_COVERAGE_FACT_KINDS = (
+    "structure_extraction_coverage",
+    "structure_fact_coverage",
+)
+PLAN_COVERAGE_FACT_KINDS = (
+    "plan_extraction_coverage",
+    "plan_claim_coverage",
+)
+PLAN_CLAIM_FACT_KINDS = ("plan_structure_claim",)
+
+_PLAN_PARAM_PROPERTY = {
+    "member_mark": "identity.mark",
+    "concrete_grade": "material.concrete.grade",
+    "section_mm": "geometry.section",
+    "slab_thickness": "geometry.thickness",
+    "stirrup": "reinforcement.stirrup",
+    "bar_grade": "reinforcement.grade",
+    "top_elevation": "geometry.top_elevation",
+    "span": "geometry.span",
+    "axis_ref": "scope.axis",
+    "storey_height": "vertical.storey_height",
+    "formwork_height": "temporary.formwork_height",
+    "prop_spacing": "temporary.prop_spacing",
+    "prop_step": "temporary.prop_step",
+    "design_load": "load.design",
+    "monitor_threshold": "monitor.threshold",
+}
+
+def review_executors(index: Any | None = None) -> dict[str, Any]:
+    """Return the executor mapping used by the central capability registry."""
+
+    return {
+        CAPABILITY_ID: make_full_plan_review_executor(index),
+        DRAWING_EVIDENCE_CAPABILITY_ID: make_drawing_evidence_executor(index),
+    }
+
+
+def make_drawing_evidence_executor(bound_index: Any | None = None):
+    """Page drawing-parsed facts for a model reading the original plan."""
+
+    def execute_drawing_evidence(
+        parameters: Mapping[str, Any], context: Any,
+    ) -> dict[str, Any]:
+        allowed = {"inbox_entry_id", "filters"}
+        unknown = sorted(set(parameters) - allowed)
+        if unknown:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "invalid_args",
+                "只允许 inbox_entry_id 和 filters；方案值不得作为图纸输入。",
+                details={"unknown": unknown, "allowed": sorted(allowed)},
+            )
+        inbox_entry_id = str(parameters.get("inbox_entry_id") or "").strip()
+        if not inbox_entry_id:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "invalid_args",
+                "缺少已入库方案的 inbox_entry_id。",
+            )
+        raw_filters = parameters.get("filters")
+        if raw_filters is not None and not isinstance(raw_filters, Mapping):
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID, "invalid_args", "filters 必须是对象。",
+            )
+        filters = dict(raw_filters or {})
+        allowed_filters = {
+            "offset", "limit", "properties", "object_classes",
+            "drawing_numbers", "review_routes",
+        }
+        unknown_filters = sorted(set(filters) - allowed_filters)
+        if unknown_filters:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "invalid_args",
+                "filters 包含未知字段。",
+                details={
+                    "unknown": unknown_filters,
+                    "allowed": sorted(allowed_filters),
+                },
+            )
+        for key in (
+            "properties", "object_classes", "drawing_numbers", "review_routes",
+        ):
+            if filters.get(key) is not None and not _is_string_list(filters.get(key)):
+                return wrap_error(
+                    DRAWING_EVIDENCE_CAPABILITY_ID,
+                    "invalid_args",
+                    f"filters.{key} 必须是字符串数组。",
+                )
+        try:
+            offset = int(filters.get("offset") or 0)
+            limit = int(filters.get("limit") or MAX_EVIDENCE_CARDS)
+        except (TypeError, ValueError):
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "invalid_args",
+                "filters.offset 和 filters.limit 必须是整数。",
+            )
+        if offset < 0 or not 1 <= limit <= MAX_EVIDENCE_CARDS:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "invalid_args",
+                f"offset 必须为非负整数，limit 必须在1～{MAX_EVIDENCE_CARDS}之间。",
+            )
+        index = _resolve_index(context, bound_index)
+        if index is None:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "precondition_missing",
+                "Ground 索引不存在，请先建立图纸解析索引。",
+            )
+        scope = _context_scope(context)
+        try:
+            documents = [
+                row for row in _latest_facts(index, "plan_doc", scope)
+                if str(_value(row).get("inbox_entry_id") or "") == inbox_entry_id
+            ]
+            candidate_rows = [
+                row for row in _latest_many(index, DRAWING_CANDIDATE_FACT_KINDS, scope)
+                if _publication_is_active(row)
+            ]
+        except IncompletePlanIndexError as error:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "precondition_missing",
+                "Ground 索引不支持完整扫描，拒绝返回可能截断的图纸证据。",
+                details={"reason": str(error)},
+            )
+        if not documents:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "not_found",
+                f"未知 inbox_entry_id：{inbox_entry_id}。",
+            )
+        try:
+            candidates = [_drawing_candidate(row) for row in candidate_rows]
+        except (TypeError, ValueError) as error:
+            return wrap_error(
+                DRAWING_EVIDENCE_CAPABILITY_ID,
+                "precondition_missing",
+                "图纸解析事实不符合统一候选契约。",
+                details={"reason": str(error)},
+            )
+        properties = {
+            canonical_property(item) for item in (filters.get("properties") or ())
+        }
+        object_classes = {
+            str(item).strip() for item in (filters.get("object_classes") or ())
+        }
+        drawing_numbers = {
+            str(item).strip() for item in (filters.get("drawing_numbers") or ())
+        }
+        review_routes = {
+            str(item).strip() for item in (filters.get("review_routes") or ())
+        }
+        filtered: list[dict[str, Any]] = []
+        for candidate in candidates:
+            subject = candidate.get("subject") if isinstance(candidate.get("subject"), Mapping) else {}
+            source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+            metadata = candidate.get("review_metadata") if isinstance(candidate.get("review_metadata"), Mapping) else {}
+            if properties and candidate.get("property") not in properties:
+                continue
+            if object_classes and str(subject.get("object_class") or "") not in object_classes:
+                continue
+            if drawing_numbers and str(
+                source.get("drawing_number") or source.get("drawing_id") or ""
+            ) not in drawing_numbers:
+                continue
+            if review_routes and str(metadata.get("review_route") or "") not in review_routes:
+                continue
+            filtered.append(candidate)
+        filtered.sort(key=lambda item: (
+            str(item.get("property") or ""),
+            str((item.get("subject") or {}).get("object_class") or ""),
+            str(item.get("candidate_id") or ""),
+        ))
+        page_rows = filtered[offset:offset + limit]
+        next_offset = offset + len(page_rows)
+        if next_offset >= len(filtered):
+            next_offset = None
+        cards = [_candidate_card(item) for item in page_rows]
+        refs = empty_refs()
+        refs["facts"] = [
+            str(item.get("ground_fact_ref") or "")
+            for item in page_rows if str(item.get("ground_fact_ref") or "")
+        ]
+        data = {
+            "inbox_entry_id": inbox_entry_id,
+            "decision_policy": "model_compares_verbatim_plan_to_drawing_ground_truth",
+            "drawing_evidence": cards,
+            "items": cards,
+            "source_counts": {
+                "drawing_candidates_total": len(candidates),
+                "drawing_candidates_filtered": len(filtered),
+            },
+            "page": {
+                "offset": offset,
+                "limit": limit,
+                "returned": len(cards),
+                "next_offset": next_offset,
+            },
+        }
+        summary = (
+            f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(filtered)} 条，"
+            f"本轮返回 {len(cards)} 条；未读取或结构化方案参数。"
+        )
+        counts = empty_counts(
+            total=len(filtered), returned=len(cards), truncated=next_offset is not None,
+        )
+        if not cards:
+            return wrap_empty(
+                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
+                counts=counts, refs=refs,
+            )
+        if next_offset is not None:
+            return wrap_truncated(
+                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
+                counts=counts, refs=refs,
+                page={
+                    "page": (offset // limit) + 1,
+                    "limit": limit,
+                    "next": next_offset,
+                },
+            )
+        return wrap_ok(
+            DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
+            counts=counts, refs=refs,
+        )
+
+    execute_drawing_evidence.capability_id = DRAWING_EVIDENCE_CAPABILITY_ID
+    execute_drawing_evidence.enabled = True
+    execute_drawing_evidence.read_only = True
+    execute_drawing_evidence.deterministic = True
+    return execute_drawing_evidence
+
+
+def make_full_plan_review_executor(bound_index: Any | None = None):
+    """Build the deterministic, read-only full-plan-review executor."""
+
+    def execute_full_plan_review(
+        parameters: Mapping[str, Any], context: Any,
+    ) -> dict[str, Any]:
+        validation_error = _validate_parameters(parameters)
+        if validation_error is not None:
+            return validation_error
+        inbox_entry_id = str(parameters.get("inbox_entry_id") or "").strip()
+        index = _resolve_index(context, bound_index)
+        if index is None:
+            return wrap_error(
+                CAPABILITY_ID,
+                "precondition_missing",
+                "Ground 索引不存在，请先建立索引。",
+            )
+        scope = _context_scope(context)
+        try:
+            documents = [
+                row for row in _latest_facts(index, "plan_doc", scope)
+                if str(_value(row).get("inbox_entry_id") or "") == inbox_entry_id
+            ]
+            plan_rows = [
+                row for row in _latest_facts(index, "plan_param", scope)
+                if str(_value(row).get("inbox_entry_id") or "") == inbox_entry_id
+            ]
+            plan_claim_rows = [
+                row for row in _latest_many(index, PLAN_CLAIM_FACT_KINDS, scope)
+                if str(_value(row).get("inbox_entry_id") or "") == inbox_entry_id
+            ]
+            candidate_rows = [
+                row for row in _latest_many(index, DRAWING_CANDIDATE_FACT_KINDS, scope)
+                if _publication_is_active(row)
+            ]
+            coverage_rows = [
+                row for row in _latest_many(index, DRAWING_COVERAGE_FACT_KINDS, scope)
+                if _publication_is_active(row)
+            ]
+            plan_coverage_rows = [
+                row for row in _latest_many(index, PLAN_COVERAGE_FACT_KINDS, scope)
+                if str(_payload(row).get("inbox_entry_id") or "") == inbox_entry_id
+            ]
+        except IncompletePlanIndexError as error:
+            return wrap_error(
+                CAPABILITY_ID,
+                "precondition_missing",
+                "Ground 索引不支持完整扫描，拒绝返回可能截断的审查结果。",
+                recovery_hint="使用标准 SQLite GroundIndex 或重建 Ground 索引后再审查。",
+                details={"reason": str(error)},
+            )
+        if not documents:
+            return wrap_error(
+                CAPABILITY_ID,
+                "not_found",
+                f"未知 inbox_entry_id：{inbox_entry_id}。",
+                recovery_hint="先调用 plan.list 获取已入库方案的 inbox_entry_id。",
+                details={"inbox_entry_id": inbox_entry_id},
+            )
+
+        try:
+            plan_claims = (
+                [_published_plan_claim(row) for row in plan_claim_rows]
+                if plan_claim_rows
+                else [_plan_param_claim(row) for row in plan_rows]
+            )
+            drawing_candidates = [_drawing_candidate(row) for row in candidate_rows]
+            drawing_coverage = [_drawing_coverage(row) for row in coverage_rows]
+        except (TypeError, ValueError) as error:
+            return wrap_error(
+                CAPABILITY_ID,
+                "precondition_missing",
+                "已发布的结构审查事实不符合统一候选/覆盖契约，已停止审查。",
+                recovery_hint="重新发布通过 structure extraction contract 校验的候选与覆盖记录。",
+                details={"reason": str(error)},
+            )
+
+        requested_plan_status = str(
+            (parameters.get("coverage") or {}).get("plan_status") or ""
+        ).strip()
+        ground_plan_status = _ground_plan_coverage_status(plan_coverage_rows)
+        plan_status = _effective_plan_coverage(requested_plan_status, ground_plan_status)
+        warnings: list[str] = []
+        if requested_plan_status == "complete" and ground_plan_status != "complete":
+            warnings.append("plan_coverage_not_ground_verified_downgraded_to_partial")
+        if not drawing_coverage:
+            warnings.append("drawing_coverage_not_published")
+        if not drawing_candidates:
+            warnings.append("drawing_candidates_not_published")
+
+        review = full_plan_review(
+            plan_claims,
+            drawing_candidates,
+            drawing_coverage=drawing_coverage,
+            plan_coverage_status=plan_status,
+        )
+        findings = _filter_findings(review.get("findings") or (), parameters.get("filters"))
+        findings.sort(key=_finding_sort_key)
+        limit = _finding_limit(parameters.get("filters"))
+        offset = _finding_offset(parameters.get("filters"))
+        page_findings = findings[offset:offset + limit]
+        cards = [_finding_card(item) for item in page_findings]
+        next_offset = offset + len(page_findings)
+        if next_offset >= len(findings):
+            next_offset = None
+        all_remaining_ids = [
+            str(item.get("finding_id") or "")
+            for item in findings[offset + len(page_findings):]
+        ]
+        remaining_ids = all_remaining_ids[:MAX_RETURNED_IDS]
+        coverage_details = bool((parameters.get("coverage") or {}).get("include_details", False))
+        model_review_ids = [
+            str(item.get("finding_id") or "")
+            for item in findings if item.get("needs_model_review")
+        ]
+        # The comparison engine only prepares and ranks evidence.  The product
+        # model remains the final reviewer for every card, including cards for
+        # which deterministic comparison found an exact value conflict.
+        model_verdict_ids = [
+            str(item.get("finding_id") or "") for item in findings
+        ]
+        data = {
+            "schema_version": review.get("schema_version"),
+            "governance": review.get("governance"),
+            "decision_policy": "model_final_over_drawing_ground_truth",
+            "inbox_entry_id": inbox_entry_id,
+            "findings": cards,
+            "finding_ids": remaining_ids,
+            "summary_counts": _summary_counts(findings),
+            "source_counts": {
+                "plan_params": len(plan_claims),
+                "drawing_candidates": len(drawing_candidates),
+                "drawing_coverage": len(drawing_coverage),
+            },
+            "omitted_finding_id_count": max(0, len(all_remaining_ids) - len(remaining_ids)),
+            "model_review_queue": model_review_ids[:MAX_RETURNED_IDS],
+            "omitted_model_review_id_count": max(
+                0, len(model_review_ids) - MAX_RETURNED_IDS,
+            ),
+            "model_verdict_queue": model_verdict_ids[
+                offset:offset + MAX_RETURNED_IDS
+            ],
+            "page": {
+                "offset": offset,
+                "limit": limit,
+                "returned": len(cards),
+                "next_offset": next_offset,
+            },
+            "coverage": (
+                {
+                    "plan_status": plan_status,
+                    "plan_ground_status": ground_plan_status,
+                    "drawing": drawing_coverage[:MAX_COVERAGE_DETAILS],
+                    "drawing_record_count": len(drawing_coverage),
+                    "drawing_details_truncated": len(drawing_coverage) > MAX_COVERAGE_DETAILS,
+                }
+                if coverage_details
+                else {
+                    "plan_status": plan_status,
+                    "plan_ground_status": ground_plan_status,
+                    "drawing_record_count": len(drawing_coverage),
+                }
+            ),
+        }
+        refs = empty_refs()
+        refs["facts"] = list(dict.fromkeys(
+            str(row.get("record_id") or "")
+            for row in (
+                *documents,
+                *_visible_source_rows(
+                    page_findings,
+                    (*plan_rows, *plan_claim_rows),
+                    candidate_rows,
+                ),
+                *coverage_rows[:MAX_COVERAGE_DETAILS],
+                *plan_coverage_rows[:MAX_COVERAGE_DETAILS],
+            )
+            if str(row.get("record_id") or "")
+        ))
+        summary = _summary_text(findings, len(cards))
+        if not findings:
+            return wrap_empty(
+                CAPABILITY_ID,
+                summary,
+                data,
+                refs=refs,
+                warnings=warnings,
+                recovery_hint=(
+                    "查看 coverage 与 source_counts；没有发现不等于已证明全部一致。"
+                ),
+            )
+        if next_offset is not None:
+            return wrap_truncated(
+                CAPABILITY_ID,
+                summary,
+                data,
+                counts=empty_counts(
+                    total=len(findings), returned=len(cards), truncated=True,
+                ),
+                refs=refs,
+                warnings=warnings,
+                page={
+                    "page": (offset // limit) + 1,
+                    "limit": limit,
+                    "next": next_offset,
+                },
+            )
+        return wrap_ok(
+            CAPABILITY_ID,
+            summary,
+            data,
+            counts=empty_counts(
+                total=len(findings), returned=len(cards), truncated=False,
+            ),
+            refs=refs,
+            warnings=warnings,
+        )
+
+    execute_full_plan_review.capability_id = CAPABILITY_ID
+    execute_full_plan_review.enabled = True
+    execute_full_plan_review.read_only = True
+    execute_full_plan_review.deterministic = True
+    return execute_full_plan_review
+
+
+def _validate_parameters(parameters: Mapping[str, Any]) -> dict[str, Any] | None:
+    unknown = sorted(set(parameters) - ALLOWED_PARAMETERS)
+    if unknown:
+        return wrap_error(
+            CAPABILITY_ID,
+            "invalid_args",
+            "只允许 inbox_entry_id、filters 和 coverage；不得传文件路径或图纸参数。",
+            details={"unknown": unknown, "allowed": sorted(ALLOWED_PARAMETERS)},
+        )
+    entry_id = parameters.get("inbox_entry_id")
+    if not isinstance(entry_id, str) or not entry_id.strip():
+        return wrap_error(
+            CAPABILITY_ID,
+            "invalid_args",
+            "缺少已入库方案的 inbox_entry_id。",
+            details={"field": "inbox_entry_id"},
+        )
+    filters = parameters.get("filters")
+    if filters is not None and not isinstance(filters, Mapping):
+        return wrap_error(CAPABILITY_ID, "invalid_args", "filters 必须是对象。")
+    if isinstance(filters, Mapping):
+        allowed = {
+            "classifications", "priorities", "needs_model_review",
+            "properties", "limit", "offset",
+        }
+        unknown_filters = sorted(set(filters) - allowed)
+        if unknown_filters:
+            return wrap_error(
+                CAPABILITY_ID, "invalid_args", "filters 包含未知字段。",
+                details={"unknown": unknown_filters, "allowed": sorted(allowed)},
+            )
+        error = _validate_closed_list(filters.get("classifications"), FINDING_CLASSES, "classifications")
+        if error is not None:
+            return error
+        error = _validate_closed_list(filters.get("priorities"), PRIORITIES, "priorities")
+        if error is not None:
+            return error
+        if filters.get("properties") is not None and not _is_string_list(filters.get("properties")):
+            return wrap_error(CAPABILITY_ID, "invalid_args", "filters.properties 必须是字符串数组。")
+        if filters.get("needs_model_review") is not None and not isinstance(
+            filters.get("needs_model_review"), bool
+        ):
+            return wrap_error(CAPABILITY_ID, "invalid_args", "needs_model_review 必须是布尔值。")
+        try:
+            limit = int(filters.get("limit") or MAX_FINDING_CARDS)
+        except (TypeError, ValueError):
+            return wrap_error(CAPABILITY_ID, "invalid_args", "filters.limit 必须是正整数。")
+        if not 1 <= limit <= MAX_FINDING_CARDS:
+            return wrap_error(
+                CAPABILITY_ID, "invalid_args", f"filters.limit 必须在 1～{MAX_FINDING_CARDS} 之间。",
+            )
+        try:
+            offset = int(filters.get("offset") or 0)
+        except (TypeError, ValueError):
+            return wrap_error(CAPABILITY_ID, "invalid_args", "filters.offset 必须是非负整数。")
+        if offset < 0:
+            return wrap_error(CAPABILITY_ID, "invalid_args", "filters.offset 必须是非负整数。")
+    coverage = parameters.get("coverage")
+    if coverage is not None and not isinstance(coverage, Mapping):
+        return wrap_error(CAPABILITY_ID, "invalid_args", "coverage 必须是对象。")
+    if isinstance(coverage, Mapping):
+        allowed = {"plan_status", "include_details"}
+        unknown_coverage = sorted(set(coverage) - allowed)
+        if unknown_coverage:
+            return wrap_error(
+                CAPABILITY_ID, "invalid_args", "coverage 包含未知字段。",
+                details={"unknown": unknown_coverage, "allowed": sorted(allowed)},
+            )
+        status = str(coverage.get("plan_status") or "").strip()
+        if status and status not in PLAN_COVERAGE_STATUSES:
+            return wrap_error(
+                CAPABILITY_ID, "invalid_args", "coverage.plan_status 只能是 complete 或 partial。",
+            )
+        if coverage.get("include_details") is not None and not isinstance(
+            coverage.get("include_details"), bool
+        ):
+            return wrap_error(CAPABILITY_ID, "invalid_args", "include_details 必须是布尔值。")
+    return None
+
+
+def _validate_closed_list(raw: Any, closed: Sequence[str], field: str) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not _is_string_list(raw):
+        return wrap_error(CAPABILITY_ID, "invalid_args", f"filters.{field} 必须是字符串数组。")
+    unknown = sorted({str(item).strip() for item in raw} - set(closed))
+    if unknown:
+        return wrap_error(
+            CAPABILITY_ID,
+            "invalid_args",
+            f"filters.{field} 超出闭集。",
+            details={"unknown": unknown, "closed_set": sorted(closed)},
+        )
+    return None
+
+
+def _is_string_list(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and all(
+        isinstance(item, str) and item.strip() for item in value
+    )
+
+
+def _latest_many(index: Any, kinds: Sequence[str], scope: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for kind in kinds:
+        rows.extend(_latest_facts(index, kind, scope))
+    return rows
+
+
+def _payload(record: Mapping[str, Any]) -> dict[str, Any]:
+    value = _value(record)
+    for key in ("candidate", "coverage"):
+        nested = value.get(key)
+        if isinstance(nested, Mapping):
+            return dict(nested)
+    return value
+
+
+def _publication_is_active(record: Mapping[str, Any]) -> bool:
+    """Legacy facts are active; an explicit withdrawal is never review evidence."""
+
+    return str(_value(record).get("publication_status") or "active") != "withdrawn"
+
+
+def _plan_param_claim(record: Mapping[str, Any]) -> dict[str, Any]:
+    value = _value(record)
+    quote = str(value.get("quote") or value.get("text") or value.get("value_raw") or "").strip()
+    if not quote:
+        quote = f"{value.get('member_id_norm') or '结构对象'} {value.get('param_type') or '参数'}"
+    member_mark = str(value.get("member_id_norm") or "").strip() or None
+    subject = _subject_from_text(quote, member_mark)
+    scope = _scope_from_text(quote)
+    if value.get("storey_id") and not scope.get("storey"):
+        scope["storey"] = str(value.get("storey_id"))
+    operator, modality = _operator_modality(quote)
+    param_type = str(value.get("param_type") or "").strip()
+    property_name = canonical_property(
+        _PLAN_PARAM_PROPERTY.get(param_type, f"parameter.{param_type or 'unknown'}")
+    )
+    fact_ref = str(record.get("record_id") or "")
+    source = make_source(
+        source_refs=[fact_ref] if fact_ref else [],
+        section=str(value.get("section_path") or "") or None,
+        locator={
+            "kind": "ground_plan_param",
+            "fact_ref": fact_ref or None,
+            "inbox_entry_id": value.get("inbox_entry_id"),
+            "paragraph_id": value.get("paragraph_id"),
+            "section_path": value.get("section_path"),
+            "char_start": value.get("char_start"),
+            "char_end": value.get("char_end"),
+        },
+    )
+    return make_candidate(
+        "plan_structure_claims",
+        record_kind="claim",
+        subject=subject,
+        property_name=property_name,
+        value=value.get("value_norm"),
+        raw_text=quote,
+        source=source,
+        operator=operator,
+        unit=record.get("unit") or value.get("unit"),
+        scope=scope,
+        modality=modality,
+        confidence=float(value.get("confidence") or 0.0),
+        unresolved=[] if member_mark else ["subject_binding"],
+    ) | {"ground_fact_ref": fact_ref or None}
+
+
+def _published_plan_claim(record: Mapping[str, Any]) -> dict[str, Any]:
+    payload = _payload(record)
+    if payload.get("schema_version") != CANDIDATE_SCHEMA_VERSION:
+        raise ValueError(
+            f"plan claim {record.get('record_id') or '<unknown>'} schema mismatch"
+        )
+    claim = dict(payload)
+    validate_candidate(claim)
+    if claim.get("source_role") != "scheme":
+        raise ValueError("published plan claim does not have scheme authority")
+    claim["ground_fact_ref"] = str(record.get("record_id") or "") or None
+    original = str(claim.get("property") or "")
+    canonical = canonical_property(original)
+    if canonical != original:
+        claim["source_property"] = original
+        claim["property"] = canonical
+    return claim
+
+
+def _drawing_candidate(record: Mapping[str, Any]) -> dict[str, Any]:
+    value = _value(record)
+    payload = _payload(record)
+    if payload.get("schema_version") != CANDIDATE_SCHEMA_VERSION:
+        raise ValueError(
+            f"drawing candidate {record.get('record_id') or '<unknown>'} schema mismatch"
+        )
+    candidate = dict(payload)
+    if candidate.get("record_kind") == "claim" or candidate.get("extractor_id") == "plan_structure_claims":
+        raise ValueError("scheme claim was published in a drawing candidate fact kind")
+    validate_candidate(candidate)
+    candidate["ground_fact_ref"] = str(record.get("record_id") or "") or None
+    candidate["review_metadata"] = {
+        "model_visible": bool(value.get("model_visible", True)),
+        "decision_eligible": bool(value.get("decision_eligible", False)),
+        "decision_eligibility_reasons": list(
+            value.get("decision_eligibility_reasons") or ()
+        ),
+        "review_route": str(value.get("review_route") or "model_review_required"),
+    }
+    original = str(candidate.get("property") or "")
+    canonical = canonical_property(original)
+    if canonical != original:
+        candidate["source_property"] = original
+        candidate["property"] = canonical
+    return candidate
+
+
+def _drawing_coverage(record: Mapping[str, Any]) -> dict[str, Any]:
+    payload = _payload(record)
+    if payload.get("schema_version") != COVERAGE_SCHEMA_VERSION:
+        raise ValueError(
+            f"drawing coverage {record.get('record_id') or '<unknown>'} schema mismatch"
+        )
+    status = str(payload.get("status") or "")
+    if status not in {"complete", "partial", "unparsed", "not_applicable", "unsupported"}:
+        raise ValueError("drawing coverage status is not closed")
+    return dict(payload)
+
+
+def _ground_plan_coverage_status(rows: Sequence[Mapping[str, Any]]) -> str:
+    statuses = {str(_payload(row).get("status") or "").strip() for row in rows}
+    return "complete" if statuses == {"complete"} else "partial"
+
+
+def _effective_plan_coverage(requested: str, ground_status: str) -> str:
+    if requested == "partial":
+        return "partial"
+    if requested == "complete" and ground_status == "complete":
+        return "complete"
+    return ground_status
+
+
+def _filter_findings(
+    findings: Sequence[Mapping[str, Any]], raw_filters: Any,
+) -> list[dict[str, Any]]:
+    filters = raw_filters if isinstance(raw_filters, Mapping) else {}
+    classifications = set(filters.get("classifications") or ())
+    priorities = set(filters.get("priorities") or ())
+    properties = {canonical_property(item) for item in (filters.get("properties") or ())}
+    model_filter = filters.get("needs_model_review")
+    result: list[dict[str, Any]] = []
+    for finding in findings:
+        if classifications and finding.get("classification") not in classifications:
+            continue
+        if priorities and finding.get("priority") not in priorities:
+            continue
+        if properties and finding.get("property") not in properties:
+            continue
+        if model_filter is not None and bool(finding.get("needs_model_review")) != model_filter:
+            continue
+        result.append(dict(finding))
+    return result
+
+
+def _finding_limit(raw_filters: Any) -> int:
+    filters = raw_filters if isinstance(raw_filters, Mapping) else {}
+    return int(filters.get("limit") or MAX_FINDING_CARDS)
+
+
+def _finding_offset(raw_filters: Any) -> int:
+    filters = raw_filters if isinstance(raw_filters, Mapping) else {}
+    return int(filters.get("offset") or 0)
+
+
+def _finding_card(finding: Mapping[str, Any]) -> dict[str, Any]:
+    card = {
+        key: finding.get(key)
+        for key in (
+            "finding_id",
+            "classification",
+            "priority",
+            "property",
+            "subject",
+            "scope",
+            "reason_codes",
+            "needs_model_review",
+            "governance",
+        )
+    }
+    card["subject"] = _compact_json(card.get("subject"))
+    card["scope"] = _compact_json(card.get("scope"))
+    card["provisional_classification"] = card.get("classification")
+    card["model_verdict_required"] = True
+    card["plan_claim"] = _candidate_card(finding.get("plan_claim"))
+    card["drawing_fact"] = _candidate_card(finding.get("drawing_fact"))
+    related = finding.get("related_plan_claims")
+    if isinstance(related, Sequence) and not isinstance(related, (str, bytes)):
+        card["related_plan_claim_ids"] = [
+            str(item.get("candidate_id") or "")
+            for item in related if isinstance(item, Mapping)
+        ][:10]
+    related_drawings = finding.get("related_drawing_facts")
+    if isinstance(related_drawings, Sequence) and not isinstance(
+        related_drawings, (str, bytes)
+    ):
+        related_rows = [
+            item for item in related_drawings if isinstance(item, Mapping)
+        ]
+        card["related_drawing_count"] = len(related_rows)
+        card["related_drawing_fact_refs"] = [
+            str(item.get("ground_fact_ref") or "")
+            for item in related_rows if str(item.get("ground_fact_ref") or "")
+        ][:20]
+        card["related_drawing_candidate_ids"] = [
+            str(item.get("candidate_id") or "")
+            for item in related_rows if str(item.get("candidate_id") or "")
+        ][:20]
+    if isinstance(finding.get("quantification"), Mapping):
+        card["quantification"] = dict(finding["quantification"])
+    return card
+
+
+def _candidate_card(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    source = raw.get("source") if isinstance(raw.get("source"), Mapping) else {}
+    drawing_number = _formal_drawing_number(source.get("drawing_number"))
+    drawing_title = str(source.get("drawing_title") or "").strip()
+    if drawing_number and drawing_title:
+        drawing_reference = f"{drawing_number}《{drawing_title}》"
+    else:
+        drawing_reference = drawing_number or drawing_title or None
+    return {
+        "candidate_id": raw.get("candidate_id"),
+        "fact_ref": raw.get("ground_fact_ref"),
+        "extractor_id": raw.get("extractor_id"),
+        "property": raw.get("property"),
+        "subject": _compact_json(raw.get("subject") or {}),
+        "scope": _compact_json(raw.get("scope") or {}),
+        "source_property": raw.get("source_property"),
+        "operator": raw.get("operator"),
+        "value": _compact_json(raw.get("value")),
+        "unit": raw.get("unit"),
+        "modality": raw.get("modality"),
+        "raw_text": str(raw.get("raw_text") or "")[:240],
+        "source": {
+            # Internal frame IDs are intentionally not model-visible.  They are
+            # implementation locators, not user-facing drawing numbers.
+            "drawing_number": drawing_number or None,
+            "drawing_title": drawing_title or None,
+            "drawing_reference": drawing_reference,
+            "formal_reference_missing": drawing_reference is None,
+            "section": source.get("section"),
+            "source_refs": list(source.get("source_refs") or ())[:8],
+            "bbox": source.get("bbox"),
+            "handle": source.get("handle"),
+            "locator": _compact_json(source.get("locator")),
+        },
+        "confidence": raw.get("confidence"),
+        "unresolved": list(raw.get("unresolved") or ()),
+        "review_metadata": _compact_json(raw.get("review_metadata") or {}),
+    }
+
+
+def _formal_drawing_number(raw: Any) -> str:
+    value = str(raw or "").strip()
+    parts = value.split("/", 1)
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        return value
+    current, total = parts
+    width = max(2, len(total))
+    return f"{int(current):0{width}d}/{int(total):0{width}d}"
+
+
+def _compact_json(value: Any, *, depth: int = 0) -> Any:
+    """Bound one visible card without changing values used by the review."""
+
+    if depth >= 4:
+        return {"truncated": True, "type": type(value).__name__}
+    if isinstance(value, Mapping):
+        items = list(value.items())
+        result = {
+            str(key): _compact_json(child, depth=depth + 1)
+            for key, child in items[:20]
+        }
+        if len(items) > 20:
+            result["_omitted_key_count"] = len(items) - 20
+        return result
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        items = list(value)
+        result = [_compact_json(child, depth=depth + 1) for child in items[:20]]
+        if len(items) > 20:
+            result.append({"_omitted_item_count": len(items) - 20})
+        return result
+    if isinstance(value, str) and len(value) > 500:
+        return value[:499] + "…"
+    return value
+
+
+def _visible_source_rows(
+    findings: Sequence[Mapping[str, Any]],
+    plan_rows: Sequence[Mapping[str, Any]],
+    candidate_rows: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    wanted: set[str] = set()
+    for finding in findings:
+        for key in ("plan_claim", "drawing_fact"):
+            candidate = finding.get(key)
+            if isinstance(candidate, Mapping) and candidate.get("ground_fact_ref"):
+                wanted.add(str(candidate["ground_fact_ref"]))
+    return [
+        row for row in (*plan_rows, *candidate_rows)
+        if str(row.get("record_id") or "") in wanted
+    ]
+
+
+def _finding_sort_key(finding: Mapping[str, Any]) -> tuple[int, str, str]:
+    return (
+        {"P0": 0, "P1": 1, "insufficient": 2}.get(str(finding.get("priority") or ""), 3),
+        str(finding.get("classification") or ""),
+        str(finding.get("finding_id") or ""),
+    )
+
+
+def _summary_counts(findings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    classifications = {name: 0 for name in sorted(FINDING_CLASSES)}
+    priorities = {name: 0 for name in ("P0", "P1", "insufficient")}
+    for item in findings:
+        classification = str(item.get("classification") or "")
+        priority = str(item.get("priority") or "")
+        if classification in classifications:
+            classifications[classification] += 1
+        if priority in priorities:
+            priorities[priority] += 1
+    return {
+        "total": len(findings),
+        "classifications": classifications,
+        "priorities": priorities,
+        "model_review": sum(1 for item in findings if item.get("needs_model_review")),
+    }
+
+
+def _summary_text(findings: Sequence[Mapping[str, Any]], returned: int) -> str:
+    counts = _summary_counts(findings)
+    kinds = counts["classifications"]
+    return (
+        f"以图纸 Ground 事实审查方案：共 {len(findings)} 条，直接冲突 "
+        f"{kinds['direct_conflict']}，方案缺失 {kinds['missing_in_plan']}，"
+        f"范围待核 {kinds['scope_mismatch']}，模型复核 {counts['model_review']}；"
+        f"本轮返回 {returned} 条。"
+    )
+
+
+__all__ = [
+    "CAPABILITY_ID",
+    "DRAWING_EVIDENCE_CAPABILITY_ID",
+    "DRAWING_CANDIDATE_FACT_KINDS",
+    "DRAWING_COVERAGE_FACT_KINDS",
+    "PLAN_COVERAGE_FACT_KINDS",
+    "PLAN_CLAIM_FACT_KINDS",
+    "make_full_plan_review_executor",
+    "make_drawing_evidence_executor",
+    "review_executors",
+]

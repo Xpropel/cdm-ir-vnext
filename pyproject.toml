@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdm-ir-vnext"
+version = "2.0.0a1"
+description = "Evidence-grounded construction drawing intelligence runtime"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "jsonschema>=4.20,<5",
+  "ezdxf>=1.4.4,<2",
+  "lxml>=5.0,<7",
+  "python-docx>=1.1,<2",
+  "pypdf>=5.0,<7",
+]
+
+[project.scripts]
+cdm-ir-vnext = "cdm_ir.vnext.cli:main"
+libredwg-parser = "libredwg_parser.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cdm_ir*", "libredwg_parser*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+cdm_ir = ["**/*.json", "**/*.md"]
+
+[tool.setuptools.data-files]
+"schemas" = ["schemas/*.json"]
+"schemas/vnext" = ["schemas/vnext/*.json"]

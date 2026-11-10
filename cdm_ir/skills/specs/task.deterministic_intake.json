@@ -1,0 +1,38 @@
+{
+  "skill_id": "task.deterministic_intake",
+  "version": "1.0.0",
+  "layer": "task",
+  "title": "Deterministic project intake census",
+  "applies_to": {"projects": ["*"]},
+  "instructions": [
+    "Census compiled sheets, extract sheet regions, copy title-block fields, project the resolved axis grid, and publish every contract-valid drawing-authoritative structure-specialist candidate into Ground.",
+    "Do not filter model-visible drawing candidates by confidence or unresolved status. Confidence only describes evidence quality and deterministic decision eligibility; the model may inspect every published candidate.",
+    "Do not invent titles, disciplines, or geometry.",
+    "Do not compose or commit."
+  ],
+  "required_evidence": ["catalog_source"],
+  "allowed_capabilities": [
+    "extract.sheet_census",
+    "extract.region_extractor",
+    "extract.title_block_extractor",
+    "extract.axis_grid",
+    "extract.structure_specialist_ground"
+  ],
+  "forbidden_inferences": [
+    "invented sheet title",
+    "invented region bbox",
+    "invented axis label",
+    "LLM origin on a title block"
+  ],
+  "output_schema": {
+    "type": "object",
+    "required": ["status", "answer", "citations"],
+    "properties": {
+      "status": {"enum": ["completed", "unknown", "draft"]},
+      "answer": {"type": "string"},
+      "citations": {"type": "array", "items": {"type": "string"}}
+    }
+  },
+  "validators": ["schema", "scope"],
+  "stop_conditions": ["evidence_insufficient", "human_review_required", "tool_failed"]
+}

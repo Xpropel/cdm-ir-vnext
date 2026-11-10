@@ -1,0 +1,15 @@
+{
+  "name": "@cdm-ir/dsh-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CDM drawing sidecar: cdm-drawing profile, cad-tools plugin, host boot",
+  "scripts": {
+    "start": "node scripts/start-host.mjs",
+    "stop": "node scripts/start-host.mjs --stop",
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:p2": "node scripts/smoke-p2.mjs",
+    "measure-tokens": "node scripts/measure-tokens.mjs",
+    "test": "node --experimental-strip-types --test plugins/cad-tools/src/catalog.test.ts plugins/cad-tools/src/invoke.test.ts plugins/cad-persona/src/sections.test.ts"
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/region-data-bundle.schema.json",
+  "title": "Region Data Bundle",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "bundle_type": {"const": "RegionDataBundle"},
+    "project_ref": {"type": "string", "minLength": 1},
+    "sheet_ref": {"type": ["string", "null"]},
+    "region_ref": {"type": ["string", "null"]},
+    "facts": {"type": "array", "items": {"$ref": "#/$defs/fact"}},
+    "allowed_fact_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "missing_evidence": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "coordinate_system_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "units": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "availability": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "engines": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "bundle_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "content_policy": {"const": "structured_ground_only"}
+  },
+  "required": ["schema_version", "bundle_type", "project_ref", "sheet_ref", "region_ref", "facts", "allowed_fact_refs", "missing_evidence", "coordinate_system_refs", "units", "availability", "engines", "bundle_hash", "content_policy"],
+  "additionalProperties": false,
+  "$defs": {
+    "fact": {
+      "type": "object",
+      "properties": {
+        "fact_ref": {"type": "string", "minLength": 1},
+        "fact_kind": {"type": "string", "minLength": 1},
+        "source_namespace": {"type": "string", "minLength": 1},
+        "scope": {"type": "object"},
+        "producer": {"type": "string"},
+        "title": {"type": ["string", "null"]},
+        "coordinate_system_ref": {"type": ["string", "null"]},
+        "unit": {"type": ["string", "null"]},
+        "availability": {"type": "string", "minLength": 1},
+        "engine": {"type": "string", "minLength": 1},
+        "geometry_fact_refs": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "related_refs": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "missing_evidence": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      },
+      "required": ["fact_ref", "fact_kind", "source_namespace", "scope", "producer", "title", "coordinate_system_ref", "unit", "availability", "engine", "geometry_fact_refs", "related_refs", "missing_evidence"],
+      "additionalProperties": false
+    }
+  }
+}

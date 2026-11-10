@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.legend_sample/1.0.0",
+  "title": "LegendSample",
+  "description": "页角样品：命名文字 + 规定排布的唯一样品图形。特征只描述图形差。平面重复确认后 status=plan_confirmed。legend_sample_to_plan 未进比对器 assembly 键（6-1 闭集无此 type），不要写成已 harvest。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "sample_id",
+    "status",
+    "basis",
+    "name",
+    "drawing_number",
+    "source_record_id",
+    "occurrence_id"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.legend_sample/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "sample_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "named_paired",
+        "named_unpaired",
+        "plan_confirmed"
+      ]
+    },
+    "basis": {
+      "type": "string",
+      "enum": [
+        "legend_title_row",
+        "page_corner_sample_name"
+      ]
+    },
+    "name": {
+      "type": "string"
+    },
+    "drawing_number": {
+      "type": "string"
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "plan_repeat": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

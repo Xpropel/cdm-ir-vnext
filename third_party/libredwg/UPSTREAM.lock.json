@@ -1,0 +1,19 @@
+{
+  "name": "GNU LibreDWG",
+  "repository": "https://github.com/LibreDWG/libredwg.git",
+  "commit": "e405fcff2eaff86b8389222b7e99529284e7ea0a",
+  "jsmn_commit": "85695f3d5903b1cd5b4030efe50db3b4f5f3c928",
+  "version": "0.14.8556",
+  "license": "GPL-3.0-or-later",
+  "source_path": "third_party/libredwg/upstream",
+  "source_archives": {
+    "libredwg": {
+      "path": "upstream/libredwg-e405fcff2eaf.tar.gz",
+      "sha256": "798c141dfff3e2216b4904f76c17c3149a77c68d1df650f6f6fc9c027a578fe9"
+    },
+    "jsmn": {
+      "path": "upstream/jsmn-85695f3d5903.tar.gz",
+      "sha256": "8b6d6c955f12ca33bf911c5924aac4483f3aa255696b1d4f7136b999b5fefb0e"
+    }
+  }
+}

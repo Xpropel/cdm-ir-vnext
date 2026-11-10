@@ -1,0 +1,289 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.assembly_edge/1.0.0",
+  "title": "AssemblyEdge",
+  "description": "图面语法关系边。confidence 禁止浮点。至少一端须有可解身份（source_record_id / occurrence_id / candidate_group_id / drawing_number / storey_id 之一非空）。score_window 不得与 status=bound 共存。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "edge_id",
+    "edge_type",
+    "left",
+    "right",
+    "basis",
+    "status",
+    "producer"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.assembly_edge/1.0.0"
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "edge_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "edge_type": {
+      "type": "string",
+      "enum": [
+        "indicator_path",
+        "mark_to_member",
+        "mark_to_outline",
+        "bubble_to_axis",
+        "circle_to_interior_text",
+        "bubble_to_detail",
+        "dimension_to_axis",
+        "dimension_to_edge",
+        "sheet_to_storey",
+        "member_to_storey",
+        "elevation_to_host",
+        "opening_to_wall_host",
+        "cross_page_same_mark",
+        "kz_assign",
+        "legend_sample_to_plan"
+      ]
+    },
+    "left": {
+      "$ref": "#/$defs/endpoint"
+    },
+    "right": {
+      "$ref": "#/$defs/endpoint"
+    },
+    "basis": {
+      "type": "string",
+      "description": "证据等级闭集，不是分数。nearest_text / nearest_object / layer_name / color 不在闭集。score_window 禁止 bound。",
+      "enum": [
+        "object_end_unique",
+        "object_end_approach",
+        "companion_path",
+        "centered_mark",
+        "axis_extension_bubble",
+        "interior_text",
+        "prescribed_seat",
+        "title_token",
+        "plan_datum",
+        "h_annotation",
+        "column_ladder",
+        "cut_in_wall_band",
+        "adjudicated_closed_set",
+        "score_window",
+        "drawing_number_mark",
+        "same_page_same_as",
+        "section_title"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "bound",
+        "deferred",
+        "conflicting",
+        "adjudicated",
+        "unbound_legal"
+      ]
+    },
+    "producer": {
+      "type": "string",
+      "minLength": 1,
+      "description": "extractor_id 或 case_type"
+    },
+    "case_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "drawing_numbers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(source-record:|occurrence:|candidate-group:)"
+      }
+    },
+    "deferred_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "description": "至少一端可解身份：五键之一非空即可，禁止只写裸 handle。",
+      "anyOf": [
+        {
+          "properties": {
+            "left": {
+              "$ref": "#/$defs/resolvable_identity"
+            }
+          }
+        },
+        {
+          "properties": {
+            "right": {
+              "$ref": "#/$defs/resolvable_identity"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "deferred"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "deferred_reason"
+        ],
+        "properties": {
+          "deferred_reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "bound"
+          },
+          "basis": {
+            "const": "score_window"
+          }
+        },
+        "required": [
+          "status",
+          "basis"
+        ]
+      },
+      "then": false
+    }
+  ],
+  "$defs": {
+    "endpoint": {
+      "type": "object",
+      "required": [
+        "role"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_record_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "occurrence_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "candidate_group_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drawing_number": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "storey_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "resolvable_identity": {
+      "type": "object",
+      "anyOf": [
+        {
+          "required": [
+            "source_record_id"
+          ],
+          "properties": {
+            "source_record_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "occurrence_id"
+          ],
+          "properties": {
+            "occurrence_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "candidate_group_id"
+          ],
+          "properties": {
+            "candidate_group_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "drawing_number"
+          ],
+          "properties": {
+            "drawing_number": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "storey_id"
+          ],
+          "properties": {
+            "storey_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    }
+  }
+}

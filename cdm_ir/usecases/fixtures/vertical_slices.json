@@ -1,0 +1,94 @@
+{
+  "scope": {
+    "project_ref": "project:demo-tower",
+    "drawing_ref": "drawing:S-101",
+    "sheet_ref": "sheet:S-101",
+    "region_ref": "region:S-101-main",
+    "building_ref": "building:tower-a",
+    "storey_ref": "storey:1F",
+    "discipline": "structure"
+  },
+  "source_revision_hash": "dwg:sha256:7f5d-demo-s101",
+  "facts": [
+    {
+      "name": "axis_label",
+      "stable_key": "ground:text:axis-a",
+      "fact_kind": "cad_text",
+      "value": "轴网 A 轴",
+      "producer": "objectarx-parser",
+      "producer_version": "3.0.0"
+    },
+    {
+      "name": "axis_geometry",
+      "stable_key": "ground:geometry:axis-a",
+      "fact_kind": "cad_geometry_line",
+      "value": {"entity_handle": "1A2", "start": [0, 0, 0], "end": [24000, 0, 0]},
+      "producer": "objectarx-parser",
+      "producer_version": "3.0.0",
+      "coordinate_system_ref": "coords:model-space:mm",
+      "unit": "mm"
+    },
+    {
+      "name": "column_note",
+      "stable_key": "ground:text:column-kz1",
+      "fact_kind": "cad_text",
+      "value": "柱编号 KZ1，截面 600 x 600",
+      "producer": "objectarx-parser",
+      "producer_version": "3.0.0"
+    },
+    {
+      "name": "column_schedule",
+      "stable_key": "ground:table:column-kz1",
+      "fact_kind": "schedule_row",
+      "value": "KZ1 | 600 x 600 | C30",
+      "producer": "table-lattice-parser",
+      "producer_version": "1.2.0"
+    },
+    {
+      "name": "column_outline",
+      "stable_key": "ground:geometry:column-kz1-outline",
+      "fact_kind": "cad_geometry_profile",
+      "value": {"entity_handles": ["2B1", "2B2", "2B3", "2B4"], "closed": true, "vertices": [[0, 0], [600, 0], [600, 600], [0, 600]]},
+      "producer": "objectarx-parser",
+      "producer_version": "3.0.0",
+      "coordinate_system_ref": "coords:model-space:mm",
+      "unit": "mm"
+    },
+    {
+      "name": "column_vertical",
+      "stable_key": "ground:geometry:column-kz1-vertical",
+      "fact_kind": "cad_geometry_vertical_extent",
+      "value": {"source_refs": ["level:1F", "level:2F"], "z_min": 0, "z_max": 3600},
+      "producer": "objectarx-parser",
+      "producer_version": "3.0.0",
+      "coordinate_system_ref": "coords:building:mm",
+      "unit": "mm"
+    },
+    {
+      "name": "detail_callout",
+      "stable_key": "ground:text:detail-3-a",
+      "fact_kind": "cad_text",
+      "value": "详图 3/A-501，板边局部加厚，范围未标注",
+      "producer": "objectarx-parser",
+      "producer_version": "3.0.0"
+    },
+    {
+      "name": "detail_indicator",
+      "stable_key": "ground:geometry:detail-3-a-indicator",
+      "fact_kind": "cad_geometry_polyline",
+      "value": {"entity_handles": ["3C1", "3C2"], "closed": false},
+      "producer": "objectarx-parser",
+      "producer_version": "3.0.0",
+      "coordinate_system_ref": "coords:paper-space:mm",
+      "unit": "mm"
+    },
+    {
+      "name": "conflicting_schedule",
+      "stable_key": "ground:table:column-kz1-conflict",
+      "fact_kind": "schedule_row",
+      "value": "KZ1 | 600 x 600 | C35",
+      "producer": "table-lattice-parser",
+      "producer_version": "1.2.0"
+    }
+  ]
+}

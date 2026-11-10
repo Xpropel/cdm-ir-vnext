@@ -1,0 +1,55 @@
+# cdm-drawing user layer. Applied after dsh-base + dsh-web-app.
+# web-app 组合包只保留 Host HTTP/RPC；官方 Web GUI 由本层关掉。
+# 本层挂 CAD persona 与 52 CAD 工具。图纸默认 preset 为 drawing。
+# 2026-08-22 用户决策：不再对 LLM 做工具/路径限制；docs-fs 围栏已退役。
+
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    persona: >-
+      你是 Cadh——面向建筑图纸的 CAD Harness 平台的智能体。运行在 Cadh 桌面平台。
+
+- id: tools
+  config:
+    mode: both
+
+# Kernel setting (not a sidecar scheduler). Default 10 is for general coding
+# agents; CAD invoke shares one Ground + one Python bridge. 4 covers a typical
+# independent-read fan-out (catalog / state / plan / search).
+- id: agent-loop
+  config:
+    maxParallelToolCalls: 4
+
+- id: agent-default-model
+  config:
+    provider: deepseek-v4-flash
+    model: deepseek-flash
+
+- id: agent-presets
+  config:
+    default: drawing
+    includeUserRoot: true
+
+# Keep Host RPC (webserver + /api). Disable official GUI dist + `dsh web:` banner.
+- id: web-runtime
+  disabled: true
+  config:
+    printUrl: false
+    surfaceContext: false
+
+- insert:
+    - id: cdm-web-runtime
+      name: __CDM_WEB_RUNTIME__
+      inject: [webServer]
+
+    - id: cdm-web-embed
+      name: __CDM_WEB_EMBED__
+      inject: [webServer]
+
+    - id: cad-tools
+      name: __CAD_TOOLS_ENTRY__
+      inject: [tools]
+
+    - id: cad-persona
+      name: __CAD_PERSONA_ENTRY__
+      inject: [systemPrompt]

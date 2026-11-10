@@ -1,0 +1,15 @@
+{
+  "name": "@cdm-ir/dsh-cad-uistate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Publishes the live canvas selection as a dsh runtime-context snapshot for the cdm-drawing profile",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./snapshot": "./src/snapshot.ts"
+  },
+  "files": [
+    "src"
+  ]
+}

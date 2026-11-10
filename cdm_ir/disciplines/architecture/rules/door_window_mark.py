@@ -1,0 +1,8 @@
+"""兼容再导出。实现已迁至 ``cdm_ir.disciplines.architecture.extractors.door``。"""
+
+from cdm_ir.disciplines.architecture.extractors.door import *  # noqa: F403
+import cdm_ir.disciplines.architecture.extractors.door as _impl
+
+
+def __getattr__(name: str):
+    return getattr(_impl, name)

@@ -1,0 +1,11 @@
+{
+  "skill_id": "task.architecture_opening", "version": "1.0.0", "layer": "task", "title": "Architectural opening composition",
+  "applies_to": {"disciplines": ["architecture"], "object_types": ["Door", "Window", "Opening"]},
+  "instructions": ["Compose only from referenced opening geometry, verbatim mark text, schedule facts, and host evidence; expose missing slots."],
+  "required_evidence": ["opening geometry or explicit unresolved geometry", "mark or explicit unresolved mark"],
+  "allowed_capabilities": ["ground.query", "ground.expand", "workspace.compose", "governance.validate", "ui.state.get", "ui.catalog.sheets", "ui.show_sheet"],
+  "forbidden_inferences": ["invented opening mark", "invented opening height", "invented host geometry"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"assembly_spec": {"type": "object"}, "status": {"enum": ["draft", "unknown"]}, "answer": {"type": "string"}, "citations": {"type": "array"}}},
+  "validators": ["schema", "evidence_closure", "opening_identity", "geometry_reference", "scope"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required"]
+}

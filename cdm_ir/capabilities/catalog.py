@@ -1,0 +1,1226 @@
+"""Full six-category capability catalog. Exemplar executors may be stubs."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from cdm_ir.capabilities.compute_tools import compute_executors
+from cdm_ir.capabilities.envelope import (
+    EXTRACT_DATA_PROPERTIES,
+    GROUND_DATA_PROPERTIES,
+    MEASURE_DATA_PROPERTIES,
+    PLAN_DATA_PROPERTIES,
+    envelope_output_schema,
+)
+from cdm_ir.capabilities.extract_tools import extract_executors
+from cdm_ir.capabilities.plan_tools import plan_executors
+from cdm_ir.capabilities.review_tools import review_executors
+from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
+from cdm_ir.capabilities.registry import CapabilityRegistry
+from cdm_ir.capabilities.stubs import not_enabled_executor
+
+
+JSON_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
+ALL_SCOPE_FIELDS = (
+    "project_ref", "drawing_ref", "sheet_ref", "region_ref", "building_ref",
+    "storey_ref", "discipline",
+)
+APPROVED_GROUND_WRITERS = frozenset((
+    "extract.axis_grid",
+    "extract.sheet_census",
+    "extract.region_extractor",
+    "extract.title_block_extractor",
+    "extract.annotation_object_end",
+    "extract.pingfa_beam_mark",
+    "extract.storey_elevation_system",
+    "extract.column_schedule_table",
+    "extract.door_window_schedule_extractor",
+    "extract.section_index_reconcile",
+    "extract.structure_specialist_ground",
+    "compute.measure_distance",
+    "plan.intake",
+))
+
+CLOSED_OBJECT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {},
+}
+FACT_REFS_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "fact_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+        },
+    },
+}
+EXTRACT_OUTPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "emitted_fact_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "labels": {"type": "array", "items": {"type": "string"}},
+        "count": {"type": "integer", "minimum": 0},
+        "bbox": {
+            "type": "array",
+            "prefixItems": [
+                {"type": "number"}, {"type": "number"},
+                {"type": "number"}, {"type": "number"},
+            ],
+            "items": False,
+            "minItems": 4,
+            "maxItems": 4,
+        },
+        "sheet_count": {"type": "integer", "minimum": 0},
+        "written_count": {"type": "integer", "minimum": 0},
+        "reused_count": {"type": "integer", "minimum": 0},
+        "reused": {"type": "boolean"},
+        "page": {"type": "integer", "minimum": 1},
+        "limit": {"type": "integer", "minimum": 1},
+        "next_page": {"type": "integer", "minimum": 1},
+        "drawing_id": {"type": "string"},
+        "sheet_counts": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0},
+        },
+        "unit": {"type": "string"},
+        "items": {"type": "array", "items": {"type": "object"}},
+        "fields": {"type": "object"},
+        "sheets": {"type": "array", "items": {"type": "object"}},
+        "sheet_no": {"type": "string"},
+        "sheet_name": {"type": "string"},
+        "recovery_hint": {"type": "string"},
+        "missing_source": {"type": "string"},
+        "paired_count": {"type": "integer", "minimum": 0},
+        "unpaired_count": {"type": "integer", "minimum": 0},
+        "parsed_count": {"type": "integer", "minimum": 0},
+        "unresolved_count": {"type": "integer", "minimum": 0},
+        "reason_counts": {"type": "object"},
+        "discrepancy_count": {"type": "integer", "minimum": 0},
+        "bound_count": {"type": "integer", "minimum": 0},
+        "unbound_count": {"type": "integer", "minimum": 0},
+        "identity_row_count": {"type": "integer", "minimum": 0},
+        "sides": {"type": "object"},
+        "discrepancies": {"type": "array", "items": {"type": "object"}},
+        "elevation_marks": {"type": "array"},
+        "coverage": {"type": "object"},
+        "discipline_counts": {"type": "object"},
+    },
+}
+REGION_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "drawing_id": {"type": "string", "minLength": 1},
+        "page": {"type": "integer", "minimum": 1},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 40},
+    },
+}
+DRAWING_FACT_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "drawing_id": {"type": "string", "minLength": 1},
+        "fact_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+        },
+    },
+}
+DRAWING_FACT_PAGE_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "drawing_id": {"type": "string", "minLength": 1},
+        "fact_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+        },
+        "page": {"type": "integer", "minimum": 1},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 40},
+    },
+}
+SEARCH_TEXT_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "text": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+    },
+}
+SEARCH_TEXT_OUTPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["facts", "emitted_fact_refs", "warnings"],
+    "properties": {
+        "facts": {"type": "array", "items": {"type": "object"}},
+        "emitted_fact_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    },
+}
+MEASURE_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["a", "b"],
+    "properties": {
+        "a": {"type": "string", "minLength": 1},
+        "b": {"type": "string", "minLength": 1},
+    },
+}
+MEASURE_OUTPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "distance": {"type": "number"},
+        "unit": {"type": "string"},
+        "derivation_ref": {"type": "string", "minLength": 1},
+        "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    },
+}
+ADMIN_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {"source_ref": {"type": "string", "minLength": 1}},
+}
+PLAN_INTAKE_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "inbox_entry_id": {"type": "string"},
+    },
+}
+PLAN_LIST_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+    },
+}
+PLAN_SECTIONS_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["inbox_entry_id"],
+    "properties": {
+        "inbox_entry_id": {"type": "string", "minLength": 1},
+    },
+}
+PLAN_SEARCH_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "text": {"type": "string"},
+        "member_id": {"type": "string"},
+        "param_type": {"type": "string"},
+        "inbox_entry_id": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+    },
+}
+PLAN_CROSS_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "inbox_entry_id": {"type": "string"},
+        "member_id": {"type": "string"},
+        "param_types": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "statuses": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "severities": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+    },
+}
+PLAN_ANNOTATE_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["inbox_entry_id", "annotations"],
+    "properties": {
+        "inbox_entry_id": {"type": "string", "minLength": 1},
+        "annotations": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["finding_id", "comment"],
+                "anyOf": [
+                    {"required": ["anchor_text"]},
+                    {"required": ["anchor"]},
+                ],
+                "properties": {
+                    "finding_id": {"type": "string", "minLength": 1},
+                    "anchor_text": {"type": "string", "minLength": 1},
+                    "anchor": {"type": "string", "minLength": 1},
+                    "comment": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "severity": {"type": "string", "maxLength": 40},
+                    "category": {"type": "string", "maxLength": 80},
+                },
+            },
+        },
+    },
+}
+PLAN_READ_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["inbox_entry_id"],
+    "properties": {
+        "inbox_entry_id": {"type": "string", "minLength": 1},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        "section_path": {"type": "string"},
+    },
+}
+DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["inbox_entry_id"],
+    "properties": {
+        "inbox_entry_id": {"type": "string", "minLength": 1},
+        "filters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "properties": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "object_classes": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "drawing_numbers": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "review_routes": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                },
+            },
+        },
+    },
+}
+FULL_PLAN_REVIEW_INPUT = {
+    "$schema": JSON_SCHEMA,
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["inbox_entry_id"],
+    "properties": {
+        "inbox_entry_id": {"type": "string", "minLength": 1},
+        "filters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "classifications": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": [
+                        "consistent", "direct_conflict", "missing_in_plan",
+                        "missing_in_drawing", "scope_mismatch",
+                        "scheme_internal_conflict", "unresolved",
+                    ]},
+                },
+                "priorities": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["P0", "P1", "insufficient"]},
+                },
+                "needs_model_review": {"type": "boolean"},
+                "properties": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+        },
+        "coverage": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "plan_status": {"type": "string", "enum": ["complete", "partial"]},
+                "include_details": {"type": "boolean"},
+            },
+        },
+    },
+}
+
+CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
+    "ground.query",
+    "ground.expand",
+    "ground.search_text",
+    "extract.axis_grid",
+    "extract.sheet_census",
+    "extract.axis_extractor",
+    "extract.column_extractor",
+    "extract.title_block_extractor",
+    "extract.table_extractor",
+    "extract.region_extractor",
+    "extract.annotation_extractor",
+    "extract.dimension_extractor",
+    "extract.line_bucket_extractor",
+    "extract.block_census_extractor",
+    "extract.index_bubble",
+    "extract.index_crossref",
+    "extract.legend",
+    "extract.storey_height",
+    "extract.level_elevation",
+    "extract.vertical_system",
+    "extract.slab_extractor",
+    "extract.beam_extractor",
+    "extract.structure_wall_band_extractor",
+    "extract.structure_schedule_row_extractor",
+    "extract.wall_leaf_extractor",
+    "extract.door_extractor",
+    "extract.window_extractor",
+    "extract.opening_symbol_extractor",
+    "extract.area_note_extractor",
+    "extract.door_window_schedule_extractor",
+    "extract.opening_sill_height",
+    "extract.annotation_object_end",
+    "extract.pingfa_beam_mark",
+    "extract.storey_elevation_system",
+    "extract.column_schedule_table",
+    "extract.section_index_reconcile",
+    "extract.structure_specialist_ground",
+    "compute.measure_distance",
+    "workspace.compose",
+    "governance.validate",
+    "view.object.browse",
+    "view.object.card",
+    "view.object.properties",
+    "view.object.relations",
+    "view.object.documents",
+    "view.evidence.trace",
+    "view.governance.summary",
+    "view.draft.preview",
+    "view.answer.citations",
+    "view.2d.descriptor",
+    "view.3d.readiness",
+    "view.render.request",
+    "view.render.scene",
+    "view.export.request",
+    "ui.state.get",
+    "ui.selection.resolve",
+    "ui.catalog.sheets",
+    "ui.catalog.regions",
+    "ui.show_sheet",
+    "ui.show_plan_check",
+    "ui.show_scene",
+    "ui.rotate_view",
+    "ui.reset_view",
+    "ui.set_display_mode",
+    "view.sheet.render",
+    "plan.list",
+    "plan.read",
+    "plan.sections",
+    "plan.search",
+    "plan.cross_check",
+    "review.full_plan_against_drawings",
+    "review.drawing_evidence_for_plan",
+    "plan.annotate_review",
+)
+
+_EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
+    ("extract.axis_extractor", "common", "legacy axis extractor pipeline (not enabled)"),
+    ("extract.column_extractor", "structure", "extract column outlines from Ground"),
+    ("extract.table_extractor", "common", "extract table cells"),
+    ("extract.annotation_extractor", "common", "extract annotations"),
+    ("extract.dimension_extractor", "common", "extract dimensions"),
+    ("extract.line_bucket_extractor", "common", "extract line buckets"),
+    ("extract.block_census_extractor", "common", "extract block census"),
+    ("extract.index_bubble", "common", "extract index bubbles"),
+    ("extract.index_crossref", "common", "extract index cross-references"),
+    ("extract.legend", "common", "extract legend samples"),
+    ("extract.storey_height", "common", "extract storey heights"),
+    ("extract.level_elevation", "common", "extract level elevations"),
+    ("extract.vertical_system", "common", "extract vertical systems"),
+    ("extract.slab_extractor", "structure", "extract slabs"),
+    ("extract.beam_extractor", "structure", "extract beams"),
+    ("extract.structure_wall_band_extractor", "structure", "extract structure wall bands"),
+    ("extract.structure_schedule_row_extractor", "structure", "extract structure schedule rows"),
+    ("extract.wall_leaf_extractor", "architecture", "extract wall leaves"),
+    ("extract.door_extractor", "architecture", "extract doors"),
+    ("extract.window_extractor", "architecture", "extract windows"),
+    ("extract.opening_symbol_extractor", "architecture", "extract opening symbols"),
+    ("extract.area_note_extractor", "architecture", "extract area notes"),
+    ("extract.opening_sill_height", "architecture", "extract evidenced opening sill heights (not enabled)"),
+)
+
+_INTERNAL_COMPUTE: tuple[tuple[str, str], ...] = (
+    ("deterministic.compute.geometry", "internal geometry operations; not LLM-granted"),
+    ("deterministic.compute.rectilinear_cells", "internal rectilinear cell extraction"),
+    ("deterministic.compute.atomic_faces", "internal atomic face extraction"),
+)
+
+
+def build_full_catalog(
+    registry: CapabilityRegistry,
+    *,
+    index: Any | None = None,
+    view_service: Any | None = None,
+    view_scope: Any | None = None,
+    view_renderer: Any | None = None,
+    validation_engine: Any | None = None,
+    validation_context_resolver: Any | None = None,
+    executors: Mapping[str, Callable[..., Any]] | None = None,
+    intake_port: Any | None = None,
+    plan_inbox: Any | None = None,
+) -> CapabilityRegistry:
+    del view_service, view_scope, view_renderer
+    del validation_engine, validation_context_resolver
+    bound = {
+        **extract_executors(index, intake_port=intake_port),
+        **compute_executors(),
+        **plan_executors(index, plan_inbox=plan_inbox),
+        **review_executors(index),
+        **dict(executors or {}),
+    }
+    for spec, disposition, enabled_hint in _catalog_specs():
+        executor = bound.get(spec.capability_id)
+        if executor is None:
+            executor = not_enabled_executor(spec.capability_id)
+            enabled = False
+        else:
+            enabled = bool(getattr(executor, "enabled", enabled_hint))
+        registry.register(
+            spec, executor, disposition=disposition, enabled=enabled,
+        )
+    return registry
+
+
+def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
+    search_policy = ResultSizePolicy(
+        max_items=20, max_bytes=65536, overflow="truncate_with_warning",
+    )
+    extract_policy = ResultSizePolicy(max_items=50, max_bytes=65536, overflow="fail")
+    intake_policy = ResultSizePolicy(
+        max_items=80, max_bytes=65536, overflow="truncate_with_warning",
+    )
+    rows: list[tuple[CapabilitySpec, str, bool]] = []
+    census_policy = ResultSizePolicy(
+        max_items=80, max_bytes=65536, overflow="truncate_with_warning",
+    )
+    region_policy = ResultSizePolicy(
+        max_items=40, max_bytes=16384, overflow="truncate_with_warning",
+    )
+    identity_policy = ResultSizePolicy(
+        max_items=40, max_bytes=65536, overflow="truncate_with_warning",
+    )
+    specialist_ground_policy = ResultSizePolicy(
+        max_items=800, max_bytes=131072, overflow="truncate_with_warning",
+    )
+    rows.append((_search_text_spec(search_policy), "llm", True))
+    rows.append((_axis_grid_spec(extract_policy), "llm", True))
+    rows.append((_sheet_census_spec(census_policy), "llm", True))
+    rows.append((_region_extractor_spec(region_policy), "llm", True))
+    rows.append((_title_block_extractor_spec(extract_policy), "llm", True))
+    rows.append((_annotation_object_end_spec(identity_policy), "llm", True))
+    rows.append((_pingfa_beam_mark_spec(identity_policy), "llm", True))
+    rows.append((_storey_elevation_system_spec(identity_policy), "llm", True))
+    rows.append((_column_schedule_table_spec(identity_policy), "llm", True))
+    rows.append((_door_window_schedule_spec(identity_policy), "llm", True))
+    rows.append((_section_index_reconcile_spec(identity_policy), "llm", True))
+    rows.append((
+        _structure_specialist_ground_spec(specialist_ground_policy),
+        "llm",
+        True,
+    ))
+    for capability_id, discipline, purpose in _EXTRACT_STUBS:
+        rows.append((
+            _extract_spec(capability_id, discipline, purpose, extract_policy),
+            "llm",
+            False,
+        ))
+    rows.append((_measure_spec(), "llm", True))
+    rows.append((
+        _admin_spec(
+            "extract.parser_pack_ground",
+            "deterministic_extract",
+            "import a parser-pack into Ground (admin)",
+        ),
+        "admin",
+        False,
+    ))
+    rows.append((
+        _admin_spec(
+            "compute.ground_index",
+            "deterministic_compute",
+            "rebuild the Ground locator index (admin)",
+        ),
+        "admin",
+        False,
+    ))
+    for capability_id, purpose in _INTERNAL_COMPUTE:
+        category = (
+            "deterministic_extract"
+            if capability_id.endswith(("rectilinear_cells", "atomic_faces"))
+            else "deterministic_compute"
+        )
+        rows.append((_internal_spec(capability_id, category, purpose), "internal", False))
+    rows.append((_plan_intake_spec(intake_policy), "internal", True))
+    plan_policy = ResultSizePolicy(
+        max_items=20, max_bytes=16384, overflow="truncate_with_warning",
+    )
+    review_policy = ResultSizePolicy(
+        max_items=20, max_bytes=65536, overflow="truncate_with_warning",
+    )
+    rows.append((_plan_list_spec(plan_policy), "llm", True))
+    rows.append((_plan_read_spec(review_policy), "llm", True))
+    rows.append((_plan_sections_spec(plan_policy), "llm", True))
+    rows.append((_plan_search_spec(plan_policy), "llm", True))
+    rows.append((_plan_cross_check_spec(plan_policy), "llm", True))
+    rows.append((_full_plan_review_spec(review_policy), "llm", True))
+    rows.append((_drawing_evidence_for_plan_spec(review_policy), "llm", True))
+    rows.append((_plan_annotation_spec(review_policy), "llm", True))
+    return tuple(rows)
+
+
+def _search_text_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="ground.search_text",
+        version="1.0.0",
+        category="ground_query",
+        discipline="common",
+        purpose="search Ground text and return summaries for closed-set admission",
+        input_schema=SEARCH_TEXT_INPUT,
+        output_schema=envelope_output_schema(GROUND_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("GroundFact",),
+        emits=(),
+        read_only=True,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="low",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "capability_not_enabled"),
+        evidence_requirements=("permission_header", "scope"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _axis_grid_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.axis_grid",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="assemble an axis grid from imported Ground facts",
+        input_schema=FACT_REFS_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("GroundFact",),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "precondition_missing"),
+        evidence_requirements=("permission_header", "closed_fact_refs", "scope"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _sheet_census_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.sheet_census",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="census the project sheet list (count, drawing_id, title); not per-sheet region frames",
+        input_schema=CLOSED_OBJECT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source",),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable", "unknown_project"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _region_extractor_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.region_extractor",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="extract per-sheet working-set frames (title-block/detail/notes boxes); not the project sheet census",
+        input_schema=REGION_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable", "unknown_project"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _title_block_extractor_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.title_block_extractor",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="extract title-block fields",
+        input_schema=CLOSED_OBJECT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable", "unknown_project"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _annotation_object_end_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.annotation_object_end",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="bind annotation indicator paths at the object end only; unpaired stays unpaired",
+        input_schema=DRAWING_FACT_PAGE_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _pingfa_beam_mark_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.pingfa_beam_mark",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="structure",
+        purpose="parse 22G101 drawing beam marks into Ground (not plan-side); no LLM",
+        input_schema=DRAWING_FACT_PAGE_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _storey_elevation_system_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.storey_elevation_system",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="report architecture and structure storey heights side by side; discrepancies are not adjudicated",
+        input_schema=CLOSED_OBJECT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _column_schedule_table_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.column_schedule_table",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="structure",
+        purpose="extract 22G101 column-schedule identity rows (mark/section/elevation); do not copy onto plan",
+        input_schema=DRAWING_FACT_PAGE_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _door_window_schedule_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.door_window_schedule_extractor",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="architecture",
+        purpose="project compiler door/window schedule identity rows (mark/width/height); do not copy onto plan",
+        input_schema=DRAWING_FACT_PAGE_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _section_index_reconcile_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.section_index_reconcile",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="reconcile index circles to sheet numbers; unbound stays unbound with reason",
+        input_schema=DRAWING_FACT_PAGE_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source", "GroundFact"),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _extract_spec(
+    capability_id: str,
+    discipline: str,
+    purpose: str,
+    policy: ResultSizePolicy,
+) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id=capability_id,
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline=discipline,
+        purpose=purpose,
+        input_schema=FACT_REFS_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("GroundFact",),
+        emits=(),
+        read_only=True,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "capability_not_enabled"),
+        evidence_requirements=("permission_header", "closed_fact_refs", "scope"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _structure_specialist_ground_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="extract.structure_specialist_ground",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="structure",
+        purpose=(
+            "publish every contract-valid, drawing-authoritative P0-P2 structure "
+            "specialist candidate for model review; confidence only marks "
+            "deterministic decision eligibility"
+        ),
+        input_schema=CLOSED_OBJECT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("catalog_source",),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema", "catalog_source"),
+        failure_modes=("invalid_input", "compiler_catalog_unavailable"),
+        evidence_requirements=("permission_header", "scope", "catalog_source"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _measure_spec() -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="compute.measure_distance",
+        version="1.0.0",
+        category="deterministic_compute",
+        discipline="common",
+        purpose="measure distance between two Ground facts",
+        input_schema=MEASURE_INPUT,
+        output_schema=envelope_output_schema(MEASURE_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("GroundFact",),
+        emits=("DeterministicDerivation",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="low",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "execution_failed"),
+        evidence_requirements=("permission_header", "closed_fact_refs", "scope"),
+        derivation_outputs=("DeterministicDerivation",),
+    )
+
+
+def _admin_spec(capability_id: str, category: str, purpose: str) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id=capability_id,
+        version="1.0.0",
+        category=category,
+        discipline="common",
+        purpose=purpose,
+        input_schema=ADMIN_INPUT,
+        output_schema=CLOSED_OBJECT,
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("GroundFact",),
+        emits=(),
+        read_only=True,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="high",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("capability_not_enabled",),
+        evidence_requirements=("admin_authority",),
+        derivation_outputs=("none",),
+    )
+
+
+def _internal_spec(capability_id: str, category: str, purpose: str) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id=capability_id,
+        version="1.0.0",
+        category=category,
+        discipline="common",
+        purpose=purpose,
+        input_schema=CLOSED_OBJECT,
+        output_schema=CLOSED_OBJECT,
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("geometry_values",),
+        emits=(),
+        read_only=True,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="high",
+        timeout_seconds=10,
+        validators=("input_schema", "output_schema"),
+        invalidation=("capability", "schema"),
+        failure_modes=("capability_not_enabled",),
+        evidence_requirements=("caller_supplied_closed_values",),
+        derivation_outputs=("none",),
+    )
+
+
+def _plan_intake_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="plan.intake",
+        version="1.0.0",
+        category="deterministic_extract",
+        discipline="common",
+        purpose="parse inbox plan documents into Ground plan facts",
+        input_schema=PLAN_INTAKE_INPUT,
+        output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("inbox_reference",),
+        emits=("GroundFact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="medium",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "unknown_inbox_entry"),
+        evidence_requirements=("permission_header", "scope"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _plan_query_spec(
+    capability_id: str,
+    purpose: str,
+    input_schema: dict[str, Any],
+    policy: ResultSizePolicy,
+    *,
+    category: str = "ground_query",
+    read_only: bool = True,
+) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id=capability_id,
+        version="1.0.0",
+        category=category,
+        discipline="common",
+        purpose=purpose,
+        input_schema=input_schema,
+        output_schema=envelope_output_schema(PLAN_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("GroundFact",),
+        emits=(),
+        read_only=read_only,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="low",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema"),
+        failure_modes=("invalid_input", "precondition_missing"),
+        evidence_requirements=("permission_header", "scope"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _plan_list_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return _plan_query_spec(
+        "plan.list", "list ingested construction-plan documents (plan-side)", PLAN_LIST_INPUT, policy,
+    )
+
+
+def _plan_sections_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return _plan_query_spec(
+        "plan.sections", "list construction-plan chapter tree (plan-side)",
+        PLAN_SECTIONS_INPUT, policy,
+    )
+
+
+def _plan_search_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return _plan_query_spec(
+        "plan.search", "search construction-plan parameters (plan-side)", PLAN_SEARCH_INPUT, policy,
+    )
+
+
+def _plan_read_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return _plan_query_spec(
+        "plan.read",
+        "read paginated source-grounded plan paragraphs without extracting plan parameters",
+        PLAN_READ_INPUT,
+        policy,
+    )
+
+
+def _plan_cross_check_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return _plan_query_spec(
+        "plan.cross_check",
+        "recompute plan-versus-drawing findings (plan-side vs drawing)",
+        PLAN_CROSS_INPUT,
+        policy,
+        category="deterministic_compute",
+    )
+
+
+def _full_plan_review_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return _plan_query_spec(
+        "review.full_plan_against_drawings",
+        "run a complete drawing-governed review of one ingested construction plan",
+        FULL_PLAN_REVIEW_INPUT,
+        policy,
+        category="deterministic_compute",
+    )
+
+
+def _drawing_evidence_for_plan_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return _plan_query_spec(
+        "review.drawing_evidence_for_plan",
+        "page all drawing-parsed facts for a model comparing the original plan document",
+        DRAWING_EVIDENCE_FOR_PLAN_INPUT,
+        policy,
+        category="ground_query",
+    )
+
+
+def _plan_annotation_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="plan.annotate_review",
+        version="1.0.0",
+        category="view",
+        discipline="common",
+        purpose=(
+            "create a self-contained native Word-comment copy from model-reviewed "
+            "plan findings without Office or OfficeCLI; never modify the inbox source; "
+            "comment author is platform-fixed to CADH and cannot be model-supplied"
+        ),
+        input_schema=PLAN_ANNOTATE_INPUT,
+        output_schema=envelope_output_schema(PLAN_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("inbox_reference",),
+        emits=("Artifact",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=False,
+        risk="medium",
+        timeout_seconds=120,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "capability", "schema", "inbox_reference"),
+        failure_modes=("invalid_input", "not_found", "precondition_missing"),
+        evidence_requirements=("permission_header", "scope", "inbox_reference"),
+        derivation_outputs=("Artifact",),
+        result_size_policy=policy,
+    )
+
+
+__all__ = [
+    "APPROVED_GROUND_WRITERS",
+    "CONSTITUTION_CAPABILITY_IDS",
+    "build_full_catalog",
+]

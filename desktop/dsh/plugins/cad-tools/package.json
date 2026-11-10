@@ -1,0 +1,14 @@
+{
+  "name": "@cdm-ir/dsh-cad-tools",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "dsh tools that forward CDM capabilities to the Python desktop bridge invoke API",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ]
+}

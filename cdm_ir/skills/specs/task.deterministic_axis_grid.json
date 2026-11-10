@@ -1,0 +1,25 @@
+{
+  "skill_id": "task.deterministic_axis_grid",
+  "version": "1.0.0",
+  "layer": "task",
+  "title": "Deterministic axis grid playbook",
+  "applies_to": {"object_types": ["axis"]},
+  "instructions": [
+    "Search and extract the axis grid only from closed Ground.",
+    "Measure only by admitted fact_ref pairs; compose one axis from extract.axis_grid.",
+    "Do not invent labels or treat empty extract as an inherited slab or bay."
+  ],
+  "required_evidence": ["axis or grid GroundFact or explicit unresolved axis"],
+  "allowed_capabilities": [
+    "ground.search_text",
+    "extract.axis_grid",
+    "compute.measure_distance",
+    "workspace.compose",
+    "governance.validate",
+    "view.object.card"
+  ],
+  "forbidden_inferences": ["invented axis label", "invented grid spacing", "LLM origin on a code draft"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"assembly_spec": {"type": "object"}, "status": {"enum": ["completed", "unknown", "draft"]}, "answer": {"type": "string"}, "citations": {"type": "array", "items": {"type": "string"}}}},
+  "validators": ["schema", "evidence_closure", "scope"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required", "tool_failed"]
+}

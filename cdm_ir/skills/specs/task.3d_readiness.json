@@ -1,0 +1,33 @@
+{
+  "skill_id": "task.3d_readiness",
+  "version": "1.0.0",
+  "layer": "task",
+  "title": "3D readiness inspection",
+  "applies_to": {"object_types": ["column", "axis", "Opening", "Door", "Window"]},
+  "instructions": [
+    "Inspect object cards, relations, and 3D readiness only.",
+    "Object renders use view.render.request; scene scopes use view.render.scene.",
+    "Switch shower / interactor / building-model chrome with ui.set_display_mode(mode). That is mode only; scene content still uses view.render.scene then ui.show_scene.",
+    "Storey, full discipline, or whole-building 3D uses view.render.scene then ui.show_scene. Whole building: scene_scope=building or project. Never substitute ui.show_sheet. Never invent object: tokens.",
+    "Render requests return artifact_ref descriptors, never pixels."
+  ],
+  "required_evidence": ["committed object card or explicit unreadiness"],
+  "allowed_capabilities": [
+    "view.object.card",
+    "view.object.relations",
+    "view.3d.readiness",
+    "view.render.request",
+    "view.render.scene",
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.catalog.regions",
+    "ui.show_sheet",
+    "ui.show_scene",
+    "ui.set_display_mode",
+    "view.sheet.render"
+  ],
+  "forbidden_inferences": ["compose or extract from a readiness view", "pixel or base64 render payload"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"status": {"enum": ["completed", "unknown"]}, "answer": {"type": "string"}, "citations": {"type": "array", "items": {"type": "string"}}}},
+  "validators": ["schema", "evidence_closure", "scope"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required", "tool_failed"]
+}

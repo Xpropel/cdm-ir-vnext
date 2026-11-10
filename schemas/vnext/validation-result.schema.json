@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/validation-result.schema.json",
+  "title": "ValidationResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["validator_ref", "validator_id", "validator_version", "passed", "required", "reason_code", "message", "subject_ref", "evidence_refs", "issue_ref", "details"],
+  "properties": {
+    "validator_ref": {"type": "string", "minLength": 1},
+    "validator_id": {"type": "string", "minLength": 1},
+    "validator_version": {"type": "string", "minLength": 1},
+    "passed": {"type": "boolean"},
+    "required": {"type": "boolean"},
+    "reason_code": {"type": "string", "minLength": 1},
+    "message": {"type": "string", "minLength": 1},
+    "subject_ref": {"type": "string", "minLength": 1},
+    "evidence_refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "issue_ref": {"type": ["string", "null"]},
+    "details": {"type": "object"}
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/llm-semantic-proposal-output.schema.json",
+  "title": "LLMSemanticProposalOutput",
+  "description": "Strict-mode compatible envelope for LLM semantic tasks. `value_json` carries the task-specific value as a JSON-encoded string and is decoded back into `value` by cdm_ir.llm.proposals.decode_semantic_proposal.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["task", "status", "proposals"],
+  "properties": {
+    "task": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["resolved", "ambiguous", "conflict", "unknown", "unsupported"]
+    },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "value_json", "evidence_refs", "state", "reason"],
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "value_json": {
+            "type": "string",
+            "description": "JSON-encoded task value, e.g. {\"elevation_m\": -0.7, \"reason\": \"...\"} or {\"state\": \"unknown\"}."
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "candidate_high",
+              "candidate_low",
+              "conflict",
+              "unknown",
+              "unresolved",
+              "unsupported"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

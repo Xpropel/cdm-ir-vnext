@@ -1,0 +1,39 @@
+[
+  {
+    "structured_output": {},
+    "tool_calls": [
+      {
+        "call_id": "demo-catalog-sheets-1",
+        "tool_name": "ui.catalog.sheets",
+        "arguments": {}
+      },
+      {
+        "call_id": "demo-show-1",
+        "tool_name": "ui.show_sheet",
+        "arguments": {
+          "drawing_id": "B03",
+          "view_mode": "2d",
+          "render_kind": "sheet",
+          "fit": true
+        }
+      }
+    ]
+  },
+  {
+    "structured_output": {},
+    "tool_calls": [
+      {
+        "call_id": "demo-search-1",
+        "tool_name": "ground.search_text",
+        "arguments": {"text": "KL", "limit": 8}
+      }
+    ]
+  },
+  {
+    "structured_output": {
+      "status": "unknown",
+      "answer": "脚本演示：已调用 ground.search_text，并请求打开 B03 整页。未导入 Ground 时闭集为空，保持 unknown。",
+      "citations": []
+    }
+  }
+]

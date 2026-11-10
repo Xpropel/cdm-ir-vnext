@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.sheet_storey_link/1.0.0",
+  "title": "SheetStoreyLink",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "drawing_number",
+    "storey_ids",
+    "basis"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.sheet_storey_link/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "drawing_number": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "storey_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "basis": {
+      "type": "string",
+      "enum": [
+        "title_token",
+        "h_annotation",
+        "plan_datum",
+        "column_ladder"
+      ]
+    },
+    "z_range": {
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

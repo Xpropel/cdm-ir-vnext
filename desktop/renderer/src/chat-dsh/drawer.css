@@ -1,0 +1,221 @@
+.dsh-chat-root {
+  --dsh-drawer-inline-pad: 12px;
+  --dsh-chat-content-width: 100%;
+  --dsh-composer-card-max-width: 100%;
+  --dsh-composer-side-clearance: var(--dsh-drawer-inline-pad);
+  --dsh-composer-text-max-height: 168px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+/* ConversationRoot.module.css resets these on its own .root (748px column).
+   Force the drawer-narrow axis onto that same node. */
+.dsh-chat-root [data-phase] {
+  --dsh-chat-content-width: 100%;
+  --dsh-composer-card-max-width: 100%;
+  --dsh-composer-side-clearance: var(--dsh-drawer-inline-pad);
+  --dsh-composer-text-max-height: 168px;
+  min-height: 0;
+}
+
+.dsh-chat-root [data-phase] header {
+  padding: 8px 44px 0 var(--dsh-drawer-inline-pad);
+}
+
+.dsh-chat-root [data-dsh-transcript] {
+  padding: 8px var(--dsh-drawer-inline-pad) 12px;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  gap: 10px;
+}
+
+.dsh-chat-root [data-dsh-user-bubble] {
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: 16px;
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.dsh-chat-root [data-dsh-assistant] {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.dsh-chat-root [data-dsh-assistant] [class*="body"] {
+  gap: 10px;
+  min-width: 0;
+}
+
+.dsh-chat-root [data-dsh-assistant] [class*="markdown"] {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dsh-chat-root [data-dsh-assistant] [class*="tableScroll"],
+.dsh-chat-root [data-dsh-assistant] .md-code-block,
+.dsh-chat-root [data-dsh-assistant] pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.dsh-chat-root [data-variant="think"] {
+  overflow-wrap: anywhere;
+}
+
+.dsh-chat-root [data-dsh-tool] {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.dsh-chat-root [data-dsh-tool] [data-disclosure-row] {
+  min-width: 0;
+}
+
+.dsh-chat-root [data-dsh-tool] [data-envelope-status] {
+  flex-shrink: 0;
+}
+
+.dsh-chat-root [data-dsh-io] {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dsh-chat-root .dsh-chat-error {
+  margin: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: var(--dsw-alias-state-error-primary);
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  font-size: 12px;
+}
+
+.dsh-chat-root .dsh-chat-hero {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px 12px;
+  color: var(--dsw-alias-label-tertiary);
+  text-align: center;
+}
+
+.dsh-chat-root .dsh-chat-scroll,
+.dsh-chat-root [data-phase] .dsh-chat-scroll,
+.dsh-chat-root [data-phase="hero"] .dsh-chat-scroll,
+.dsh-chat-root [data-phase="active"] .dsh-chat-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  justify-content: flex-start;
+}
+
+.dsh-chat-root [data-phase] .dsh-chat-composer[data-composer-seat],
+.dsh-chat-root [data-phase="hero"] .dsh-chat-composer[data-composer-seat],
+.dsh-chat-root [data-phase="active"] .dsh-chat-composer[data-composer-seat] {
+  position: relative;
+  bottom: auto;
+  flex: none;
+  z-index: 7;
+}
+
+.dsh-chat-root [data-phase] .dsh-chat-composer[data-composer-seat] form {
+  padding-bottom: var(--dsh-drawer-inline-pad);
+}
+
+.cdm-drawer-right .dsh-chat-root {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dsh-history-fab {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 24;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  color: var(--cdm-text-muted);
+}
+
+.dsh-history-fab:hover,
+.dsh-history-fab[data-open="true"] {
+  color: var(--cdm-text);
+  background: var(--cdm-accent-dim);
+}
+
+.dsh-history-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 22;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.dsh-history-layer {
+  position: absolute;
+  top: 48px;
+  right: 8px;
+  left: 8px;
+  z-index: 23;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100% - 120px);
+  overflow: hidden;
+  padding: 10px;
+  border-radius: var(--cdm-radius);
+  transform: translateY(-8px);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 140ms ease,
+    transform 160ms ease;
+}
+
+.dsh-history-layer[data-open="true"] {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.dsh-history-layer .cdm-history {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.cdm-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dsh-chat-root[data-chat-rewrite-fixture] {
+  width: min(480px, max(240px, 25vw));
+  height: 100vh;
+  margin-left: auto;
+  border-left: 1px solid var(--cdm-border, rgba(46, 230, 214, 0.14));
+}

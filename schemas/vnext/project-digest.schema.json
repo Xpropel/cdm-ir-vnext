@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "project_ref", "generated_at",
+    "source_revision_hash", "producer", "sheet_count",
+    "sheets", "regions", "title_blocks", "coverage", "warnings"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "project_ref": { "type": "string", "minLength": 1 },
+    "generated_at": { "type": "string", "minLength": 1 },
+    "source_revision_hash": { "type": "string", "minLength": 16 },
+    "producer": { "const": "digest.project@1.0.0" },
+    "sheet_count": { "type": "integer", "minimum": 0 },
+    "sheets": {
+      "type": "array",
+      "maxItems": 80,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["drawing_id", "title", "discipline", "region_count", "fact_ref"],
+        "properties": {
+          "drawing_id": { "type": "string" },
+          "title": { "type": "string" },
+          "discipline": { "type": "string" },
+          "scale": { "type": ["string", "null"] },
+          "region_count": { "type": "integer", "minimum": 0 },
+          "view_channels": { "type": "array", "items": { "type": "string" } },
+          "fact_ref": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "regions": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["drawing_id", "region_id", "label", "bbox", "fact_ref"],
+        "properties": {
+          "drawing_id": { "type": "string" },
+          "region_id": { "type": "string" },
+          "label": { "type": "string" },
+          "bbox": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": { "type": "number" }
+          },
+          "unit": { "type": ["string", "null"] },
+          "fact_ref": { "type": "string" }
+        }
+      }
+    },
+    "title_blocks": {
+      "type": "array",
+      "maxItems": 80,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["drawing_id", "title", "discipline", "fact_ref"],
+        "properties": {
+          "drawing_id": { "type": "string" },
+          "drawing_number": { "type": ["string", "null"] },
+          "title": { "type": "string" },
+          "discipline": { "type": "string" },
+          "scale": { "type": ["string", "null"] },
+          "fact_ref": { "type": "string" }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sheets", "regions", "title_blocks"],
+      "properties": {
+        "sheets": { "type": "boolean" },
+        "regions": { "type": "boolean" },
+        "title_blocks": { "type": "boolean" }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.index_crossref_link/1.0.0",
+  "title": "IndexCrossrefLink",
+  "description": "bubble_to_detail 边。basis 禁止 nearest_text / nearest_object / layer_name / color。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "link_id",
+    "edge_type",
+    "dual",
+    "status",
+    "basis",
+    "left",
+    "right",
+    "source_record_id",
+    "occurrence_id"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.index_crossref_link/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "link_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "edge_type": {
+      "type": "string",
+      "const": "bubble_to_detail"
+    },
+    "dual": {
+      "type": "string",
+      "enum": [
+        "two_way",
+        "one_way"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "bound",
+        "unresolved"
+      ]
+    },
+    "basis": {
+      "type": "string",
+      "enum": [
+        "drawing_number_mark",
+        "same_page_same_as",
+        "section_title"
+      ]
+    },
+    "left": {
+      "type": "object"
+    },
+    "right": {
+      "type": "object"
+    }
+  }
+}

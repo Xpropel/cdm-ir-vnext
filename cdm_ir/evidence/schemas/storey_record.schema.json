@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.storey_record/1.0.0",
+  "title": "StoreyRecord",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "storey_id",
+    "label"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.storey_record/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "storey_id": {
+      "type": "string"
+    },
+    "ordinal": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "label": {
+      "type": "string"
+    },
+    "height_structural_m": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "height_architectural_m": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "z_struct_floor": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "z_arch_ffl": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "z_abs_struct": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "z_abs_arch": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "z_range": {
+      "type": "array",
+      "items": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

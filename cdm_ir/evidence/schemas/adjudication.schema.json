@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.adjudication/1.0.0",
+  "title": "AdjudicationVerdict",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "case_id",
+    "case_fingerprint",
+    "case_type",
+    "option_id",
+    "verdict",
+    "evidence_refs"
+  ],
+  "properties": {
+    "schema_id": {
+      "const": "cdm.adjudication/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "case_id": {
+      "type": "string"
+    },
+    "case_fingerprint": {
+      "type": "string"
+    },
+    "case_type": {
+      "type": "string"
+    },
+    "option_id": {
+      "type": "string"
+    },
+    "verdict": {
+      "enum": [
+        "chosen",
+        "unknown",
+        "refused",
+        "rejected_conflicts_code_rule",
+        "provider_unavailable"
+      ]
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^source-record:libredwg:[0-9a-f]+:[0-9A-Fa-f]+$"
+      }
+    },
+    "applied": {
+      "type": "boolean"
+    }
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/commit-bundle.schema.json",
+  "title": "CDM-IR vNext Atomic Commit Bundle",
+  "type": "object",
+  "properties": {
+    "bundle_version": {"const": "1.1.0"},
+    "state": {"const": "complete"},
+    "transaction_id": {"type": "string", "minLength": 1},
+    "ticket": {"$ref": "#/$defs/ticket"},
+    "receipt": {"$ref": "#/$defs/receipt"},
+    "dependency_manifest": {"$ref": "#/$defs/dependency_manifest"},
+    "decision": {"type": "object"},
+    "records": {"type": "array", "items": {"type": "object"}, "uniqueItems": true}
+  },
+  "required": ["bundle_version", "state", "transaction_id", "ticket", "receipt", "dependency_manifest", "decision", "records"],
+  "additionalProperties": false,
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+    "ticket": {
+      "type": "object",
+      "properties": {
+        "transaction_id": {"type": "string", "minLength": 1},
+        "receipt_ref": {"type": "string", "minLength": 1},
+        "authority_id": {"type": "string", "minLength": 1},
+        "validation_report_hash": {"$ref": "#/$defs/hash"},
+        "ground_content_hashes": {"type": "array", "items": {"$ref": "#/$defs/hash"}, "minItems": 1, "uniqueItems": true},
+        "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "signature": {"$ref": "#/$defs/hash"}
+      },
+      "required": ["transaction_id", "receipt_ref", "authority_id", "validation_report_hash", "ground_content_hashes", "nonce", "signature"],
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "properties": {
+        "receipt_ref": {"type": "string", "minLength": 1},
+        "transaction_id": {"type": "string", "minLength": 1},
+        "authority_id": {"type": "string", "minLength": 1},
+        "validation_report_hash": {"$ref": "#/$defs/hash"},
+        "decision_ref": {"type": "string", "minLength": 1},
+        "decision_content_hash": {"$ref": "#/$defs/hash"},
+        "ground_content_hashes": {"type": "array", "items": {"$ref": "#/$defs/hash"}, "minItems": 1, "uniqueItems": true},
+        "record_content_hashes": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [{"type": "string", "minLength": 1}, {"$ref": "#/$defs/hash"}],
+            "items": false,
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "uniqueItems": true
+        },
+        "dependency_manifest_hash": {"$ref": "#/$defs/hash"},
+        "ticket_signature": {"$ref": "#/$defs/hash"},
+        "signature": {"$ref": "#/$defs/hash"}
+      },
+      "required": ["receipt_ref", "transaction_id", "authority_id", "validation_report_hash", "decision_ref", "decision_content_hash", "ground_content_hashes", "record_content_hashes", "dependency_manifest_hash", "ticket_signature", "signature"],
+      "additionalProperties": false
+    },
+    "dependency_manifest": {
+      "type": "object",
+      "properties": {
+        "manifest_version": {"const": "1.0.0"},
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "dependent_ref": {"type": "string", "minLength": 1},
+              "input_refs": {"$ref": "#/$defs/refs"},
+              "target_kind": {"enum": ["draft", "revision", "view", "cache"]}
+            },
+            "required": ["dependent_ref", "input_refs", "target_kind"],
+            "additionalProperties": false
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": ["manifest_version", "entries"],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.artifact_manifest/1.0.0",
+  "title": "Artifact manifest",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "extractor_id",
+    "artifact_fingerprint",
+    "consumed_fingerprints"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "const": "cdm.artifact_manifest/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "extractor_id": {
+      "type": "string"
+    },
+    "schema_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "produced_at": {
+      "type": "string"
+    },
+    "artifact_fingerprint": {
+      "type": "string"
+    },
+    "consumed_fingerprints": {
+      "type": "object"
+    },
+    "role": {
+      "type": "string",
+      "enum": [
+        "truth",
+        "projection"
+      ]
+    },
+    "projects_from": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source_content_hash": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

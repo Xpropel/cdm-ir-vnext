@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/object-assembly.schema.json",
+  "title": "ObjectAssemblySpec",
+  "description": "LLM output may bind existing fact references; coordinates, images, meshes, and geometry payloads are not fields in this closed schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["object_type", "geometry_fact_refs", "document_fact_refs", "properties", "relation_candidates", "unresolved_slots", "assembly_rationale"],
+  "properties": {
+    "object_type": {"type": "string", "minLength": 1},
+    "geometry_fact_refs": {"$ref": "#/$defs/refs"},
+    "document_fact_refs": {"$ref": "#/$defs/refs"},
+    "properties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["property_name", "value", "value_state", "evidence_refs", "derivation_ref", "alternatives"],
+        "properties": {
+          "property_name": {"type": "string", "minLength": 1},
+          "value": {"type": ["string", "number", "integer", "boolean"]},
+          "value_state": {"enum": ["proposed", "normalized", "derived", "unknown", "ambiguous", "retracted"]},
+          "evidence_refs": {"$ref": "#/$defs/refs"},
+          "derivation_ref": {"type": ["string", "null"]},
+          "alternatives": {"type": "array", "items": {"type": ["string", "number", "integer", "boolean"]}}
+        },
+        "anyOf": [
+          {"properties": {"evidence_refs": {"minItems": 1}}},
+          {"properties": {"derivation_ref": {"type": "string", "minLength": 1}}}
+        ]
+      }
+    },
+    "relation_candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["relation_type", "source_ref", "target_ref", "evidence_refs", "rationale", "source_role", "target_role", "derivation_ref", "document_fact_refs"],
+        "properties": {
+          "relation_type": {"type": "string", "minLength": 1},
+          "source_ref": {"type": "string", "minLength": 1},
+          "target_ref": {"type": "string", "minLength": 1},
+          "evidence_refs": {"$ref": "#/$defs/refs"},
+          "rationale": {"type": "string", "minLength": 1},
+          "source_role": {"type": "string", "minLength": 1},
+          "target_role": {"type": "string", "minLength": 1},
+          "derivation_ref": {"type": ["string", "null"]},
+          "document_fact_refs": {"$ref": "#/$defs/refs"}
+        }
+      }
+    },
+    "unresolved_slots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["slot_name", "reason_code", "evidence_refs", "required_for_commit"],
+        "properties": {
+          "slot_name": {"type": "string", "minLength": 1},
+          "reason_code": {"type": "string", "minLength": 1},
+          "evidence_refs": {"$ref": "#/$defs/refs"},
+          "required_for_commit": {"type": "boolean"}
+        }
+      }
+    },
+    "assembly_rationale": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+  }
+}

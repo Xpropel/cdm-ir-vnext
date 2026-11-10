@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.legend/1.0.0",
+  "title": "Legend",
+  "description": "页角图例座与样品。页角样品命名，平面重复确认。特征只描述图形差。禁止 nearest_text / nearest_object / layer_name / color。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "seats",
+    "samples",
+    "counts"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.legend/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "seats": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "samples": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "seats",
+        "samples",
+        "named_paired",
+        "plan_confirmed",
+        "other_total",
+        "other_sorted",
+        "other_leftover"
+      ]
+    }
+  }
+}

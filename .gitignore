@@ -1,0 +1,63 @@
+# 本机 leftover YOLO drawing-gate 配置（该路径已无活实现）
+.drawing-gate.json
+
+# 产物与备份（黄金文件用 git add -f 例外收入）
+outputs/
+.backups/
+.parse/
+.audit-artifacts/
+data/
+
+# 竞赛交付区：目录说明可跟踪，大型最终制品不进入源码版本库
+competition-submission/01-source-code/*.zip
+competition-submission/03-demo-materials/*.zip
+competition-submission/03-demo-materials/*.mp4
+
+# 字节码与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+.runtime/
+.runtime-bench/
+.runtime-smoke/
+.llm-cache/
+/build/
+/*.egg-info/
+
+# 桌面壳产物（WP-2）
+desktop/node_modules/
+desktop/dist/
+desktop/out/
+desktop/dsh/**/node_modules/
+
+# dsh vendor：整棵树不入仓，钉扎与还原见 third_party/deepseek-harness.vendor.json + tools/vendor_sync.sh
+third_party/deepseek-harness/
+
+# 系统与临时件
+.DS_Store
+*.tmp
+*.temp
+*.swp
+*~
+.idea/
+.vscode/
+
+# 用户凭据（若有人误把 CDM_IR_HOME 设进仓）
+.env
+**/.env
+.cdm-ir/
+**/credentials.json
+**/.cdm-credentials.json
+
+# 本机 MCP 配置可能含明文 token，不入仓；模板见 .cursor/mcp.json.example
+.cursor/mcp.json
+
+# 项目家若被误放进仓（CLI --project .）
+inbox/dwg/
+inbox/references/
+cache/llm/

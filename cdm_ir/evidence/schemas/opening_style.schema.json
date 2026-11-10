@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.opening_style/0.1.0",
+  "title": "OpeningStyle",
+  "description": "门窗立面样式。题写位+唯一外框；无剖面不编造厚度；禁止 nearest / 900mm 窗台。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.opening_style/0.1.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "mark": {
+      "type": "string"
+    },
+    "style_status": {
+      "type": "string"
+    },
+    "thickness_status": {
+      "type": "string"
+    },
+    "sill_status": {
+      "type": "string"
+    }
+  }
+}

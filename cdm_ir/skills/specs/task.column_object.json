@@ -1,0 +1,29 @@
+{
+  "skill_id": "task.column_object",
+  "version": "1.0.0",
+  "layer": "task",
+  "title": "Column object composition",
+  "applies_to": {"disciplines": ["structure"]},
+  "instructions": [
+    "Compose column drafts from imported Ground, measured distances, and object cards.",
+    "The column extractor may be granted but not enabled; do not invent outlines."
+  ],
+  "required_evidence": ["column identity or explicit unresolved identity"],
+  "allowed_capabilities": [
+    "ground.search_text",
+    "ground.query",
+    "ground.expand",
+    "extract.column_extractor",
+    "compute.measure_distance",
+    "workspace.compose",
+    "governance.validate",
+    "view.object.card",
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.show_sheet"
+  ],
+  "forbidden_inferences": ["invented column mark", "invented column outline", "3D or render of the column"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"assembly_spec": {"type": "object"}, "status": {"enum": ["completed", "unknown", "draft"]}, "answer": {"type": "string"}, "citations": {"type": "array", "items": {"type": "string"}}}},
+  "validators": ["schema", "evidence_closure", "member_identity", "scope"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required", "tool_failed"]
+}

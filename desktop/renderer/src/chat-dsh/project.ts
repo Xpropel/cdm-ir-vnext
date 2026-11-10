@@ -1,0 +1,401 @@
+import type { DshSessionEvent } from "../api/bridge";
+import { resolveToolCardState } from "./envelopeView";
+
+export type DshEvent = DshSessionEvent;
+
+export type AssistantBlock = { kind: "text" | "reasoning"; text: string };
+
+export type TranscriptItem =
+  | { kind: "user"; key: string; turnId: string; text: string }
+  | {
+      kind: "assistant";
+      key: string;
+      turnId: string;
+      blocks: AssistantBlock[];
+      streaming: boolean;
+      interrupted: boolean;
+    }
+  | {
+      kind: "tool";
+      key: string;
+      turnId: string;
+      callId: string;
+      toolName: string;
+      argsRaw: string;
+      output: string | null;
+      state: "running" | "ok" | "empty" | "blocked" | "error";
+    }
+  | { kind: "system"; key: string; turnId: string; text: string };
+
+const RUNTIME_MARKERS = [
+  "Current runtime context.",
+  "This snapshot supersedes earlier runtime-context",
+  "runtime-context snapshot",
+];
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+}
+
+function nestedMessage(data: Record<string, unknown>): Record<string, unknown> {
+  return asRecord(data.message);
+}
+
+function turnIdOf(data: Record<string, unknown>, fallback = "turn-1"): string {
+  const turn = data.turn;
+  if (typeof turn === "number" && turn > 0) return `turn-${turn}`;
+  if (typeof turn === "string" && turn.trim()) {
+    return turn.startsWith("turn-") ? turn : `turn-${turn}`;
+  }
+  return fallback;
+}
+
+function textOf(data: Record<string, unknown>): string {
+  const from = [data, nestedMessage(data)];
+  for (const container of from) {
+    if (typeof container.text === "string" && container.text) return container.text;
+    const content = container.content;
+    if (Array.isArray(content)) {
+      return content
+        .map((block) => {
+          const row = asRecord(block);
+          if (typeof row.text === "string") return row.text;
+          return "";
+        })
+        .join("");
+    }
+  }
+  return "";
+}
+
+function sourceOf(data: Record<string, unknown>): Record<string, unknown> {
+  for (const container of [data, nestedMessage(data)]) {
+    const source = container.source;
+    if (source && typeof source === "object") return source as Record<string, unknown>;
+  }
+  return {};
+}
+
+function isRuntimeContext(data: Record<string, unknown>): boolean {
+  const source = sourceOf(data);
+  const kind = String(source.kind ?? "").trim();
+  const plugin = String(source.plugin ?? "").trim();
+  const form = String(source.form ?? "").trim();
+  if (kind === "plugin" && (plugin.includes("system-prompt") || form === "snapshot")) return true;
+  if (kind && kind !== "user") return true;
+  const text = textOf(data);
+  return RUNTIME_MARKERS.some((marker) => text.includes(marker));
+}
+
+function callIdOf(data: Record<string, unknown>): string {
+  const source = sourceOf(data);
+  for (const container of [data, nestedMessage(data), source]) {
+    for (const key of ["callId", "toolCallId", "call_id"]) {
+      const value = container[key];
+      if (typeof value === "string" && value) return value;
+    }
+    const content = container.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        const row = asRecord(block);
+        for (const key of ["toolCallId", "callId", "call_id"]) {
+          const value = row[key];
+          if (typeof value === "string" && value) return value;
+        }
+      }
+    }
+  }
+  return "";
+}
+
+function toolNameOf(data: Record<string, unknown>): string {
+  for (const container of [data, nestedMessage(data)]) {
+    for (const key of ["name", "toolName", "tool_name"]) {
+      const value = container[key];
+      if (typeof value === "string" && value) return value;
+    }
+  }
+  return "";
+}
+
+function argsRawOf(data: Record<string, unknown>): string {
+  for (const container of [data, nestedMessage(data)]) {
+    if ("arguments" in container) {
+      const value = container.arguments;
+      return typeof value === "string" ? value : JSON.stringify(value ?? {}, null, 2);
+    }
+    if (typeof container.argsRaw === "string") return container.argsRaw;
+  }
+  return "";
+}
+
+function resultTextOf(data: Record<string, unknown>): string {
+  const content = nestedMessage(data).content ?? data.content;
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        const row = asRecord(block);
+        if (typeof row.text === "string") return row.text;
+        const nested = row.content;
+        if (Array.isArray(nested)) {
+          return nested
+            .map((part) => {
+              const item = asRecord(part);
+              return typeof item.text === "string" ? item.text : "";
+            })
+            .join("");
+        }
+        return JSON.stringify(row, null, 2);
+      })
+      .join("\n");
+  }
+  if (typeof data.text === "string") return data.text;
+  return "";
+}
+
+function isError(data: Record<string, unknown>): boolean {
+  if (data.isError === true) return true;
+  if (data.error && typeof data.error === "object") return true;
+  return false;
+}
+
+function compactBlocks(blocks: (AssistantBlock | undefined)[]): AssistantBlock[] {
+  return blocks.filter((block): block is AssistantBlock => block !== undefined);
+}
+
+function writeTextBlock(
+  blocks: (AssistantBlock | undefined)[],
+  kind: "text" | "reasoning",
+  text: string,
+  index: number | undefined,
+): void {
+  if (typeof index === "number") {
+    const previous = blocks[index];
+    blocks[index] = { kind, text: (previous?.kind === kind ? previous.text : "") + text };
+    return;
+  }
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const previous = blocks[i];
+    if (previous?.kind === kind) {
+      previous.text += text;
+      return;
+    }
+  }
+  blocks.push({ kind, text });
+}
+
+function applyAssistantChunk(
+  blocks: (AssistantBlock | undefined)[],
+  chunk: Record<string, unknown>,
+): { callId: string; name: string; argsRaw: string } | null {
+  const type = String(chunk.type ?? "");
+  const index = typeof chunk.index === "number" ? chunk.index : undefined;
+  const text = typeof chunk.text === "string" ? chunk.text : "";
+  if (type === "block-start") {
+    const blockType = String(chunk.blockType ?? "");
+    const at = index ?? blocks.length;
+    if (blockType === "reasoning") blocks[at] = { kind: "reasoning", text: "" };
+    else if (blockType === "text") blocks[at] = { kind: "text", text: "" };
+    return null;
+  }
+  if (type === "text-delta" || type === "text") {
+    writeTextBlock(blocks, "text", text, index);
+    return null;
+  }
+  if (type === "reasoning-delta" || type === "reasoning") {
+    writeTextBlock(blocks, "reasoning", text, index);
+    return null;
+  }
+  if (type === "tool-call-delta") {
+    const callId = String(chunk.id ?? chunk.callId ?? "");
+    const name = typeof chunk.name === "string" ? chunk.name : "";
+    const delta = typeof chunk.argumentsDelta === "string" ? chunk.argumentsDelta : "";
+    return { callId, name, argsRaw: delta };
+  }
+  if (type === "block-end") {
+    const block = asRecord(chunk.block);
+    const blockType = String(block.type ?? block.kind ?? "");
+    const at = index ?? blocks.length;
+    if (blockType === "reasoning") {
+      blocks[at] = { kind: "reasoning", text: typeof block.text === "string" ? block.text : "" };
+    } else if (blockType === "text") {
+      blocks[at] = { kind: "text", text: typeof block.text === "string" ? block.text : "" };
+    }
+  }
+  return null;
+}
+
+function assistantBlocksFromMessage(data: Record<string, unknown>): AssistantBlock[] {
+  const content = nestedMessage(data).content ?? data.content;
+  const blocks: AssistantBlock[] = [];
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      const row = asRecord(item);
+      const type = String(row.type ?? row.kind ?? "");
+      const text = typeof row.text === "string" ? row.text : "";
+      if (type === "reasoning") blocks.push({ kind: "reasoning", text });
+      else if (type === "text" || text) blocks.push({ kind: "text", text });
+    }
+  }
+  if (blocks.length === 0) {
+    const text = textOf(data);
+    if (text) blocks.push({ kind: "text", text });
+  }
+  return blocks;
+}
+
+function mergeAssistantBlocks(fromMessage: AssistantBlock[], fromPending: AssistantBlock[]): AssistantBlock[] {
+  const hasReasoning = fromMessage.some((block) => block.kind === "reasoning" && block.text.trim());
+  if (hasReasoning) return fromMessage;
+  const pendingReasoning = fromPending.filter((block) => block.kind === "reasoning" && block.text.trim());
+  if (!pendingReasoning.length) return fromMessage;
+  return [...pendingReasoning, ...fromMessage];
+}
+
+function endInterrupted(data: Record<string, unknown>): boolean {
+  const reason = asRecord(data.reason);
+  const kind = String(reason.kind ?? data.kind ?? "");
+  return kind === "cancelled" || kind === "aborted" || kind === "interrupted" || kind === "error";
+}
+
+function readableTurnError(data: Record<string, unknown>): string {
+  const reason = asRecord(data.reason);
+  const err = asRecord(reason.error);
+  const code = String(err.code ?? reason.code ?? "");
+  const message = String(err.message ?? reason.message ?? data.message ?? "");
+  const combined = `${code} ${message}`.trim();
+  const lowered = combined.toLowerCase();
+  if (
+    lowered.includes("arrearage")
+    || lowered.includes("out_of_service")
+    || (lowered.includes("insufficient") && (lowered.includes("balance") || lowered.includes("quota") || lowered.includes("credit")))
+    || lowered.includes("allocationquota")
+    || combined.includes("余额不足")
+    || combined.includes("欠费")
+    || code === "QUOTA"
+  ) {
+    return "模型额度不足或账号欠费，请充值或切换其他可用模型。";
+  }
+  return combined || "模型调用失败";
+}
+
+export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]; running: boolean } {
+  const items: TranscriptItem[] = [];
+  const tools = new Map<string, Extract<TranscriptItem, { kind: "tool" }>>();
+  const pending = new Map<string, (AssistantBlock | undefined)[]>();
+  const finalized = new Set<string>();
+  const interrupted = new Set<string>();
+  let openTurns = 0;
+
+  const upsertTool = (
+    callId: string,
+    turnId: string,
+    toolName: string,
+    argsRaw: string,
+  ): Extract<TranscriptItem, { kind: "tool" }> => {
+    let card = tools.get(callId);
+    if (!card) {
+      card = {
+        kind: "tool",
+        key: `tool:${callId}`,
+        turnId,
+        callId,
+        toolName,
+        argsRaw,
+        output: null,
+        state: "running",
+      };
+      tools.set(callId, card);
+      items.push(card);
+      return card;
+    }
+    if (toolName) card.toolName = card.toolName || toolName;
+    if (argsRaw) card.argsRaw = card.argsRaw || argsRaw;
+    return card;
+  };
+
+  for (const event of events) {
+    const kind = String(event.type ?? "");
+    const data = asRecord(event.data);
+    const turnId = turnIdOf(data);
+    if (kind === "turn/start") openTurns += 1;
+    if (kind === "turn/end") {
+      if (openTurns) openTurns -= 1;
+      if (endInterrupted(data)) interrupted.add(turnId);
+      const reason = asRecord(data.reason);
+      if (String(reason.kind ?? data.kind ?? "") === "error") {
+        items.push({
+          kind: "system",
+          key: `system:${turnId}:error`,
+          turnId,
+          text: readableTurnError(data),
+        });
+      }
+    }
+    if (kind === "user/message") {
+      if (isRuntimeContext(data)) continue;
+      items.push({ kind: "user", key: `user:${turnId}:${items.length}`, turnId, text: textOf(data) });
+    } else if (kind === "assistant/chunk") {
+      const chunk = asRecord(data.chunk);
+      const current = pending.get(turnId) ?? [];
+      const toolDelta = applyAssistantChunk(current, chunk);
+      pending.set(turnId, current);
+      if (toolDelta?.callId) {
+        const card = upsertTool(toolDelta.callId, turnId, toolDelta.name, "");
+        if (toolDelta.argsRaw) card.argsRaw += toolDelta.argsRaw;
+      }
+    } else if (kind === "assistant/message") {
+      finalized.add(turnId);
+      const fromPending = compactBlocks(pending.get(turnId) ?? []);
+      pending.delete(turnId);
+      const blocks = mergeAssistantBlocks(assistantBlocksFromMessage(data), fromPending);
+      if (blocks.some((block) => block.text.trim())) {
+        // A turn emits one assistant/message before a tool call and another
+        // after it, so the key needs a position: on turnId alone React sees a
+        // duplicate and drops one of the two bubbles.
+        items.push({
+          kind: "assistant",
+          key: `assistant:${turnId}:${items.length}`,
+          turnId,
+          blocks,
+          streaming: false,
+          interrupted: interrupted.has(turnId),
+        });
+      }
+    } else if (kind === "tool/call") {
+      const callId = callIdOf(data);
+      if (!callId) continue;
+      upsertTool(callId, turnId, toolNameOf(data), argsRawOf(data));
+    } else if (kind === "tool/result") {
+      const callId = callIdOf(data);
+      if (!callId) continue;
+      const card = upsertTool(callId, turnId, toolNameOf(data), argsRawOf(data));
+      card.output = resultTextOf(data);
+      card.state = resolveToolCardState(card.output, isError(data));
+    }
+  }
+
+  for (const [turnId, pendingBlocks] of pending) {
+    if (finalized.has(turnId)) continue;
+    const blocks = compactBlocks(pendingBlocks).filter((block) => block.text.trim());
+    if (!blocks.length) continue;
+    items.push({
+      kind: "assistant",
+      key: `assistant:${turnId}:stream`,
+      turnId,
+      blocks,
+      streaming: !interrupted.has(turnId),
+      interrupted: interrupted.has(turnId),
+    });
+  }
+
+  return { items, running: openTurns > 0 };
+}
+
+export function appendMuxEvent(events: DshEvent[], incoming: DshEvent): DshEvent[] {
+  const seq = incoming.seq;
+  if (typeof seq === "number") {
+    if (events.some((item) => item.seq === seq)) return events;
+  }
+  return [...events, incoming];
+}

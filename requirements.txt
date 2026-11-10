@@ -1,0 +1,20 @@
+# cdm-ir-compiler 第三方依赖清单（2026-08-14 建立）
+# requires-python >= 3.10 （dataclass slots 等特性；系统 python3.9 会 ImportError，
+# 本机请用 /opt/anaconda3/bin/python3）
+# 说明：截至建立时，cdm_ir/ 主体为纯标准库实现（grep 确认无 shapely/numpy 等导入）。
+# 02/04 文档提到的 Shapely/NetworkX 尚未在本仓库代码中实际引用，确认接入时再补录。
+
+# drawing-gate 推理在编译器外：通过 CDM_IR_YOLO_WEIGHTS / CDM_IR_YOLO_PYTHON
+#（或 CDM_IR_YOLO_CONFIG / .drawing-gate.json）指向本机权重与解释器。
+# 不要把 ultralytics / torch 写进本包默认依赖。
+
+# 线汤成环引擎（cdm_ir/spatial/loops.py），MIT 许可
+ezdxf>=1.4.4,<2
+
+# vNext JSON Schema validation is a hard runtime trust boundary.
+jsonschema>=4.20,<5
+
+# Cadh-Plan document intake (txt is stdlib; docx/pdf are explicit).
+lxml>=5.0,<7
+python-docx>=1.1,<2
+pypdf>=5.0,<7

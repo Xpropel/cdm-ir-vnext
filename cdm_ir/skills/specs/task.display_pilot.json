@@ -1,0 +1,54 @@
+{
+  "skill_id": "task.display_pilot",
+  "version": "1.0.0",
+  "layer": "task",
+  "title": "Display pilot",
+  "applies_to": { "projects": ["*"] },
+  "instructions": [
+    "Resolve spoken sheet names with ui.catalog.sheets; read paired sheets[{id,label}], never zip parallel id/label arrays.",
+    "A successful catalog or state read is evidence: cite its cite_ref; do not repeat the same read.",
+    "Open, view, or switch to a sheet only via ui.show_sheet(drawing_id, view_mode). Do not call view.sheet.render first and do not wait for artifact_ref.",
+    "Call view.sheet.render only when the user explicitly asks to generate an image or export a drawing.",
+    "ui.show_sheet reports only accepted or blocked; artifact_ref belongs only to view.sheet.render. Never pixels or paths.",
+    "Switch shower / interactor / building-model UI mode only via ui.set_display_mode(mode). This changes the chrome, not the sheet or scene content.",
+    "Open a specific sheet with ui.show_sheet; open a specific scene with ui.show_scene. Do not invent object: tokens.",
+    "If the UI is disconnected, say so from the blocked reason_code.",
+    "If the user asks for a capability not in this combo, say the current task stack does not authorize it and ask to switch stacks; do not blame empty Ground.",
+    "This stack only opens sheets. Drawing geometry/section/rebar, plan clauses, and consistency checks are out of stack; ask to switch."
+  ],
+  "required_evidence": ["catalog sheet row or explicit unknown sheet"],
+  "allowed_capabilities": [
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.catalog.regions",
+    "ui.show_sheet",
+    "ui.show_scene",
+    "ui.rotate_view",
+    "ui.reset_view",
+    "ui.set_display_mode",
+    "view.sheet.render",
+    "view.2d.descriptor",
+    "view.3d.readiness",
+    "view.render.request"
+  ],
+  "forbidden_inferences": [
+    "image input or output",
+    "workspace compose or commit",
+    "invented sheet or region id"
+  ],
+  "output_schema": {
+    "type": "object",
+    "required": ["status", "answer", "citations"],
+    "properties": {
+      "status": { "enum": ["completed", "unknown"] },
+      "answer": { "type": "string" },
+      "citations": { "type": "array", "items": { "type": "string" } }
+    }
+  },
+  "validators": ["schema", "scope"],
+  "stop_conditions": [
+    "evidence_insufficient",
+    "human_review_required",
+    "tool_failed"
+  ]
+}

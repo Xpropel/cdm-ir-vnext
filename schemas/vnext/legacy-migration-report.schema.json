@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/legacy-migration-report.schema.json",
+  "title": "Legacy Compatibility Migration Report",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "report_type": {"const": "LegacyCompatibilityMigrationReport"},
+    "projected": {"type": "integer", "minimum": 0},
+    "unknown": {"type": "integer", "minimum": 0},
+    "conflicts": {"type": "integer", "minimum": 0},
+    "unavailable": {"type": "integer", "minimum": 0},
+    "lost": {"type": "integer", "minimum": 0},
+    "by_legacy_area": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "unsupported_record_types": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "legacy_compatibility": {"const": true},
+    "authority": {"const": "non-authoritative-read-only-projection"},
+    "write_back_allowed": {"const": false}
+  },
+  "required": ["schema_version", "report_type", "projected", "unknown", "conflicts", "unavailable", "lost", "by_legacy_area", "unsupported_record_types", "legacy_compatibility", "authority", "write_back_allowed"],
+  "additionalProperties": false
+}

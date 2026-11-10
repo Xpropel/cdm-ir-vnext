@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>3D_Shower · CDM-IR</title>
+  <link rel="stylesheet" href="assets/shower3d.css">
+</head>
+<body>
+  <main id="app" class="app-shell" aria-busy="true">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span><strong>3D_Shower</strong><small>本地 Canvas SceneBundle 查看器</small></span>
+      </div>
+      <div class="topbar-main">
+        <label class="scene-picker">
+          <span>场景</span>
+          <select id="scene-select" aria-label="选择全局或局部场景"></select>
+        </label>
+        <div class="facet-bar" aria-label="分面选择">
+          <label class="storey-picker">
+            <span>楼层</span>
+            <select id="storey-select" aria-label="选择楼层">
+              <option value="">全部楼层</option>
+            </select>
+          </label>
+          <fieldset class="discipline-filters" id="discipline-filters" aria-label="专业">
+            <legend>专业</legend>
+            <label><input type="checkbox" data-discipline="architecture" value="architecture" checked> 建筑</label>
+            <label><input type="checkbox" data-discipline="structure" value="structure" checked> 结构</label>
+          </fieldset>
+        </div>
+        <div class="layer-bar" id="layer-toggles" role="group" aria-label="图层">
+          <label><input id="layer-walls" type="checkbox" data-layer="walls" checked> 墙</label>
+          <label><input id="layer-openings" type="checkbox" data-layer="openings" checked> 洞口</label>
+          <label><input id="layer-beams" type="checkbox" data-layer="beams" checked> 梁</label>
+          <label><input id="layer-columns" type="checkbox" data-layer="columns" checked> 柱</label>
+          <label><input id="layer-slabs" type="checkbox" data-layer="slabs"> 板</label>
+          <label><input id="layer-other" type="checkbox" data-layer="other" checked> 其他</label>
+        </div>
+        <div class="section-bar" aria-label="剖切与爆炸">
+          <label class="storey-picker">
+            <span>剖切层</span>
+            <select id="section-storey" aria-label="按层剖切显隐">
+              <option value="">全部已载层</option>
+            </select>
+          </label>
+          <label><input id="explode-toggle" type="checkbox"> 爆炸</label>
+        </div>
+        <div class="toolbar" aria-label="查看器工具">
+          <label><input id="context-toggle" type="checkbox" checked> 上下文</label>
+          <label><input id="dimension-toggle" type="checkbox"> 全部尺寸</label>
+          <button id="fit-button" type="button">适配视图</button>
+        </div>
+      </div>
+    </header>
+    <div id="shard-banner" class="shard-banner" hidden role="status">无对应分片</div>
+
+    <section class="workspace">
+      <aside class="left-panel panel">
+        <section>
+          <p class="eyebrow">SCENE</p>
+          <h1 id="scene-title">正在载入场景</h1>
+          <p id="scene-summary" class="muted"></p>
+          <div id="scene-badges" class="badges"></div>
+        </section>
+        <section>
+          <h2>搜索</h2>
+          <label class="search-box">
+            <input id="object-search" type="search" placeholder="编号 / ID / 标注" autocomplete="off" aria-label="按对象编号或标注搜索">
+          </label>
+        </section>
+        <section>
+          <h2>对象</h2>
+          <div id="object-list" class="object-list" role="listbox" aria-label="场景对象"></div>
+        </section>
+        <section>
+          <h2>状态图例</h2>
+          <div class="legend">
+            <span><i class="swatch solid"></i>实体</span>
+            <span><i class="swatch outline"></i>线框</span>
+            <span><i class="swatch conflict"></i>冲突</span>
+            <span><i class="swatch void"></i>洞口</span>
+            <span><i class="swatch omitted"></i>省略/缺参</span>
+            <span><i class="swatch context"></i>上下文</span>
+          </div>
+        </section>
+      </aside>
+
+      <section class="viewport-wrap" aria-label="三维模型">
+        <canvas id="viewport"></canvas>
+        <div class="viewport-hint">拖拽旋转 · Shift/中键平移 · 滚轮缩放 · 单击精确选择</div>
+        <div id="loading" class="loading">载入 SceneBundle…</div>
+        <div id="empty-scene" class="empty-scene" hidden>空场景 · 见右侧省略账</div>
+        <div id="error" class="error" hidden></div>
+      </section>
+
+      <aside class="right-panel panel">
+        <section>
+          <p class="eyebrow">SELECTION</p>
+          <h2 id="selection-title">未选择对象</h2>
+          <p id="selection-subtitle" class="muted">单击模型或左侧对象列表查看证据。</p>
+        </section>
+        <div id="selection-card"></div>
+        <section id="omissions-section">
+          <h2>未展示记录</h2>
+          <div id="omission-list" class="omission-list"></div>
+        </section>
+      </aside>
+    </section>
+
+    <footer class="statusbar">
+      <span id="status-left">等待场景</span>
+      <span id="status-right">Viewer 1.1.0 · 本地 Canvas SceneBundle</span>
+    </footer>
+  </main>
+
+  <script src="manifest.data.js"></script>
+  <script src="assets/shower3d-core.js"></script>
+  <script src="assets/shower3d.js" defer></script>
+</body>
+</html>

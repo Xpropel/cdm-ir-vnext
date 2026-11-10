@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Cadh（CAD Harness）— 一条命令拉起 / 查看 / 停掉桌面全链路。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
+DEV="$ROOT/desktop/scripts/dev.sh"
+
+usage() {
+  cat <<'EOF'
+Cadh（CAD Harness）
+
+用法：
+  ./cadh              开发拉起（默认，等同 ./cadh dev）
+  ./cadh dev          拉起图纸服务 + 对话内核 + 界面热更 + 桌面窗口
+  ./cadh status       各组件端口 / PID（图纸服务 / 对话内核 / 界面热更 / 桌面）
+  ./cadh stop         只停本入口拉起的进程（不杀别人的）
+  ./cadh help         本说明
+
+一个 Cadh 窗口，开发态拆成四个本机进程。界面热更（Vite）只在 ./cadh dev 里有，装成安装包后不再占端口。
+
+./cadh dev 的参数会原样交给 desktop/scripts/dev.sh（例如 --keep-bridge、--port 5174）。
+
+对外环境变量（旧名仍可用，新名优先）：
+  CADH_BRIDGE_PORT          图纸服务，默认 18765
+  CADH_AGENT_PORT           对话内核，默认 13080
+  CADH_UI_PORT / --port     界面热更，默认 5173（仅开发）
+  CADH_RUNTIME_DIR          运行时目录，默认 <repo>/.runtime
+  CADH_PYTHON               图纸服务解释器（须 >= 3.10 且能 import cdm_ir）
+  CADH_AGENT_HOME           对话内核家目录，默认 ~/.cdm-ir/dsh
+EOF
+}
+
+die() {
+  echo "[cadh] $*" >&2
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "缺少命令：$1"
+}
+
+resolve_py() {
+  if [[ -n "${CADH_PYTHON:-}" ]]; then
+    printf '%s\n' "$CADH_PYTHON"
+    return
+  fi
+  if [[ -n "${CDM_DESKTOP_PYTHON:-}" ]]; then
+    printf '%s\n' "$CDM_DESKTOP_PYTHON"
+    return
+  fi
+  if [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+    printf '%s\n' "${VIRTUAL_ENV}/bin/python"
+    return
+  fi
+  if [[ -x /opt/anaconda3/bin/python3 ]]; then
+    printf '%s\n' /opt/anaconda3/bin/python3
+    return
+  fi
+  printf '%s\n' python3
+}
+
+preflight() {
+  [[ -x "$DEV" || -f "$DEV" ]] || die "找不到编排脚本：$DEV"
+  need_cmd node
+  need_cmd curl
+  if ! command -v pnpm >/dev/null 2>&1; then
+    die "缺少 pnpm。安装：corepack enable && corepack prepare pnpm@10.29.2 --activate"
+  fi
+
+  local py
+  py="$(resolve_py)"
+  if ! command -v "$py" >/dev/null 2>&1 && [[ ! -x "$py" ]]; then
+    die "找不到 Python 解释器（试过 ${py}）。请安装 Python 3.10+ 或设置 CADH_PYTHON。"
+  fi
+  if ! "$py" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+    die "Python 须 >= 3.10（当前是 ${py}）。可设置 CADH_PYTHON。"
+  fi
+  if ! "$py" -c 'import cdm_ir.vnext.server' 2>/dev/null; then
+    die "${py} 无法 import cdm_ir.vnext.server。请在仓库根安装本项目依赖，或设置 CADH_PYTHON 指向已装依赖的解释器。"
+  fi
+
+  if [[ ! -d "$ROOT/desktop/node_modules" ]]; then
+    echo "[cadh] desktop/node_modules 不存在，正在安装前端依赖（renderer 与 Electron 共用此目录）…"
+    (cd "$ROOT/desktop" && pnpm install) || die "desktop 依赖安装失败"
+  fi
+  if [[ ! -d "$ROOT/desktop/renderer/src" ]]; then
+    die "缺少 desktop/renderer/src，前端树不完整"
+  fi
+  if [[ ! -d "$ROOT/third_party/deepseek-harness/node_modules" ]]; then
+    die "对话内核依赖未安装：third_party/deepseek-harness/node_modules 不存在。请先执行：bash tools/vendor_sync.sh"
+  fi
+}
+
+if [[ ! -f "$DEV" ]]; then
+  die "找不到 $DEV"
+fi
+
+cmd="${1:-dev}"
+case "$cmd" in
+  dev|run|start)
+    if [[ $# -gt 0 ]]; then
+      shift
+    fi
+    preflight
+    exec bash "$DEV" "$@"
+    ;;
+  stop)
+    exec bash "$DEV" --stop
+    ;;
+  status)
+    exec bash "$DEV" --status
+    ;;
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+  --*)
+    preflight
+    exec bash "$DEV" "$@"
+    ;;
+  *)
+    echo "[cadh] 未知命令：$cmd" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

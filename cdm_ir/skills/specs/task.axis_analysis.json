@@ -1,0 +1,29 @@
+{
+  "skill_id": "task.axis_analysis",
+  "version": "1.0.0",
+  "layer": "task",
+  "title": "Axis grid analysis",
+  "applies_to": {"disciplines": ["structure"], "object_types": ["axis"]},
+  "instructions": [
+    "Search, query, and extract the axis grid only from closed Ground.",
+    "Measure only by fact_ref pairs; compose drafts only from admitted refs.",
+    "切换已编译切页/工作集底图用 ui.show_sheet，禁止因此请求 view.render.request。"
+  ],
+  "required_evidence": ["axis or grid GroundFact or explicit unresolved axis"],
+  "allowed_capabilities": [
+    "ground.search_text",
+    "ground.query",
+    "ground.expand",
+    "extract.axis_grid",
+    "compute.measure_distance",
+    "workspace.compose",
+    "governance.validate",
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.show_sheet"
+  ],
+  "forbidden_inferences": ["invented axis label", "invented grid spacing", "view or render of the grid"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"assembly_spec": {"type": "object"}, "status": {"enum": ["completed", "unknown", "draft"]}, "answer": {"type": "string"}, "citations": {"type": "array", "items": {"type": "string"}}}},
+  "validators": ["schema", "evidence_closure", "scope"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required", "tool_failed"]
+}

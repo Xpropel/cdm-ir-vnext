@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/cdm-ir-common.schema.json",
+  "title": "CDM-IR 0.3 common record definitions",
+  "$comment": "Common shapes only. Object-specific required references are published by CDMIRSemanticContract.",
+  "$defs": {
+    "SchemaVersion": {
+      "const": "0.3.0"
+    },
+    "ObjectId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ObjectRef": {
+      "$ref": "#/$defs/ObjectId"
+    },
+    "ObjectRefs": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ObjectRef" },
+      "uniqueItems": true
+    },
+    "Sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "RecordEnvelope": {
+      "type": "object",
+      "required": ["schema_version", "object_type"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "object_type": { "type": "string", "minLength": 1 },
+        "object_id": { "$ref": "#/$defs/ObjectId" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "content_hash": { "$ref": "#/$defs/Sha256" }
+      }
+    },
+    "RawReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": { "type": "string", "minLength": 1 },
+        "object_ordinal": { "type": "integer", "minimum": 0 },
+        "object_index": { "type": "integer", "minimum": 0 },
+        "line_number": { "type": "integer", "minimum": 1 },
+        "byte_offset": { "type": "integer", "minimum": 0 }
+      },
+      "anyOf": [
+        { "required": ["object_ordinal"] },
+        { "required": ["object_index"] },
+        { "required": ["line_number"] },
+        { "required": ["byte_offset"] }
+      ]
+    },
+    "SourceAnchor": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["source_record_id"],
+      "properties": {
+        "engine": { "type": "string" },
+        "source_record_id": { "$ref": "#/$defs/ObjectRef" },
+        "handle": { "type": ["string", "null"] },
+        "dxf_type": { "type": ["string", "null"] },
+        "payload_kind": { "type": ["string", "null"] },
+        "occurrence_id": { "type": ["string", "null"] },
+        "raw_ref": { "$ref": "#/$defs/RawReference" }
+      }
+    },
+    "SourceAnchors": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/SourceAnchor" }
+    },
+    "SemanticState": {
+      "enum": [
+        "confirmed",
+        "candidate_high",
+        "candidate_low",
+        "partial",
+        "conflict",
+        "unknown",
+        "missing",
+        "unresolved",
+        "unsupported",
+        "requires_human_decision"
+      ]
+    },
+    "CompletenessStatus": {
+      "enum": [
+        "complete",
+        "partial",
+        "conflict",
+        "unresolved",
+        "unresolved_profile",
+        "unresolved_placement",
+        "unresolved_vertical_range",
+        "provisional_parameters_incomplete",
+        "unsupported"
+      ]
+    },
+    "PropertyStatus": {
+      "enum": ["adopted", "missing", "conflict", "unresolved", "unsupported"]
+    },
+    "InformationStatus": {
+      "enum": [
+        "complete",
+        "described",
+        "partial",
+        "conflict",
+        "unresolved",
+        "unsupported",
+        "unknown"
+      ]
+    },
+    "PropertyState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "assertion_refs", "evidence_refs", "alternatives"],
+      "properties": {
+        "status": { "$ref": "#/$defs/PropertyStatus" },
+        "property_selection_ref": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "assertion_refs": { "$ref": "#/$defs/ObjectRefs" },
+        "evidence_refs": { "$ref": "#/$defs/ObjectRefs" },
+        "alternatives": { "type": "array" }
+      }
+    },
+    "CoordinateUnitStatus": {
+      "enum": [
+        "declared",
+        "resolved_from_evidence",
+        "unitless",
+        "unknown_code",
+        "unresolved"
+      ]
+    },
+    "CanonicalLengthUnit": {
+      "enum": ["m", "mm", "cm"]
+    },
+    "CanonicalAngleUnit": {
+      "const": "rad"
+    },
+    "Point2": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "items": false
+    },
+    "Point3": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "items": false
+    },
+    "BBox2": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "items": false
+    },
+    "LengthQuantity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "unit", "unit_status"],
+      "properties": {
+        "value": { "type": ["number", "null"] },
+        "unit": {
+          "oneOf": [
+            { "$ref": "#/$defs/CanonicalLengthUnit" },
+            { "type": "null" }
+          ]
+        },
+        "unit_status": { "$ref": "#/$defs/CoordinateUnitStatus" },
+        "datum_kind": { "type": ["string", "null"] },
+        "source_value": {},
+        "source_unit": { "type": ["string", "null"] },
+        "conversion_scale": { "type": ["number", "null"] },
+        "resolution_basis": { "type": ["string", "null"] }
+      }
+    },
+    "CoordinateFrameReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["coordinate_frame_ref", "unit_status"],
+      "properties": {
+        "coordinate_frame_ref": { "$ref": "#/$defs/ObjectRef" },
+        "length_unit": {
+          "oneOf": [
+            { "$ref": "#/$defs/CanonicalLengthUnit" },
+            { "type": "null" }
+          ]
+        },
+        "unit_status": { "$ref": "#/$defs/CoordinateUnitStatus" }
+      }
+    },
+    "DocumentContext": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["sheet_ref", "view_ref"],
+      "properties": {
+        "drawing_number": { "type": ["string", "null"] },
+        "drawing_set_ref": { "type": ["string", "null"] },
+        "sheet_context_ref": { "type": ["string", "null"] },
+        "sheet_ref": { "$ref": "#/$defs/ObjectRef" },
+        "view_ref": { "$ref": "#/$defs/ObjectRef" },
+        "region_ref": { "type": ["string", "null"] },
+        "table_ref": { "type": ["string", "null"] },
+        "coordinate_frame_ref": { "type": ["string", "null"] }
+      }
+    },
+    "EvidenceChain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observation_refs", "assertion_refs", "evidence_refs"],
+      "properties": {
+        "property_selection_refs": { "$ref": "#/$defs/ObjectRefs" },
+        "observation_refs": { "$ref": "#/$defs/ObjectRefs" },
+        "assertion_refs": { "$ref": "#/$defs/ObjectRefs" },
+        "conflict_refs": { "$ref": "#/$defs/ObjectRefs" },
+        "evidence_refs": { "$ref": "#/$defs/ObjectRefs" }
+      }
+    }
+  }
+}

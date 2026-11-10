@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.index_crossref/1.0.0",
+  "title": "IndexCrossref",
+  "description": "索引泡↔详图页/详图区。图号函数，禁止就近猜页。by_bubble 与 by_page 对偶可查。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "bubbles",
+    "links",
+    "by_bubble",
+    "by_page",
+    "counts"
+  ],
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.index_crossref/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "bubbles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source_record_id",
+          "occurrence_id",
+          "mark",
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "has_target_page",
+              "has_target_detail",
+              "unresolved"
+            ]
+          }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "by_bubble": {
+      "type": "object"
+    },
+    "by_page": {
+      "type": "object"
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "published",
+        "has_target_page",
+        "unresolved"
+      ]
+    }
+  }
+}

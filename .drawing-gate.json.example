@@ -1,0 +1,6 @@
+{
+  "weights": "/path/to/yolo/weights/drawings-official-best.pt",
+  "python": "/path/to/yolo/.venv/bin/python",
+  "imgsz": 1260,
+  "conf": 0.8
+}

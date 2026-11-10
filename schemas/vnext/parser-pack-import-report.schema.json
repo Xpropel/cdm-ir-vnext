@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/parser-pack-import-report.schema.json",
+  "title": "Parser Pack Import Report",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": "1.1.0"},
+    "report_type": {"const": "ParserPackImportReport"},
+    "source_root": {"type": "string", "minLength": 1},
+    "project_ref": {"type": "string", "minLength": 1},
+    "imported": {"type": "integer", "minimum": 0},
+    "parser_facts": {"type": "integer", "minimum": 0},
+    "deterministic_facts": {"type": "integer", "minimum": 0},
+    "datasets": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "source_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_manifest_sha256_after": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "source_files": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "source_file_hashes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "sha256_before": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "sha256_after": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "unchanged": {"type": "boolean"}
+        },
+        "required": ["sha256_before", "sha256_after", "unchanged"],
+        "additionalProperties": false
+      }
+    },
+    "source_inventory_hash_before": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_inventory_hash_after": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_mutated": {"type": "boolean"},
+    "source_drift": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "unreadable_files": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "scope_mapping_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "scope_counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "skipped_datasets": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "warnings": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "content_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "required": ["schema_version", "report_type", "source_root", "project_ref", "imported", "parser_facts", "deterministic_facts", "datasets", "source_manifest_sha256", "source_manifest_sha256_after", "source_files", "source_file_hashes", "source_inventory_hash_before", "source_inventory_hash_after", "source_mutated", "source_drift", "unreadable_files", "scope_mapping_sha256", "scope_counts", "skipped_datasets", "warnings", "content_hash"],
+  "additionalProperties": false
+}

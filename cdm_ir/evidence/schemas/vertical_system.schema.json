@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.vertical_system/1.0.0",
+  "title": "VerticalSystem",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "datum",
+    "storeys",
+    "sheet_storey_map",
+    "elevation_marks",
+    "member_z_channel",
+    "conflicts"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.vertical_system/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "datum": {
+      "type": "object",
+      "required": [
+        "relative_zero",
+        "absolute_of_zero_m",
+        "status"
+      ]
+    },
+    "storeys": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "sheet_storey_map": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "elevation_marks": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "member_z_channel": {
+      "type": "object",
+      "description": "读 z 的契约。结构 L6/L7 柱/梁/板已读本产物（7-2）。专业提取器候选上 storey_ref 现网仍为 0（6-6 后置）。建筑墙固体后置 7-3。禁止图名猜层、禁止就近标高。",
+      "required": [
+        "planar_members",
+        "elevation_override",
+        "column_ladder",
+        "z_source_enum",
+        "forbidden"
+      ],
+      "properties": {
+        "planar_members": {
+          "type": "object",
+          "description": "平面构件 storey_ref = sheet_storey_map[page]；z 用该层 z_struct_floor 或 z_arch_ffl。"
+        },
+        "elevation_override": {
+          "type": "object",
+          "description": "标高符号仅在对象端唯一命中时覆盖 z；禁止就近标高。"
+        },
+        "column_ladder": {
+          "type": "object",
+          "description": "W01 通高柱用柱梯 z_range，3D 楼层挤出仍用表值。"
+        },
+        "z_source_enum": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "sheet_map",
+              "elevation_mark",
+              "column_ladder"
+            ]
+          }
+        },
+        "forbidden": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "conflicts": {
+      "type": "array"
+    },
+    "conflict_count": {
+      "type": "integer"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

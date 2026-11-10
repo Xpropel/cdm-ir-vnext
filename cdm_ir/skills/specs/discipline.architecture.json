@@ -1,0 +1,26 @@
+{
+  "skill_id": "discipline.architecture",
+  "version": "1.0.0",
+  "layer": "discipline",
+  "title": "Architectural drawing semantics",
+  "applies_to": {"disciplines": ["architecture"]},
+  "instructions": ["Keep opening instance, opening type, host wall, mark, and schedule row as separate evidenced entities."],
+  "required_evidence": ["architectural drawing scope"],
+  "allowed_capabilities": [
+    "ground.query",
+    "ground.expand",
+    "workspace.compose",
+    "governance.validate",
+    "extract.door_extractor",
+    "extract.window_extractor",
+    "extract.opening_symbol_extractor",
+    "view.object.card",
+    "ui.state.get",
+    "ui.catalog.sheets",
+    "ui.show_sheet"
+  ],
+  "forbidden_inferences": ["opening height from convention", "host wall from nearest line alone"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"]},
+  "validators": ["opening_identity", "scope", "evidence_closure"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required"]
+}

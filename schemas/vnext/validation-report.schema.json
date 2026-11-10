@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdm-ir.local/schemas/vnext/validation-report.schema.json",
+  "title": "Content-bound ValidationReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["report_id", "subject_ref", "context_snapshot_hash", "action_hash", "capability_content_hash", "skill_content_hash", "schema_content_hashes", "model_version_hash", "ground_content_hashes", "validation_input_hash", "required_validator_ids", "passed", "validator_refs", "validator_proofs", "issue_refs", "results", "content_hash"],
+  "properties": {
+    "report_id": {"type": "string", "minLength": 1},
+    "subject_ref": {"type": "string", "minLength": 1},
+    "context_snapshot_hash": {"$ref": "#/$defs/hash"},
+    "action_hash": {"$ref": "#/$defs/hash"},
+    "capability_content_hash": {"$ref": "#/$defs/hash"},
+    "skill_content_hash": {"$ref": "#/$defs/hash"},
+    "schema_content_hashes": {"$ref": "#/$defs/hashes"},
+    "model_version_hash": {"$ref": "#/$defs/hash"},
+    "ground_content_hashes": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "prefixItems": [{"type": "string", "minLength": 1}, {"$ref": "#/$defs/hash"}],
+        "items": false,
+        "minItems": 2,
+        "maxItems": 2
+      },
+      "uniqueItems": true
+    },
+    "validation_input_hash": {"$ref": "#/$defs/hash"},
+    "required_validator_ids": {"$ref": "#/$defs/refs"},
+    "passed": {"type": "boolean"},
+    "validator_refs": {"$ref": "#/$defs/refs"},
+    "validator_proofs": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}},
+    "issue_refs": {"$ref": "#/$defs/refs"},
+    "results": {"type": "array", "items": {"type": "object"}},
+    "content_hash": {"$ref": "#/$defs/hash"}
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "hashes": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/hash"}},
+    "refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.geometry.circle/1.0.0",
+  "title": "Circle",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "center",
+    "radius"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.geometry.circle/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "handle": {
+      "type": "string"
+    },
+    "cad_object_ref": {
+      "type": "string"
+    },
+    "drawing_number": {
+      "type": "string"
+    },
+    "view_ref": {
+      "type": "string"
+    },
+    "coordinate_frame_ref": {
+      "type": "string"
+    },
+    "center": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 2
+    },
+    "radius": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "paper_diameter_mm": {
+      "type": "number"
+    }
+  }
+}

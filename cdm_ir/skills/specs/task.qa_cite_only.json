@@ -1,0 +1,20 @@
+{
+  "skill_id": "task.qa_cite_only", "version": "1.0.0", "layer": "task", "title": "Evidence-cited question answering",
+  "applies_to": {"tasks": ["qa"]},
+  "instructions": ["Cite this-project drawing claims or say unknown. Greetings and general knowledge use answer_kind=chat with empty citations."],
+  "required_evidence": ["at least one directly relevant GroundFact for a factual answer"],
+  "allowed_capabilities": [
+    "ground.query",
+    "ground.expand",
+    "view.object.card",
+    "view.evidence.trace",
+    "view.governance.summary",
+    "view.answer.citations",
+    "ui.state.get",
+    "ui.catalog.sheets"
+  ],
+  "forbidden_inferences": ["uncited this-project drawing claim"],
+  "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"status": {"enum": ["completed", "unknown"]}, "answer": {"type": "string"}, "citations": {"type": "array", "items": {"type": "string"}}, "answer_kind": {"type": "string", "enum": ["chat", "grounded"]}}},
+  "validators": ["answer_citations", "evidence_closure", "scope"],
+  "stop_conditions": ["conflict_unresolved", "evidence_insufficient", "human_review_required"]
+}

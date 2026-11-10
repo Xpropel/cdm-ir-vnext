@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cad-ir.local/schemas/human-decision-resolution.schema.json",
+  "title": "Human decision and property resolution records",
+  "oneOf": [
+    { "$ref": "#/$defs/HumanDecision" },
+    { "$ref": "#/$defs/AssertionAdoption" },
+    { "$ref": "#/$defs/PropertySelection" },
+    { "$ref": "#/$defs/DecisionApplication" }
+  ],
+  "$defs": {
+    "StringOrNull": {
+      "type": ["string", "null"]
+    },
+    "StringArray": {
+      "type": "array",
+      "items": { "type": "string" },
+      "uniqueItems": true
+    },
+    "HumanDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "object_type",
+        "decision_id",
+        "revision",
+        "subject_ref",
+        "predicate",
+        "target_resolution_candidate_ref",
+        "candidate_assertion_refs_snapshot",
+        "selected_assertion_ref",
+        "explicit_value",
+        "decision_action",
+        "decision_status",
+        "actor",
+        "rationale",
+        "decided_at",
+        "supersedes_ref",
+        "content_hash"
+      ],
+      "properties": {
+        "schema_version": { "const": "0.3.0" },
+        "object_type": { "const": "HumanDecision" },
+        "decision_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "subject_ref": { "type": "string", "minLength": 1 },
+        "predicate": { "type": "string", "minLength": 1 },
+        "target_resolution_candidate_ref": { "$ref": "#/$defs/StringOrNull" },
+        "candidate_assertion_refs_snapshot": { "$ref": "#/$defs/StringArray" },
+        "selected_assertion_ref": { "$ref": "#/$defs/StringOrNull" },
+        "explicit_value": {},
+        "decision_action": {
+          "enum": ["selected_assertion", "explicit_value", "keep_unresolved"]
+        },
+        "decision_status": {
+          "enum": ["selected_assertion", "explicit_value", "keep_unresolved"]
+        },
+        "actor": { "type": "string", "minLength": 1 },
+        "rationale": { "$ref": "#/$defs/StringOrNull" },
+        "decided_at": { "type": "string", "format": "date-time" },
+        "supersedes_ref": { "$ref": "#/$defs/StringOrNull" },
+        "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "AssertionAdoption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "object_type",
+        "assertion_adoption_id",
+        "assertion_ref",
+        "subject_ref",
+        "predicate",
+        "resolution_candidate_ref",
+        "adoption_status",
+        "value_relation_to_selection",
+        "decision_ref",
+        "content_hash"
+      ],
+      "properties": {
+        "schema_version": { "const": "0.3.0" },
+        "object_type": { "const": "AssertionAdoption" },
+        "assertion_adoption_id": { "type": "string" },
+        "assertion_ref": { "type": "string" },
+        "subject_ref": { "$ref": "#/$defs/StringOrNull" },
+        "predicate": { "$ref": "#/$defs/StringOrNull" },
+        "resolution_candidate_ref": { "$ref": "#/$defs/StringOrNull" },
+        "adoption_status": {
+          "enum": [
+            "adopted_by_human",
+            "adopted_automatic",
+            "corroborating_assertion",
+            "retained_alternative",
+            "retained_unresolved_by_human",
+            "retained_pending_reconfirmation",
+            "retained_unresolved",
+            "unscoped_proposed"
+          ]
+        },
+        "value_relation_to_selection": {
+          "enum": [
+            "selected",
+            "equivalent_to_selection",
+            "alternative_to_selection",
+            "unresolved",
+            "not_grouped"
+          ]
+        },
+        "decision_ref": { "$ref": "#/$defs/StringOrNull" },
+        "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "PropertySelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "object_type",
+        "property_selection_id",
+        "revision",
+        "subject_ref",
+        "predicate",
+        "resolution_candidate_ref",
+        "selection_status",
+        "selection_basis",
+        "has_selected_value",
+        "selected_value",
+        "selected_assertion_ref",
+        "candidate_assertion_refs",
+        "alternative_assertion_refs",
+        "selected_evidence_refs",
+        "conflict_refs",
+        "decision_ref",
+        "content_hash"
+      ],
+      "properties": {
+        "schema_version": { "const": "0.3.0" },
+        "object_type": { "const": "PropertySelection" },
+        "property_selection_id": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "subject_ref": { "type": "string" },
+        "predicate": { "type": "string" },
+        "resolution_candidate_ref": { "$ref": "#/$defs/StringOrNull" },
+        "selection_status": {
+          "enum": [
+            "adopted_by_human",
+            "adopted_automatic",
+            "unresolved_by_human",
+            "requires_human_reconfirmation",
+            "conflict",
+            "unresolved"
+          ]
+        },
+        "selection_basis": { "$ref": "#/$defs/StringOrNull" },
+        "has_selected_value": { "type": "boolean" },
+        "selected_value": {},
+        "selected_assertion_ref": { "$ref": "#/$defs/StringOrNull" },
+        "candidate_assertion_refs": { "$ref": "#/$defs/StringArray" },
+        "alternative_assertion_refs": { "$ref": "#/$defs/StringArray" },
+        "selected_evidence_refs": { "$ref": "#/$defs/StringArray" },
+        "conflict_refs": { "$ref": "#/$defs/StringArray" },
+        "decision_ref": { "$ref": "#/$defs/StringOrNull" },
+        "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "DecisionApplication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "object_type",
+        "decision_application_id",
+        "decision_ref",
+        "subject_ref",
+        "predicate",
+        "target_resolution_candidate_ref",
+        "application_status",
+        "reason_code",
+        "selected_assertion_ref",
+        "property_selection_ref",
+        "superseded_by_ref",
+        "content_hash"
+      ],
+      "properties": {
+        "schema_version": { "const": "0.3.0" },
+        "object_type": { "const": "DecisionApplication" },
+        "decision_application_id": { "type": "string" },
+        "decision_ref": { "$ref": "#/$defs/StringOrNull" },
+        "subject_ref": { "$ref": "#/$defs/StringOrNull" },
+        "predicate": { "$ref": "#/$defs/StringOrNull" },
+        "target_resolution_candidate_ref": { "$ref": "#/$defs/StringOrNull" },
+        "application_status": {
+          "enum": [
+            "applied",
+            "requires_reconfirmation",
+            "not_applied",
+            "superseded",
+            "not_current"
+          ]
+        },
+        "reason_code": { "type": "string" },
+        "selected_assertion_ref": { "$ref": "#/$defs/StringOrNull" },
+        "property_selection_ref": { "$ref": "#/$defs/StringOrNull" },
+        "superseded_by_ref": { "$ref": "#/$defs/StringOrNull" },
+        "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  }
+}

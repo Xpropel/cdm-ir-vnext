@@ -1,0 +1,10 @@
+{
+  "name": "yolo_drawing_regions",
+  "schema_version": "0.7.0",
+  "locked": true,
+  "detector": "yolo",
+  "imgsz": 1260,
+  "conf": 0.8,
+  "classes": ["主体", "表格", "说明", "图签", "详图"],
+  "notes": "YOLO 只作图面闸门：临摹 PNG 上的框落到图框归一纸面毫米。权重与解释器由 CDM_IR_YOLO_* / .drawing-gate.json 注入。不赋构件身份，不就近绑字，不裁框。嵌套框（如表格落在说明里）都保留。"
+}

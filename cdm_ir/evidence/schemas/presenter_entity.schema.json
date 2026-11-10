@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.presenter_view.entity/1.0.0",
+  "title": "PresenterView entity",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id",
+    "graphic_kind"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.presenter_view.entity/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "handle": {
+      "type": "string"
+    },
+    "cad_object_ref": {
+      "type": "string"
+    },
+    "drawing_number": {
+      "type": "string"
+    },
+    "view_ref": {
+      "type": "string"
+    },
+    "coordinate_frame_ref": {
+      "type": "string"
+    },
+    "dxf": {
+      "type": "string"
+    },
+    "graphic_kind": {
+      "type": "string",
+      "enum": [
+        "segment",
+        "polyline",
+        "arc",
+        "circle",
+        "text",
+        "dimension",
+        "hatch",
+        "insert",
+        "other"
+      ]
+    },
+    "layer_name": {
+      "type": "string"
+    },
+    "layer_leaf": {
+      "type": "string"
+    },
+    "linetype_resolved": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "byblock",
+            "layer",
+            "continuous_default"
+          ]
+        },
+        "dashes": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "line_kind": {
+          "type": "string",
+          "enum": [
+            "solid",
+            "dashed",
+            "center",
+            "phantom"
+          ]
+        }
+      }
+    },
+    "plot_visible": {
+      "type": "boolean"
+    },
+    "plot_reachable": {
+      "type": "boolean"
+    },
+    "plot_skip_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "plot_category": {
+      "type": "string"
+    },
+    "nested": {
+      "type": "boolean"
+    },
+    "transform_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "bbox": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "geometry": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "text": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "dimension": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "attrib": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "block_name": {
+      "type": "string"
+    },
+    "definition_handle": {
+      "type": "string"
+    },
+    "composition": {
+      "type": "object"
+    },
+    "composition_signature": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

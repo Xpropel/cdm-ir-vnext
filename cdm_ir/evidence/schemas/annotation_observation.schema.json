@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cdm.annotation_observation/1.0.0",
+  "title": "AnnotationObservation",
+  "description": "字+指示路径极性装配，不绑宿主。status 闭集 paired / unbound / awaiting_opening_symbol。黄金 unbound = pairable 且无对象端，且不是 awaiting（门窗号改走开启符号入座）。禁止就近文字 / 就近对象。",
+  "type": "object",
+  "required": [
+    "schema_id",
+    "schema_version",
+    "source_record_id",
+    "occurrence_id"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_id": {
+      "type": "string",
+      "const": "cdm.annotation_observation/1.0.0"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "source_record_id": {
+      "type": "string"
+    },
+    "occurrence_id": {
+      "type": "string"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
+
