@@ -23,7 +23,7 @@ registerHooks({
   },
 });
 
-const { projectTranscript } = await import("./project.ts");
+const { projectTranscript, sheetNumbersFromEvents } = await import("./project.ts");
 
 const assistantMessage = (turn, text, seq) => ({
   seq,
@@ -92,3 +92,69 @@ const mixed = projectTranscript([
 const mixedKeys = mixed.items.map((item) => item.key);
 assert.equal(new Set(mixedKeys).size, mixedKeys.length);
 assert.equal(mixed.running, true);
+
+// "thinking" is another provider's name for reasoning: it folds into the
+// collapsed reasoning row rather than rendering as answer text.
+{
+  const { items } = projectTranscript([
+    { seq: 1, type: "turn/start", data: { turn: 5 } },
+    {
+      seq: 2,
+      type: "assistant/message",
+      data: {
+        turn: 5,
+        message: {
+          content: [
+            { type: "thinking", thinking: "Let me check sheet 06/33." },
+            { type: "text", text: "06/33 有 2 处问题。" },
+          ],
+        },
+      },
+    },
+    { seq: 3, type: "turn/end", data: { turn: 5 } },
+  ]);
+  const [reply] = items.filter((item) => item.kind === "assistant");
+  assert.deepEqual(reply.blocks.map((block) => block.kind), ["reasoning", "text"]);
+  assert.equal(reply.blocks[0].text, "Let me check sheet 06/33.");
+  const streaming = projectTranscript([
+    { seq: 1, type: "turn/start", data: { turn: 6 } },
+    { seq: 2, type: "assistant/chunk", data: { turn: 6, chunk: { type: "thinking-delta", text: "Checking" } } },
+  ]);
+  assert.deepEqual(streaming.items[0].blocks, [{ kind: "reasoning", text: "Checking" }]);
+}
+
+// Formal sheet numbers are learned only from review results that take them
+// from the sheet catalog.
+{
+  const toolResult = (seq, envelope) => ({
+    seq,
+    type: "tool/result",
+    data: {
+      turn: 7,
+      call_id: `call-${seq}`,
+      content: [{ type: "text", text: `${envelope.summary}\n${JSON.stringify(envelope)}` }],
+    },
+  });
+  const numbers = sheetNumbersFromEvents([
+    toolResult(1, {
+      status: "ok",
+      summary: "已在 06/33《水池处筏板基础底板配筋图》标出 2 条问题。",
+      capability_id: "ui.reveal_findings",
+      data: { drawing_id: "6D8D4", drawing_number: "06/33", revealed: [] },
+    }),
+    toolResult(2, {
+      status: "ok",
+      summary: "共 1 条。",
+      capability_id: "review.findings.list",
+      data: { findings: [{ finding_id: "rf-1", evidence: [{ drawing_id: "84194", drawing_number: "04/33" }] }] },
+    }),
+    toolResult(3, {
+      status: "ok",
+      summary: "图头。",
+      capability_id: "ground.sheet_headers",
+      data: { items: [{ drawing_id: "9F9", drawing_number: "S-9" }] },
+    }),
+    { seq: 4, type: "tool/call", data: { turn: 7, call_id: "call-4", name: "plan_read", arguments: { drawing_number: "x" } } },
+  ]);
+  assert.deepEqual(numbers, { "6D8D4": "06/33", "84194": "04/33" });
+}

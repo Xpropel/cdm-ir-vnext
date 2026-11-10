@@ -107,6 +107,8 @@ export type SheetSummary = {
   working_set_count: number;
   default_kind: SheetDefaultKind;
   default_region_id: string | null;
+  /** Title-block sheet number ("6/33"); not every bridge sends it. */
+  title_block_drawing_number?: string | null;
 };
 
 export type SheetsResult = {
@@ -474,6 +476,7 @@ export type WorldBox = [number, number, number, number];
 export type ReviewFindingEvidence = {
   drawing_id: string;
   drawing_title?: string | null;
+  drawing_number?: string | null;
   handles?: string[];
   note?: string | null;
   boxes?: WorldBox[];
@@ -537,6 +540,7 @@ export type DisplayCommand = {
   delta?: 90;
   mode?: DisplayMode;
   resolved_title?: string | null;
+  drawing_number?: string | null;
   highlight?: {
     query_text: string;
     object_ids?: string[];

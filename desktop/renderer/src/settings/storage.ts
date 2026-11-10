@@ -12,8 +12,10 @@ export type FontSizeBase = 12 | 13 | 14 | 16;
 
 export type SettingsProvider = string;
 
+export const SETTINGS_VERSION = 2;
+
 export type CdmSettings = {
-  v: 1;
+  v: typeof SETTINGS_VERSION;
   theme: ThemeName;
   fontFamily: FontFamilyId;
   fontSizeBase: FontSizeBase;
@@ -44,13 +46,16 @@ export const FONT_SIZE_OPTIONS: { px: FontSizeBase; label: string }[] = [
 ];
 
 export const DEFAULT_SETTINGS: CdmSettings = {
-  v: 1,
+  v: SETTINGS_VERSION,
   theme: "dark",
   fontFamily: "system",
   fontSizeBase: 13,
   defaultProvider: "qwen38-max",
-  timeoutSeconds: 180,
+  timeoutSeconds: 600,
 };
+
+/** v1 saved its 180 s default with every settings change, so a v1 180 was never a choice. */
+const V1_DEFAULT_TIMEOUT = 180;
 
 const FONT_IDS = new Set<string>(FONT_FAMILY_OPTIONS.map((item) => item.id));
 const FONT_SIZES = new Set<number>(FONT_SIZE_OPTIONS.map((item) => item.px));
@@ -90,9 +95,10 @@ export function parseSettings(raw: unknown): CdmSettings {
   const providerId = parseProviderId(src.defaultProvider);
   if (providerId) next.defaultProvider = providerId;
   if (typeof src.timeoutSeconds === "number" && Number.isInteger(src.timeoutSeconds)) {
-    if (src.timeoutSeconds >= 15 && src.timeoutSeconds <= 600) next.timeoutSeconds = src.timeoutSeconds;
+    const v1Default = src.v !== SETTINGS_VERSION && src.timeoutSeconds === V1_DEFAULT_TIMEOUT;
+    if (!v1Default && src.timeoutSeconds >= 15 && src.timeoutSeconds <= 600) next.timeoutSeconds = src.timeoutSeconds;
   }
-  next.v = 1;
+  next.v = SETTINGS_VERSION;
   return next;
 }
 
@@ -113,7 +119,7 @@ export function loadSettings(): CdmSettings {
 }
 
 export function saveSettings(settings: CdmSettings): void {
-  const payload: CdmSettings = { ...settings, v: 1 };
+  const payload: CdmSettings = { ...settings, v: SETTINGS_VERSION };
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(payload));
   localStorage.setItem(THEME_KEY, payload.theme);
 }
@@ -127,7 +133,7 @@ export function applySettingsToDocument(settings: CdmSettings): void {
 
 export function exportSettingsJson(settings: CdmSettings): void {
   const payload = {
-    v: 1 as const,
+    v: SETTINGS_VERSION,
     theme: settings.theme,
     fontFamily: settings.fontFamily,
     fontSizeBase: settings.fontSizeBase,

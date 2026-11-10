@@ -37,32 +37,11 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-.title {
+/* Quieter than tool rows (14px secondary), which carry the transcript. */
+.root .title {
   font-weight: 400;
-}
-
-.separator {
-  flex: none;
-  width: 2px;
-  height: 2px;
-  margin: 0 8px;
-  border-radius: 1px;
-  background: var(--dsw-alias-label-caption);
-}
-
-.summary {
-  min-width: 0;
-  overflow: hidden;
-  flex: 1 1 auto;
+  font-size: 13px;
   color: var(--dsw-alias-label-tertiary);
-  font-size: 14px;
-  line-height: 24px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.summary[data-follow-end] {
-  text-overflow: clip;
 }
 
 .thinkBody {

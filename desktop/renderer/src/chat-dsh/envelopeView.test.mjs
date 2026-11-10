@@ -9,6 +9,7 @@ import {
   parseToolEnvelope,
   resolveCardSummary,
   resolveToolCardState,
+  sheetNumbersFromEnvelope,
   summarizeToolArgs,
   toolTitle,
   toolWireName,
@@ -355,6 +356,40 @@ assert.equal(resolveCardSummary(undelivered, "fallback"), "图纸 6D8D4 · 未�
 assert.equal(
   formatReviewLines("ui.reveal_findings", { display_state: { delivered: false }, revealed: [] }, ["frontend_not_connected"])[0],
   "未送达：界面未连接，问题已在库中",
+);
+
+// A row that names its formal sheet number is cited by it, as the drawings are.
+const numbered = wireEnvelope("ui_reveal_findings", {
+  display_state: "queued",
+  drawing_id: "6D8D4",
+  drawing_title: "水池处筏板基础底板配筋图",
+  drawing_number: "06/33",
+  revealed: [{ finding_id: "rf-1", label: "筏板厚度", severity: "high", box_count: 2 }],
+});
+assert.equal(resolveCardSummary(numbered, "fallback"), "图纸 06/33 水池处筏板基础底板配筋图 · 标出 1 处");
+assert.equal(
+  formatReviewLines("review.findings.list", {
+    findings: [{
+      label: "筏板厚度",
+      severity: "high",
+      evidence: [{ drawing_id: "6D8D4", drawing_number: "06/33", drawing_title: "水池处筏板基础底板配筋图" }],
+    }],
+  })[1],
+  "[高] 筏板厚度 · 06/33 水池处筏板基础底板配筋图",
+);
+assert.deepEqual(sheetNumbersFromEnvelope(numbered), [["6D8D4", "06/33"]]);
+assert.deepEqual(sheetNumbersFromEnvelope(revealed), [], "no number stated, nothing learned");
+assert.deepEqual(
+  sheetNumbersFromEnvelope(wireEnvelope("plan_locate", {
+    candidates: [{ drawing_id: "170A6", drawing_number: "05/33" }, { drawing_id: "7A1", drawing_number: "7A1" }],
+  })),
+  [["170A6", "05/33"]],
+  "a number equal to the drawing id teaches nothing",
+);
+assert.deepEqual(
+  sheetNumbersFromEnvelope(wireEnvelope("ground_sheet_headers", { items: [{ drawing_id: "9F9", drawing_number: "9F9" }] })),
+  [],
+  "elsewhere drawing_number is the drawing id, not a sheet number",
 );
 
 const documents = wireEnvelope("ui_catalog_documents", {

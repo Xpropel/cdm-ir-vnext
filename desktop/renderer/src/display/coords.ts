@@ -211,7 +211,13 @@ export function inflateRect(rect: PixelRect, pad: number, minSize = 0): PixelRec
   };
 }
 
-export type FocusFitOptions = { marginPx?: number; maxZoom?: number; minZoom?: number };
+export type FocusFitOptions = {
+  marginPx?: number;
+  maxZoom?: number;
+  minZoom?: number;
+  /** Zoom stops where this share of the sheet's displayed width still fits across `safe`. */
+  minVisibleFraction?: number;
+};
 
 /**
  * Zoom and pan that centre a world box in `safe` (wrap-local CSS pixels, i.e.
@@ -233,7 +239,9 @@ export function viewportForWorldBox(
   const availW = Math.max(safe.width - margin * 2, 1);
   const availH = Math.max(safe.height - margin * 2, 1);
   const fit = Math.min(availW / Math.max(shown.width, 1e-9), availH / Math.max(shown.height, 1e-9));
-  const zoom = Math.min(options.maxZoom ?? 4, Math.max(options.minZoom ?? 0.05, fit));
+  const fraction = options.minVisibleFraction ?? 0;
+  const contextCap = fraction > 0 ? safe.width / (displayedPixelSize(pixelSize, rotation)[0] * fraction) : Infinity;
+  const zoom = Math.max(options.minZoom ?? 0.05, Math.min(options.maxZoom ?? 4, contextCap, fit));
   const cx = shown.left + shown.width / 2;
   const cy = shown.top + shown.height / 2;
   return {

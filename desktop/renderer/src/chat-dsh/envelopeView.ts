@@ -428,14 +428,19 @@ function findingHead(row: Record<string, unknown>): string {
   return textOf(severity ? `[${severity}]` : "", row.label || row.title || row.finding_id);
 }
 
+/** "06/33 水池处…" when the row names its sheet number, else "6D8D4 水池处…". */
+function sheetLabel(row: Record<string, unknown>): string {
+  return textOf(String(row.drawing_number ?? "").trim() || row.drawing_id, row.drawing_title);
+}
+
 function evidenceDrawings(evidence: unknown): string {
-  const titles = new Map<string, string>();
+  const labels = new Map<string, string>();
   for (const item of Array.isArray(evidence) ? evidence : []) {
     const rec = asRecord(item);
     const id = String(rec.drawing_id ?? "").trim();
-    if (id && !titles.has(id)) titles.set(id, String(rec.drawing_title ?? "").trim());
+    if (id && !labels.has(id)) labels.set(id, sheetLabel(rec));
   }
-  return [...titles].map(([id, title]) => textOf(id, title)).join("、");
+  return [...labels.values()].join("、");
 }
 
 function undeliveredReason(data: Record<string, unknown>, warnings: readonly string[]): string | null {
@@ -494,7 +499,7 @@ function formatRevealLines(data: Record<string, unknown>, warnings: readonly str
   const skipped = asObjectList(data, ["skipped"]);
   const reason = undeliveredReason(data, warnings);
   if (reason === null && !revealed.length && !skipped.length) return [];
-  const drawing = textOf(data.drawing_id, data.drawing_title);
+  const drawing = sheetLabel(data);
   const outcome = reason === null
     ? `标出 ${revealed.length} 处`
     : `未送达：${reason || "原因未说明"}，问题已在库中`;
@@ -542,7 +547,7 @@ function formatLocateLines(data: Record<string, unknown>): string[] {
   for (const row of candidates) {
     const raw = String(row.raw_text ?? "").trim();
     lines.push([
-      textOf(row.drawing_id, row.drawing_title),
+      sheetLabel(row),
       String(row.property ?? "").trim(),
       formatPlanValue(row.value),
       raw ? `图纸「${raw}」` : "",
@@ -565,6 +570,29 @@ export function formatReviewLines(
   if (capabilityId === "ui.catalog.documents") return formatDocumentLines(data);
   if (capabilityId === "plan.locate") return formatLocateLines(data);
   return [];
+}
+
+/**
+ * drawing_id → formal sheet number pairs a review result states. Only these
+ * three capabilities fill drawing_number from the sheet catalog; elsewhere the
+ * field often holds the drawing id itself.
+ */
+export function sheetNumbersFromEnvelope(parsed: ParsedEnvelope | null): Array<[string, string]> {
+  const data = parsed?.data;
+  if (!data) return [];
+  const rows =
+    parsed.capabilityId === "ui.reveal_findings"
+      ? [data]
+      : parsed.capabilityId === "plan.locate"
+        ? asObjectList(data, ["candidates", "items"])
+        : parsed.capabilityId === "review.findings.list"
+          ? asObjectList(data, ["findings", "items"]).flatMap((row) => asObjectList(row, ["evidence"]))
+          : [];
+  return rows.flatMap((row): Array<[string, string]> => {
+    const id = String(row.drawing_id ?? "").trim();
+    const number = String(row.drawing_number ?? "").trim();
+    return id && number && number !== id ? [[id, number]] : [];
+  });
 }
 
 const TOOL_TITLES: Readonly<Record<string, string>> = {

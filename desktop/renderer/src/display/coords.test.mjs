@@ -143,6 +143,27 @@ verifyCoordContract();
   assert.equal(floored.zoom, 0.5);
 }
 
+// minVisibleFraction keeps the drawing around a focus: however small the box,
+// zoom stops where a quarter of the sheet's displayed width still spans the
+// safe area (for 90/270 that width is the PNG's height).
+{
+  const safe = { left: 300, top: 48, width: 700, height: 752 };
+  const options = { marginPx: 32, maxZoom: 2.5, minVisibleFraction: 0.25 };
+  for (const rotation of ROTATIONS) {
+    const viewport = viewportForWorldBox(NOTE_6B8DC, VIEW, PIXELS, rotation, safe, options);
+    const [shownWidth] = displayedPixelSize(PIXELS, rotation);
+    near(safe.width / (shownWidth * viewport.zoom), 0.25, `rot${rotation} a quarter of the sheet width stays visible`, 1e-9);
+    assert.ok(viewport.zoom < 2.5, `rot${rotation} the sheet fraction caps before maxZoom`);
+    const local = worldBoxToLocalRect(NOTE_6B8DC, viewport, VIEW, PIXELS, rotation);
+    near(local.left + local.width / 2, safe.left + safe.width / 2, `rot${rotation} capped focus still centred x`, 1e-6);
+    near(local.top + local.height / 2, safe.top + safe.height / 2, `rot${rotation} capped focus still centred y`, 1e-6);
+  }
+  // A box that already needs more than a quarter of the sheet is fitted as before.
+  const whole = viewportForWorldBox(VIEW, VIEW, PIXELS, 0, safe, options);
+  const plain = viewportForWorldBox(VIEW, VIEW, PIXELS, 0, safe, { marginPx: 32, maxZoom: 2.5 });
+  assert.equal(whole.zoom, plain.zoom);
+}
+
 // Degenerate frames and non-finite boxes yield no viewport rather than NaN pan.
 assert.equal(viewportForWorldBox(NOTE_6B8DC, VIEW, [0, 0], 0, { left: 0, top: 0, width: 10, height: 10 }), null);
 assert.equal(viewportForWorldBox(NOTE_6B8DC, VIEW, PIXELS, 0, { left: 0, top: 0, width: 0, height: 10 }), null);

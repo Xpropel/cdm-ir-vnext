@@ -134,6 +134,19 @@ describe('cad persona sections', () => {
     assert.match(concurrency.text, /ui_reveal_findings/)
   })
 
+  it('keeps single-point review cheap and ends it with a short Chinese summary', () => {
+    const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
+    assert.ok(planRoute, 'cdm:plan-route section missing')
+    const review = planRoute.text.slice(planRoute.text.indexOf('【方案审查】'))
+    assert.match(review, /单段\/单处先 plan_locate，不够再分页 review_drawing_evidence_for_plan/)
+    assert.match(review, /不要全量翻页或 run_code 批量导出/)
+    assert.match(review, /plan_read 分页读完（每页 limit≤50）/)
+    const summaryAt = review.indexOf('中文简短结论，每条一句含图号')
+    assert.ok(summaryAt > review.indexOf('ui_reveal_findings'), 'the summary follows the reveal')
+    const identity = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:drawing-identity')
+    assert.match(identity?.text ?? '', /思考与回答一律用中文/)
+  })
+
   it('lets the pick carve-out win over the plan hard rule', () => {
     const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
     assert.ok(planRoute, 'cdm:plan-route section missing')

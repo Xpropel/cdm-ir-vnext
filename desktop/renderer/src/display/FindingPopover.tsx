@@ -1,4 +1,4 @@
-import { categoryLabel, severityLabel, type FindingMark } from "./findingMarks";
+import { categoryLabel, severityLabel, sheetHeading, type FindingMark } from "./findingMarks";
 
 export type PopoverPlacement = { left: number; top: number; width: number; maxHeight: number };
 
@@ -7,11 +7,13 @@ const HANDLES_SHOWN = 12;
 export function FindingPopover({
   mark,
   placement,
+  numberFor,
   onClose,
   onLocatePlan,
 }: {
   mark: FindingMark;
   placement: PopoverPlacement;
+  numberFor?: (drawingId: string) => string | null;
   onClose: () => void;
   onLocatePlan: () => void;
 }) {
@@ -68,8 +70,11 @@ export function FindingPopover({
             {evidence.map((item, index) => (
               <li key={`${item.drawing_id}:${index}`}>
                 <span>
-                  {item.drawing_id}
-                  {item.drawing_title ? ` ${item.drawing_title}` : ""}
+                  {sheetHeading(
+                    item.drawing_id,
+                    item.drawing_number ?? numberFor?.(item.drawing_id),
+                    item.drawing_title,
+                  )}
                 </span>
                 {item.handles.length ? (
                   <code>

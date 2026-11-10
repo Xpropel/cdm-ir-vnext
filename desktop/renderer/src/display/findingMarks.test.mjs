@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   CATEGORY_LABELS,
+  CHIP_MAX_WIDTH,
   SEVERITY_LABELS,
   SHOWN_IDS_MAX,
   applyRevealMode,
@@ -13,6 +14,7 @@ import {
   findingAtWorld,
   findingMarkFrom,
   focusBoxForBoxes,
+  formalSheetNumber,
   groupFindingsByDrawing,
   marksInView,
   mergeMarks,
@@ -20,10 +22,13 @@ import {
   normalizeSeverity,
   normalizeStoredFindings,
   normalizeWorldBox,
+  placeChips,
+  revealFocusBox,
   severityLabel,
   severityRank,
+  sheetHeading,
+  sheetNumbersOf,
   shownFindingIds,
-  stackChips,
   unionWorldBox,
 } from "./findingMarks.ts";
 
@@ -48,6 +53,17 @@ assert.ok(
     && severityRank("medium") > severityRank("low"),
 );
 assert.equal(chipText({ severity: "high", label: "筏板厚度" }), "高 · 筏板厚度");
+
+// ── Sheet numbers: drawers cite "06/33 水池处…", not the internal drawing id ──
+assert.equal(formalSheetNumber("6/33"), "06/33");
+assert.equal(formalSheetNumber(" 06 / 33 "), "06/33");
+assert.equal(formalSheetNumber("7/120"), "007/120", "padded to the total's width");
+assert.equal(formalSheetNumber("结施-06"), "结施-06", "other numbering schemes pass through");
+assert.equal(formalSheetNumber("  "), null);
+assert.equal(formalSheetNumber(6), null);
+assert.equal(sheetHeading("6D8D4", "06/33", "水池处筏板基础底板配筋图"), "06/33 水池处筏板基础底板配筋图");
+assert.equal(sheetHeading("6D8D4", null, "水池处筏板基础底板配筋图"), "6D8D4 水池处筏板基础底板配筋图");
+assert.equal(sheetHeading("6D8D4", "", null), "6D8D4");
 
 // ── reveal_findings payload (spec §3, verbatim) ──────────────────────────────
 const SPEC_COMMAND = {
@@ -92,6 +108,8 @@ const SPEC_COMMAND = {
   assert.equal(reveal.resolved_title, "水池处筏板基础底板配筋图");
   assert.equal(reveal.focus_finding_id, "rf-0123456789ab");
   assert.deepEqual(reveal.focus_bbox, [45200.0, 149600.0, 45420.0, 149700.0]);
+  assert.equal(reveal.drawing_number, null);
+  assert.equal(normalizeRevealCommand({ ...SPEC_COMMAND, drawing_number: "6/33" }).reveal.drawing_number, "06/33");
   assert.equal(reveal.items.length, 1);
   const [item] = reveal.items;
   assert.equal(item.drawing_id, "6D8D4");
@@ -198,7 +216,12 @@ const STORED_ROW = {
       project_id: "official-structure",
       findings: [
         STORED_ROW,
-        { ...STORED_ROW, finding_id: "rf-low", severity: "low", evidence: [STORED_ROW.evidence[0]] },
+        {
+          ...STORED_ROW,
+          finding_id: "rf-low",
+          severity: "low",
+          evidence: [{ ...STORED_ROW.evidence[0], drawing_number: "6/33" }],
+        },
         { ...STORED_ROW, finding_id: "rf-plan", category: "plan_internal", evidence: [] },
         { ...STORED_ROW, finding_id: "rf-gone", status: "withdrawn" },
       ],
@@ -207,6 +230,9 @@ const STORED_ROW = {
   );
   assert.deepEqual(listing.groups.map((group) => group.drawing_id), ["170A6", "6D8D4"], "sheet order");
   assert.equal(listing.groups[1].drawing_title, "筏板配筋图");
+  assert.equal(listing.groups[1].drawing_number, "06/33", "any row's evidence may name the sheet number");
+  assert.equal(listing.groups[0].drawing_number, null);
+  assert.deepEqual(sheetNumbersOf(listing.groups[1].marks), { "6D8D4": "06/33" });
   assert.deepEqual(listing.groups[1].marks.map((mark) => mark.finding_id), ["rf-111111111111", "rf-low"]);
   assert.deepEqual(listing.groups[0].marks[0].boxes, [[100, 100, 120, 110]], "each group gets its own sheet's boxes");
   assert.deepEqual(listing.unplaced.map((mark) => mark.finding_id), ["rf-plan"]);
@@ -272,15 +298,57 @@ assert.equal(boxInsideView([45700, 149700, 45800, 149740], VIEW_6D8D4), false);
   const focus = focusBoxForBoxes([NOTE_6B8DC, NOTE_A8257], VIEW_6D8D4);
   const union = unionWorldBox([NOTE_6B8DC, NOTE_A8257]);
   const width = union[2] - union[0];
-  const minSide = 0.04 * (VIEW_6D8D4[3] - VIEW_6D8D4[1]);
-  assert.ok(Math.abs(focus[2] - focus[0] - width * 1.5) < 1e-6, "25% margin on each side horizontally");
-  assert.ok(Math.abs(focus[3] - focus[1] - minSide) < 1e-6, "two text lines are shorter than the 4% minimum side");
+  const minSide = 0.18 * (VIEW_6D8D4[3] - VIEW_6D8D4[1]);
+  assert.ok(Math.abs(focus[2] - focus[0] - width * 1.8) < 1e-6, "40% margin on each side horizontally");
+  assert.ok(Math.abs(focus[3] - focus[1] - minSide) < 1e-6, "two text lines are shorter than the 18% minimum side");
+  assert.ok(Math.abs((focus[0] + focus[2]) / 2 - (union[0] + union[2]) / 2) < 1e-6, "centred on the boxes");
   assert.ok(boxInsideView(focus, VIEW_6D8D4));
+  const single = focusBoxForBoxes([NOTE_6B8DC], VIEW_6D8D4);
+  assert.ok(Math.abs(single[2] - single[0] - minSide) < 1e-6, "one note line still gets 18% of the short side across");
+  assert.ok(Math.abs(single[3] - single[1] - minSide) < 1e-6, "and 18% of the short side down");
   const corner = focusBoxForBoxes([[45700, 149740, 45707, 149747]], VIEW_6D8D4);
   assert.ok(boxInsideView(corner, VIEW_6D8D4), "a box in the frame corner is shifted back inside");
   assert.ok(Math.abs(corner[2] - VIEW_6D8D4[2]) < 1e-6 && Math.abs(corner[3] - VIEW_6D8D4[3]) < 1e-6);
   assert.deepEqual(focusBoxForBoxes([VIEW_6D8D4], VIEW_6D8D4), VIEW_6D8D4, "never larger than the frame");
   assert.equal(focusBoxForBoxes([], VIEW_6D8D4), null);
+}
+
+{
+  // A reveal frames all its boxes while they fit in half the sheet each way,
+  // else the focused finding (the most severe when none is named). The
+  // bridge's tight focus_bbox only stands in when no item has a box.
+  const scoped = { boxesAreForDrawing: true };
+  const lineA = findingMarkFrom({ finding_id: "rf-a", title: "甲", severity: "high", boxes: [NOTE_6B8DC] }, "6D8D4", scoped);
+  const lineB = findingMarkFrom({ finding_id: "rf-b", title: "乙", severity: "critical", boxes: [NOTE_A8257] }, "6D8D4", scoped);
+  const farCorner = findingMarkFrom(
+    { finding_id: "rf-c", title: "丙", severity: "low", boxes: [[44530, 148920, 44560, 148930]] },
+    "6D8D4",
+    scoped,
+  );
+  assert.deepEqual(
+    revealFocusBox([lineA, lineB], "rf-a", VIEW_6D8D4),
+    focusBoxForBoxes([NOTE_6B8DC, NOTE_A8257], VIEW_6D8D4),
+    "neighbouring findings are framed together",
+  );
+  assert.deepEqual(
+    revealFocusBox([lineA, farCorner], "rf-a", VIEW_6D8D4),
+    focusBoxForBoxes([NOTE_6B8DC], VIEW_6D8D4),
+    "findings across the sheet: frame the focused one",
+  );
+  assert.deepEqual(
+    revealFocusBox([lineA, farCorner, lineB], null, VIEW_6D8D4),
+    focusBoxForBoxes([NOTE_A8257], VIEW_6D8D4),
+    "no focus named: the most severe finding",
+  );
+  const bridgeFocus = [45200.0, 149600.0, 45420.0, 149700.0];
+  assert.deepEqual(
+    revealFocusBox([lineA], "rf-a", VIEW_6D8D4, bridgeFocus),
+    focusBoxForBoxes([NOTE_6B8DC], VIEW_6D8D4),
+    "item boxes win over focus_bbox",
+  );
+  const unboxed = findingMarkFrom({ finding_id: "rf-d", title: "丁" }, "6D8D4");
+  assert.deepEqual(revealFocusBox([unboxed], "rf-d", VIEW_6D8D4, bridgeFocus), focusBoxForBoxes([bridgeFocus], VIEW_6D8D4));
+  assert.equal(revealFocusBox([unboxed], "rf-d", VIEW_6D8D4), null);
 }
 
 {
@@ -331,16 +399,78 @@ assert.equal(boxInsideView([45700, 149700, 45800, 149740], VIEW_6D8D4), false);
   assert.deepEqual([...many].sort(compareMarks)[0].finding_id, "rf-059");
 }
 
+// ── Chip placement (screen space) ────────────────────────────────────────────
+const overlapping = (a, b) =>
+  a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height;
+
 {
-  const chips = stackChips([
-    { id: "a", left: 100, top: 50, width: 80, height: 18 },
-    { id: "b", left: 120, top: 52, width: 80, height: 18 },
-    { id: "c", left: 400, top: 52, width: 80, height: 18 },
-  ]);
-  assert.equal(chips[0].top, 50, "the first chip keeps its spot");
-  assert.equal(chips[1].top, 50 - 18 - 2, "an overlapping chip climbs above");
-  assert.equal(chips[2].top, 52, "chips that do not overlap stay put");
-  assert.ok(estimateChipWidth("高 · 筏板厚度") > estimateChipWidth("H · ABCD"));
+  // 06/33: two findings on consecutive note lines. Above the lower line is
+  // the upper line's box, so that chip drops below its own box instead of
+  // covering the upper line's text.
+  const upper = { left: 100, top: 100, width: 140, height: 16 };
+  const lower = { left: 100, top: 118, width: 180, height: 16 };
+  const chips = placeChips(
+    [
+      { id: "upper", anchor: upper, width: 90, height: 18 },
+      { id: "lower", anchor: lower, width: 100, height: 18 },
+    ],
+    [upper, lower],
+  );
+  assert.deepEqual(chips[0], { id: "upper", left: 100, top: 100 - 18 - 2, width: 90, height: 18 }, "free above: sit there");
+  assert.deepEqual(chips[1], { id: "lower", left: 100, top: 118 + 16 + 2, width: 100, height: 18 }, "above is taken: below");
+  for (const chip of chips) {
+    for (const box of [upper, lower]) assert.ok(!overlapping(chip, box), `chip ${chip.id} covers no box`);
+  }
+  assert.ok(!overlapping(chips[0], chips[1]));
 }
+
+{
+  // Boxes right above and right below: the chip goes left of its box.
+  const target = { left: 300, top: 200, width: 120, height: 16 };
+  const above = { left: 280, top: 170, width: 200, height: 26 };
+  const below = { left: 280, top: 220, width: 200, height: 26 };
+  const [chip] = placeChips([{ id: "t", anchor: target, width: 80, height: 18 }], [target, above, below]);
+  assert.deepEqual(chip, { id: "t", left: 300 - 80 - 2, top: 200, width: 80, height: 18 });
+}
+
+{
+  // A placed chip is an obstacle too: side-by-side boxes do not stack chips.
+  const a = { left: 100, top: 400, width: 40, height: 16 };
+  const b = { left: 160, top: 400, width: 40, height: 16 };
+  const chips = placeChips(
+    [
+      { id: "a", anchor: a, width: 100, height: 18 },
+      { id: "b", anchor: b, width: 100, height: 18 },
+    ],
+    [a, b],
+  );
+  assert.equal(chips[0].top, 400 - 18 - 2);
+  assert.equal(chips[1].top, 400 + 16 + 2, "b's chip would cover a's chip above, so it goes below");
+}
+
+{
+  // At the top edge of the visible canvas the chip goes below rather than under the chrome.
+  const atEdge = { left: 50, top: 50, width: 100, height: 16 };
+  const [chip] = placeChips([{ id: "e", anchor: atEdge, width: 80, height: 18 }], [atEdge], {
+    bounds: { left: 0, top: 48, width: 800, height: 600 },
+  });
+  assert.equal(chip.top, 50 + 16 + 2);
+}
+
+{
+  // Hemmed in on every side (full-sheet zoom): the least-covered spot wins.
+  const target = { left: 300, top: 300, width: 100, height: 16 };
+  const crowd = [
+    target,
+    { left: 300, top: 290, width: 10, height: 8 },
+    { left: 290, top: 318, width: 200, height: 30 },
+    { left: 200, top: 295, width: 98, height: 30 },
+  ];
+  const [chip] = placeChips([{ id: "t", anchor: target, width: 80, height: 18 }], crowd);
+  assert.equal(chip.top, 300 - 18 - 2, "only a corner of the spot above is covered");
+}
+
+assert.ok(estimateChipWidth("高 · 筏板厚度") > estimateChipWidth("H · ABCD"));
+assert.equal(estimateChipWidth(`高 · ${"筏".repeat(40)}`), CHIP_MAX_WIDTH, "CSS caps the chip width");
 
 console.log("findingMarks.test.mjs passed");

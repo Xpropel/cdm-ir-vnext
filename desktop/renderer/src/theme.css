@@ -1979,14 +1979,20 @@ html {
   color: var(--cdm-text);
 }
 
+.cdm-finding-group-head > span {
+  flex: none;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .cdm-finding-group-head small {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
-  color: var(--cdm-text-muted);
+  font-size: 11px;
+  color: color-mix(in srgb, var(--cdm-text) 80%, transparent);
 }
 
 .cdm-finding-group-head em {

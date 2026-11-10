@@ -1,5 +1,5 @@
 import type { DshSessionEvent } from "../api/bridge";
-import { resolveToolCardState } from "./envelopeView";
+import { parseToolEnvelope, resolveToolCardState, sheetNumbersFromEnvelope } from "./envelopeView";
 
 export type DshEvent = DshSessionEvent;
 
@@ -159,6 +159,11 @@ function isError(data: Record<string, unknown>): boolean {
   return false;
 }
 
+/** Providers call chain-of-thought "reasoning" or "thinking"; both become a collapsed reasoning row. */
+function isReasoningKind(kind: string): boolean {
+  return kind === "reasoning" || kind === "thinking";
+}
+
 function compactBlocks(blocks: (AssistantBlock | undefined)[]): AssistantBlock[] {
   return blocks.filter((block): block is AssistantBlock => block !== undefined);
 }
@@ -190,11 +195,11 @@ function applyAssistantChunk(
 ): { callId: string; name: string; argsRaw: string } | null {
   const type = String(chunk.type ?? "");
   const index = typeof chunk.index === "number" ? chunk.index : undefined;
-  const text = typeof chunk.text === "string" ? chunk.text : "";
+  const text = typeof chunk.text === "string" ? chunk.text : typeof chunk.thinking === "string" ? chunk.thinking : "";
   if (type === "block-start") {
     const blockType = String(chunk.blockType ?? "");
     const at = index ?? blocks.length;
-    if (blockType === "reasoning") blocks[at] = { kind: "reasoning", text: "" };
+    if (isReasoningKind(blockType)) blocks[at] = { kind: "reasoning", text: "" };
     else if (blockType === "text") blocks[at] = { kind: "text", text: "" };
     return null;
   }
@@ -202,7 +207,7 @@ function applyAssistantChunk(
     writeTextBlock(blocks, "text", text, index);
     return null;
   }
-  if (type === "reasoning-delta" || type === "reasoning") {
+  if (isReasoningKind(type.replace(/-delta$/, ""))) {
     writeTextBlock(blocks, "reasoning", text, index);
     return null;
   }
@@ -216,8 +221,9 @@ function applyAssistantChunk(
     const block = asRecord(chunk.block);
     const blockType = String(block.type ?? block.kind ?? "");
     const at = index ?? blocks.length;
-    if (blockType === "reasoning") {
-      blocks[at] = { kind: "reasoning", text: typeof block.text === "string" ? block.text : "" };
+    if (isReasoningKind(blockType)) {
+      const thought = typeof block.text === "string" ? block.text : block.thinking;
+      blocks[at] = { kind: "reasoning", text: typeof thought === "string" ? thought : "" };
     } else if (blockType === "text") {
       blocks[at] = { kind: "text", text: typeof block.text === "string" ? block.text : "" };
     }
@@ -233,8 +239,9 @@ function assistantBlocksFromMessage(data: Record<string, unknown>): AssistantBlo
       const row = asRecord(item);
       const type = String(row.type ?? row.kind ?? "");
       const text = typeof row.text === "string" ? row.text : "";
-      if (type === "reasoning") blocks.push({ kind: "reasoning", text });
-      else if (type === "text" || text) blocks.push({ kind: "text", text });
+      if (isReasoningKind(type)) {
+        blocks.push({ kind: "reasoning", text: text || (typeof row.thinking === "string" ? row.thinking : "") });
+      } else if (type === "text" || text) blocks.push({ kind: "text", text });
     }
   }
   if (blocks.length === 0) {
@@ -390,6 +397,18 @@ export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]
   }
 
   return { items, running: openTurns > 0 };
+}
+
+/** Formal sheet numbers ("06/33") by drawing_id, as the session's review tool results state them. */
+export function sheetNumbersFromEvents(events: readonly DshEvent[]): Record<string, string> {
+  const numbers: Record<string, string> = {};
+  for (const event of events) {
+    if (String(event.type ?? "") !== "tool/result") continue;
+    const text = resultTextOf(asRecord(event.data));
+    if (!text.includes("drawing_number")) continue;
+    for (const [drawingId, number] of sheetNumbersFromEnvelope(parseToolEnvelope(text))) numbers[drawingId] = number;
+  }
+  return numbers;
 }
 
 export function appendMuxEvent(events: DshEvent[], incoming: DshEvent): DshEvent[] {

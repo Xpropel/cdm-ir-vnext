@@ -19,7 +19,7 @@ import {
   findingAtWorld,
   marksInView,
   mergeMarks,
-  stackChips,
+  placeChips,
 } from "./findingMarks";
 import { FindingOverlayToggle } from "./FindingOverlayToggle";
 import { FindingPopover, type PopoverPlacement } from "./FindingPopover";
@@ -41,6 +41,7 @@ import {
   setFindingOverlayVisible,
   settleViewFocus,
   setViewport,
+  sheetNumberFor,
   useApp,
 } from "../state/store";
 
@@ -53,8 +54,11 @@ const PICK_DRAG_PX = 4;
 const MARK_MIN_PX = 14;
 const MARK_PAD_PX = 3;
 const CHIP_H = 18;
+const CHIP_GAP_PX = 2;
 const FOCUS_MARGIN_PX = 32;
 const FOCUS_MAX_ZOOM = 2.5;
+/** A focus never zooms in past the point where a quarter of the sheet's width is on screen. */
+const FOCUS_MIN_SHEET_FRACTION = 0.25;
 const POPOVER_W = 320;
 const CHROME_TOP_PX = 48;
 const CHROME_BOTTOM_PX = 56;
@@ -424,6 +428,7 @@ export function Canvas2D({ paneId }: { paneId: string }) {
         marginPx: FOCUS_MARGIN_PX,
         maxZoom: FOCUS_MAX_ZOOM,
         minZoom: MIN_ZOOM,
+        minVisibleFraction: FOCUS_MIN_SHEET_FRACTION,
       });
       if (next) {
         commitZoom(next.zoom);
@@ -457,18 +462,15 @@ export function Canvas2D({ paneId }: { paneId: string }) {
       chipAnchors.set(mark.finding_id, rect);
     }
   }
-  const chips = stackChips(
+  const chips = placeChips(
     framedMarks.flatMap((mark) => {
       const anchor = chipAnchors.get(mark.finding_id);
-      if (!anchor) return [];
-      return [{
-        id: mark.finding_id,
-        left: anchor.left,
-        top: anchor.top - CHIP_H - 2,
-        width: estimateChipWidth(chipText(mark)),
-        height: CHIP_H,
-      }];
+      return anchor
+        ? [{ id: mark.finding_id, anchor, width: estimateChipWidth(chipText(mark)), height: CHIP_H }]
+        : [];
     }),
+    markBoxes.map((item) => item.rect),
+    { gap: CHIP_GAP_PX, bounds: wrapRef.current && markBoxes.length ? visibleCanvasRect(wrapRef.current) : null },
   );
   const markById = new Map(framedMarks.map((mark) => [mark.finding_id, mark]));
   const activeMark =
@@ -687,6 +689,7 @@ export function Canvas2D({ paneId }: { paneId: string }) {
         <FindingPopover
           mark={activeMark}
           placement={popoverPlacement}
+          numberFor={(id) => sheetNumberFor(id, app)}
           onClose={() => clearActiveFinding()}
           onLocatePlan={() => void focusFindingInPlan(activeMark)}
         />

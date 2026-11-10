@@ -73,18 +73,23 @@ import {
   applyRevealMode,
   boxInsideView,
   focusBoxForBoxes,
+  formalSheetNumber,
   groupFindingsByDrawing,
   marksInView,
   mergeMarks,
   normalizeRevealCommand,
   normalizeStoredFindings,
   normalizeWorldBox,
+  revealFocusBox,
+  sheetHeading,
+  sheetNumbersOf,
   shownFindingIds,
   unionWorldBox,
   type FindingGroup,
   type FindingMark,
   type RevealedEntry,
 } from "../display/findingMarks";
+import { sheetNumbersFromEvents } from "../chat-dsh/project";
 import { hitIndexAlignedWithRender, isHitIndexReady, pickPadWorldForZoom, queryPoint, type HitEntity, type HitIndexDocument } from "../display/hitQuery";
 import { activeObjectFromHit, withPickContext } from "../display/pickPayload";
 import { createReportRetry, describeUiStateError, isUiStateSchemaRejection } from "./reportRetry";
@@ -107,6 +112,7 @@ import {
   DEFAULT_SETTINGS,
   loadSettings,
   saveSettings,
+  SETTINGS_VERSION,
   type CdmSettings,
   type FontFamilyId,
   type FontSizeBase,
@@ -421,6 +427,8 @@ export type AppState = {
   /** GET review/findings?drawing_id= results by drawing_id. */
   storedFindings: Record<string, StoredFindingsEntry>;
   findingIndex: FindingIndexState;
+  /** Formal sheet numbers ("06/33") by drawing_id, as findings, reveals and review tool results name them. */
+  sheetNumbers: Record<string, string>;
   activeFinding: ActiveFinding | null;
   planUpload: PlanUploadState;
   panes: DisplayPane[];
@@ -477,7 +485,7 @@ let state: AppState = {
   sessionStatus: "idle",
   provider: "qwen38-max",
   defaultProvider: "qwen38-max",
-  timeoutSeconds: 180,
+  timeoutSeconds: DEFAULT_SETTINGS.timeoutSeconds,
   fontFamily: "system",
   fontSizeBase: 13,
   settingsOpen: false,
@@ -533,6 +541,7 @@ let state: AppState = {
   revealedFindings: {},
   storedFindings: {},
   findingIndex: EMPTY_FINDING_INDEX,
+  sheetNumbers: {},
   activeFinding: null,
   planUpload: IDLE_PLAN_UPLOAD,
   panes: [emptyDisplayPane(PRIMARY_PANE_ID)],
@@ -874,7 +883,7 @@ export function setProvider(provider: SessionProvider): void {
 }
 
 export function updateSettings(patch: Partial<CdmSettings>): void {
-  const next: CdmSettings = { ...loadSettings(), ...patch, v: 1 };
+  const next: CdmSettings = { ...loadSettings(), ...patch, v: SETTINGS_VERSION };
   saveSettings(next);
   applySettingsToDocument(next);
   window.cdmDesktop?.setTheme(next.theme);
@@ -1378,6 +1387,7 @@ async function tickPoll(sessionId: string, generation: number): Promise<void> {
       dshEvents,
       sessionStatus: result.status,
     });
+    learnSheetNumbers(sheetNumbersFromEvents(result.dsh_events ?? []));
     if (result.status === "running") {
       sessionPoll.schedule(sessionId, generation, () => void tickPoll(sessionId, generation), 250);
       return;
@@ -2079,7 +2089,21 @@ export async function selectFullSheet(): Promise<void> {
 
 export function formatCanvasSelection(snapshot: AppState = state, drawingId = snapshot.drawingId): string {
   const sheet = snapshot.sheets.find((item) => item.drawing_id === drawingId);
-  return sheet?.title ? `${sheet.drawing_id} ${sheet.title}` : drawingId;
+  return sheet?.title ? sheetHeading(sheet.drawing_id, sheetNumberFor(drawingId, snapshot), sheet.title) : drawingId;
+}
+
+/** Formal sheet number ("06/33") once a finding, reveal, tool result or the sheet catalog has named it. */
+export function sheetNumberFor(drawingId: string, snapshot: AppState = state): string | null {
+  if (Object.hasOwn(snapshot.sheetNumbers, drawingId)) return snapshot.sheetNumbers[drawingId];
+  const sheet = snapshot.sheets.find((item) => item.drawing_id === drawingId);
+  return formalSheetNumber(sheet?.title_block_drawing_number);
+}
+
+function learnSheetNumbers(found: Readonly<Record<string, string>>): void {
+  const fresh = Object.entries(found).filter(
+    ([drawingId, number]) => drawingId && number && state.sheetNumbers[drawingId] !== number,
+  );
+  if (fresh.length) set({ sheetNumbers: { ...state.sheetNumbers, ...Object.fromEntries(fresh) } });
 }
 
 async function ensureSession(): Promise<string> {
@@ -2299,6 +2323,7 @@ export async function openHistorySession(summary: SessionSummary): Promise<void>
       sessionStatus: result.status,
       sessionId: summary.session_id,
     });
+    learnSheetNumbers(sheetNumbersFromEvents(result.dsh_events ?? []));
     if (result.status === "running") startPolling(summary.session_id);
     void reportUiState();
   } catch (error) {
@@ -2858,6 +2883,7 @@ function idleFindingsPatch(): Partial<AppState> {
     revealedFindings: {},
     storedFindings: {},
     findingIndex: EMPTY_FINDING_INDEX,
+    sheetNumbers: {},
     activeFinding: null,
     planUpload: IDLE_PLAN_UPLOAD,
   };
@@ -2910,6 +2936,7 @@ export async function ensureStoredFindings(
   if (state.projectId !== projectId || storedFindingsTokens.get(drawingId) !== token) return;
   storedFindingsTokens.delete(drawingId);
   patchStoredFindings(drawingId, entry);
+  learnSheetNumbers(sheetNumbersOf(entry.items));
   if (drawingId === state.drawingId) void reportUiState();
 }
 
@@ -2921,10 +2948,6 @@ function invalidateStoredFindings(): void {
   for (const drawingId of shownDrawingIds()) {
     void ensureStoredFindings(drawingId, { keepItems: ownEntry(previous, drawingId)?.items });
   }
-}
-
-function boxTouchesView(box: WorldBox, view: readonly number[]): boolean {
-  return box[0] <= view[2] && box[2] >= view[0] && box[1] <= view[3] && box[3] >= view[1];
 }
 
 /**
@@ -2997,12 +3020,14 @@ async function applyRevealFindings(command: DisplayCommand): Promise<string | nu
     findingOverlayVisible: true,
     activeFinding: null,
   });
+  learnSheetNumbers({
+    ...sheetNumbersOf(reveal.items),
+    ...(reveal.drawing_number ? { [reveal.drawing_id]: reveal.drawing_number } : {}),
+  });
   void ensureStoredFindings(reveal.drawing_id);
   if (state.findingIndex.status !== "idle") void loadFindingIndex();
   const view = worldFrame(paneId)?.view ?? null;
-  const focusItem = reveal.items.find((item) => item.finding_id === reveal.focus_finding_id);
-  const explicit = reveal.focus_bbox && (!view || boxTouchesView(reveal.focus_bbox, view)) ? reveal.focus_bbox : null;
-  const focus = explicit ?? focusBoxForBoxes(focusItem?.boxes.length ? focusItem.boxes : allBoxes, view);
+  const focus = revealFocusBox(reveal.items, reveal.focus_finding_id, view, reveal.focus_bbox);
   if (focus) requestViewFocus(focus, paneId);
   const drawable = allBoxes.length > 0;
   return drawable && !hitIndexAlignedWithRender(pane.hitIndex, pane.render) ? "findings_unaligned" : null;
@@ -3112,6 +3137,9 @@ export async function loadFindingIndex(): Promise<void> {
         error: null,
       },
     });
+    learnSheetNumbers(Object.fromEntries(listing.groups.flatMap((group) => (
+      group.drawing_number ? [[group.drawing_id, group.drawing_number]] : []
+    ))));
   } catch (error) {
     if (token !== findingIndexSeq || state.projectId !== projectId) return;
     if (isRouteUnavailable(error)) {

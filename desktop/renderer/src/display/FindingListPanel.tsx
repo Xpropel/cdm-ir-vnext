@@ -1,10 +1,11 @@
 import { useEffect } from "react";
-import { categoryLabel, severityLabel, type FindingMark } from "./findingMarks";
+import { categoryLabel, severityLabel, sheetHeading, type FindingMark } from "./findingMarks";
 import {
   focusFindingInPlan,
   loadFindingIndex,
   refreshFindings,
   revealStoredFinding,
+  sheetNumberFor,
   useApp,
 } from "../state/store";
 
@@ -32,7 +33,8 @@ function FindingRow({ mark, active, onOpen }: { mark: FindingMark; active: boole
 }
 
 export function FindingListPanel() {
-  const { projectId, sheets, findingIndex, activeFinding } = useApp();
+  const app = useApp();
+  const { projectId, sheets, findingIndex, activeFinding } = app;
   const { status, groups, unplaced, total, error } = findingIndex;
 
   useEffect(() => {
@@ -60,23 +62,30 @@ export function FindingListPanel() {
       {status === "error" && error ? <div className="cdm-error">{error}</div> : null}
       {status === "loading" && empty ? <div className="cdm-history-empty">正在加载…</div> : null}
       {status === "ready" && empty ? <div className="cdm-history-empty">暂无未处理问题</div> : null}
-      {groups.map((group) => (
-        <div key={group.drawing_id} className="cdm-finding-group">
-          <div className="cdm-finding-group-head">
-            <span>{group.drawing_id}</span>
-            <small>{sheetTitle(group.drawing_id, group.drawing_title)}</small>
-            <em>{group.marks.length}</em>
+      {groups.map((group) => {
+        const number = group.drawing_number ?? sheetNumberFor(group.drawing_id, app);
+        const title = sheetTitle(group.drawing_id, group.drawing_title);
+        return (
+          <div key={group.drawing_id} className="cdm-finding-group">
+            <div
+              className="cdm-finding-group-head"
+              title={number ? `${sheetHeading(group.drawing_id, number, title)} · ${group.drawing_id}` : undefined}
+            >
+              <span>{number ?? group.drawing_id}</span>
+              <small>{title}</small>
+              <em>{group.marks.length}</em>
+            </div>
+            {group.marks.map((mark) => (
+              <FindingRow
+                key={mark.finding_id}
+                mark={mark}
+                active={activeFinding?.findingId === mark.finding_id && activeFinding.drawingId === group.drawing_id}
+                onOpen={() => void revealStoredFinding(mark.finding_id, group.drawing_id)}
+              />
+            ))}
           </div>
-          {group.marks.map((mark) => (
-            <FindingRow
-              key={mark.finding_id}
-              mark={mark}
-              active={activeFinding?.findingId === mark.finding_id && activeFinding.drawingId === group.drawing_id}
-              onOpen={() => void revealStoredFinding(mark.finding_id, group.drawing_id)}
-            />
-          ))}
-        </div>
-      ))}
+        );
+      })}
       {unplaced.length ? (
         <div className="cdm-finding-group">
           <div className="cdm-finding-group-head">

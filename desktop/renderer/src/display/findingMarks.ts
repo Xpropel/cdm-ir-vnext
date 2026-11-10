@@ -26,11 +26,18 @@ export const CATEGORY_LABELS: Readonly<Record<string, string>> = {
 export const LABEL_MAX = 16;
 export const SHOWN_IDS_MAX = 50;
 
+export const FOCUS_MARGIN_RATIO = 0.4;
+export const FOCUS_MIN_SIDE_RATIO = 0.18;
+export const FOCUS_UNION_MAX_RATIO = 0.5;
+export const CHIP_MAX_WIDTH = 220;
+
 type BoxLike = readonly [number, number, number, number];
 
 export type FindingEvidence = {
   drawing_id: string;
   drawing_title: string | null;
+  /** Formal sheet number ("06/33") when the payload carries one. */
+  drawing_number: string | null;
   handles: string[];
   note: string | null;
   boxes: WorldBox[];
@@ -74,11 +81,13 @@ export type NormalizedReveal = {
   focus_finding_id: string | null;
   focus_bbox: WorldBox | null;
   resolved_title: string | null;
+  drawing_number: string | null;
 };
 
 export type FindingGroup = {
   drawing_id: string;
   drawing_title: string | null;
+  drawing_number: string | null;
   marks: FindingMark[];
 };
 
@@ -119,6 +128,26 @@ export function categoryLabel(value: unknown): string {
 
 export function chipText(mark: Pick<FindingMark, "severity" | "label">): string {
   return `${severityLabel(mark.severity)} · ${mark.label}`;
+}
+
+/** A sheet number as sheets are cited: "6/33" → "06/33"; any other number verbatim. */
+export function formalSheetNumber(value: unknown): string | null {
+  const raw = typeof value === "string" ? value.trim() : "";
+  const match = /^0*(\d+)\s*\/\s*0*(\d+)$/.exec(raw);
+  if (!match) return raw || null;
+  const width = Math.max(2, match[2].length);
+  return `${match[1].padStart(width, "0")}/${match[2].padStart(width, "0")}`;
+}
+
+/** "06/33 水池处筏板基础底板配筋图"; the drawing id stands in until the number is known. */
+export function sheetHeading(
+  drawingId: string,
+  number: string | null | undefined,
+  title: string | null | undefined,
+): string {
+  const head = number?.trim() || drawingId;
+  const name = title?.trim();
+  return name ? `${head} ${name}` : head;
 }
 
 /** Most severe first, then newest, then id: the order lists and ui/state use. */
@@ -165,6 +194,7 @@ function normalizeEvidence(raw: unknown): FindingEvidence[] {
     evidence.push({
       drawing_id: drawingId,
       drawing_title: text(row.drawing_title),
+      drawing_number: formalSheetNumber(row.drawing_number),
       handles: Array.isArray(row.handles)
         ? row.handles.map((handle) => String(handle ?? "").trim()).filter(Boolean)
         : [],
@@ -277,11 +307,13 @@ export function groupFindingsByDrawing(
       findingIds.add(mark.finding_id);
       let group = groups.get(drawingId);
       if (!group) {
-        group = { drawing_id: drawingId, drawing_title: null, marks: [] };
+        group = { drawing_id: drawingId, drawing_title: null, drawing_number: null, marks: [] };
         groups.set(drawingId, group);
       }
       group.drawing_title ??=
         mark.evidence.find((item) => item.drawing_id === drawingId && item.drawing_title)?.drawing_title ?? null;
+      group.drawing_number ??=
+        mark.evidence.find((item) => item.drawing_id === drawingId && item.drawing_number)?.drawing_number ?? null;
       group.marks.push(mark);
     }
   }
@@ -326,8 +358,18 @@ export function normalizeRevealCommand(
       focus_finding_id: text(row.focus_finding_id),
       focus_bbox: normalizeWorldBox(row.focus_bbox),
       resolved_title: text(row.resolved_title),
+      drawing_number: formalSheetNumber(row.drawing_number),
     },
   };
+}
+
+/** drawing_id → formal sheet number, from whatever evidence the marks carry. */
+export function sheetNumbersOf(marks: readonly FindingMark[]): Record<string, string> {
+  const numbers: Record<string, string> = {};
+  for (const mark of marks) {
+    for (const item of mark.evidence) if (item.drawing_number) numbers[item.drawing_id] = item.drawing_number;
+  }
+  return numbers;
 }
 
 function mergeOne(prior: FindingMark, next: FindingMark): FindingMark {
@@ -447,9 +489,10 @@ function clampSpan(lo: number, hi: number, min: number, max: number): [number, n
 }
 
 /**
- * Focus box for findings the renderer frames itself (list clicks), mirroring
- * the bridge's focus_bbox rule: 25% margin on every side, a minimum side of 4%
- * of the frame's short side, clamped into the frame.
+ * Focus box for findings: a 40% margin on every side, then each side grown to
+ * at least 18% of the frame's short side, clamped into the frame. A single
+ * note line is tiny next to a sheet; without the floor it fills the screen and
+ * the reader loses the drawing around it.
  */
 export function focusBoxForBoxes(
   boxes: readonly BoxLike[],
@@ -458,16 +501,43 @@ export function focusBoxForBoxes(
 ): WorldBox | null {
   const union = unionWorldBox(boxes);
   if (!union) return null;
-  const ratio = options.marginRatio ?? 0.25;
+  const ratio = options.marginRatio ?? FOCUS_MARGIN_RATIO;
   const width = union[2] - union[0];
   const height = union[3] - union[1];
   let box: WorldBox = [union[0] - width * ratio, union[1] - height * ratio, union[2] + width * ratio, union[3] + height * ratio];
   if (!view) return box;
   const shortSide = Math.min(Math.abs(view[2] - view[0]), Math.abs(view[3] - view[1]));
-  box = growTo(box, shortSide * (options.minSideRatio ?? 0.04));
+  box = growTo(box, shortSide * (options.minSideRatio ?? FOCUS_MIN_SIDE_RATIO));
   const [xmin, xmax] = clampSpan(box[0], box[2], Math.min(view[0], view[2]), Math.max(view[0], view[2]));
   const [ymin, ymax] = clampSpan(box[1], box[3], Math.min(view[1], view[3]), Math.max(view[1], view[3]));
   return [xmin, ymin, xmax, ymax];
+}
+
+function spansWithin(box: BoxLike, view: BoxLike, ratio: number): boolean {
+  const viewW = Math.abs(view[2] - view[0]);
+  const viewH = Math.abs(view[3] - view[1]);
+  const slack = Math.max(viewW, viewH) * 1e-9;
+  return box[2] - box[0] <= viewW * ratio + slack && box[3] - box[1] <= viewH * ratio + slack;
+}
+
+/**
+ * Where a reveal frames: all revealed boxes together while that frame spans at
+ * most half the sheet each way, else just the focused finding (the most severe
+ * when none is named). `fallback` (the bridge's focus_bbox) is used only when
+ * no item carries a box.
+ */
+export function revealFocusBox(
+  items: readonly FindingMark[],
+  focusFindingId: string | null,
+  view: BoxLike | null,
+  fallback: BoxLike | null = null,
+): WorldBox | null {
+  const boxed = items.filter((item) => item.boxes.length > 0);
+  if (!boxed.length) return fallback ? focusBoxForBoxes([fallback], view) : null;
+  const together = focusBoxForBoxes(boxed.flatMap((item) => item.boxes), view);
+  if (!view || (together && spansWithin(together, view, FOCUS_UNION_MAX_RATIO))) return together;
+  const target = boxed.find((item) => item.finding_id === focusFindingId) ?? [...boxed].sort(compareMarks)[0];
+  return focusBoxForBoxes(target.boxes, view);
 }
 
 /**
@@ -510,34 +580,66 @@ export function shownFindingIds(marks: readonly FindingMark[], limit = SHOWN_IDS
     .map((mark) => mark.finding_id);
 }
 
-export type ChipBox = { id: string; left: number; top: number; width: number; height: number };
+export type ScreenRect = { left: number; top: number; width: number; height: number };
+export type ChipBox = ScreenRect & { id: string };
+export type ChipRequest = { id: string; anchor: ScreenRect; width: number; height: number };
 
-/** Rough on-screen width of a chip label; only used to keep chips from stacking on one another. */
+/** Rough on-screen width of a chip label (CSS caps chips at CHIP_MAX_WIDTH); only used for placement. */
 export function estimateChipWidth(label: string, fontPx = 11): number {
   let width = 0;
   for (const char of label) width += /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(char) ? fontPx : fontPx * 0.6;
-  return Math.ceil(width) + 16;
+  return Math.min(CHIP_MAX_WIDTH, Math.ceil(width) + 16);
 }
 
-function overlaps(a: ChipBox, b: ChipBox): boolean {
-  return a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height && b.top < a.top + a.height;
+function overlapArea(a: ScreenRect, b: ScreenRect): number {
+  const width = Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left);
+  const height = Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top);
+  return width > 0 && height > 0 ? width * height : 0;
+}
+
+function areaOutside(rect: ScreenRect, bounds: ScreenRect): number {
+  const inside =
+    rect.left >= bounds.left
+    && rect.top >= bounds.top
+    && rect.left + rect.width <= bounds.left + bounds.width
+    && rect.top + rect.height <= bounds.top + bounds.height;
+  return inside ? 0 : rect.width * rect.height - overlapArea(rect, bounds);
 }
 
 /**
- * Greedy de-overlap: chips are placed in the given order (most important first)
- * and a later chip climbs above any placed chip it would cover. Bounded, so a
- * dense cluster at full-sheet zoom may still overlap rather than fly off.
+ * Greedy chip placement in screen space, in request order (most important
+ * first). Each chip tries just above its anchor box, then just below, then
+ * left of it, and takes the first spot that covers no mark box, no placed chip
+ * and nothing outside `bounds`. When every spot covers something (a dense
+ * cluster at full-sheet zoom) the least-covered one wins.
  */
-export function stackChips(chips: readonly ChipBox[], gap = 2, maxSteps = 6): ChipBox[] {
+export function placeChips(
+  requests: readonly ChipRequest[],
+  boxes: readonly ScreenRect[],
+  options: { gap?: number; bounds?: ScreenRect | null } = {},
+): ChipBox[] {
+  const gap = options.gap ?? 2;
+  const bounds = options.bounds ?? null;
   const placed: ChipBox[] = [];
-  for (const chip of chips) {
-    let next = chip;
-    for (let step = 0; step < maxSteps; step += 1) {
-      const hit = placed.find((other) => overlaps(next, other));
-      if (!hit) break;
-      next = { ...next, top: hit.top - next.height - gap };
+  for (const { id, anchor, width, height } of requests) {
+    const spots: ChipBox[] = [
+      { id, left: anchor.left, top: anchor.top - height - gap, width, height },
+      { id, left: anchor.left, top: anchor.top + anchor.height + gap, width, height },
+      { id, left: anchor.left - width - gap, top: anchor.top, width, height },
+    ];
+    let best = spots[0];
+    let bestCost = Number.POSITIVE_INFINITY;
+    for (const spot of spots) {
+      let cost = bounds ? areaOutside(spot, bounds) : 0;
+      for (const box of boxes) cost += overlapArea(spot, box);
+      for (const chip of placed) cost += overlapArea(spot, chip);
+      if (cost < bestCost) {
+        best = spot;
+        bestCost = cost;
+      }
+      if (cost < 0.5) break;
     }
-    placed.push(next);
+    placed.push(best);
   }
   return placed;
 }
