@@ -25,6 +25,7 @@ ROOT_FILES = (
     ".drawing-gate.json.example",
     ".gitignore",
     "cadh",
+    "README.md",
     "pyproject.toml",
     "requirements.txt",
     "uv.lock",
@@ -34,8 +35,14 @@ ROOT_DIRS = (
     "desktop",
     "libredwg_parser",
     "schemas",
+    "tests",
     "tools",
 )
+# Beware: pruning by directory *name* once deleted the L0 source package
+# ``cdm_ir/artifacts`` together with generated output ``artifacts/`` dirs, which
+# broke ``python -m cdm_ir`` in the shipped ZIP.  The allowlisted ROOT_DIRS above
+# never contain a top-level output ``artifacts/`` directory, so the name is not
+# pruned here; the L0 module is also pinned in REQUIRED_PATHS below.
 GLOBAL_PRUNED_DIRS = {
     ".git",
     ".mypy_cache",
@@ -43,7 +50,6 @@ GLOBAL_PRUNED_DIRS = {
     ".ruff_cache",
     ".venv",
     "__pycache__",
-    "artifacts",
     "build",
     "dist",
     "node_modules",
@@ -96,11 +102,15 @@ DSH_PRUNED_DIRS = GLOBAL_PRUNED_DIRS | {
 DSH_EXCLUDED_SUFFIXES = GLOBAL_EXCLUDED_SUFFIXES | {".map"}
 
 REQUIRED_PATHS = (
+    "README.md",
     "cdm_ir/__init__.py",
+    "cdm_ir/artifacts/__init__.py",
+    "cdm_ir/artifacts/builder.py",
     "cdm_ir/plan/annotator.py",
     "cdm_ir/capabilities/review_tools.py",
     "libredwg_parser/cli.py",
     "schemas/vnext/core-record.schema.json",
+    "tests/test_smoke.py",
     "desktop/package.json",
     "desktop/dsh/scripts/start-host.mjs",
     "desktop/dsh/plugins/cad-tools/src/index.ts",

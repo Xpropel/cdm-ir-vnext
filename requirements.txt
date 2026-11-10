@@ -1,12 +1,20 @@
 # cdm-ir-compiler 第三方依赖清单（2026-08-14 建立）
 # requires-python >= 3.10 （dataclass slots 等特性；系统 python3.9 会 ImportError，
 # 本机请用 /opt/anaconda3/bin/python3）
-# 说明：截至建立时，cdm_ir/ 主体为纯标准库实现（grep 确认无 shapely/numpy 等导入）。
-# 02/04 文档提到的 Shapely/NetworkX 尚未在本仓库代码中实际引用，确认接入时再补录。
+# 说明：cdm_ir/ 识别主链仍以标准库实现为主；02/04 文档提到的 Shapely/NetworkX
+# 尚未在代码中实际引用，确认接入时再补录。下列绘图栈是 preview/（2D_shower 底图
+# 与叠层）的真实运行依赖，曾被漏登记，导致干净环境 import cdm_ir 直接失败。
 
 # drawing-gate 推理在编译器外：通过 CDM_IR_YOLO_WEIGHTS / CDM_IR_YOLO_PYTHON
 #（或 CDM_IR_YOLO_CONFIG / .drawing-gate.json）指向本机权重与解释器。
 # 不要把 ultralytics / torch 写进本包默认依赖。
+
+# 2D_shower 绘图栈：cdm_ir/preview/frame.py 顶层 import matplotlib；
+# cdm_ir/spatial/sheet_regions/builder.py 为取 DEFAULT_UNDERLAY_CONTRAST 连带
+# 拉入 cdm_ir.preview，所以缺 matplotlib 时连 `python -m cdm_ir --help` 都起不来。
+# Pillow 是 matplotlib 的依赖，但 preview/frame.py、preview/cli.py 也直接 import PIL。
+matplotlib>=3.7,<4
+Pillow>=10,<12
 
 # 线汤成环引擎（cdm_ir/spatial/loops.py），MIT 许可
 ezdxf>=1.4.4,<2
