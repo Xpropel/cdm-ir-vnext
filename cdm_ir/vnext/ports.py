@@ -486,6 +486,7 @@ def build_capability_registry(
     workspace_store: Any | None = None,
     plan_inbox: Any | None = None,
     compiler_outputs_dir: Any | None = None,
+    findings_store: Any | None = None,
 ) -> CapabilityRegistry:
     registry = CapabilityRegistry()
 
@@ -552,6 +553,8 @@ def build_capability_registry(
         executors=executors,
         intake_port=intake_port,
         plan_inbox=plan_inbox,
+        findings_store=findings_store,
+        compiler_outputs_dir=compiler_outputs_dir,
     )
     if view_service is not None:
         scope = view_scope or _infer_view_scope(view_service)
@@ -569,6 +572,7 @@ def build_capability_registry(
         display_port if display_port is not None else NullDisplayPort(),
         view_service=view_service,
         compiler_outputs_dir=compiler_outputs_dir,
+        findings_store=findings_store,
     ).register_into(registry)
     return registry
 

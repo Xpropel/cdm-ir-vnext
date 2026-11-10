@@ -17,7 +17,7 @@ from .errors import BridgeError
 from .render import DEFAULT_DPI, render_drawing
 
 UI_STATE_SCHEMA_VERSION = "1.1.0"
-UI_STATE_SCHEMA_VERSIONS = frozenset({"1.0.0", "1.1.0", "1.2.0"})
+UI_STATE_SCHEMA_VERSIONS = frozenset({"1.0.0", "1.1.0", "1.2.0", "1.3.0"})
 HEARTBEAT_SECONDS = 15
 VIEW_MODES = frozenset({"2d", "3d"})
 RENDER_KINDS = frozenset({"working_set", "sheet", "unavailable"})
@@ -31,12 +31,13 @@ ACK_STATUSES = frozenset({"applied", "failed"})
 SHOW_ACTION = "show_sheet"
 SHOW_SCENE_ACTION = "show_scene"
 SHOW_PLAN_CHECK_ACTION = "show_plan_check"
+REVEAL_FINDINGS_ACTION = "reveal_findings"
 ROTATE_ACTION = "rotate_view"
 RESET_ACTION = "reset_view"
 SET_DISPLAY_MODE_ACTION = "set_display_mode"
 SHOW_ACTIONS = frozenset({SHOW_ACTION, SHOW_SCENE_ACTION})
 DISPLAY_ACTIONS = frozenset({
-    SHOW_ACTION, SHOW_SCENE_ACTION, SHOW_PLAN_CHECK_ACTION,
+    SHOW_ACTION, SHOW_SCENE_ACTION, SHOW_PLAN_CHECK_ACTION, REVEAL_FINDINGS_ACTION,
     ROTATE_ACTION, RESET_ACTION, SET_DISPLAY_MODE_ACTION,
 })
 ROTATIONS = frozenset({0, 90, 180, 270})
@@ -63,8 +64,19 @@ SNAPSHOT_KEYS = frozenset({
     "rotation",
     "display_mode",
     "plan_check",
+    "finding_overlay",
     "updated_at",
 })
+CARRY_FORWARD_KEYS = ("plan_check", "finding_overlay")
+FINDING_OVERLAY_KEYS = frozenset({
+    "drawing_id",
+    "visible",
+    "shown_finding_ids",
+    "active_finding_id",
+    "revealed_request_id",
+})
+FINDING_OVERLAY_MAX_IDS = 50
+FINDING_ID_MAX = 128
 PLAN_CHECK_KEYS = frozenset({
     "plan_filename",
     "inbox_entry_id",
@@ -180,11 +192,13 @@ def _parse_ts(value: str) -> datetime | None:
         return None
 
 
-def _nullable_str(value: Any, *, field: str) -> str | None:
+def _nullable_str(value: Any, *, field: str, max_length: int | None = None) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
         raise BridgeError("bad_request", f"{field} must be a string or null")
+    if max_length is not None and len(value) > max_length:
+        raise BridgeError("bad_request", f"{field} exceeds {max_length} characters")
     return value
 
 
@@ -207,7 +221,7 @@ def validate_ui_state(body: Mapping[str, Any]) -> dict[str, Any]:
         raise BridgeError("bad_request", f"missing fields: {missing}")
     schema_version = body.get("schema_version")
     if schema_version not in UI_STATE_SCHEMA_VERSIONS:
-        raise BridgeError("bad_request", "schema_version must be 1.0.0, 1.1.0, or 1.2.0")
+        raise BridgeError("bad_request", "schema_version must be 1.0.0, 1.1.0, 1.2.0, or 1.3.0")
     client_id = check_token(
         _require_str(body.get("client_id"), field="client_id", max_length=CLIENT_ID_MAX),
         kind="client_id",
@@ -274,6 +288,8 @@ def validate_ui_state(body: Mapping[str, Any]) -> dict[str, Any]:
         )
     if "plan_check" in body:
         snapshot["plan_check"] = _validate_plan_check(body.get("plan_check"))
+    if "finding_overlay" in body:
+        snapshot["finding_overlay"] = _validate_finding_overlay(body.get("finding_overlay"))
     if schema_version == "1.0.0":
         snapshot.setdefault("interaction_mode", "shower")
         snapshot.setdefault("interaction_tool", "pick")
@@ -376,6 +392,50 @@ def _validate_plan_check(value: Any) -> dict[str, Any] | None:
         "p0_count": p0_count,
         "active_finding_id": _nullable_str(
             value.get("active_finding_id"), field="plan_check.active_finding_id",
+        ),
+    }
+
+
+def _validate_finding_overlay(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise BridgeError("bad_request", "finding_overlay must be an object or null")
+    if "findings" in value or "items" in value:
+        raise BridgeError("bad_request", "finding_overlay must not include findings")
+    extra = set(value) - FINDING_OVERLAY_KEYS
+    if extra:
+        raise BridgeError("bad_request", f"unknown finding_overlay fields: {sorted(extra)}")
+    drawing_raw = _nullable_str(value.get("drawing_id"), field="finding_overlay.drawing_id")
+    visible = value.get("visible", True)
+    if not isinstance(visible, bool):
+        raise BridgeError("bad_request", "finding_overlay.visible must be a boolean")
+    shown = value.get("shown_finding_ids", [])
+    if not isinstance(shown, list) or any(
+        not isinstance(item, str) or not item.strip() or len(item) > FINDING_ID_MAX
+        for item in shown
+    ):
+        raise BridgeError(
+            "bad_request", "finding_overlay.shown_finding_ids must be non-empty strings",
+        )
+    if len(shown) > FINDING_OVERLAY_MAX_IDS:
+        raise BridgeError(
+            "bad_request",
+            f"finding_overlay.shown_finding_ids exceeds {FINDING_OVERLAY_MAX_IDS} items",
+        )
+    return {
+        "drawing_id": check_token(drawing_raw, kind="drawing_id") if drawing_raw else None,
+        "visible": visible,
+        "shown_finding_ids": [item.strip() for item in shown],
+        "active_finding_id": _nullable_str(
+            value.get("active_finding_id"),
+            field="finding_overlay.active_finding_id",
+            max_length=FINDING_ID_MAX,
+        ),
+        "revealed_request_id": _nullable_str(
+            value.get("revealed_request_id"),
+            field="finding_overlay.revealed_request_id",
+            max_length=OBJECT_ID_MAX,
         ),
     }
 
@@ -646,13 +706,10 @@ class UiStateRegistry:
             existing = self._snapshots.get(project_id)
             if existing is not None and _is_stale(incoming_at, existing.get("updated_at")):
                 return {"accepted": False, "updated_at": existing["updated_at"]}
-            if (
-                "plan_check" not in cleaned
-                and existing is not None
-                and "plan_check" in existing
-            ):
-                # Older clients omit the 1.2.0 block; that means "unknown", not "empty".
-                cleaned["plan_check"] = existing["plan_check"]
+            for key in CARRY_FORWARD_KEYS:
+                if key not in cleaned and existing is not None and key in existing:
+                    # Older clients omit the 1.2.0/1.3.0 blocks; that means "unknown", not "empty".
+                    cleaned[key] = existing[key]
             self._snapshots[project_id] = dict(cleaned)
         return {"accepted": True, "updated_at": incoming_at}
 

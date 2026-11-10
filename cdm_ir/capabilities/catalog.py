@@ -14,7 +14,21 @@ from cdm_ir.capabilities.envelope import (
     envelope_output_schema,
 )
 from cdm_ir.capabilities.extract_tools import extract_executors
+from cdm_ir.capabilities.plan_documents_tools import (
+    CATALOG_DOCUMENTS_INPUT,
+    DOCUMENTS_DATA_PROPERTIES,
+    LOCATE_DATA_PROPERTIES,
+    PLAN_LOCATE_INPUT,
+    plan_documents_executors,
+)
 from cdm_ir.capabilities.plan_tools import plan_executors
+from cdm_ir.capabilities.review_findings_tools import (
+    LIST_DATA_PROPERTIES,
+    RECORD_DATA_PROPERTIES,
+    REVIEW_FINDINGS_LIST_INPUT,
+    REVIEW_FINDINGS_RECORD_INPUT,
+    findings_executors,
+)
 from cdm_ir.capabilities.review_tools import review_executors
 from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
 from cdm_ir.capabilities.registry import CapabilityRegistry
@@ -304,7 +318,7 @@ PLAN_READ_INPUT = {
         "inbox_entry_id": {"type": "string", "minLength": 1},
         "offset": {"type": "integer", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-        "section_path": {"type": "string"},
+        "section": {"type": "string"},
     },
 }
 DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
@@ -454,6 +468,11 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "review.full_plan_against_drawings",
     "review.drawing_evidence_for_plan",
     "plan.annotate_review",
+    "review.findings.record",
+    "review.findings.list",
+    "ui.reveal_findings",
+    "ui.catalog.documents",
+    "plan.locate",
 )
 
 _EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
@@ -501,6 +520,8 @@ def build_full_catalog(
     executors: Mapping[str, Callable[..., Any]] | None = None,
     intake_port: Any | None = None,
     plan_inbox: Any | None = None,
+    findings_store: Any | None = None,
+    compiler_outputs_dir: Any | None = None,
 ) -> CapabilityRegistry:
     del view_service, view_scope, view_renderer
     del validation_engine, validation_context_resolver
@@ -509,6 +530,17 @@ def build_full_catalog(
         **compute_executors(),
         **plan_executors(index, plan_inbox=plan_inbox),
         **review_executors(index),
+        **findings_executors(
+            findings_store=findings_store,
+            plan_inbox=plan_inbox,
+            compiler_outputs_dir=compiler_outputs_dir,
+            index=index,
+        ),
+        **plan_documents_executors(
+            plan_inbox=plan_inbox,
+            compiler_outputs_dir=compiler_outputs_dir,
+            index=index,
+        ),
         **dict(executors or {}),
     }
     for spec, disposition, enabled_hint in _catalog_specs():
@@ -608,6 +640,10 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((_full_plan_review_spec(review_policy), "llm", True))
     rows.append((_drawing_evidence_for_plan_spec(review_policy), "llm", True))
     rows.append((_plan_annotation_spec(review_policy), "llm", True))
+    rows.append((_findings_record_spec(review_policy), "llm", True))
+    rows.append((_findings_list_spec(review_policy), "llm", True))
+    rows.append((_catalog_documents_spec(review_policy), "llm", True))
+    rows.append((_plan_locate_spec(review_policy), "llm", True))
     return tuple(rows)
 
 
@@ -1215,6 +1251,135 @@ def _plan_annotation_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         failure_modes=("invalid_input", "not_found", "precondition_missing"),
         evidence_requirements=("permission_header", "scope", "inbox_reference"),
         derivation_outputs=("Artifact",),
+        result_size_policy=policy,
+    )
+
+
+def _findings_record_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="review.findings.record",
+        version="1.0.0",
+        category="view",
+        discipline="common",
+        purpose=(
+            "记录模型审查方案得出的问题，每条必须带方案原文引用和图纸证据（图号 + CAD handle）；"
+            "只写审查问题库，不写 Ground。上限：findings≤20 条，withdraw_finding_ids≤20 条；"
+            "title≤60 字，label≤16 字，reason≤400 字，suggestion≤200 字，quote≤200 字，"
+            "note≤120 字；evidence 1～6 项（仅 plan_internal 可省略），每项 handles≤12"
+        ),
+        input_schema=REVIEW_FINDINGS_RECORD_INPUT,
+        output_schema=envelope_output_schema(RECORD_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("inbox_reference", "GroundFact"),
+        emits=("ReviewFinding",),
+        read_only=False,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=False,
+        risk="low",
+        timeout_seconds=60,
+        validators=("input_schema", "output_schema"),
+        invalidation=("review_findings", "inbox_reference"),
+        failure_modes=(
+            "invalid_input", "not_found", "precondition_missing",
+            "quote_not_found", "evidence_unresolved",
+        ),
+        evidence_requirements=("permission_header", "scope", "inbox_reference"),
+        derivation_outputs=("ReviewFinding",),
+        result_size_policy=policy,
+    )
+
+
+def _findings_list_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="review.findings.list",
+        version="1.0.0",
+        category="view",
+        discipline="common",
+        purpose=(
+            "列出已记录的审查问题卡片（不含坐标），可按方案、图纸、严重度、状态过滤，"
+            "附按严重度和按图纸的计数；limit 1～50，默认 20"
+        ),
+        input_schema=REVIEW_FINDINGS_LIST_INPUT,
+        output_schema=envelope_output_schema(LIST_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("ReviewFinding",),
+        emits=(),
+        read_only=True,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="low",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("review_findings",),
+        failure_modes=("invalid_input", "precondition_missing"),
+        evidence_requirements=("permission_header", "scope"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _catalog_documents_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="ui.catalog.documents",
+        version="1.0.0",
+        category="view",
+        discipline="common",
+        purpose=(
+            "列出当前工程里用户上传的资料（施工方案等）和图纸集概况；"
+            "回答“我上传了什么、你在看哪份”之前先调用。方案内嵌图片未转写"
+        ),
+        input_schema=CATALOG_DOCUMENTS_INPUT,
+        output_schema=envelope_output_schema(DOCUMENTS_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("inbox_reference", "GroundFact"),
+        emits=(),
+        read_only=True,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="low",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "inbox_reference"),
+        failure_modes=("invalid_input", "precondition_missing"),
+        evidence_requirements=("permission_header", "scope"),
+        derivation_outputs=("none",),
+        result_size_policy=policy,
+    )
+
+
+def _plan_locate_spec(policy: ResultSizePolicy) -> CapabilitySpec:
+    return CapabilitySpec(
+        capability_id="plan.locate",
+        version="1.0.0",
+        category="ground_query",
+        discipline="common",
+        purpose=(
+            "把方案某段原文对应到图纸上的候选证据（图号、图名、原文、handle、fact_ref），"
+            "只给候选，不下结论；paragraph_id 与 query 至少给一个，query≤200 字，limit 1～20，默认 10"
+        ),
+        input_schema=PLAN_LOCATE_INPUT,
+        output_schema=envelope_output_schema(LOCATE_DATA_PROPERTIES),
+        scopes=ALL_SCOPE_FIELDS,
+        prerequisites=(),
+        consumes=("inbox_reference", "GroundFact"),
+        emits=(),
+        read_only=True,
+        deterministic=True,
+        idempotent=True,
+        concurrency_safe=True,
+        risk="low",
+        timeout_seconds=30,
+        validators=("input_schema", "output_schema"),
+        invalidation=("ground", "inbox_reference"),
+        failure_modes=("invalid_input", "not_found", "precondition_missing"),
+        evidence_requirements=("permission_header", "scope"),
+        derivation_outputs=("none",),
         result_size_policy=policy,
     )
 

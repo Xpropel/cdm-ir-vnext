@@ -268,8 +268,7 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
         )
         if not cards:
             return wrap_empty(
-                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
-                counts=counts, refs=refs,
+                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, refs=refs,
             )
         if next_offset is not None:
             return wrap_truncated(

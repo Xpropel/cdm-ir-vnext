@@ -105,6 +105,14 @@ class ProjectLayout:
         return self.root / "inbox" / "manifest.jsonl"
 
     @property
+    def plan_intake_status(self) -> Path:
+        return self.root / "inbox" / "plan-intake.jsonl"
+
+    @property
+    def review_findings(self) -> Path:
+        return self.root / "review" / "findings.jsonl"
+
+    @property
     def notes(self) -> Path:
         return self.root / "notes"
 
@@ -177,6 +185,7 @@ class ProjectLayout:
             self.views,
             self.inbox / "dwg",
             self.inbox / "references",
+            self.review_findings.parent,
             self.notes,
             self.uploads,
             self.cache_llm,
@@ -756,6 +765,7 @@ class ProjectRuntime:
             workspace_store=self.workspace,
             plan_inbox=self.plan_inbox(),
             compiler_outputs_dir=compiler_ref,
+            findings_store=self.findings_store(),
         )
 
     def intake_port(self) -> Any:
@@ -822,6 +832,11 @@ class ProjectRuntime:
         from cdm_ir.capabilities.plan_tools import LayoutPlanInbox
 
         return LayoutPlanInbox(self.layout)
+
+    def findings_store(self) -> Any:
+        from cdm_ir.review.findings_store import ReviewFindingsStore
+
+        return ReviewFindingsStore(self.layout.review_findings, project_ref=self.project_ref)
 
     def run_plan_intake(
         self,

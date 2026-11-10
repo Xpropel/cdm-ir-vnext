@@ -86,7 +86,12 @@
     "plan.cross_check",
     "review.full_plan_against_drawings",
     "review.drawing_evidence_for_plan",
-    "plan.annotate_review"
+    "plan.annotate_review",
+    "review.findings.record",
+    "review.findings.list",
+    "ui.reveal_findings",
+    "ui.catalog.documents",
+    "plan.locate"
   ],
   "forbidden_inferences": ["invented coordinate", "invented member mark", "default height or material", "image input or output", "silent certainty from missing evidence", "citing plan_param as drawing section"],
   "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"status": {"enum": ["completed", "unknown", "draft"]}, "answer": {"type": "string"}, "citations": {"type": "array", "items": {"type": "string"}}, "answer_kind": {"type": "string", "enum": ["chat", "grounded"]}}},

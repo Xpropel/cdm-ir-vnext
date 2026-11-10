@@ -242,3 +242,50 @@ def _append_manifest(layout: Any, record: Mapping[str, Any]) -> None:
     payload = {key: record[key] for key in _MANIFEST_KEYS if key in record}
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+PLAN_INTAKE_STATUSES = frozenset({"running", "completed", "failed"})
+PLAN_INTAKE_ERROR_MAX = 400
+_ABSOLUTE_PATH = re.compile(r"(?<![\w.])(?:[A-Za-z]:\\|/)(?:[^\s/\\'\"]+[/\\])+([^\s/\\'\"]*)")
+
+
+def record_plan_intake_status(
+    layout: Any,
+    entry_id: str,
+    status: str,
+    *,
+    error: str | None = None,
+) -> dict[str, Any]:
+    """Append one background plan-intake outcome; the latest row per entry wins."""
+
+    if status not in PLAN_INTAKE_STATUSES:
+        raise ValueError(f"unsupported plan intake status: {status!r}")
+    text = _ABSOLUTE_PATH.sub(lambda match: match.group(1) or "<path>", str(error or "")).strip()
+    row = {
+        "entry_id": str(entry_id or ""),
+        "status": status,
+        "error": text[:PLAN_INTAKE_ERROR_MAX] or None,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    path = layout.plan_intake_status
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return row
+
+
+def read_plan_intake_statuses(layout: Any) -> dict[str, dict[str, Any]]:
+    path = getattr(layout, "plan_intake_status", None)
+    if path is None or not Path(path).is_file():
+        return {}
+    latest: dict[str, dict[str, Any]] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, Mapping) and str(item.get("entry_id") or ""):
+            latest[str(item["entry_id"])] = dict(item)
+    return latest

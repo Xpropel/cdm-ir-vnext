@@ -37,6 +37,7 @@ from cdm_ir.plan.inbox import (
     MemoryPlanInbox,
     PlanInboxPort,
     parse_inbox_document,
+    parse_inbox_document_cached,
 )
 from cdm_ir.plan.normalize import discipline_from_text
 from cdm_ir.plan.rules import PARAM_TYPES, canonicalize_param_type
@@ -84,7 +85,7 @@ def make_plan_read_executor(inbox: PlanInboxPort):
         parameters: Mapping[str, Any], context: Any,
     ) -> dict[str, Any]:
         del context
-        allowed = {"inbox_entry_id", "offset", "limit", "section_path"}
+        allowed = {"inbox_entry_id", "offset", "limit", "section"}
         unknown = sorted(set(parameters) - allowed)
         if unknown:
             return wrap_error(
@@ -112,13 +113,13 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 "plan.read", "not_found", f"未知 inbox_entry_id：{inbox_entry_id}。",
             )
         try:
-            parsed = parse_inbox_document(document)
+            parsed = parse_inbox_document_cached(document)
         except Exception as error:
             return wrap_error(
                 "plan.read", "precondition_missing", "原始方案文档无法读取。",
                 details={"reason": str(error)},
             )
-        section_path = str(parameters.get("section_path") or "").strip()
+        section_path = _section_path_of(parsed, str(parameters.get("section") or ""))
         paragraphs = [
             item for item in parsed.paragraphs
             if not section_path or item.section_path == section_path
@@ -180,8 +181,7 @@ def make_plan_read_executor(inbox: PlanInboxPort):
         )
         if not chunks:
             return wrap_empty(
-                "plan.read", summary, data, counts=counts,
-                warnings=reading_warnings,
+                "plan.read", summary, data, warnings=reading_warnings,
             )
         if next_offset is not None:
             return wrap_truncated(
@@ -203,6 +203,19 @@ def make_plan_read_executor(inbox: PlanInboxPort):
     execute_plan_read.read_only = True
     execute_plan_read.deterministic = True
     return execute_plan_read
+
+
+_LEADING_SECTION_PATH = re.compile(r"^\s*(\d+(?:\.\d+)*)")
+
+
+def _section_path_of(parsed: Any, raw: str) -> str:
+    """Accept a chapter path ("3.1") or a heading label that starts with one ("3.1混凝土质量要求")."""
+
+    text = str(raw or "").strip()
+    if not text or any(section.path == text for section in parsed.sections):
+        return text
+    match = _LEADING_SECTION_PATH.match(text)
+    return match.group(1) if match else text
 
 
 def _embedded_media_count(document: InboxDocument) -> int:

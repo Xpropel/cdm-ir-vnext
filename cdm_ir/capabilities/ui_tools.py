@@ -33,6 +33,7 @@ UI_CAPABILITY_IDS: tuple[str, ...] = (
     "ui.catalog.regions",
     "ui.show_sheet",
     "ui.show_plan_check",
+    "ui.reveal_findings",
     "ui.show_scene",
     "ui.rotate_view",
     "ui.reset_view",
@@ -320,6 +321,7 @@ def _spec(
     derivation_outputs: tuple[str, ...],
     invalidation: tuple[str, ...],
     result_size_policy: ResultSizePolicy,
+    output_schema: Mapping[str, Any] | None = None,
 ) -> CapabilitySpec:
     return CapabilitySpec(
         capability_id=capability_id,
@@ -328,7 +330,7 @@ def _spec(
         discipline="common",
         purpose=purpose,
         input_schema=input_schema,
-        output_schema=envelope_output_schema(UI_DATA_PROPERTIES),
+        output_schema=output_schema or envelope_output_schema(UI_DATA_PROPERTIES),
         scopes=VIEW_SCOPE_FIELDS,
         prerequisites=("display_port",),
         consumes=consumes,
@@ -349,6 +351,11 @@ def _spec(
 
 
 def ui_capability_specs() -> tuple[CapabilitySpec, ...]:
+    from cdm_ir.capabilities.ui_reveal_findings import (
+        REVEAL_DATA_PROPERTIES,
+        REVEAL_FINDINGS_INPUT_SCHEMA,
+    )
+
     # max_items counts top-level arrays (opened_refs / warnings), not "one snapshot".
     # After show_scene those arrays can be >1; 1412B payloads were failing the old max_items=1.
     state_policy = ResultSizePolicy(
@@ -432,6 +439,26 @@ def ui_capability_specs() -> tuple[CapabilitySpec, ...]:
             result_size_policy=ResultSizePolicy(
                 max_items=20, max_bytes=16384, overflow="truncate_with_warning",
             ),
+        ),
+        _spec(
+            "ui.reveal_findings",
+            "把已记录的问题在对应图纸上标出来（切到该图、按严重度画框、缩放到问题位置）。"
+            "只改界面，不改数据；finding_ids≤20 条，与 drawing_id 至少给一个",
+            REVEAL_FINDINGS_INPUT_SCHEMA,
+            read_only=False,
+            timeout_seconds=10.0,
+            consumes=("ReviewFinding",),
+            emits=("DisplayCommand",),
+            failure_modes=(
+                "invalid_input", "not_found", "precondition_missing", "frontend_not_connected",
+            ),
+            evidence_requirements=("permission_header", "scope"),
+            derivation_outputs=("none",),
+            invalidation=("ui_state", "review_findings"),
+            result_size_policy=ResultSizePolicy(
+                max_items=20, max_bytes=16384, overflow="truncate_with_warning",
+            ),
+            output_schema=envelope_output_schema(REVEAL_DATA_PROPERTIES),
         ),
         _spec(
             "ui.show_sheet",
@@ -544,12 +571,14 @@ class UiCapabilityFactory:
         *,
         view_service: Any = None,
         compiler_outputs_dir: Any = None,
+        findings_store: Any = None,
     ) -> None:
         self.display_port: DisplayPort = (
             display_port if display_port is not None else NullDisplayPort()
         )
         self.view_service = view_service
         self.compiler_outputs_dir = compiler_outputs_dir
+        self.findings_store = findings_store
         self._specs = {item.capability_id: item for item in ui_capability_specs()}
 
     def specs(self) -> tuple[CapabilitySpec, ...]:
@@ -560,14 +589,20 @@ class UiCapabilityFactory:
 
     def register_into(self, registry: CapabilityRegistry) -> "UiCapabilityExecutor":
         from cdm_ir.capabilities.ui_plan_check import make_show_plan_check_executor
+        from cdm_ir.capabilities.ui_reveal_findings import make_reveal_findings_executor
 
         executor = self.executor()
-        plan_check = make_show_plan_check_executor(self.display_port)
+        direct = {
+            "ui.show_plan_check": make_show_plan_check_executor(self.display_port),
+            "ui.reveal_findings": make_reveal_findings_executor(
+                self.display_port,
+                findings_store=self.findings_store,
+                compiler_outputs_dir=self.compiler_outputs_dir,
+            ),
+        }
         for spec in self.specs():
-            handler = (
-                plan_check
-                if spec.capability_id == "ui.show_plan_check"
-                else executor.for_capability(spec.capability_id)
+            handler = direct.get(spec.capability_id) or executor.for_capability(
+                spec.capability_id
             )
             registry.register(
                 spec, handler,

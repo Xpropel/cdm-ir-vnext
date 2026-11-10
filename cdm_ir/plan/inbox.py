@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from cdm_ir.vnext.inbox import read_inbox_manifest
+from cdm_ir.vnext.inbox import read_inbox_manifest, read_plan_intake_statuses
 
 from .normalize import looks_like_plan_name
 from .parse_docx import parse_docx_bytes
@@ -17,6 +19,9 @@ from .parse_txt import parse_txt_bytes
 
 
 PLAN_SUFFIXES = frozenset({".txt", ".md", ".docx", ".pdf"})
+PARSE_CACHE_LIMIT = 8
+_PARSE_CACHE: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
+_PARSE_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,7 @@ class InboxDocument:
     original_name: str
     suffix: str
     data: bytes
+    received_at: str = ""
 
 
 class PlanInboxPort:
@@ -42,10 +48,18 @@ class PlanInboxPort:
                 return item
         return None
 
+    def intake_statuses(self) -> dict[str, dict[str, Any]]:
+        """Latest background plan-intake outcome per entry id (running/completed/failed)."""
+
+        return {}
+
 
 class LayoutPlanInbox(PlanInboxPort):
     def __init__(self, layout: Any) -> None:
         self.layout = layout
+
+    def intake_statuses(self) -> dict[str, dict[str, Any]]:
+        return read_plan_intake_statuses(self.layout)
 
     def list_documents(self) -> list[InboxDocument]:
         folder = Path(self.layout.inbox) / "references"
@@ -72,16 +86,28 @@ class LayoutPlanInbox(PlanInboxPort):
                 original_name=str(item.get("original_name") or stored),
                 suffix=suffix,
                 data=data,
+                received_at=str(item.get("received_at") or ""),
             ))
         return rows
 
 
 class MemoryPlanInbox(PlanInboxPort):
-    def __init__(self, documents: list[InboxDocument]) -> None:
+    def __init__(
+        self,
+        documents: list[InboxDocument],
+        *,
+        intake_statuses: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
         self._documents = list(documents)
+        self._intake_statuses = {
+            str(key): dict(value) for key, value in (intake_statuses or {}).items()
+        }
 
     def list_documents(self) -> list[InboxDocument]:
         return list(self._documents)
+
+    def intake_statuses(self) -> dict[str, dict[str, Any]]:
+        return {key: dict(value) for key, value in self._intake_statuses.items()}
 
 
 def should_auto_plan_intake(record: Mapping[str, Any]) -> bool:
@@ -106,6 +132,25 @@ def parse_inbox_document(document: InboxDocument):
     if document.suffix == ".pdf":
         return parse_pdf_bytes(document.data, entry_id=document.entry_id)
     raise ValueError(f"unsupported plan suffix: {document.suffix}")
+
+
+def parse_inbox_document_cached(document: InboxDocument):
+    """Parse once per (entry, content); callers must treat the result as read-only."""
+
+    digest = document.sha256 or hashlib.sha256(document.data).hexdigest()
+    key = (document.entry_id, digest, document.suffix)
+    with _PARSE_CACHE_LOCK:
+        cached = _PARSE_CACHE.get(key)
+        if cached is not None:
+            _PARSE_CACHE.move_to_end(key)
+            return cached
+    parsed = parse_inbox_document(document)
+    with _PARSE_CACHE_LOCK:
+        _PARSE_CACHE[key] = parsed
+        _PARSE_CACHE.move_to_end(key)
+        while len(_PARSE_CACHE) > PARSE_CACHE_LIMIT:
+            _PARSE_CACHE.popitem(last=False)
+    return parsed
 
 
 def public_entry(document: InboxDocument) -> dict[str, Any]:

@@ -23,7 +23,9 @@ from cdm_ir.vnext.desktop_bridge.catalog import (
     list_projects,
     list_regions,
     list_sheets,
+    project_root,
     readiness_3d,
+    resolve_under,
 )
 from cdm_ir.vnext.desktop_bridge.dev_api import handle_dev_request
 from cdm_ir.vnext.desktop_bridge.display import HEARTBEAT_SECONDS, DisplayHub
@@ -41,6 +43,7 @@ from cdm_ir.vnext.desktop_bridge.scene import (
 )
 from cdm_ir.vnext.desktop_bridge.sessions import (
     SessionHub,
+    authoritative_capability_rows,
     browse_objects,
     capability_rows,
     playbook_list,
@@ -448,11 +451,115 @@ class BridgeApp:
         thread.start()
 
     def _run_plan_intake_safe(self, project_id: str, entry_id: str) -> None:
+        from cdm_ir.harness.contracts import StopReason
+
+        layout = None
         try:
             runtime = self.hub.runtime(project_id)
-            runtime.run_plan_intake(inbox_entry_id=entry_id or None)
-        except Exception:
+            layout = runtime.layout
+            self._record_plan_intake(layout, entry_id, "running")
+            result = runtime.run_plan_intake(inbox_entry_id=entry_id or None)
+        except Exception as error:
+            _LOG.exception("plan intake failed project=%s entry=%s", project_id, entry_id)
+            if layout is not None:
+                self._record_plan_intake(
+                    layout, entry_id, "failed", error=f"{type(error).__name__}: {error}",
+                )
             return
+        stop_reason = getattr(result, "stop_reason", None)
+        if stop_reason is StopReason.COMPLETED:
+            self._record_plan_intake(layout, entry_id, "completed")
+            return
+        reason = getattr(stop_reason, "value", None) or str(stop_reason)
+        answer = str(getattr(result, "answer", "") or "").strip()
+        _LOG.warning(
+            "plan intake stopped project=%s entry=%s stop_reason=%s", project_id, entry_id, reason,
+        )
+        self._record_plan_intake(
+            layout, entry_id, "failed",
+            error=f"stop_reason={reason}" + (f": {answer}" if answer else ""),
+        )
+
+    def _record_plan_intake(
+        self, layout: Any, entry_id: str, status: str, *, error: str | None = None,
+    ) -> None:
+        from cdm_ir.vnext.inbox import record_plan_intake_status
+
+        if not entry_id:
+            return
+        try:
+            record_plan_intake_status(layout, entry_id, status, error=error)
+        except OSError:
+            _LOG.warning("could not record plan intake status entry=%s", entry_id, exc_info=True)
+
+    def _review_layout(self, project_id: str) -> tuple[Any, dict[str, Any]]:
+        """Project layout plus manifest without opening (or creating) the runtime."""
+
+        from cdm_ir.vnext.runtime import ProjectLayout
+
+        token = check_token(project_id, kind="project_id")
+        layout = ProjectLayout(resolve_under(self.projects_root, token))
+        try:
+            manifest = json.loads(layout.manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        return layout, manifest if isinstance(manifest, dict) else {}
+
+    def _review_outputs_dir(self, project_id: str, manifest: Mapping[str, Any]) -> Path | None:
+        ref = str(manifest.get("compiler_outputs_ref") or "").strip()
+        if ref and Path(ref).is_dir():
+            return Path(ref)
+        try:
+            return project_root(self.outputs_dir, project_id)
+        except BridgeError:
+            return None
+
+    def _review_findings(self, project_id: str, query: Mapping[str, list[str]]) -> dict[str, Any]:
+        from cdm_ir.review.evidence_boxes import drawing_catalog, resolve_drawing_id
+        from cdm_ir.review.findings_store import ReviewFindingsStore, finding_http_row
+
+        layout, manifest = self._review_layout(project_id)
+        status = _q(query, "status").strip() or "open"
+        if status not in {"open", "withdrawn", "all"}:
+            raise BridgeError("bad_request", "status must be open, withdrawn, or all")
+        drawing_token = _q(query, "drawing_id").strip()
+        drawing_id = None
+        if drawing_token:
+            catalog = drawing_catalog(self._review_outputs_dir(project_id, manifest))
+            drawing_id = resolve_drawing_id(catalog, drawing_token) or drawing_token
+        store = ReviewFindingsStore(
+            layout.review_findings,
+            project_ref=str(manifest.get("project_ref") or f"project:{project_id}"),
+        )
+        rows = store.query(
+            inbox_entry_id=_q(query, "inbox_entry_id").strip() or None,
+            drawing_id=drawing_id,
+            status=status,
+        )
+        return {
+            "project_id": project_id,
+            "drawing_id": drawing_id,
+            "findings": [finding_http_row(row, drawing_id=drawing_id) for row in rows],
+        }
+
+    def _documents(self, project_id: str) -> dict[str, Any]:
+        from cdm_ir.capabilities.plan_documents_tools import documents_catalog
+        from cdm_ir.capabilities.plan_tools import LayoutPlanInbox
+        from cdm_ir.ground.index import GroundIndex
+        from cdm_ir.kernel import RecordScope
+
+        layout, manifest = self._review_layout(project_id)
+        index = GroundIndex(layout.ground_index) if layout.ground_index.is_file() else None
+        data = documents_catalog(
+            LayoutPlanInbox(layout),
+            index=index,
+            scope=RecordScope(
+                project_ref=str(manifest.get("project_ref") or f"project:{project_id}"),
+            ),
+            compiler_outputs_dir=self._review_outputs_dir(project_id, manifest),
+        )
+        data.pop("warnings", None)
+        return data
 
     def _plan_index_scope(self, project_id: str):
         from cdm_ir.kernel import RecordScope
@@ -603,7 +710,7 @@ class BridgeApp:
         if method == "GET" and parts == ["capabilities"]:
             project_id = _q(query, "project_id")
             if not project_id:
-                raise BridgeError("bad_request", "project_id is required")
+                return 200, {"ok": True, "result": authoritative_capability_rows()}, "application/json"
             runtime = self.hub.runtime(project_id)
             return 200, {"ok": True, "result": capability_rows(runtime)}, "application/json"
         if method == "GET" and parts == ["skills"]:
@@ -718,6 +825,19 @@ class BridgeApp:
 
             runtime = self.hub.runtime(parts[1])
             return 200, {"ok": True, "result": aggregate_llm_metrics(runtime.layout.root)}, "application/json"
+        if (
+            method == "GET"
+            and len(parts) == 4
+            and parts[0] == "projects"
+            and parts[2] == "review"
+            and parts[3] == "findings"
+        ):
+            return 200, {
+                "ok": True,
+                "result": self._review_findings(parts[1], query),
+            }, "application/json"
+        if method == "GET" and len(parts) == 3 and parts[0] == "projects" and parts[2] == "documents":
+            return 200, {"ok": True, "result": self._documents(parts[1])}, "application/json"
         if method == "GET" and len(parts) == 2 and parts[0] == "projects":
             raise BridgeError("not_found", f"unknown path: {path}")
         if method == "GET" and len(parts) == 3 and parts[0] == "projects" and parts[2] == "sheets":

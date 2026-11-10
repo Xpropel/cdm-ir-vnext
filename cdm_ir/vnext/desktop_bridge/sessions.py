@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -35,6 +36,10 @@ from .errors import BridgeError
 from .pick_context import PLAN_WORD, with_pick_context
 
 logger = logging.getLogger(__name__)
+
+_WIRE_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+_WIRE_NAMES: dict[str, str] = {}
+_WIRE_NAMES_LOCK = threading.Lock()
 
 STRUCTURE_SKILLS = (
     "constitution.grounded",
@@ -335,6 +340,17 @@ def capability_rows(runtime: ProjectRuntime) -> list[dict[str, Any]]:
     from cdm_ir.vnext.desktop_bridge.capabilities_dump import http_capability_rows
 
     return http_capability_rows(runtime.capability_registry())
+
+
+def authoritative_capability_rows() -> list[dict[str, Any]]:
+    """Project-free catalog rows: the same registry the dump fixture is exported from."""
+
+    from cdm_ir.vnext.desktop_bridge.capabilities_dump import (
+        authoritative_registry,
+        http_capability_rows,
+    )
+
+    return http_capability_rows(authoritative_registry())
 
 
 def browse_objects(runtime: ProjectRuntime) -> list[dict[str, Any]]:
@@ -826,14 +842,45 @@ def _dsh_tool_name(data: Mapping[str, Any]) -> str:
         for key in ("name", "toolName", "tool_name"):
             value = container.get(key)
             if value:
-                return restore_capability_id(str(value))
+                return capability_id_from_tool_name(str(value))
         source = container.get("source")
         if isinstance(source, Mapping):
             for key in ("name", "toolName"):
                 value = source.get(key)
                 if value:
-                    return restore_capability_id(str(value))
+                    return capability_id_from_tool_name(str(value))
     return ""
+
+
+def dsh_wire_name(capability_id: str) -> str:
+    """Python mirror of cad-tools ``sanitizeToolName``."""
+
+    return _WIRE_NAME_UNSAFE.sub("_", str(capability_id))
+
+
+def capability_id_from_tool_name(name: str) -> str:
+    """DSH wire name (``review_findings_record``) → registered dotted capability id."""
+
+    raw = restore_capability_id(str(name or ""))
+    if not raw or "." in raw:
+        return raw
+    return _wire_name_ids().get(raw, raw)
+
+
+def _wire_name_ids() -> dict[str, str]:
+    with _WIRE_NAMES_LOCK:
+        if _WIRE_NAMES:
+            return _WIRE_NAMES
+        from cdm_ir.vnext.desktop_bridge.capabilities_dump import authoritative_registry
+
+        try:
+            specs = authoritative_registry().specs()
+        except Exception:
+            logger.warning("capability registry unavailable for DSH tool names", exc_info=True)
+            return {}
+        for spec in specs:
+            _WIRE_NAMES.setdefault(dsh_wire_name(spec.capability_id), spec.capability_id)
+        return _WIRE_NAMES
 
 
 def _dsh_tool_arguments(data: Mapping[str, Any]) -> Any:
