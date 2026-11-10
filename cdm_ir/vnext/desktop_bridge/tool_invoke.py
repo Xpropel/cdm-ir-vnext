@@ -21,7 +21,7 @@ from cdm_ir.harness.admission import (
     REPEATED_IDENTICAL_CALL_MESSAGE,
     tool_call_signature,
 )
-from cdm_ir.harness.runtime import extract_fact_refs
+from cdm_ir.harness.runtime import extract_fact_refs, is_fact_ref
 from cdm_ir.kernel import RecordScope, canonical_hash
 from cdm_ir.harness.contracts import restore_capability_id
 from cdm_ir.vnext.desktop_bridge.errors import BridgeError
@@ -52,6 +52,9 @@ FORBIDDEN_INVOKE_SEGMENTS = frozenset({
     "commit", "shell", "bash", "python", "pwsh", "fs", "run_code",
 })
 ADMIN_DISPOSITIONS = frozenset({"admin", "internal"})
+# These report a fact ref missing from Ground per ref in their own result, so
+# one bad ref must not fail the whole call here.
+PER_REF_FACT_CHECK_CAPABILITIES = frozenset({"review.findings.record"})
 RUNTIME_HASH = canonical_hash({"runtime": "desktop-tool-invoke@1.0.0"})
 
 
@@ -327,7 +330,12 @@ def _invoke_capability_impl(
         discipline=session.disciplines[0] if session.disciplines else None,
     )
     index = runtime.ground_index() if runtime.layout.ground_index.is_file() else None
+    if capability_id in PER_REF_FACT_CHECK_CAPABILITIES:
+        arguments = _trim_fact_refs(arguments)
     allowed_refs, missing_refs = _resolve_fact_refs(index, arguments)
+    if missing_refs and capability_id in PER_REF_FACT_CHECK_CAPABILITIES:
+        allowed_refs = tuple(sorted({*allowed_refs, *missing_refs}))
+        missing_refs = []
     if missing_refs:
         shown = ", ".join(missing_refs[:5])
         return invoke_ok(wrap_error(
@@ -425,6 +433,19 @@ def _forbidden_capability(capability_id: str) -> bool:
     if any(segment in FORBIDDEN_INVOKE_SEGMENTS for segment in lowered.split(".")):
         return True
     return any(token in lowered for token in ("bash", "pwsh", "run_code"))
+
+
+def _trim_fact_refs(value: Any) -> Any:
+    """``value`` with every fact-ref string trimmed: the lookup, the closure and the executor see one spelling."""
+
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text != value and is_fact_ref(text) else value
+    if isinstance(value, Mapping):
+        return {key: _trim_fact_refs(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_trim_fact_refs(item) for item in value]
+    return value
 
 
 def _resolve_fact_refs(index: Any, arguments: Mapping[str, Any]) -> tuple[tuple[str, ...], list[str]]:

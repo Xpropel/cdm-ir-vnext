@@ -1,14 +1,16 @@
 """review.findings.record / review.findings.list: model review findings outside Ground.
 
 Findings are model judgments kept in the project review store. Coordinates are
-never accepted from the model: evidence names a drawing plus CAD handles or
-Ground fact refs, and boxes are resolved here from presenter-view / Ground.
+never accepted from the model: evidence names a drawing plus CAD handles,
+Ground fact refs or Ledger object refs, and boxes are resolved here from
+presenter-view / Ground / Ledger.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -25,19 +27,23 @@ from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
 from cdm_ir.review.evidence_boxes import (
-    Box,
+    MAX_BOXES_PER_EVIDENCE,
+    MAX_REF_CHARS,
+    REF_OVER_LIST_CAP,
+    UNKNOWN_DRAWING,
+    UNRESOLVED_REASON_LABELS,
     DrawingInfo,
+    EvidenceResolver,
     box_list,
-    clamp_box,
     drawing_catalog,
+    looks_like_fact_ref,
     presenter_root,
     resolve_drawing_id,
-    resolve_fact_boxes,
-    resolve_handle_boxes,
 )
 from cdm_ir.review.findings_store import (
     FINDING_CATEGORIES,
     FINDING_SEVERITIES,
+    component_labels,
     finding_drawing_ids,
     finding_id_for,
 )
@@ -49,8 +55,27 @@ JSON_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
 MAX_FINDINGS_PER_CALL = 20
 MAX_WITHDRAW_PER_CALL = 20
 MAX_EVIDENCE_PER_FINDING = 6
-MAX_HANDLES_PER_EVIDENCE = 12
-MAX_FACT_REFS_PER_EVIDENCE = 12
+MAX_REFS_PER_LIST = 12
+MAX_HANDLES_PER_EVIDENCE = MAX_REFS_PER_LIST
+MAX_FACT_REFS_PER_EVIDENCE = MAX_REFS_PER_LIST
+MAX_OBJECT_REFS_PER_EVIDENCE = MAX_REFS_PER_LIST
+REF_LISTS = ("handles", "fact_refs", "object_refs")
+# Echoed ref lists are capped per recorded / rejected row and per call so a
+# call full of bad refs stays inside the 48 000-byte inline result budget.
+UNRESOLVED_REFS_MAX = 20
+UNRESOLVED_REFS_PER_CALL = 40
+RESOLVED_REFS_MAX = 20
+RESOLVED_REFS_PER_CALL = 40
+SHOWN_LONG_REF_CHARS = 60
+DUPLICATE_IN_CALL = "duplicate_in_call"
+RECOVERY_HINT = (
+    "quote 必须逐字抄自 plan.read 原文。证据引用只能抄工具返回值：handles、fact_refs 来自 "
+    "plan.locate、review.drawing_evidence_for_plan、extract.column_extractor / "
+    "extract.slab_extractor 或 Ground 检索。ui.selection.resolve 的命中：ledger 命中把 stable_key "
+    "写进 object_refs；ground_fact 命中把 preview.fact_ref 写进 fact_refs（axis_grid 整套轴网不画框，"
+    "改引用具体轴线的命中）；compiler_preview 命中写它的 handle。每项 drawing_id 写构件所在的图，"
+    "按 unresolved_refs 的 reason、drawings 与 current_ref 改正。"
+)
 TITLE_MAX = 60
 LABEL_MAX = 16
 REASON_MAX = 400
@@ -77,6 +102,10 @@ def _text(max_length: int, description: str, *, min_length: int = 0) -> dict[str
     return schema
 
 
+_LIST_CAP_TEXT = (
+    f"去重后只解析前 {MAX_REFS_PER_LIST} 个（多出的逐条列为 {REF_OVER_LIST_CAP}），"
+    f"单个超过 {MAX_REF_CHARS} 字符的略去"
+)
 EVIDENCE_INPUT = {
     "type": "object",
     "additionalProperties": False,
@@ -85,15 +114,31 @@ EVIDENCE_INPUT = {
         "drawing_id": _text(40, "图纸 drawing_id 或正式图号（如 06/33）", min_length=1),
         "handles": {
             "type": "array",
-            "maxItems": MAX_HANDLES_PER_EVIDENCE,
-            "items": {"type": "string", "minLength": 1, "maxLength": 80},
-            "description": f"该图上的 CAD handle，≤{MAX_HANDLES_PER_EVIDENCE} 个，只能抄工具返回值",
+            "items": {"type": "string"},
+            "description": (
+                "该图上的 CAD handle，只能抄工具返回值（含 ui.selection.resolve 的 compiler_preview 命中的 handle）；"
+                f"{_LIST_CAP_TEXT}"
+            ),
         },
         "fact_refs": {
             "type": "array",
-            "maxItems": MAX_FACT_REFS_PER_EVIDENCE,
-            "items": {"type": "string", "minLength": 1, "maxLength": 200},
-            "description": "Ground 图纸候选 fact_ref（plan.locate / review.drawing_evidence_for_plan 返回）",
+            "items": {"type": "string"},
+            "description": (
+                "Ground 图纸事实 fact_ref（带 @修订号），只能抄工具返回值：plan.locate、"
+                "review.drawing_evidence_for_plan、extract.column_extractor / extract.slab_extractor "
+                "返回的柱、板区格、编号板，或 ui.selection.resolve 的 ground_fact 命中的 preview.fact_ref"
+                "（轴线、标注、平法标注、索引符号、柱表行按它自己的 handle 在所在图上画框，"
+                f"axis_grid 整套轴网不画框）；{_LIST_CAP_TEXT}"
+            ),
+        },
+        "object_refs": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Ledger 对象 stable_key（ui.selection.resolve 的 ledger 命中），只能抄工具返回值；"
+                f"按对象几何在该图上的 CAD handle 画框，定位不到的略去并给出原因；{_LIST_CAP_TEXT}；"
+                "误填的 Ground fact_ref 按 fact_refs 解析"
+            ),
         },
         "note": _text(NOTE_MAX, f"图纸侧原文摘录，≤{NOTE_MAX} 字"),
     },
@@ -202,6 +247,7 @@ def findings_executors(
     plan_inbox: Any | None = None,
     compiler_outputs_dir: Any | None = None,
     index: Any | None = None,
+    view_service: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
     return {
         RECORD_ID: make_findings_record_executor(
@@ -209,6 +255,7 @@ def findings_executors(
             plan_inbox=plan_inbox,
             compiler_outputs_dir=compiler_outputs_dir,
             bound_index=index,
+            view_service=view_service,
         ),
         LIST_ID: make_findings_list_executor(
             findings_store=findings_store,
@@ -223,14 +270,19 @@ def make_findings_record_executor(
     plan_inbox: Any | None = None,
     compiler_outputs_dir: Any | None = None,
     bound_index: Any | None = None,
+    view_service: Any | None = None,
 ):
-    """Validate quotes against the plan text, resolve evidence boxes, append revisions."""
+    """Validate quotes against the plan text, resolve evidence boxes, append revisions.
+
+    ``view_service`` (the project ``ViewService``) resolves evidence ``object_refs``;
+    without it every object ref is dropped as ``ledger_unavailable``.
+    """
 
     def execute_findings_record(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         invalid = schema_error(RECORD_ID, _RECORD_VALIDATOR, parameters)
         if invalid is not None:
             return invalid
-        findings = [dict(item) for item in parameters.get("findings") or ()]
+        findings, list_notes, overflow = _prepare_ref_lists(parameters.get("findings") or ())
         withdraw_ids = [
             str(item).strip() for item in parameters.get("withdraw_finding_ids") or ()
             if str(item).strip()
@@ -279,25 +331,35 @@ def make_findings_record_executor(
         session_ref = str(getattr(context, "session_ref", "") or "").strip() or None
         plan_title = (parsed.title if parsed is not None else "") or document.title
         paragraphs = plan_text_rows(parsed) if parsed is not None else []
+        resolver = EvidenceResolver(compiler_outputs_dir, index=index, view_service=view_service)
+        cited = [item for finding in findings for item in finding.get("evidence") or ()]
+        resolver.prefetch(
+            fact_refs=[ref for item in cited for ref in item["fact_refs"]],
+            object_refs=[ref for item in cited for ref in item["object_refs"]],
+        )
         prepared: list[dict[str, Any]] = []
         outcomes: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
+        first_index: dict[str, int] = {}
         for position, raw in enumerate(findings):
             record, outcome, rejection = _prepare_finding(
                 raw,
                 position,
                 paragraphs=paragraphs,
                 catalog=catalog,
-                outputs_dir=compiler_outputs_dir,
-                index=index,
+                resolver=resolver,
+                overflow=overflow.get(position, {}),
                 project_ref=project_ref,
                 inbox_entry_id=entry_id,
                 plan_title=plan_title,
                 session_ref=session_ref,
             )
+            if rejection is None and record["finding_id"] in first_index:
+                rejection = _duplicate_rejection(record, position, first_index[record["finding_id"]])
             if rejection is not None:
                 rejected.append(rejection)
                 continue
+            first_index[record["finding_id"]] = position
             prepared.append(record)
             outcomes.append(outcome)
         written = findings_store.append(prepared) if prepared else []
@@ -305,17 +367,9 @@ def make_findings_record_executor(
             findings_store.withdraw(withdraw_ids, session_ref=session_ref)
             if withdraw_ids else ([], [])
         )
-        recorded = []
-        for record, outcome in zip(written, outcomes):
-            recorded.append({
-                "finding_id": record["finding_id"],
-                "revision": record["revision"],
-                "title": record["title"],
-                "severity": record["severity"],
-                "drawing_ids": finding_drawing_ids(record),
-                "resolved_handles": outcome["resolved_handles"],
-                "unresolved_handles": outcome["unresolved_handles"],
-            })
+        listing = _Listing()
+        rejected = [listing.rejected_row(row) for row in rejected]
+        recorded = [listing.recorded_row(record, outcome) for record, outcome in zip(written, outcomes)]
         open_count = len(findings_store.query(inbox_entry_id=entry_id, status="open"))
         data = {
             "inbox_entry_id": entry_id,
@@ -333,20 +387,30 @@ def make_findings_record_executor(
             return wrap_error(
                 RECORD_ID, "invalid_args",
                 "没有问题被记录或撤回：" + _rejection_digest(rejected, withdraw_unknown),
-                recovery_hint=(
-                    "quote 必须逐字抄自 plan.read 原文；handles/fact_refs 只能抄自 "
-                    "plan.locate、review.drawing_evidence_for_plan 或 Ground 检索结果。"
-                ),
-                details={"rejected": rejected, "withdraw_unknown": withdraw_unknown},
+                recovery_hint=RECOVERY_HINT,
+                details={"rejected_count": len(rejected), "withdraw_unknown": withdraw_unknown},
                 data=data,
+                warnings=list_notes,
             )
         warnings: list[str] = []
         if rejected:
             warnings.append("部分问题被拒绝：" + _rejection_digest(rejected, ()))
         if withdraw_unknown:
             warnings.append("未知 finding_id 未撤回：" + ", ".join(withdraw_unknown[:5]))
-        if any(item["unresolved_handles"] for item in recorded):
-            warnings.append("部分 handle/fact_ref 未解析出图框，已从证据中略去。")
+        warnings.extend(list_notes)
+        capped = [entry for outcome in outcomes for entry in outcome["capped_boxes"]]
+        if capped:
+            warnings.append(_box_cap_warning(capped))
+        unresolved_rows = [row for outcome in outcomes for row in outcome["unresolved_refs"]]
+        if unresolved_rows:
+            listed = sum(len(row["unresolved_refs"]) for row in recorded)
+            where = "逐条原因见 recorded[].unresolved_refs"
+            if listed < len(unresolved_rows):
+                where += f"（列出 {listed} 条，另有 {len(unresolved_rows) - listed} 条未列出）"
+            warnings.append(
+                "部分 handle/fact_ref/object_ref 未解析出图框，已从证据中略去："
+                + _unresolved_digest(unresolved_rows) + "。" + where + "。"
+            )
         return wrap_ok(
             RECORD_ID, summary, data,
             counts=empty_counts(total=len(findings), returned=len(recorded)),
@@ -461,6 +525,10 @@ def finding_card(record: Mapping[str, Any], catalog: Mapping[str, DrawingInfo]) 
             "drawing_id": drawing_id,
             "drawing_title": item.get("drawing_title") or (info.title if info else None),
             "handles": list(item.get("handles") or ()),
+            "fact_refs": list(item.get("fact_refs") or ()),
+            "object_refs": list(item.get("object_refs") or ()),
+            "components": component_labels(item),
+            "box_count": len(item.get("boxes") or ()),
             "note": item.get("note"),
         }
         if info is not None and info.number:
@@ -570,8 +638,8 @@ def _prepare_finding(
     *,
     paragraphs: Sequence[tuple[Any, str, str]],
     catalog: Mapping[str, DrawingInfo],
-    outputs_dir: Any,
-    index: Any,
+    resolver: EvidenceResolver,
+    overflow: Mapping[int, Sequence[str]],
     project_ref: str,
     inbox_entry_id: str,
     plan_title: str,
@@ -590,9 +658,10 @@ def _prepare_finding(
             "detail": "quote 去空白后不是方案任何一段的子串",
         }
     paragraph, _body, parsed_section = match
-    evidence, resolved, unresolved, dropped = _resolve_evidence(
-        raw.get("evidence") or (), catalog=catalog, outputs_dir=outputs_dir, index=index,
+    resolved = _resolve_evidence(
+        raw.get("evidence") or (), catalog=catalog, resolver=resolver, overflow=overflow,
     )
+    evidence = resolved.evidence
     if not evidence and category != "plan_internal":
         rejection: dict[str, Any] = {
             "index": position,
@@ -602,10 +671,10 @@ def _prepare_finding(
                 "没有任何证据解析出图框" if raw.get("evidence") else "缺少图纸证据"
             ),
         }
-        if unresolved:
-            rejection["unresolved_handles"] = unresolved[:20]
-        if dropped:
-            rejection["dropped_evidence"] = dropped[:MAX_EVIDENCE_PER_FINDING]
+        if resolved.unresolved:
+            rejection["unresolved_refs"] = resolved.unresolved
+        if resolved.dropped:
+            rejection["dropped_evidence"] = resolved.dropped[:MAX_EVIDENCE_PER_FINDING]
         return {}, {}, rejection
     record = {
         "finding_id": finding_id_for(project_ref, inbox_entry_id, title, evidence, quote),
@@ -629,73 +698,256 @@ def _prepare_finding(
         "evidence": evidence,
         "source_finding_id": raw.get("source_finding_id"),
     }
-    return record, {"resolved_handles": resolved, "unresolved_handles": unresolved}, None
+    return record, {
+        "resolved_handles": resolved.handles,
+        "resolved_object_refs": resolved.object_refs,
+        "unresolved_refs": resolved.unresolved,
+        "capped_boxes": [(position, slot, count) for slot, count in resolved.capped],
+    }, None
+
+
+def _duplicate_rejection(record: Mapping[str, Any], position: int, first: int) -> dict[str, Any]:
+    return {
+        "index": position,
+        "reason": DUPLICATE_IN_CALL,
+        "title": record.get("title"),
+        "detail": (
+            f"与 findings[{first}] 的标题、方案原文相同，证据也落在同一批图纸位置（finding_id "
+            f"{record.get('finding_id')}），本条未记录；同一问题只报一次，不同问题请改标题或引用不同构件"
+        ),
+    }
+
+
+@dataclass
+class _ResolvedEvidence:
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    handles: list[str] = field(default_factory=list)
+    object_refs: list[str] = field(default_factory=list)
+    unresolved: list[dict[str, Any]] = field(default_factory=list)
+    dropped: list[dict[str, Any]] = field(default_factory=list)
+    capped: list[tuple[int, int]] = field(default_factory=list)
 
 
 def _resolve_evidence(
     items: Sequence[Mapping[str, Any]],
     *,
     catalog: Mapping[str, DrawingInfo],
-    outputs_dir: Any,
-    index: Any,
-) -> tuple[list[dict[str, Any]], list[str], list[str], list[dict[str, Any]]]:
-    evidence: list[dict[str, Any]] = []
-    resolved: list[str] = []
-    unresolved: list[str] = []
-    dropped: list[dict[str, Any]] = []
-    for item in items:
+    resolver: EvidenceResolver,
+    overflow: Mapping[int, Sequence[str]] | None = None,
+) -> _ResolvedEvidence:
+    """Resolve each evidence item; ``overflow`` (slot → refs cut from its lists) is reported per ref."""
+
+    found = _ResolvedEvidence()
+    for slot, item in enumerate(items):
         token = str(item.get("drawing_id") or "").strip()
-        handles = [str(value).strip() for value in item.get("handles") or () if str(value).strip()]
-        fact_refs = [str(value).strip() for value in item.get("fact_refs") or () if str(value).strip()]
+        handles, fact_refs, object_refs = (list(item.get(name) or ()) for name in REF_LISTS)
         drawing_id = resolve_drawing_id(catalog, token)
-        if drawing_id is None:
-            unresolved.extend(handles + fact_refs)
-            dropped.append({"drawing_id": token, "reason": "unknown_drawing"})
-            continue
-        resolution = resolve_handle_boxes(outputs_dir, drawing_id, handles)
-        frame = resolution.frame_bbox
-        boxes: dict[str, Box] = dict(resolution.boxes)
-        kept_handles = list(boxes)
-        unresolved.extend(resolution.unresolved)
-        fact_boxes: list[Box] = []
-        kept_facts: list[str] = []
-        located = resolve_fact_boxes(index, fact_refs)
-        for ref in fact_refs:
-            fact = located.get(ref)
-            if fact is None or fact.drawing_id.upper() != drawing_id.upper():
-                unresolved.append(ref)
-                continue
-            if fact.handle and fact.handle not in boxes:
-                found = resolve_handle_boxes(outputs_dir, drawing_id, [fact.handle]).boxes
-                if fact.handle in found:
-                    boxes[fact.handle] = found[fact.handle]
-                    kept_handles.append(fact.handle)
-            if fact.handle and fact.handle in boxes:
-                kept_facts.append(ref)
-                continue
-            inside = clamp_box(fact.box, frame) if fact.box is not None else None
-            if inside is None:
-                unresolved.append(ref)
-                continue
-            fact_boxes.append(inside)
-            kept_facts.append(ref)
-        box_rows = [box_list(boxes[handle]) for handle in kept_handles] + [
-            box_list(box) for box in fact_boxes
+        cut = [
+            _unresolved_row(ref, drawing_id or token, REF_OVER_LIST_CAP)
+            for ref in (overflow or {}).get(slot, ())
         ]
-        if not box_rows:
-            dropped.append({"drawing_id": drawing_id, "reason": "no_box_resolved"})
+        if drawing_id is None:
+            found.unresolved.extend(
+                _unresolved_row(ref, token, UNKNOWN_DRAWING)
+                for ref in dict.fromkeys((*handles, *fact_refs, *object_refs))
+            )
+            found.unresolved.extend(cut)
+            found.dropped.append({"drawing_id": token, "reason": UNKNOWN_DRAWING})
+            continue
+        boxes = resolver.resolve(
+            drawing_id, handles=handles, fact_refs=fact_refs, object_refs=object_refs,
+        )
+        found.unresolved.extend(
+            _unresolved_row(miss.ref, drawing_id, miss.reason, miss.drawings, miss.current_ref)
+            for miss in boxes.unresolved
+        )
+        found.unresolved.extend(cut)
+        if boxes.dropped_boxes:
+            found.capped.append((slot, boxes.dropped_boxes))
+        if not boxes.boxes:
+            found.dropped.append({"drawing_id": drawing_id, "reason": "no_box_resolved"})
             continue
         info = catalog.get(drawing_id)
-        resolved.extend(kept_handles)
-        evidence.append({
+        found.handles.extend(boxes.handles)
+        found.object_refs.extend(ref for ref in boxes.object_refs if ref not in found.object_refs)
+        found.evidence.append({
             "drawing_id": drawing_id,
             "drawing_title": (info.title if info else "") or None,
-            "handles": kept_handles,
-            "fact_refs": kept_facts,
+            "handles": list(boxes.handles),
+            "fact_refs": list(boxes.fact_refs),
+            "object_refs": list(boxes.object_refs),
+            "components": [component.as_dict() for component in boxes.components],
             "note": str(item.get("note") or "").strip() or None,
-            "boxes": box_rows,
+            "boxes": [box_list(box) for box in boxes.boxes],
         })
-    return evidence, resolved, list(dict.fromkeys(unresolved)), dropped
+    return found
+
+
+def _unresolved_row(
+    ref: str, drawing_id: str, reason: str, drawings: Sequence[str] = (), current_ref: str = "",
+) -> dict[str, Any]:
+    shown = ref if len(ref) <= MAX_REF_CHARS else ref[:SHOWN_LONG_REF_CHARS] + "…"
+    row: dict[str, Any] = {"ref": shown, "drawing_id": drawing_id, "reason": reason}
+    if drawings:
+        row["drawings"] = list(drawings)
+    if current_ref:
+        row["current_ref"] = current_ref
+    return row
+
+
+def _tokens(values: Any) -> list[str]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+
+
+def _prepare_ref_lists(
+    raw_findings: Sequence[Any],
+) -> tuple[list[dict[str, Any]], list[str], dict[int, dict[int, list[str]]]]:
+    """Evidence ref lists de-duplicated, fact refs routed out of ``object_refs``, cut to the cap.
+
+    Returns the findings, the warnings describing what was moved or cut, and
+    the cut refs by finding position and evidence slot.
+    """
+
+    findings: list[dict[str, Any]] = []
+    cut: list[tuple[str, int]] = []
+    overflow: dict[int, dict[int, list[str]]] = {}
+    routed = 0
+    for position, raw in enumerate(raw_findings):
+        finding = dict(raw)
+        items = finding.get("evidence")
+        if isinstance(items, (list, tuple)):
+            evidence = []
+            for slot, item in enumerate(items):
+                lists = {name: _tokens(item.get(name)) for name in REF_LISTS}
+                moved = [ref for ref in lists["object_refs"] if looks_like_fact_ref(ref)]
+                if moved:
+                    routed += len(moved)
+                    lists["object_refs"] = [ref for ref in lists["object_refs"] if ref not in moved]
+                    lists["fact_refs"] = list(dict.fromkeys([*lists["fact_refs"], *moved]))
+                for name, refs in lists.items():
+                    if len(refs) > MAX_REFS_PER_LIST:
+                        cut.append((f"findings[{position}].evidence[{slot}].{name}", len(refs)))
+                        overflow.setdefault(position, {}).setdefault(slot, []).extend(refs[MAX_REFS_PER_LIST:])
+                        lists[name] = refs[:MAX_REFS_PER_LIST]
+                evidence.append({**item, **lists})
+            finding["evidence"] = evidence
+        findings.append(finding)
+    notes: list[str] = []
+    if routed:
+        notes.append(
+            f"object_refs 里有 {routed} 个 Ground fact_ref，已按 fact_refs 解析；"
+            "ui.selection.resolve 的 ground_fact 命中请把 preview.fact_ref 写进 fact_refs，"
+            "只有 ledger 命中的 stable_key 写进 object_refs。"
+        )
+    if cut:
+        shown = "、".join(f"{where} 有 {count} 个" for where, count in cut[:5])
+        more = f" 等 {len(cut)} 处" if len(cut) > 5 else ""
+        skipped = sum(count - MAX_REFS_PER_LIST for _where, count in cut)
+        notes.append(
+            f"引用列表超过 {MAX_REFS_PER_LIST} 个，只解析了前 {MAX_REFS_PER_LIST} 个："
+            f"{shown}{more}；其余 {skipped} 个引用未解析（逐条列在 unresolved_refs，"
+            f"reason={REF_OVER_LIST_CAP}），需要时拆成多项证据或多条问题。"
+        )
+    return findings, notes, overflow
+
+
+class _Listing:
+    """Per-call budget for the ref lists echoed in ``recorded[]`` / ``rejected[]``."""
+
+    def __init__(self) -> None:
+        self.left = {
+            "unresolved_refs": UNRESOLVED_REFS_PER_CALL,
+            "resolved_handles": RESOLVED_REFS_PER_CALL,
+            "resolved_object_refs": RESOLVED_REFS_PER_CALL,
+        }
+
+    def take(self, name: str, items: Sequence[Any], per_row: int) -> tuple[list[Any], int]:
+        room = max(0, min(per_row, self.left[name]))
+        shown = list(items[:room])
+        self.left[name] -= len(shown)
+        return shown, len(items) - len(shown)
+
+    def unresolved(self, rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
+        shown, hidden = self.take("unresolved_refs", rows, UNRESOLVED_REFS_MAX)
+        fields = {
+            "unresolved_handles": list(dict.fromkeys(str(row["ref"]) for row in shown)),
+            "unresolved_refs": shown,
+            "unresolved_count": len(rows),
+        }
+        return fields, ([f"unresolved_refs 另有 {hidden} 条未列出"] if hidden else [])
+
+    def recorded_row(self, record: Mapping[str, Any], outcome: Mapping[str, Any]) -> dict[str, Any]:
+        handles, hidden_handles = self.take(
+            "resolved_handles", outcome["resolved_handles"], RESOLVED_REFS_MAX,
+        )
+        objects, hidden_objects = self.take(
+            "resolved_object_refs", outcome["resolved_object_refs"], RESOLVED_REFS_MAX,
+        )
+        unresolved, notes = self.unresolved(outcome["unresolved_refs"])
+        if hidden_handles:
+            notes.append(f"resolved_handles 另有 {hidden_handles} 个未列出")
+        if hidden_objects:
+            notes.append(f"resolved_object_refs 另有 {hidden_objects} 个未列出")
+        row = {
+            "finding_id": record["finding_id"],
+            "revision": record["revision"],
+            "title": record["title"],
+            "severity": record["severity"],
+            "drawing_ids": finding_drawing_ids(record),
+            "resolved_handles": handles,
+            "unresolved_handles": unresolved["unresolved_handles"],
+            "resolved_object_refs": objects,
+            "unresolved_refs": unresolved["unresolved_refs"],
+            "unresolved_count": unresolved["unresolved_count"],
+        }
+        if notes:
+            row["unlisted"] = "；".join(notes) + "。"
+        return row
+
+    def rejected_row(self, rejection: Mapping[str, Any]) -> dict[str, Any]:
+        row = {key: value for key, value in rejection.items() if key != "dropped_evidence"}
+        rows = row.pop("unresolved_refs", None)
+        if rows:
+            unresolved, notes = self.unresolved(rows)
+            row.update(unresolved)
+            if notes:
+                row["unlisted"] = "；".join(notes) + "。"
+        if rejection.get("dropped_evidence"):
+            row["dropped_evidence"] = rejection["dropped_evidence"]
+        return row
+
+
+def _box_cap_warning(capped: Sequence[tuple[int, int, int]]) -> str:
+    shown = "、".join(
+        f"findings[{position}].evidence[{slot}] 少画 {count} 个" for position, slot, count in capped[:3]
+    )
+    more = f" 等 {len(capped)} 项" if len(capped) > 3 else ""
+    return (
+        f"每项证据最多画 {MAX_BOXES_PER_EVIDENCE} 个框（每个引用至少一个），超出的未画出：{shown}{more}。"
+    )
+
+
+def _unresolved_digest(rows: Sequence[Mapping[str, Any]]) -> str:
+    """``事实不在该图上 2 个（所在图纸：6DC25、6D8D4）；…`` grouped by reason code."""
+
+    counts: dict[str, int] = {}
+    drawings: dict[str, list[str]] = {}
+    for row in rows:
+        reason = str(row.get("reason") or "")
+        counts[reason] = counts.get(reason, 0) + 1
+        bucket = drawings.setdefault(reason, [])
+        for drawing in row.get("drawings") or ():
+            if str(drawing) not in bucket:
+                bucket.append(str(drawing))
+    parts = []
+    for reason, count in counts.items():
+        text = f"{UNRESOLVED_REASON_LABELS.get(reason, reason)} {count} 个"
+        if drawings.get(reason):
+            text += f"（所在图纸：{'、'.join(drawings[reason][:6])}）"
+        parts.append(text)
+    return "；".join(parts)
 
 
 def _rejection_digest(rejected: Sequence[Mapping[str, Any]], unknown: Sequence[str]) -> str:

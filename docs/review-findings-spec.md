@@ -50,7 +50,7 @@
 
 ### 2.1 `review.findings.record`
 
-用途（purpose 建议文本）：记录模型审查方案得出的问题，每条必须带方案原文引用和图纸证据（图号 + CAD handle）；只写审查问题库，不写 Ground。
+用途（purpose 建议文本）：记录模型审查方案得出的问题，每条必须带方案原文引用和图纸证据（图号 + CAD handle / fact_ref / object_ref）；只写审查问题库，不写 Ground。
 
 输入（闭合 schema）：
 
@@ -76,22 +76,22 @@
 }
 ```
 
-约束：`findings` 0–20 条，`withdraw_finding_ids` 0–20 条，二者至少一项非空；`title` ≤ 60 字，`label` ≤ 16 字（缺省时由 title 截取），`reason` ≤ 400 字，`suggestion` ≤ 200 字，`quote` ≤ 200 字，`note` ≤ 120 字，每条 `evidence` 1–6 项，每项 `handles` ≤ 12。这些上限要同时写进 purpose/L2 提示（DSH 会剥掉 schema 里的长度约束）。
+约束：`findings` 0–20 条，`withdraw_finding_ids` 0–20 条，二者至少一项非空；`title` ≤ 60 字，`label` ≤ 16 字（缺省时由 title 截取），`reason` ≤ 400 字，`suggestion` ≤ 200 字，`quote` ≤ 200 字，`note` ≤ 120 字，每条 `evidence` 1–6 项；每项的 `handles`、`fact_refs`、`object_refs` 去重后各只解析前 12 个，多出的给警告并逐条列为 `ref_over_list_cap`（见 10.6）；单个引用超过 200 字符的略去（`ref_too_long`）。这些上限要同时写进 purpose/L2 提示（DSH 会剥掉 schema 里的长度约束，所以这三个列表在 schema 里不设 `maxItems`/`maxLength`，由服务端统一截断）。
 
 服务端校验：
 - `inbox_entry_id` 必须存在，否则 `not_found`。
 - `quote`：去空白后必须是方案正文某段的子串（有 `paragraph_id` 时先查该段）；找不到则该条拒绝，原因 `quote_not_found`。
-- `evidence[].drawing_id` 必须是已知图纸；`handles` 逐个在 presenter view 中解析出 bbox；`fact_refs` 由 Ground 候选的 `source.bbox`/`handle` 解析。一条证据一个框都解析不出来则该证据丢弃；整条问题没有任何可解析证据时拒绝，原因 `evidence_unresolved`（`plan_internal` 类别允许没有图纸证据）。
-- 去重：`finding_id = "rf-" + sha256(project|inbox_entry_id|title|排序后的 drawing:handle 列表|quote)[:12]`，已存在则视为更新（revision+1）。
+- `evidence[].drawing_id` 必须是已知图纸（也接受正式图号和 `drawing:<id>`）；`handles` 逐个在 presenter view 中解析出 bbox；`fact_refs`、`object_refs` 按第 10 节解析。一条证据一个框都解析不出来则该证据丢弃；整条问题没有任何可解析证据时拒绝，原因 `evidence_unresolved`（`plan_internal` 类别允许没有图纸证据）。
+- 去重：`finding_id = "rf-" + sha256(project|inbox_entry_id|title|排序后的引用列表|quote)[:12]`。引用列表里每个 handle 记 `drawing:handle`；没有 handles 的证据项改记它的 fact_ref 和 object_ref，去掉 `@修订号`，即 `drawing:<stable key>`，事实重新抽取出新修订后 id 不变（带 handle 的问题 id 与以前相同；按事实 `source.handle` 画出框的证据项记的是该 handle）。已存在则视为更新（revision+1）。同一次调用里 finding_id 重复时，后一条拒绝（`duplicate_in_call`），不覆盖前一条。
 - `withdraw_finding_ids`：写入新 revision，`status = "withdrawn"`。
 
-输出 `data`：`recorded`（每条含 `finding_id`、`title`、`severity`、`drawing_ids`、`resolved_handles`、`unresolved_handles`）、`rejected`（`index`、`reason`）、`withdrawn`、`open_count`。
+输出 `data`：`recorded`（每条含 `finding_id`、`revision`、`title`、`severity`、`drawing_ids`、`resolved_handles`、`unresolved_handles`、`resolved_object_refs`、`unresolved_refs`、`unresolved_count`，列表被截断时加 `unlisted`）、`rejected`（`index`、`reason`、`title`、`detail`，有未解析引用时加 `unresolved_handles`、`unresolved_refs`、`unresolved_count`、`unlisted`，以及 `dropped_evidence`）、`withdrawn`、`withdraw_unknown`、`open_count`。列表上限见 10.6。一条都没记录也没撤回时返回 `invalid_args`，`error.details` 为 `{rejected_count, withdraw_unknown}`，逐条原因在 `data.rejected`。
 
 ### 2.2 `review.findings.list`
 
 输入：`{inbox_entry_id?, drawing_id?, severities?: [..], status?: "open"|"withdrawn"|"all"（默认 open）, limit?: 1–50（默认 20）}`。
 
-输出 `data.findings`：卡片 `{finding_id, title, label, severity, category, reason, suggestion, plan_anchor{section, quote}, evidence:[{drawing_id, drawing_title, handles, note}], recorded_at, status}`，不含坐标；另给 `counts`（按严重度、按图纸）。
+输出 `data.findings`：卡片 `{finding_id, title, label, severity, category, reason, suggestion, plan_anchor{section, quote}, evidence:[{drawing_id, drawing_title, drawing_number?, handles, fact_refs, object_refs, components, box_count, note}], recorded_at, status}`，不含坐标；`components` 是构件名列表（如 `["柱 KZ-1"]`），`box_count` 是该图上的框数，只有框没有 handle 的证据项也能看出画了什么。另给 `counts`（按严重度、按图纸）。
 
 ### 2.3 `ui.reveal_findings`
 
@@ -183,7 +183,7 @@
 ## 5. HTTP 接口（给渲染端用，只读）
 
 - `GET /api/v1/projects/<p>/review/findings?drawing_id=&inbox_entry_id=&status=open`
-  返回 `{"project_id", "drawing_id", "findings":[…]}`；每条为第 3 节 `items` 的字段，加 `inbox_entry_id`、`recorded_at`、`status`、`evidence:[{drawing_id, drawing_title, handles, note, boxes}]`。带 `drawing_id` 时 `boxes` 只含该图的框；不带时返回全部问题，前端按 `evidence[].drawing_id` 分组。
+  返回 `{"project_id", "drawing_id", "findings":[…]}`；每条为第 3 节 `items` 的字段，加 `inbox_entry_id`、`recorded_at`、`status`、`evidence:[{drawing_id, drawing_number, drawing_title, handles, fact_refs, object_refs, components:[{ref, label}], note, boxes}]`（由 `findings_store.finding_http_row` 生成）。带 `drawing_id` 时 `boxes` 只含该图的框；不带时返回全部问题，前端按 `evidence[].drawing_id` 分组。
 - `GET /api/v1/projects/<p>/documents`：与 `ui.catalog.documents` 的 `data` 相同。
 - `GET /api/v1/capabilities` 不带 `project_id` 时返回与导出清单相同的权威注册表行（不再 400），供 DSH 启动时拉实时清单。
 - 上传沿用现有 `POST /api/v1/projects/<p>/inbox`（multipart 字段 `file`）。
@@ -192,7 +192,7 @@
 
 - 路径：`.runtime/desktop-projects/<p>/review/findings.jsonl`（`ProjectLayout.review_findings`，`ensure_space` 建目录）。
 - 追加写，按 `finding_id` 取最新 revision；文件锁（桥接是多线程）。
-- 记录字段：`schema_version "1.0.0"`、`record_type "ReviewFinding"`、`finding_id`、`revision`、`status`、`origin "llm"`、`provenance`（`model_review` 或 `imported`）、`project_ref`、`session_ref`、`recorded_at`、`inbox_entry_id`、`plan_title`、`severity`、`category`、`title`、`label`、`reason`、`suggestion`、`plan_anchor{paragraph_id, section, quote}`、`evidence[{drawing_id, drawing_title, handles, fact_refs, note, boxes}]`、`source_finding_id`。
+- 记录字段：`schema_version "1.0.0"`、`record_type "ReviewFinding"`、`finding_id`、`revision`、`status`、`origin "llm"`、`provenance`（`model_review` 或 `imported`）、`project_ref`、`session_ref`、`recorded_at`、`inbox_entry_id`、`plan_title`、`severity`、`category`、`title`、`label`、`reason`、`suggestion`、`plan_anchor{paragraph_id, section, quote}`、`evidence[{drawing_id, drawing_title, handles, fact_refs, object_refs, components[{ref, label}], note, boxes}]`、`source_finding_id`。旧记录没有 `object_refs`/`components`，读出时按空列表处理。
 - 工具声明 `emits=("ReviewFinding",)`，不得出现 ground/ground_fact。
 
 ## 7. 前端行为
@@ -236,3 +236,129 @@ DSH：
 - 渲染端：`cd desktop && node --no-warnings --test 'renderer/src/**/*.test.mjs' && ./node_modules/.bin/tsc -p tsconfig.json --noEmit`。
 - DSH：`cd desktop/dsh && npm test`（或对各 `*.test.ts` 用 `node --test`）。
 - 验收场景：上传原版混凝土方案 → 模型记录 06/33 上 BPB01 相关问题（6B8DC、A8257 等）→ `ui.reveal_findings` 后 06/33 自动打开、框住对应说明行、标签可点开；切到其他有问题的图纸同样显示。
+
+## 10. 证据引用结构构件（WP-H 增补）
+
+补充 `review.findings.record` 证据项的解析规则（`cdm_ir/review/evidence_boxes.py`：`resolve_evidence_boxes`，以及一次调用共用一个的 `EvidenceResolver`）。输入新增可选的 `object_refs`；坐标仍只由服务端解析，模型不传坐标。
+
+### 10.1 哪些事实能给坐标
+
+只有已批准的图纸侧确定性写入方写的事实和 presenter view 的 handle 能画框。
+
+记录信封三项必须都有且相符，缺一项就不画（`fact_not_drawing_evidence`）：
+
+- `record_type` 为 `GroundFact`；
+- `origin` 为 `deterministic` 或 `parser`；
+- `producer` 是批准的写入方：图面几何为 `building-model-importer`；其余为 `evidence_boxes.DRAWING_SIDE_WRITERS` 与 `catalog.APPROVED_GROUND_WRITERS` 的交集（`approved_drawing_writers()`，每次调用时读取）。`DRAWING_SIDE_WRITERS` 是 `extract.annotation_object_end`、`extract.axis_grid`、`extract.column_extractor`、`extract.column_schedule_table`、`extract.door_window_schedule_extractor`、`extract.pingfa_beam_mark`、`extract.region_extractor`、`extract.section_index_reconcile`、`extract.sheet_census`、`extract.slab_extractor`、`extract.storey_elevation_system`、`extract.structure_specialist_ground`、`extract.title_block_extractor`。其中 `extract.column_extractor`、`extract.slab_extractor` 要等加入 `APPROVED_GROUND_WRITERS` 后才生效，在那之前它们写的事实不画框。
+- 另外，有 `source_role` 时须为 `drawing`。
+
+按 kind 分三类：
+
+- 图纸事实：`structure_extraction_candidate`、`structure_fact_candidate`、`structure_review_candidate`、`column_instance`、`schedule_row`、`slab_field`、`slab_panel`、`slab_instance`，按 10.2 取框。
+- 点选命中事实（`ui.selection.resolve` 的 ground_fact 命中）：`axis_source`、`axis_member`、`annotation_group`、`pingfa_mark`、`index_link`。只在它的图元所在的图上、只用它自己写明的 handle 画框（`handle`、`handles`、`cad_entity`、`cad_entities`、`evidence_refs`，块内 `1F/6CBC7` 取末段，指向别的图的 `cad-entity:` 跳过），按 10.5 成簇；它携带的 `bbox` 从不画（轴线的外包可横跨整张图）。所在图按 `value.drawing_id`、`source_drawing`、`source_sheet_ref`，再按 `cad-entity:<图>:` 的图取，不用 `scope.drawing_ref`（那是抽取器运行的图，如 `index_link` 的核对图）。`schedule_row` 也按这个顺序定所在图。
+- 图面几何：`cad_geometry_profile`，由 `building-model-importer` 写入；无论直接引用还是经 `object_refs`，都只用它的 CAD handle 画框（10.4），它的 `bbox` 从不画。
+
+批准写入方写的其他 kind（`axis_grid` 整套轴网、`sheet_region`、`title_block` 等）是图纸事实但不画框，原因 `fact_kind_not_boxed`，只略去这一条。方案（`plan_*`，`source_role` 为 `scheme`）、资料箱、workspace / assist（`origin` 为 `llm`）以及审查问题记录都不能给坐标，原因 `fact_not_drawing_evidence`。`value.publication_status = "withdrawn"` 的事实略去，原因 `fact_withdrawn`（实时形状：状态在 `value` 上，内容在 `value.candidate` 里）。
+
+修订：被引用的修订按它的 stable key 的最新修订判断（`GroundIndex.latest_record_ids`，每个 key 一次 `record_id` 唯一索引上的范围查找，整次调用一次）：
+
+- 最新修订已撤回：`fact_withdrawn`；
+- 最新修订的位置不同（所在图、`source.handle`、`source.bbox`、`display_bbox`、`occurrences`，以及点选命中事实、柱表行、图面几何写明的 handle），或最新修订本身不能画框：`fact_superseded`，未解析行带 `current_ref`（最新修订的 ref）。不自动改用新修订画框：问题是模型按它读到的那个修订判断的，不能悄悄换成它没读过的内容；
+- 位置相同：照常按被引用的修订画框。
+- 没有 `latest_record_ids` 的索引按被引用的修订处理（与以前相同）。
+
+对共用 `resolve_evidence_boxes` 的抽取器：签名与读取的字段（`source.display_bbox`、`occurrences[]`、`source.handle`、`source.bbox`）不变。事实要画框，信封须带上面三项（`record_type` `GroundFact`、`origin` `deterministic`、`producer` 为已批准的写入方），且引用最新修订或位置与最新修订相同。
+
+### 10.2 事实上的 `display_bbox` 与 `occurrences`
+
+Ground 图纸事实的载荷（`value.payload`，否则 `value.candidate`，否则 `value`）可带：
+
+- `source.display_bbox`：在事实**本图**上要圈出的框（DWG 世界坐标 `[x0, y0, x1, y1]`）。本图取 `scope.drawing_ref`（去掉 `drawing:` 前缀），没有时取 `source.drawing_number`。用于圈住构件本身，而不是 `source.handle` 那条文字（如板区格、整块筏板）。
+- `occurrences[]`：构件在各图上的出现，每项 `{drawing_id（也接受 drawing_ref）, display_bbox?, bbox?, outline_handles?, handles?}`；`leader` 等其他字段不参与画框。
+
+一个 fact_ref 在证据项的图 D 上按顺序取第一个可用的结果：
+
+1. D 既不是本图、也没有 D 的 occurrence：略去，原因 `fact_not_on_drawing`，附 `drawings`（本图在前，再按 occurrences 顺序）。不属于任何图的事实也按此处理，`drawings` 为空。
+2. 声明的框：`source.display_bbox`（仅 D 为本图时）→ D 的 occurrence 的 `display_bbox` → 其 `bbox`。按 10.5 校验、裁剪、判断大小；不能用时继续下一步。
+3. D 的 occurrence 的 `outline_handles` 与 `handles`：逐个取 presenter view 中的框，相邻的合并成簇（10.5），每簇一个框。
+4. 原有规则，仅 D 为本图时：`source.handle` 的框（该 handle 记入证据 `handles`）；`schedule_row` 再取它写明的 handle（同 10.1 点选命中事实，按 10.5 成簇）；否则 `source.bbox`（按 10.5 处理）。仍取不到时略去，原因按 `box_too_large`、`handle_ambiguous_on_drawing`、`no_box_on_drawing` 的顺序取最先出现的一个。
+
+不带 `display_bbox` / `occurrences` 的事实，结果与以前相同（handles、fact_refs、boxes 及顺序），只多了 10.4、10.5 的拒绝规则。同一证据项内重复的 fact_ref 只算一次；与已有框相同的框不重复画。
+
+写入方约定（供抽取器参照，本工具不强制）：
+
+- `slab_panel` 的 `source.handle` 是 `h=` 文字；要圈出整个区格，写 `source.display_bbox = geometry.bbox`，否则框住的是 `h=` 文字。
+- `slab_instance` 的 `source.display_bbox` 写本图上的轮廓外包；各图的出现写进 `occurrences`（`bbox` 和/或 `outline_handles`）。
+- `column_instance` 的 `source.handle` 就是轮廓 handle，不需要 `display_bbox`。
+
+### 10.3 `object_refs` 与构件名
+
+证据项可选字段 `object_refs`：Ledger 对象的 stable_key 列表（上限见 10.6）。
+
+解析链：对象 → 当前修订的 `geometry_binding_refs` → Ledger 中 `subject_ref` 为该对象的 `GeometryBinding` 的 `geometry_fact_refs` → Ground 几何事实。之后：
+
+- 事实在某张图上（本图或 occurrences）：按 10.2 在 D 上取框。
+- 图面几何（`cad_geometry_profile`，它的 `bbox` 是建筑局部毫米坐标，从不画）：按 10.4 只用 CAD handle。
+
+一个对象的所有框算一组（10.5 的上限按组轮流）。画出框的对象写进证据的 `object_refs`，其几何 fact_ref 写进 `fact_refs`，两者都保存在问题库记录里。误写进 `object_refs` 的 Ground fact_ref（`ground.<kind>:<hash>@N` 形）按 fact_refs 解析，并警告一次。
+
+`ui.selection.resolve` 的命中按来源写：
+
+| 命中来源 | 写法 | 结果 |
+|---|---|---|
+| `ledger` | `object_refs` 写 `stable_key` | 按上面的解析链画框 |
+| `ground_fact` | `fact_refs` 写 `preview.fact_ref`（带 `@修订号`） | 轴线、标注、平法标注、索引符号按自身 handle 画框，柱表行按 10.2；`axis_grid` 整套轴网为 `fact_kind_not_boxed`，改引用具体轴线的命中 |
+| `compiler_preview` | `handles` 写命中的 `handle`，`drawing_id` 写它所在的图 | 按 handle 画框（尚未入账，没有可引用的 ref） |
+
+`components[{ref, label}]`：每个画出框的 fact_ref / object_ref 一条，保存在问题库记录里。`label` 由服务端从事实本身生成：类别名加编号，如 `柱 KZ-1`、`筏板 BPB01`、`柱表 KZ-1`、`门窗表 M1`、`轴线 1`、`标注 C8@180`、`平法标注 φ8@200`、`索引符号 3`；没有编号的说明类事实用属性名，如 `图纸说明 抗渗等级`；都没有时只有类别名，如 `板区格`；对象取其几何事实的 `compiler_object_type`，如 `梁`。编号只取标量文本，空白合并，超过 16 字截断加 `…`；保存时整个 label 至多 40 字。从不取模型写的文本。`review.findings.list` 卡片和问题标签弹窗把同名构件合并计数，如 `梁段 ×12`。
+
+一次调用内的查找会缓存：所有证据项的 fact_ref 一次取出（最新修订也一次查完），对象的当前修订按 Ledger 版本缓存，handle 所在图的对照表按各图 `index.json` 的修改时间缓存。
+
+接线：`build_full_catalog` 把 `view_service` 经 `findings_executors(..., view_service=...)` 交给记录工具，`ToolRuntime.execute` 和桥接调用都能解析 object_ref（有测试）。没有传入时，每个 object_ref 都以 `ledger_unavailable` 略去。
+
+### 10.4 跨图与块内 handle
+
+- 图纸目录（`drawing_catalog`）里各图 presenter view 的 `index.json` 的 `by_handle` 给出每个 handle 所在的图；不在目录里的目录不读。出现在几张图上的 handle（实时项目 9 个）在定位图面几何时不用。
+- 图面几何（直接引用或经对象）：其余 handle 按所在图计数，数量最多的图是它的所在图（并列时都算）。D 不是所在图时略去，原因 `fact_not_on_drawing`（对象为 `object_not_on_drawing`），`drawings` 是所在图；D 是所在图时只画仅在 D 上的那些 handle（按 10.5 成簇）。
+- 同一 handle 在 D 上有多个不同的 `occurrence_id`（块参照里的图元，实时项目 20 个）：位置不唯一，不在任何一处画框，原因 `handle_ambiguous_on_drawing`。直接引用的 handle、occurrence 的 handle、`source.handle` 都这样处理；`source.handle` 不能用时仍可退到 `source.bbox`。
+- `cad-entity:<drawing>:<handle>` 形式的引用指向别的图时略去，原因 `handle_not_on_drawing`，`drawings` 是那张图。
+
+### 10.5 框的校验与上限
+
+- 图框：该图 `index.json` 的 `frame_bbox`，没有时取 `view_bbox`，再没有时取该图全部图元的外包。handle 的框和事实声明的框都按同一个图框裁剪、判断大小。
+- 校验：坐标须是有限数；与图框求交，部分越界的裁剪到图框。完全在图框外，或有面积的框只碰到图框边线（交出零面积）时不画。图框内的线段和点照画。
+- 过大：裁剪后的框面积超过图框面积的 50% 时不画，原因 `box_too_large`。依据实时项目数据：718 个旧候选事实里，最大的框占图框 37.67%（按 handle 取的框最大 0.17%），这条规则不改变任何一个；presenter view 里超过 50% 的单个图元有 757 个，都是图框、标题栏这类整图尺度的线，25%–50% 之间只有 15 个。
+- 成簇：多个 handle 的框，间距不超过图框短边 1% 的传递合并为一个框；合并后过大的簇不画。以前的整体并集在实时项目的 660 个梁对象里有 28 个超过图框一半；按 1% 成簇后最大的簇占图框 1.43%，一根梁最多 33 个框。
+- 上限：每项证据最多画 36 个框（`MAX_BOXES_PER_EVIDENCE`）。先画直接引用的 handle 和事实 `source.handle` 的框，再按组（一个 fact_ref 或一个 object_ref 一组）轮流各取一个框，直到 36 个。三个列表各至多 12 个引用，所以每个画出框的引用至少有一个框；超出的框不画，警告写明哪项证据少画几个（`findings[i].evidence[j] 少画 N 个`）。
+
+### 10.6 列表上限与略去原因
+
+- 输入：每项证据的三个列表去重后各解析前 12 个，多出的给一条汇总警告，并逐条列进该项的未解析引用，原因 `ref_over_list_cap`（计入 `unresolved_count`，按下面的回显上限列出）；单个引用超过 200 字符的略去，原因 `ref_too_long`（回显时只显示前 60 个字符加 `…`）。
+- 回显：`recorded[]` / `rejected[]` 每条的 `unresolved_refs` 至多 20 条、整次调用合计至多 40 条，`unresolved_handles` 是已列出的这些引用去重后的列表，`unresolved_count` 是该条的总数；`resolved_handles`、`resolved_object_refs` 每条至多 20 个、整次合计至多 40 个。被截断时该条加 `unlisted`（如 `unresolved_refs 另有 3 条未列出。`），汇总警告也写明列出和未列出的条数。被拒的问题先用整次的配额。最坏情况（20 条问题 × 6 项证据 × 3 个列表 × 12 个 200 字符的坏引用）的结果也在 48 000 字节的内联预算内（有测试）。
+- 桥接对本工具不因 fact_ref 不在 Ground 而整次失败（`tool_invoke.PER_REF_FACT_CHECK_CAPABILITIES`），由本工具逐条给 `fact_not_found`。对本工具，桥接先去掉参数里 fact_ref 形字符串的首尾空白再查找和调用，所以 `"…@1 "` 与 `"…@1"` 结果相同，问题库里存去空白后的写法；其他工具不变。
+
+每条未解析引用为 `{ref, drawing_id, reason, drawings?, current_ref?}`；警告按原因汇总条数（用下表的中文标签）。
+
+| reason | 中文标签（警告里显示） | 说明 |
+|---|---|---|
+| `unknown_drawing` | 图纸不存在 | drawing_id 不是已知图纸，整项丢弃 |
+| `handle_not_on_drawing` | handle 不在该图上 | `cad-entity:` 引用指向别的图时 `drawings` 是那张图 |
+| `handle_ambiguous_on_drawing` | handle 在该图上有多处（块内图元），位置不唯一 | |
+| `box_too_large` | 框超过图框面积一半，不能指认位置 | |
+| `fact_not_found` | Ground 中没有该事实 | |
+| `fact_ref_without_revision` | fact_ref 缺少 @修订号（应抄 preview.fact_ref） | |
+| `fact_not_drawing_evidence` | 不是已批准的图纸提取工具写的事实（如方案、资料、推断或审查记录），不能画框 | 信封三项缺失或不符，见 10.1 |
+| `fact_kind_not_boxed` | 这类图纸事实不画框（如整套轴网），请改引用具体轴线、构件或它们的 handle | 只略去这一条 |
+| `fact_withdrawn` | 事实已撤回 | 被引用的修订或最新修订已撤回 |
+| `fact_superseded` | 事实已有新修订，位置变了或已不能画框，请核对后改引用 current_ref | 带 `current_ref` |
+| `fact_not_on_drawing` | 事实不在该图上 | `drawings` 是它所在的图 |
+| `no_box_on_drawing` | 在该图上没有可画的框 | 框全在图框外，或 handle 解析不到 |
+| `ledger_unavailable` | Ledger 对象视图不可用 | 未接入对象视图，或读取 Ledger 失败 |
+| `object_not_found` | Ledger 中没有该对象 | 没有当前修订 |
+| `object_without_geometry` | 对象没有几何事实 | 没有几何绑定，或绑定的几何事实不在 Ground |
+| `object_not_on_drawing` | 对象不在该图上 | 能确定时 `drawings` 是它所在的图 |
+| `geometry_not_sheet_coordinates` | 对象几何不在图面坐标且没有 CAD handle，不画框 | |
+| `ref_too_long` | 引用超过 200 字符 | |
+| `ref_over_list_cap` | 超出该列表的解析个数上限，未解析 | 每个列表第 12 个以后的引用 |
+
+被拒问题的 `reason` 另有 `quote_not_found`（方案原文未找到）、`evidence_unresolved`（图纸证据无法定位，`plan_internal` 除外）和 `duplicate_in_call`（与本次调用中的另一条重复：标题、方案原文相同，证据也落在同一批图纸位置）。聊天卡片显示这些中文标签，`ui.reveal_findings` 的跳过原因 `not_found`、`withdrawn`、`no_evidence_on_drawing` 分别显示为“问题库中没有这条问题”“问题已撤回”“这张图上没有它的证据”；记录结果每条显示 `unresolved_count`（“N 个引用未定位”）。

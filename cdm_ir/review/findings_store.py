@@ -41,6 +41,7 @@ FINDING_STATUSES = ("open", "withdrawn")
 FINDING_PROVENANCES = ("model_review", "imported")
 SEVERITY_RANK = {name: rank for rank, name in enumerate(FINDING_SEVERITIES)}
 FINDING_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+_REVISION_SUFFIX = re.compile(r"@\d+$")
 RECORD_FIELDS = (
     "schema_version",
     "record_type",
@@ -64,8 +65,18 @@ RECORD_FIELDS = (
     "evidence",
     "source_finding_id",
 )
-EVIDENCE_FIELDS = ("drawing_id", "drawing_title", "handles", "fact_refs", "note", "boxes")
+EVIDENCE_FIELDS = (
+    "drawing_id",
+    "drawing_title",
+    "handles",
+    "fact_refs",
+    "object_refs",
+    "components",
+    "note",
+    "boxes",
+)
 ANCHOR_FIELDS = ("paragraph_id", "section", "quote")
+COMPONENT_LABEL_MAX = 40
 
 _PATH_LOCKS: dict[str, threading.RLock] = {}
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -79,13 +90,20 @@ def finding_id_for(
     evidence: Iterable[Mapping[str, Any]],
     quote: str,
 ) -> str:
-    """``rf-`` + sha256(project|inbox_entry_id|title|sorted drawing:handle list|quote)[:12]."""
+    """``rf-`` + sha256(project|inbox_entry_id|title|sorted citation list|quote)[:12].
+
+    Citations are ``drawing:handle`` for every handle; an evidence item without
+    handles cites ``drawing:<stable key>`` of each fact_ref and object_ref, the
+    ``@revision`` dropped so a re-extracted fact keeps the finding's id.
+    Handle citations must hash exactly as before: stored revisions are keyed
+    by these ids.
+    """
 
     pairs = sorted({
-        f"{item.get('drawing_id')}:{handle}"
+        f"{item.get('drawing_id')}:{ref}"
         for item in evidence
-        for handle in (item.get("handles") or ())
-        if str(item.get("drawing_id") or "").strip() and str(handle or "").strip()
+        if str(item.get("drawing_id") or "").strip()
+        for ref in _citation_refs(item)
     })
     material = "|".join((
         str(project_ref or ""),
@@ -95,6 +113,40 @@ def finding_id_for(
         str(quote or ""),
     ))
     return "rf-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
+
+
+def _citation_refs(item: Mapping[str, Any]) -> list[Any]:
+    handles = [value for value in item.get("handles") or () if str(value or "").strip()]
+    if handles:
+        return handles
+    return [
+        _REVISION_SUFFIX.sub("", str(value))
+        for value in (*(item.get("fact_refs") or ()), *(item.get("object_refs") or ()))
+        if str(value or "").strip()
+    ]
+
+
+def evidence_components(values: Any) -> list[dict[str, str]]:
+    """``[{ref, label}]`` rows with a non-empty ref and label (label cut to 40 chars)."""
+
+    rows: list[dict[str, str]] = []
+    for value in values if isinstance(values, (list, tuple)) else ():
+        if not isinstance(value, Mapping):
+            continue
+        ref = str(value.get("ref") or "").strip()
+        label = str(value.get("label") or "").strip()[:COMPONENT_LABEL_MAX]
+        if ref and label:
+            rows.append({"ref": ref, "label": label})
+    return rows
+
+
+def component_labels(item: Mapping[str, Any]) -> list[str]:
+    """Component labels of one evidence item in cited order, repeats as a count ("梁段 ×12")."""
+
+    counts: dict[str, int] = {}
+    for row in evidence_components(item.get("components")):
+        counts[row["label"]] = counts.get(row["label"], 0) + 1
+    return [label if count == 1 else f"{label} ×{count}" for label, count in counts.items()]
 
 
 def utc_timestamp() -> str:
@@ -319,6 +371,8 @@ def normalize_finding_record(
             "drawing_title": _text_or_none(item.get("drawing_title")),
             "handles": [str(value) for value in item.get("handles") or ()],
             "fact_refs": [str(value) for value in item.get("fact_refs") or ()],
+            "object_refs": [str(value) for value in item.get("object_refs") or ()],
+            "components": evidence_components(item.get("components")),
             "note": _text_or_none(item.get("note")),
             "boxes": [
                 [float(number) for number in box]
@@ -406,6 +460,9 @@ def finding_http_row(
             "drawing_number": numbers.get(str(item.get("drawing_id") or "")) or None,
             "drawing_title": item.get("drawing_title"),
             "handles": list(item.get("handles") or ()),
+            "fact_refs": list(item.get("fact_refs") or ()),
+            "object_refs": list(item.get("object_refs") or ()),
+            "components": evidence_components(item.get("components")),
             "note": item.get("note"),
             "boxes": [[float(number) for number in box] for box in item.get("boxes") or ()],
         }
@@ -463,6 +520,8 @@ __all__ = [
     "RECORD_FIELDS",
     "ReviewFindingsStore",
     "SEVERITY_RANK",
+    "component_labels",
+    "evidence_components",
     "finding_display_item",
     "finding_drawing_ids",
     "finding_http_row",

@@ -543,7 +543,7 @@ def build_full_catalog(
     findings_store: Any | None = None,
     compiler_outputs_dir: Any | None = None,
 ) -> CapabilityRegistry:
-    del view_service, view_scope, view_renderer
+    del view_scope, view_renderer
     del validation_engine, validation_context_resolver
     bound = {
         **extract_executors(index, intake_port=intake_port),
@@ -555,6 +555,7 @@ def build_full_catalog(
             plan_inbox=plan_inbox,
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
+            view_service=view_service,
         ),
         **plan_documents_executors(
             plan_inbox=plan_inbox,
@@ -1315,10 +1316,12 @@ def _findings_record_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         category="view",
         discipline="common",
         purpose=(
-            "记录模型审查方案得出的问题，每条必须带方案原文引用和图纸证据（图号 + CAD handle）；"
+            "记录模型审查方案得出的问题，每条必须带方案原文引用和图纸证据"
+            "（图号 + CAD handle / fact_ref / object_ref）；"
             "只写审查问题库，不写 Ground。上限：findings≤20 条，withdraw_finding_ids≤20 条；"
             "title≤60 字，label≤16 字，reason≤400 字，suggestion≤200 字，quote≤200 字，"
-            "note≤120 字；evidence 1～6 项（仅 plan_internal 可省略），每项 handles≤12"
+            "note≤120 字；evidence 1～6 项（仅 plan_internal 可省略），"
+            "每项 handles、fact_refs、object_refs 去重后各只解析前 12 个"
         ),
         input_schema=REVIEW_FINDINGS_RECORD_INPUT,
         output_schema=envelope_output_schema(RECORD_DATA_PROPERTIES),

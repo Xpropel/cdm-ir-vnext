@@ -316,17 +316,27 @@ const recorded = wireEnvelope("review_findings_record", {
       resolved_handles: ["A8257"],
       unresolved_handles: ["FFFF"],
     },
+    {
+      finding_id: "rf-3",
+      title: "柱表与平面柱编号核对",
+      severity: "low",
+      drawing_ids: ["57C41"],
+      unresolved_handles: [],
+      unresolved_count: 3,
+    },
   ],
-  rejected: [{ index: 2, reason: "quote_not_found" }],
+  rejected: [{ index: 3, reason: "quote_not_found" }, { index: 4, reason: "duplicate_in_call" }],
   withdrawn: [],
   open_count: 5,
 });
 assert.ok(recorded);
 const recordOut = formatEnvelopeOut(recorded).split("\n");
-assert.equal(resolveCardSummary(recorded, "fallback"), "记录 2 条 · 拒绝 1 条 · 严重 1 · 高 1 · 未关闭共 5 条");
+assert.equal(resolveCardSummary(recorded, "fallback"), "记录 3 条 · 拒绝 2 条 · 严重 1 · 高 1 · 低 1 · 未关闭共 5 条");
 assert.ok(recordOut.includes("[高] 方案未写明 BPB01 筏板厚度 600mm · 6D8D4"));
-assert.ok(recordOut.includes("[严重] 后浇带位置与图纸不符 · 6D8D4、7A1 · 1 个 handle 未定位"));
-assert.ok(recordOut.includes("第 3 条未记录：方案原文未找到"));
+assert.ok(recordOut.includes("[严重] 后浇带位置与图纸不符 · 6D8D4、7A1 · 1 个引用未定位"));
+assert.ok(recordOut.includes("[低] 柱表与平面柱编号核对 · 57C41 · 3 个引用未定位"));
+assert.ok(recordOut.includes("第 4 条未记录：方案原文未找到"));
+assert.ok(recordOut.includes("第 5 条未记录：与本次调用中的另一条重复"));
 
 const listed = wireEnvelope("review_findings_list", {
   findings: [
@@ -370,7 +380,12 @@ const revealed = wireEnvelope("ui_reveal_findings", {
   drawing_id: "6D8D4",
   drawing_title: "水池处筏板基础底板配筋图",
   revealed: [{ finding_id: "rf-1", label: "筏板厚度", severity: "high", box_count: 2 }],
-  skipped: [{ finding_id: "rf-9", reason: "evidence_unresolved" }],
+  skipped: [
+    { finding_id: "rf-9", reason: "evidence_unresolved" },
+    { finding_id: "rf-10", reason: "not_found" },
+    { finding_id: "rf-11", reason: "withdrawn" },
+    { finding_id: "rf-12", reason: "no_evidence_on_drawing" },
+  ],
 });
 assert.ok(revealed);
 assert.equal(revealed.status, "ok");
@@ -378,6 +393,9 @@ assert.equal(resolveCardSummary(revealed, "fallback"), "图纸 6D8D4 水池处�
 const revealOut = formatEnvelopeOut(revealed).split("\n");
 assert.ok(revealOut.includes("[高] 筏板厚度 · 2 个框"));
 assert.ok(revealOut.includes("跳过 rf-9：图纸证据无法定位"));
+assert.ok(revealOut.includes("跳过 rf-10：问题库中没有这条问题"));
+assert.ok(revealOut.includes("跳过 rf-11：问题已撤回"));
+assert.ok(revealOut.includes("跳过 rf-12：这张图上没有它的证据"));
 assert.doesNotMatch(formatEnvelopeOut(revealed), /focus_bbox|boxes/);
 
 const undelivered = wireEnvelope("ui_reveal_findings", {

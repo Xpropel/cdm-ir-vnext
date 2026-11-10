@@ -371,6 +371,10 @@ const CATEGORY_LABELS: Readonly<Record<string, string>> = {
 const REASON_LABELS: Readonly<Record<string, string>> = {
   quote_not_found: "方案原文未找到",
   evidence_unresolved: "图纸证据无法定位",
+  duplicate_in_call: "与本次调用中的另一条重复",
+  not_found: "问题库中没有这条问题",
+  withdrawn: "问题已撤回",
+  no_evidence_on_drawing: "这张图上没有它的证据",
   frontend_not_connected: "界面未连接",
 };
 
@@ -467,8 +471,10 @@ function formatRecordLines(data: Record<string, unknown>): string[] {
   const lines = [head.join(" · ")];
   for (const row of recorded) {
     const drawings = (Array.isArray(row.drawing_ids) ? row.drawing_ids : []).map(String).join("、");
-    const unresolved = listLength(row.unresolved_handles);
-    lines.push([findingHead(row), drawings, unresolved ? `${unresolved} 个 handle 未定位` : ""]
+    const unresolved = typeof row.unresolved_count === "number"
+      ? row.unresolved_count
+      : listLength(row.unresolved_handles);
+    lines.push([findingHead(row), drawings, unresolved > 0 ? `${unresolved} 个引用未定位` : ""]
       .filter(Boolean).join(" · "));
   }
   for (const row of rejected) {

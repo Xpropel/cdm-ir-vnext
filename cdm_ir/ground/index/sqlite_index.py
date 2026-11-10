@@ -360,6 +360,29 @@ class GroundIndex:
                     loaded[record_id] = self._read_locator((relative, offset, length), stream)
         return [loaded.get(record_id) for record_id in ids]
 
+    def latest_record_ids(self, stable_keys: Sequence[str]) -> dict[str, str]:
+        """Record id of the highest revision of each stable key; unknown keys are left out.
+
+        Record ids are ``<stable_key>@<revision>`` (``kernel.contracts.revision_id``),
+        so each key is one range search on the ``record_id`` unique index.
+        """
+
+        keys = list(dict.fromkeys(str(item) for item in stable_keys if str(item or "").strip()))
+        found: dict[str, str] = {}
+        if not keys:
+            return found
+        with closing(self._connect()) as connection:
+            for key in keys:
+                row = connection.execute(
+                    """SELECT record_id FROM facts
+                       WHERE record_id >= ? AND record_id < ? AND stable_key = ?
+                       ORDER BY revision DESC LIMIT 1""",
+                    (key + "@", key + "A", key),
+                ).fetchone()
+                if row is not None:
+                    found[key] = str(row[0])
+        return found
+
     def query(
         self,
         *,

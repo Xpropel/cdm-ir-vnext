@@ -33,6 +33,9 @@ export const CHIP_MAX_WIDTH = 220;
 
 type BoxLike = readonly [number, number, number, number];
 
+/** A server-named component ("柱 KZ-1") and how many cited refs carry that name. */
+export type ComponentCount = { label: string; count: number };
+
 export type FindingEvidence = {
   drawing_id: string;
   drawing_title: string | null;
@@ -41,6 +44,7 @@ export type FindingEvidence = {
   handles: string[];
   note: string | null;
   boxes: WorldBox[];
+  components: ComponentCount[];
 };
 
 /** One finding as drawn on one drawing; `boxes` only ever holds that drawing's boxes. */
@@ -200,9 +204,32 @@ function normalizeEvidence(raw: unknown): FindingEvidence[] {
         : [],
       note: text(row.note),
       boxes: normalizeBoxes(row.boxes),
+      components: componentCounts(row.components),
     });
   }
   return evidence;
+}
+
+/**
+ * Component names of one evidence item in cited order, repeats folded into a
+ * count. Accepts `{ref, label}` rows, plain labels and `{label, count}` rows.
+ */
+export function componentCounts(raw: unknown): ComponentCount[] {
+  if (!Array.isArray(raw)) return [];
+  const counts = new Map<string, number>();
+  for (const entry of raw) {
+    const row = typeof entry === "string" ? { label: entry } : record(entry);
+    const label = typeof row?.label === "string" ? row.label.trim() : "";
+    if (!label) continue;
+    const count = typeof row?.count === "number" && Number.isInteger(row.count) && row.count > 0 ? row.count : 1;
+    counts.set(label, (counts.get(label) ?? 0) + count);
+  }
+  return [...counts].map(([label, count]) => ({ label, count }));
+}
+
+/** "梁段 ×12" for a repeated component, the bare label otherwise. */
+export function componentText(item: ComponentCount): string {
+  return item.count > 1 ? `${item.label} ×${item.count}` : item.label;
 }
 
 /**

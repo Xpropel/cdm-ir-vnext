@@ -1,8 +1,15 @@
-import { categoryLabel, severityLabel, sheetHeading, type FindingMark } from "./findingMarks";
+import {
+  categoryLabel,
+  componentText,
+  severityLabel,
+  sheetHeading,
+  type FindingMark,
+} from "./findingMarks";
 
 export type PopoverPlacement = { left: number; top: number; width: number; maxHeight: number };
 
 const HANDLES_SHOWN = 12;
+const COMPONENTS_SHOWN = 6;
 
 export function FindingPopover({
   mark,
@@ -18,7 +25,9 @@ export function FindingPopover({
   onLocatePlan: () => void;
 }) {
   const planSource = [mark.plan_title, mark.plan_section].filter(Boolean).join(" · ");
-  const evidence = mark.evidence.filter((item) => item.handles.length || item.note);
+  const evidence = mark.evidence.filter(
+    (item) => item.handles.length || item.note || item.boxes.length || item.components.length,
+  );
   const canLocate = Boolean(mark.plan_quote || mark.plan_section);
   return (
     <div
@@ -65,26 +74,37 @@ export function FindingPopover({
       ) : null}
       {evidence.length ? (
         <section>
-          <h4>证据图元</h4>
+          <h4>图纸证据</h4>
           <ul className="cdm-finding-evidence">
-            {evidence.map((item, index) => (
-              <li key={`${item.drawing_id}:${index}`}>
-                <span>
-                  {sheetHeading(
-                    item.drawing_id,
-                    item.drawing_number ?? numberFor?.(item.drawing_id),
-                    item.drawing_title,
-                  )}
-                </span>
-                {item.handles.length ? (
-                  <code>
-                    {item.handles.slice(0, HANDLES_SHOWN).join(", ")}
-                    {item.handles.length > HANDLES_SHOWN ? ` 等 ${item.handles.length} 个` : ""}
-                  </code>
-                ) : null}
-                {item.note ? <small>{item.note}</small> : null}
-              </li>
-            ))}
+            {evidence.map((item, index) => {
+              const labels = item.components.map(componentText);
+              const total = item.components.reduce((sum, component) => sum + component.count, 0);
+              return (
+                <li key={`${item.drawing_id}:${index}`}>
+                  <span>
+                    {sheetHeading(
+                      item.drawing_id,
+                      item.drawing_number ?? numberFor?.(item.drawing_id),
+                      item.drawing_title,
+                    )}
+                  </span>
+                  {labels.length ? (
+                    <span>
+                      {labels.slice(0, COMPONENTS_SHOWN).join("、")}
+                      {labels.length > COMPONENTS_SHOWN ? ` 等 ${total} 个构件` : ""}
+                    </span>
+                  ) : item.handles.length ? (
+                    <code>
+                      {item.handles.slice(0, HANDLES_SHOWN).join(", ")}
+                      {item.handles.length > HANDLES_SHOWN ? ` 等 ${item.handles.length} 个` : ""}
+                    </code>
+                  ) : item.boxes.length ? (
+                    <small>图上标出 {item.boxes.length} 处</small>
+                  ) : null}
+                  {item.note ? <small>{item.note}</small> : null}
+                </li>
+              );
+            })}
           </ul>
         </section>
       ) : null}

@@ -166,6 +166,9 @@ def candidate(
         "record_id": record_id,
         "stable_key": record_id,
         "revision": 1,
+        "record_type": "GroundFact",
+        "origin": "deterministic",
+        "producer": "extract.structure_specialist_ground",
         "fact_kind": kind,
         "scope": {"project_ref": PROJECT_REF, "drawing_ref": drawing},
         "value": {
@@ -1083,7 +1086,10 @@ class HttpRouteTests(unittest.TestCase):
         self.assertEqual([item["drawing_id"] for item in row["evidence"]], ["6D8D4"])
         self.assertEqual(
             set(row["evidence"][0]),
-            {"drawing_id", "drawing_number", "drawing_title", "handles", "note", "boxes"},
+            {
+                "drawing_id", "drawing_number", "drawing_title", "handles", "fact_refs",
+                "object_refs", "components", "note", "boxes",
+            },
         )
         self.assertEqual(row["evidence"][0]["drawing_number"], "06/33")
 
