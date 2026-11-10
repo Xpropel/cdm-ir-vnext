@@ -878,6 +878,54 @@ class RegistryAndRuntimeTests(ReviewFixture):
         documents = self._run(registry, "ui.catalog.documents", {})
         self.assertEqual(documents["data"]["counts"]["plans"], 1)
 
+    def test_over_limit_pages_are_clamped_with_a_warning(self) -> None:
+        from cdm_ir.capabilities.runtime import ToolRuntimeDenied
+        from cdm_ir.vnext.ports import build_capability_registry
+
+        registry = build_capability_registry(
+            self.index,
+            plan_inbox=self.inbox,
+            compiler_outputs_dir=self.outputs,
+            findings_store=self.store,
+        )
+        # The review.* tools hold drawing candidates to the full extraction
+        # contract, which these fixture candidates do not meet: page them from
+        # an index that holds only the plan.
+        plan_only = build_capability_registry(
+            FakeGroundIndex([row for row in ground_records() if row["fact_kind"] == "plan_doc"]),
+        )
+        self.record_ok(slab_finding())
+        calls = {
+            "review.drawing_evidence_for_plan": (
+                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 50,
+            ),
+            "review.full_plan_against_drawings": (
+                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 20,
+            ),
+            "review.findings.list": (registry, {"limit": 60}, "limit", 50),
+            "plan.locate": (
+                registry, {"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "limit": 60}, "limit", 20,
+            ),
+            "plan.search": (registry, {"text": "C35", "limit": 60}, "limit", 20),
+            "plan.list": (registry, {"limit": 60}, "limit", 20),
+        }
+        for capability_id, (target, parameters, field, cap) in calls.items():
+            output = self._run(target, capability_id, parameters)
+            self.assertIn(output["status"], {"ok", "truncated", "empty"}, (capability_id, output))
+            self.assertIn(f"{field} 60 超过每页上限 {cap}，已按 {cap} 返回", " ".join(output["warnings"]), capability_id)
+            if output["data"].get("page"):
+                self.assertEqual(output["data"]["page"]["limit"], cap, capability_id)
+            spec, _executor = target.resolve(capability_id, "1.0.0")
+            self.assertIn(f"最多 {cap}", spec.purpose, capability_id)
+        within = self._run(plan_only, "review.drawing_evidence_for_plan", {
+            "inbox_entry_id": ENTRY_ID, "filters": {"limit": 50},
+        })
+        self.assertFalse([item for item in within["warnings"] if "超过每页上限" in item])
+        with self.assertRaises(ToolRuntimeDenied):
+            self._run(plan_only, "review.drawing_evidence_for_plan", {
+                "inbox_entry_id": ENTRY_ID, "filters": {"limit": 0},
+            })
+
     def test_dsh_wire_names_map_back_to_dotted_ids(self) -> None:
         from cdm_ir.vnext.desktop_bridge.sessions import _dsh_tool_name, capability_id_from_tool_name
 

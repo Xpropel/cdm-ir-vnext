@@ -22,28 +22,21 @@ import {
 } from "../primitives/icons/index";
 import { ToolRow, type ToolRowState, type ToolRowVariant } from "./ToolRow";
 
-const VARIANT_TITLES: Record<ToolRowVariant, string> = {
-  search: "搜索",
-  read: "读取",
-  bash: "终端",
-  write: "写入",
-  edit: "编辑",
-  code: "代码",
-  others: "工具调用",
-};
-
 const TOOL_VARIANTS: Record<string, ToolRowVariant> = {
   bash: "bash",
   pwsh: "bash",
   read: "read",
+  read_image: "read",
   web_fetch: "read",
   web_search: "search",
   grep: "search",
   glob: "search",
   write: "write",
   edit: "edit",
+  str_replace_editor: "edit",
   run_code: "code",
   "ui.show_sheet": "read",
+  "ui.show_scene": "read",
   "ui.catalog.sheets": "read",
   "ui.catalog.regions": "read",
   "ui.state.get": "read",
@@ -52,6 +45,7 @@ const TOOL_VARIANTS: Record<string, ToolRowVariant> = {
   "view.object.properties": "read",
   "ground.search_text": "search",
   "ground.query": "search",
+  "ground.expand": "read",
   "plan.list": "read",
   "plan.read": "read",
   "plan.sections": "read",
@@ -140,7 +134,7 @@ export const GenericToolCard = memo(function GenericToolCard({
   const envelope = parseToolEnvelope(output);
   const capabilityId = envelope?.capabilityId || canonicalCapabilityId(toolName);
   const variant = classifyTool(capabilityId);
-  const title = toolTitle(capabilityId) || VARIANT_TITLES[variant];
+  const title = toolTitle(capabilityId);
   const resolved = cardState(state, envelope?.status);
   const argSummary = summarizeToolArgs(capabilityId, argsRaw) || deriveSummary(variant, argsRaw);
   const emptyCopy = emptyCopyFor(capabilityId);
@@ -164,6 +158,7 @@ export const GenericToolCard = memo(function GenericToolCard({
       toolName={toolName}
       icon={VARIANT_ICONS[variant]}
       title={title}
+      titleTooltip={capabilityId}
       summary={summary}
       body={body}
       output={outText}

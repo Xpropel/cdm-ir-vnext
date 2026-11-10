@@ -10,6 +10,7 @@ import {
   neighborPaneId,
   paneGridLayout,
   restoredSessionView,
+  sessionRegionId,
 } from "./viewState.ts";
 
 assert.deepEqual(
@@ -67,14 +68,31 @@ assert.deepEqual(
 );
 
 assert.deepEqual(
-  restoredSessionView(null),
+  restoredSessionView(null, [{ region_id: "region-history" }]),
   { kind: "sheet", regionId: null },
 );
 
 assert.deepEqual(
-  restoredSessionView("region-history"),
+  restoredSessionView("region-history", [{ region_id: "region-history" }]),
   { kind: "working_set", regionId: "region-history" },
 );
+
+assert.deepEqual(
+  restoredSessionView("84194", []),
+  { kind: "sheet", regionId: null },
+  "a drawing id stored as the session region (sheet without working sets) opens the full sheet",
+);
+
+assert.deepEqual(
+  restoredSessionView("region-gone", [{ region_id: "region-history" }]),
+  { kind: "sheet", regionId: null },
+  "an unknown working set falls back to the full sheet instead of a 404 render",
+);
+
+assert.equal(sessionRegionId("sheet", null), null);
+assert.equal(sessionRegionId("sheet", "region-last"), null, "full-sheet views carry no region");
+assert.equal(sessionRegionId("working_set", "region-last"), "region-last");
+assert.equal(sessionRegionId("working_set", ""), null);
 
 assert.equal(createPaneId([]), "pane-1");
 assert.equal(createPaneId(["pane-1"]), "pane-2");

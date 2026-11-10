@@ -1,5 +1,5 @@
 # when_to_use
-回顾已记录的审查问题时调用。可按 inbox_entry_id、drawing_id（或正式图号）、severities、status（open/withdrawn/all，默认 open）过滤；limit 1～50，默认 20。卡片含 finding_id、标题、严重度、类别、理由、方案引用和证据图纸，不含坐标；counts 给按严重度、按图纸的计数。只读可同轮并行。
+回顾已记录的审查问题时调用。可按 inbox_entry_id、drawing_id（或正式图号）、severities、status（open/withdrawn/all，默认 open）过滤；limit 默认 20，最多 50（传更大值按 50 返回）。卡片含 finding_id、标题、严重度、类别、理由、方案引用和证据图纸，不含坐标；counts 给按严重度、按图纸的计数。只读可同轮并行。
 
 # do_not
 不要把卡片当图纸事实再写回。要在图上显示用 ui.reveal_findings，不要自己拼坐标；修改或撤回用 review.findings.record。

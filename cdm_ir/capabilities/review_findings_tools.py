@@ -20,7 +20,7 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
-from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index
+from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index, clamp_page_limit
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
 from cdm_ir.review.evidence_boxes import (
@@ -169,7 +169,10 @@ REVIEW_FINDINGS_LIST_INPUT = {
             "items": {"type": "string", "enum": list(FINDING_SEVERITIES)},
         },
         "status": {"type": "string", "enum": list(LIST_STATUSES)},
-        "limit": {"type": "integer", "minimum": 1, "maximum": LIST_LIMIT_MAX},
+        "limit": {
+            "type": "integer", "minimum": 1,
+            "description": f"最多 {LIST_LIMIT_MAX} 条，超出按 {LIST_LIMIT_MAX} 返回",
+        },
     },
 }
 _OBJECT_LIST = {"type": "array", "items": {"type": "object"}}
@@ -381,7 +384,9 @@ def make_findings_list_executor(
             if drawing_token else None
         )
         status = str(parameters.get("status") or "open")
-        limit = int(parameters.get("limit") or LIST_LIMIT_DEFAULT)
+        limit, limit_warnings = clamp_page_limit(
+            int(parameters.get("limit") or LIST_LIMIT_DEFAULT), LIST_LIMIT_MAX,
+        )
         rows = findings_store.query(
             inbox_entry_id=str(parameters.get("inbox_entry_id") or "").strip() or None,
             drawing_id=drawing_id,
@@ -426,14 +431,15 @@ def make_findings_list_executor(
         if not rows:
             return wrap_empty(
                 LIST_ID, "没有符合条件的审查问题。", data,
+                warnings=limit_warnings,
                 next_hints=[{"tool": "review.findings.record", "why": "先记录审查问题"}],
             )
         if len(cards) < len(rows):
             return wrap_truncated(
                 LIST_ID, summary, data, counts=counts,
-                warnings=["结果已截断：用 severities / drawing_id / inbox_entry_id 缩小范围。"],
+                warnings=[*limit_warnings, "结果已截断：用 severities / drawing_id / inbox_entry_id 缩小范围。"],
             )
-        return wrap_ok(LIST_ID, summary, data, counts=counts)
+        return wrap_ok(LIST_ID, summary, data, counts=counts, warnings=limit_warnings)
 
     execute_findings_list.capability_id = LIST_ID
     execute_findings_list.enabled = True

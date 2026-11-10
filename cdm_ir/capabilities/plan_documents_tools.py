@@ -24,6 +24,7 @@ from cdm_ir.capabilities.plan_tools import (
     _latest_facts,
     _resolve_index,
     _value,
+    clamp_page_limit,
 )
 from cdm_ir.capabilities.review_findings_tools import (
     compact_text,
@@ -88,7 +89,10 @@ PLAN_LOCATE_INPUT = {
             "items": {"type": "string", "minLength": 1, "maxLength": 40},
             "description": "只在这些图纸里找（drawing_id 或正式图号）",
         },
-        "limit": {"type": "integer", "minimum": 1, "maximum": LOCATE_LIMIT_MAX},
+        "limit": {
+            "type": "integer", "minimum": 1,
+            "description": f"最多 {LOCATE_LIMIT_MAX} 条，超出按 {LOCATE_LIMIT_MAX} 返回",
+        },
     },
 }
 _OBJECT_LIST = {"type": "array", "items": {"type": "object"}}
@@ -392,7 +396,10 @@ def make_plan_locate_executor(
                     "Ground 索引不支持完整扫描，拒绝返回可能截断的图纸候选。",
                     details={"reason": str(error)},
                 )
-        limit = int(parameters.get("limit") or LOCATE_LIMIT_DEFAULT)
+        limit, limit_warnings = clamp_page_limit(
+            int(parameters.get("limit") or LOCATE_LIMIT_DEFAULT), LOCATE_LIMIT_MAX,
+            more="要看更多候选请换更具体的 query 或加 drawing_ids。",
+        )
         ranked = rank_candidates(records, tokens, catalog=catalog, drawing_ids=wanted)
         candidates = [card for _score, card in ranked[:limit]]
         data = {"inbox_entry_id": entry_id, "plan": plan, "candidates": candidates}
@@ -403,6 +410,7 @@ def make_plan_locate_executor(
                 LOCATE_ID,
                 "没有找到与该段方案原文共享编号、数值或术语的图纸候选。",
                 data,
+                warnings=limit_warnings,
                 recovery_hint=(
                     "换更具体的 query（构件编号、强度等级、尺寸），或用 "
                     "review.drawing_evidence_for_plan 分页浏览图纸候选。"
@@ -419,6 +427,7 @@ def make_plan_locate_executor(
                 total=len(ranked), returned=len(candidates), truncated=len(ranked) > len(candidates),
             ),
             refs=refs,
+            warnings=limit_warnings,
             next_hints=[
                 {"tool": "review.findings.record", "why": "把确认的问题连同 handles/fact_refs 记下"},
             ],

@@ -26,6 +26,7 @@ from cdm_ir.capabilities.plan_tools import (
     _latest_facts,
     _resolve_index,
     _value,
+    clamp_page_limit,
 )
 from cdm_ir.disciplines.structure.extractors.contracts import (
     CANDIDATE_SCHEMA_VERSION,
@@ -155,12 +156,16 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
                 "invalid_args",
                 "filters.offset 和 filters.limit 必须是整数。",
             )
-        if offset < 0 or not 1 <= limit <= MAX_EVIDENCE_CARDS:
+        if offset < 0 or limit < 1:
             return wrap_error(
                 DRAWING_EVIDENCE_CAPABILITY_ID,
                 "invalid_args",
-                f"offset 必须为非负整数，limit 必须在1～{MAX_EVIDENCE_CARDS}之间。",
+                f"offset 必须为非负整数，limit 必须为正整数（每页最多 {MAX_EVIDENCE_CARDS}）。",
             )
+        limit, limit_warnings = clamp_page_limit(
+            limit, MAX_EVIDENCE_CARDS, field="filters.limit",
+            more="继续翻页请用 filters.offset = page.next_offset。",
+        )
         index = _resolve_index(context, bound_index)
         if index is None:
             return wrap_error(
@@ -269,6 +274,7 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
         if not cards:
             return wrap_empty(
                 DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, refs=refs,
+                warnings=limit_warnings,
             )
         if next_offset is not None:
             return wrap_truncated(
@@ -279,10 +285,11 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
                     "limit": limit,
                     "next": next_offset,
                 },
+                warnings=limit_warnings,
             )
         return wrap_ok(
             DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
-            counts=counts, refs=refs,
+            counts=counts, refs=refs, warnings=limit_warnings,
         )
 
     execute_drawing_evidence.capability_id = DRAWING_EVIDENCE_CAPABILITY_ID
@@ -390,7 +397,11 @@ def make_full_plan_review_executor(bound_index: Any | None = None):
         )
         findings = _filter_findings(review.get("findings") or (), parameters.get("filters"))
         findings.sort(key=_finding_sort_key)
-        limit = _finding_limit(parameters.get("filters"))
+        limit, limit_warnings = clamp_page_limit(
+            _finding_limit(parameters.get("filters")), MAX_FINDING_CARDS, field="filters.limit",
+            more="继续翻页请用 filters.offset = page.next_offset。",
+        )
+        warnings.extend(limit_warnings)
         offset = _finding_offset(parameters.get("filters"))
         page_findings = findings[offset:offset + limit]
         cards = [_finding_card(item) for item in page_findings]
@@ -564,9 +575,10 @@ def _validate_parameters(parameters: Mapping[str, Any]) -> dict[str, Any] | None
             limit = int(filters.get("limit") or MAX_FINDING_CARDS)
         except (TypeError, ValueError):
             return wrap_error(CAPABILITY_ID, "invalid_args", "filters.limit 必须是正整数。")
-        if not 1 <= limit <= MAX_FINDING_CARDS:
+        if limit < 1:
             return wrap_error(
-                CAPABILITY_ID, "invalid_args", f"filters.limit 必须在 1～{MAX_FINDING_CARDS} 之间。",
+                CAPABILITY_ID, "invalid_args",
+                f"filters.limit 必须是正整数（每页最多 {MAX_FINDING_CARDS}）。",
             )
         try:
             offset = int(filters.get("offset") or 0)

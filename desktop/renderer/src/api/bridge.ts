@@ -206,7 +206,8 @@ export type SessionProvider = string;
 export type CreateSessionBody = {
   project_id: string;
   drawing_id: string;
-  region_id: string;
+  /** Working-set region only; null for a full-sheet view. */
+  region_id?: string | null;
   skill_ids?: string[];
   allowed_object_types?: string[];
   provider?: SessionProvider | "live";

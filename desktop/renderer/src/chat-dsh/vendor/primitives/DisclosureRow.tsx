@@ -7,6 +7,8 @@ import css from './DisclosureRow.module.css'
 export interface DisclosureRowProps {
   icon: ReactNode
   title: string
+  /** Native hover text for the title. */
+  titleTooltip?: string | undefined
   open: boolean
   expandable: boolean
   onToggle: () => void
@@ -33,6 +35,7 @@ export interface DisclosureRowProps {
 export function DisclosureRow({
   icon,
   title,
+  titleTooltip,
   open,
   expandable,
   onToggle,
@@ -95,7 +98,7 @@ export function DisclosureRow({
             {leading}
           </span>
         )}
-        <span className={clsx(css.title, titleClassName)}>{title}</span>
+        <span className={clsx(css.title, titleClassName)} title={titleTooltip}>{title}</span>
         {(keepContentWhenOpen || !open) && collapsedContent}
       </div>
       {open && children}

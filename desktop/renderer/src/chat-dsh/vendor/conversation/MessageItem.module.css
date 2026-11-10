@@ -28,6 +28,27 @@
   color: var(--dsw-alias-label-primary);
 }
 
+/* Context the bridge attached to the turn (plan library, pick, box): one muted
+   caption under the bubble; the attached line itself is the tooltip. */
+.contextChips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: -4px;
+}
+
+.contextChip {
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: default;
+}
+
 .contextRow {
   padding: 2px 0;
 }

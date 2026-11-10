@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import {
+  chooseFocusViewport,
   clientToWorld,
+  containZoom,
   displayedPixelSize,
+  drawerFreeRect,
   inflateRect,
   pngToDisplayed,
   verifyCoordContract,
@@ -162,6 +165,60 @@ verifyCoordContract();
   const whole = viewportForWorldBox(VIEW, VIEW, PIXELS, 0, safe, options);
   const plain = viewportForWorldBox(VIEW, VIEW, PIXELS, 0, safe, { marginPx: 32, maxZoom: 2.5 });
   assert.equal(whole.zoom, plain.zoom);
+}
+
+// The drawer-free area: open drawers are cut off the sides (client rects →
+// wrap-local), closed or non-overlapping ones are ignored, and a sliver falls
+// back to the whole width.
+{
+  const wrap = { left: 0, top: 48, right: 1440, bottom: 860, width: 1440, height: 812 };
+  const chrome = { top: 48, bottom: 56 };
+  const leftDrawer = { left: 14.4, top: 58, right: 316.8, bottom: 850, width: 302.4 };
+  const rightDrawer = { left: 1065.6, top: 58, right: 1425.6, bottom: 850, width: 360 };
+  assert.deepEqual(drawerFreeRect(wrap, null, null, chrome), { left: 0, top: 48, width: 1440, height: 708 });
+  const both = drawerFreeRect(wrap, leftDrawer, rightDrawer, chrome);
+  near(both.left, 316.8, "left drawer cut");
+  near(both.width, 1065.6 - 316.8, "right drawer cut");
+  assert.deepEqual(drawerFreeRect(wrap, null, rightDrawer, chrome), { left: 0, top: 48, width: 1065.6, height: 708 });
+  const collapsed = { ...rightDrawer, left: 1425.6, width: 0 };
+  assert.equal(drawerFreeRect(wrap, null, collapsed, chrome).width, 1440, "a zero-width (closing) drawer covers nothing");
+  const elsewhere = { ...rightDrawer, top: 900, bottom: 1000 };
+  assert.equal(drawerFreeRect(wrap, null, elsewhere, chrome).width, 1440, "a drawer below the wrap covers nothing");
+  const rightPane = { left: 720, top: 48, right: 1440, bottom: 860, width: 720, height: 812 };
+  const paneRect = drawerFreeRect(rightPane, leftDrawer, rightDrawer, chrome);
+  assert.equal(paneRect.left, 0, "the left drawer does not reach the right-hand pane");
+  near(paneRect.width, 1065.6 - 720, "the right drawer still cuts it");
+  const narrow = { left: 0, top: 0, right: 700, bottom: 600, width: 700, height: 600 };
+  const sliver = drawerFreeRect(narrow, { ...leftDrawer, right: 300 }, { ...rightDrawer, left: 450 }, chrome);
+  assert.deepEqual([sliver.left, sliver.width], [0, 700], "under 240 px left: frame against the whole width");
+}
+
+// containZoom is fit-to-window for the displayed (rotated) sheet.
+near(containZoom(PIXELS, 0, 1440, 812), Math.min(1440 / 4862, 812 / 3439), "landscape contain zoom");
+near(containZoom(PIXELS, 90, 1440, 812), Math.min(1440 / 3439, 812 / 4862), "rotated sides swap");
+
+// chooseFocusViewport: the first frame whose keep box lands inside the safe
+// area at or above floorZoom wins; the last frame is used regardless.
+{
+  const safe = { left: 0, top: 48, width: 1066, height: 708 };
+  const floorZoom = containZoom(PIXELS, 0, 1440, 812);
+  const options = { marginPx: 32, maxZoom: 2.5, minZoom: 0.05, minVisibleFraction: 0.25, floorZoom };
+  const note = { frame: NOTE_6B8DC, keep: NOTE_6B8DC };
+  const sheet = { frame: VIEW, keep: VIEW };
+  const single = chooseFocusViewport([sheet], VIEW, PIXELS, 0, safe, options);
+  assert.equal(single.index, 0, "a lone frame is always used");
+  assert.ok(single.viewport.zoom < floorZoom, "even below the floor");
+  const fallback = chooseFocusViewport([sheet, note], VIEW, PIXELS, 0, safe, options);
+  assert.equal(fallback.index, 1, "the whole sheet does not fit 1066 px at fit-to-window zoom: take the next frame");
+  const local = worldBoxToLocalRect(NOTE_6B8DC, fallback.viewport, VIEW, PIXELS, 0);
+  near(local.left + local.width / 2, safe.left + safe.width / 2, "fallback frame centred x", 1e-6);
+  const wide = { left: 0, top: 48, width: 1440, height: 708 };
+  const fits = chooseFocusViewport([sheet, note], VIEW, PIXELS, 0, wide, { ...options, floorZoom: 0.15 });
+  assert.equal(fits.index, 0, "a frame that fits above the floor wins");
+  assert.ok(fits.viewport.zoom >= 0.15);
+  const broken = { frame: [Number.NaN, 0, 1, 1], keep: [Number.NaN, 0, 1, 1] };
+  assert.equal(chooseFocusViewport([broken, note], VIEW, PIXELS, 0, safe, options).index, 1, "degenerate frames are skipped");
+  assert.equal(chooseFocusViewport([], VIEW, PIXELS, 0, safe, options), null);
 }
 
 // Degenerate frames and non-finite boxes yield no viewport rather than NaN pan.

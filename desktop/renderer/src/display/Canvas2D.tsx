@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
+  chooseFocusViewport,
   clientToWorld,
+  containZoom,
   displayedPixelSize,
+  drawerFreeRect,
   inflateRect,
   initialRotationForPixels,
   pngToDisplayed,
-  viewportForWorldBox,
   worldBoxToLocalRect,
   worldToLocal,
   worldToPng,
@@ -73,22 +75,16 @@ function clamp(value: number, min: number, max: number): number {
 
 /** Wrap-local area that no open drawer or canvas chrome covers. */
 function visibleCanvasRect(wrap: HTMLElement): PixelRect {
-  const box = wrap.getBoundingClientRect();
-  const drawerRect = (id: string): DOMRect | null => {
+  const openDrawer = (id: string): DOMRect | null => {
     const drawer = document.getElementById(id);
-    if (!drawer || drawer.dataset.open !== "true") return null;
-    const rect = drawer.getBoundingClientRect();
-    return rect.width > 0 && rect.bottom > box.top && rect.top < box.bottom ? rect : null;
+    return drawer?.dataset.open === "true" ? drawer.getBoundingClientRect() : null;
   };
-  let left = Math.max(0, (drawerRect("cdm-drawer-left")?.right ?? box.left) - box.left);
-  let right = Math.min(box.width, (drawerRect("cdm-drawer-right")?.left ?? box.right) - box.left);
-  if (right - left < Math.min(240, box.width / 2)) {
-    left = 0;
-    right = box.width;
-  }
-  const top = Math.min(CHROME_TOP_PX, box.height / 4);
-  const bottom = box.height - Math.min(CHROME_BOTTOM_PX, box.height / 4);
-  return { left, top, width: right - left, height: Math.max(1, bottom - top) };
+  return drawerFreeRect(
+    wrap.getBoundingClientRect(),
+    openDrawer("cdm-drawer-left"),
+    openDrawer("cdm-drawer-right"),
+    { top: CHROME_TOP_PX, bottom: CHROME_BOTTOM_PX },
+  );
 }
 
 function unionRect(a: PixelRect, b: PixelRect): PixelRect {
@@ -424,15 +420,19 @@ export function Canvas2D({ paneId }: { paneId: string }) {
     const frame = requestAnimationFrame(() => {
       const wrap = wrapRef.current;
       if (!wrap?.clientWidth || !wrap.clientHeight) return;
-      const next = viewportForWorldBox(focusRequest.bbox, viewBox, pixels, rotationRef.current, visibleCanvasRect(wrap), {
+      const rotation = rotationRef.current;
+      // A frame is shown no further out than fit-to-window; past that the next,
+      // tighter frame (the most severe finding) is used instead.
+      const chosen = chooseFocusViewport(focusRequest.frames, viewBox, pixels, rotation, visibleCanvasRect(wrap), {
         marginPx: FOCUS_MARGIN_PX,
         maxZoom: FOCUS_MAX_ZOOM,
         minZoom: MIN_ZOOM,
         minVisibleFraction: FOCUS_MIN_SHEET_FRACTION,
+        floorZoom: containZoom(pixels, rotation, wrap.clientWidth, wrap.clientHeight),
       });
-      if (next) {
-        commitZoom(next.zoom);
-        commitPan({ x: next.pan_x, y: next.pan_y });
+      if (chosen) {
+        commitZoom(chosen.viewport.zoom);
+        commitPan({ x: chosen.viewport.pan_x, y: chosen.viewport.pan_y });
       }
       settleViewFocus(focusRequest.seq, paneId);
     });

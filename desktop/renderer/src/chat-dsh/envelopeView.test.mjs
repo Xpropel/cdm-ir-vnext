@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   canonicalCapabilityId,
   emptyCopyFor,
@@ -235,8 +236,44 @@ assert.equal(canonicalCapabilityId("plan.read"), "plan.read");
 assert.equal(canonicalCapabilityId("bash"), "bash");
 assert.equal(toolTitle("ui_reveal_findings"), "图上标出问题");
 assert.equal(toolTitle("ui.catalog.documents"), "已上传资料");
-assert.equal(toolTitle("plan_annotate_review"), "方案批注副本");
-assert.equal(toolTitle("ui_show_sheet"), "ui_show_sheet");
+assert.equal(toolTitle("plan_annotate_review"), "生成批注版");
+assert.equal(toolTitle("plan_list"), "方案清单");
+assert.equal(toolTitle("plan.sections"), "方案目录");
+assert.equal(toolTitle("plan_search"), "方案检索");
+assert.equal(toolTitle("plan_cross_check"), "方案参数核对");
+assert.equal(toolTitle("ui_catalog_sheets"), "图纸清单");
+assert.equal(toolTitle("ui_catalog_regions"), "图纸区域");
+assert.equal(toolTitle("ui_show_sheet"), "打开图纸");
+assert.equal(toolTitle("ui__show_sheet"), "打开图纸", "legacy double-underscore wire name");
+assert.equal(toolTitle("ui_show_scene"), "打开三维");
+assert.equal(toolTitle("ui_state_get"), "界面状态");
+assert.equal(toolTitle("ui_selection_resolve"), "解析选中图元");
+assert.equal(toolTitle("ui_reset_view"), "复位视图");
+assert.equal(toolTitle("ground_query"), "图纸事实查询");
+assert.equal(toolTitle("ground_search_text"), "图纸文字检索");
+assert.equal(toolTitle("ground.expand"), "展开图纸事实");
+assert.equal(toolTitle("extract_axis_grid"), "图纸提取：轴网");
+assert.equal(toolTitle("view_object_card"), "视图：构件卡片");
+assert.equal(toolTitle("run_code"), "运行代码");
+assert.equal(toolTitle("extract_future_thing"), "图纸提取", "unknown extractor: family title");
+assert.equal(toolTitle("view.future.thing"), "视图");
+assert.equal(toolTitle("some_new_tool"), "工具调用", "unknown tool: generic title, never the raw id");
+assert.equal(toolTitle("constructor"), "工具调用");
+assert.equal(canonicalCapabilityId("ui__show_sheet"), "ui.show_sheet");
+
+// Every registered capability has its own Chinese title under both id forms.
+const dump = JSON.parse(readFileSync(new URL("../../../dsh/fixtures/capabilities.dump.json", import.meta.url), "utf8"));
+const capabilityIds = dump.result.map((row) => row.capability_id);
+assert.ok(capabilityIds.length >= 80, `capability dump rows: ${capabilityIds.length}`);
+for (const id of capabilityIds) {
+  const wire = toolWireName(id);
+  const title = toolTitle(id);
+  assert.match(title, /[\u4e00-\u9fff]/, `${id} has no Chinese title`);
+  assert.notEqual(title, id);
+  assert.notEqual(title, wire);
+  assert.equal(toolTitle(wire), title, `${wire} must resolve like ${id}`);
+  assert.equal(canonicalCapabilityId(wire), id, `${wire} has no explicit title`);
+}
 assert.equal(emptyCopyFor("plan_search"), PLAN_EMPTY_COPY);
 assert.equal(emptyCopyFor("plan_locate"), REVIEW_EMPTY_COPY["plan.locate"]);
 assert.equal(emptyCopyFor("bash"), "");

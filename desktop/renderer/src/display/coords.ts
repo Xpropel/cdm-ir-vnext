@@ -219,6 +219,39 @@ export type FocusFitOptions = {
   minVisibleFraction?: number;
 };
 
+/** Zoom at which the whole displayed sheet fits `width` × `height` (the fit-to-window zoom). */
+export function containZoom(pixelSize: PixelSize, rotation: DisplayRotation, width: number, height: number): number {
+  const [dispW, dispH] = displayedPixelSize(pixelSize, rotation);
+  return Math.min(width / Math.max(dispW, 1e-9), height / Math.max(dispH, 1e-9));
+}
+
+export type ClientRectLike = { left: number; top: number; right: number; bottom: number; width: number };
+
+/**
+ * Wrap-local area between the open drawers (client rects, null when closed)
+ * and inside the top/bottom canvas chrome. A drawer that does not overlap the
+ * wrap is ignored. When the drawers leave less than min(240, half the wrap)
+ * the whole width counts: nothing can be framed in a sliver.
+ */
+export function drawerFreeRect(
+  wrap: ClientRectLike & { height: number },
+  leftDrawer: ClientRectLike | null,
+  rightDrawer: ClientRectLike | null,
+  chrome: { top: number; bottom: number },
+): PixelRect {
+  const over = (rect: ClientRectLike | null): ClientRectLike | null =>
+    rect && rect.width > 0 && rect.bottom > wrap.top && rect.top < wrap.bottom ? rect : null;
+  let left = Math.max(0, (over(leftDrawer)?.right ?? wrap.left) - wrap.left);
+  let right = Math.min(wrap.width, (over(rightDrawer)?.left ?? wrap.right) - wrap.left);
+  if (right - left < Math.min(240, wrap.width / 2)) {
+    left = 0;
+    right = wrap.width;
+  }
+  const top = Math.min(chrome.top, wrap.height / 4);
+  const bottom = wrap.height - Math.min(chrome.bottom, wrap.height / 4);
+  return { left, top, width: right - left, height: Math.max(1, bottom - top) };
+}
+
 /**
  * Zoom and pan that centre a world box in `safe` (wrap-local CSS pixels, i.e.
  * the part of the canvas no drawer covers) with at least `marginPx` around it.
@@ -249,6 +282,46 @@ export function viewportForWorldBox(
     pan_x: safe.left + safe.width / 2 - cx * zoom,
     pan_y: safe.top + safe.height / 2 - cy * zoom,
   };
+}
+
+/** A focus frame (the box to centre) and the boxes that must end up on screen with it. */
+export type FocusFrame = { frame: BoxXyxy; keep: BoxXyxy };
+
+function rectWithin(inner: PixelRect, outer: PixelRect): boolean {
+  const slack = 1e-6;
+  return (
+    inner.left >= outer.left - slack
+    && inner.top >= outer.top - slack
+    && inner.left + inner.width <= outer.left + outer.width + slack
+    && inner.top + inner.height <= outer.top + outer.height + slack
+  );
+}
+
+/**
+ * Viewport for the first frame whose `keep` box lands wholly inside `safe`
+ * without zooming out past `floorZoom` (pass the fit-to-window zoom); the last
+ * frame is used regardless. A frame that only fits further out leaves part of
+ * what it shows under a drawer or off screen.
+ */
+export function chooseFocusViewport(
+  frames: readonly FocusFrame[],
+  view: ViewXyxy,
+  pixelSize: PixelSize,
+  rotation: DisplayRotation,
+  safe: PixelRect,
+  options: FocusFitOptions & { floorZoom?: number } = {},
+): { index: number; viewport: ViewportLike } | null {
+  for (let index = 0; index < frames.length; index += 1) {
+    const { frame, keep } = frames[index];
+    const last = index === frames.length - 1;
+    const minZoom = last ? options.minZoom : Math.max(options.minZoom ?? 0.05, options.floorZoom ?? 0);
+    const viewport = viewportForWorldBox(frame, view, pixelSize, rotation, safe, { ...options, minZoom });
+    if (!viewport) continue;
+    if (last || rectWithin(worldBoxToLocalRect(keep, viewport, view, pixelSize, rotation), safe)) {
+      return { index, viewport };
+    }
+  }
+  return null;
 }
 
 export function clampWorldBox(

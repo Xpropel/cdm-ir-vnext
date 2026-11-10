@@ -14,16 +14,18 @@ import {
   findingAtWorld,
   findingMarkFrom,
   focusBoxForBoxes,
+  focusFrameForBoxes,
   formalSheetNumber,
   groupFindingsByDrawing,
   marksInView,
   mergeMarks,
+  mostSevereMark,
   normalizeRevealCommand,
   normalizeSeverity,
   normalizeStoredFindings,
   normalizeWorldBox,
   placeChips,
-  revealFocusBox,
+  revealFocusFrames,
   severityLabel,
   severityRank,
   sheetHeading,
@@ -31,6 +33,7 @@ import {
   shownFindingIds,
   unionWorldBox,
 } from "./findingMarks.ts";
+import { chooseFocusViewport, containZoom, drawerFreeRect, viewportForWorldBox, worldBoxToLocalRect } from "./coords.ts";
 
 // ── Enums and Chinese labels (spec §1) ───────────────────────────────────────
 assert.deepEqual(SEVERITY_LABELS, { critical: "严重", high: "高", medium: "中", low: "低" });
@@ -314,41 +317,112 @@ assert.equal(boxInsideView([45700, 149700, 45800, 149740], VIEW_6D8D4), false);
 }
 
 {
-  // A reveal frames all its boxes while they fit in half the sheet each way,
-  // else the focused finding (the most severe when none is named). The
-  // bridge's tight focus_bbox only stands in when no item has a box.
+  // A reveal offers frames best first: every box together, then the most
+  // severe finding alone (a named focus only wins a severity tie). The bridge's
+  // tight focus_bbox only stands in when no item has a box.
   const scoped = { boxesAreForDrawing: true };
   const lineA = findingMarkFrom({ finding_id: "rf-a", title: "甲", severity: "high", boxes: [NOTE_6B8DC] }, "6D8D4", scoped);
   const lineB = findingMarkFrom({ finding_id: "rf-b", title: "乙", severity: "critical", boxes: [NOTE_A8257] }, "6D8D4", scoped);
-  const farCorner = findingMarkFrom(
-    { finding_id: "rf-c", title: "丙", severity: "low", boxes: [[44530, 148920, 44560, 148930]] },
-    "6D8D4",
-    scoped,
-  );
+  const corner = [44530, 148920, 44560, 148930];
+  const farCorner = findingMarkFrom({ finding_id: "rf-c", title: "丙", severity: "low", boxes: [corner] }, "6D8D4", scoped);
+  const otherHigh = findingMarkFrom({ finding_id: "rf-e", title: "戊", severity: "high", boxes: [corner] }, "6D8D4", scoped);
+  const frames = revealFocusFrames([lineA, lineB], "rf-a", VIEW_6D8D4);
   assert.deepEqual(
-    revealFocusBox([lineA, lineB], "rf-a", VIEW_6D8D4),
-    focusBoxForBoxes([NOTE_6B8DC, NOTE_A8257], VIEW_6D8D4),
-    "neighbouring findings are framed together",
+    frames.map((item) => item.frame),
+    [focusBoxForBoxes([NOTE_6B8DC, NOTE_A8257], VIEW_6D8D4), focusBoxForBoxes([NOTE_A8257], VIEW_6D8D4)],
+    "together first, then the critical finding although the high one is named",
   );
+  assert.deepEqual(frames[0].keep, unionWorldBox([NOTE_6B8DC, NOTE_A8257]), "keep is the bare boxes, not the margins");
   assert.deepEqual(
-    revealFocusBox([lineA, farCorner], "rf-a", VIEW_6D8D4),
+    revealFocusFrames([lineA, farCorner], "rf-c", VIEW_6D8D4)[1].frame,
     focusBoxForBoxes([NOTE_6B8DC], VIEW_6D8D4),
-    "findings across the sheet: frame the focused one",
+    "a named low finding does not displace the high one",
   );
-  assert.deepEqual(
-    revealFocusBox([lineA, farCorner, lineB], null, VIEW_6D8D4),
-    focusBoxForBoxes([NOTE_A8257], VIEW_6D8D4),
-    "no focus named: the most severe finding",
-  );
+  assert.equal(mostSevereMark([lineA, otherHigh], "rf-e").finding_id, "rf-e", "equally severe: the named focus");
+  assert.equal(mostSevereMark([otherHigh, lineA], null).finding_id, "rf-a", "no focus: list order (newest, then id)");
+  assert.equal(mostSevereMark([], "rf-a"), null);
   const bridgeFocus = [45200.0, 149600.0, 45420.0, 149700.0];
   assert.deepEqual(
-    revealFocusBox([lineA], "rf-a", VIEW_6D8D4, bridgeFocus),
-    focusBoxForBoxes([NOTE_6B8DC], VIEW_6D8D4),
-    "item boxes win over focus_bbox",
+    revealFocusFrames([lineA], "rf-a", VIEW_6D8D4, bridgeFocus),
+    [{ frame: focusBoxForBoxes([NOTE_6B8DC], VIEW_6D8D4), keep: NOTE_6B8DC }],
+    "one boxed finding: one frame, and item boxes win over focus_bbox",
   );
   const unboxed = findingMarkFrom({ finding_id: "rf-d", title: "丁" }, "6D8D4");
-  assert.deepEqual(revealFocusBox([unboxed], "rf-d", VIEW_6D8D4, bridgeFocus), focusBoxForBoxes([bridgeFocus], VIEW_6D8D4));
-  assert.equal(revealFocusBox([unboxed], "rf-d", VIEW_6D8D4), null);
+  assert.deepEqual(
+    revealFocusFrames([unboxed], "rf-d", VIEW_6D8D4, bridgeFocus),
+    [{ frame: focusBoxForBoxes([bridgeFocus], VIEW_6D8D4), keep: bridgeFocus }],
+  );
+  assert.deepEqual(revealFocusFrames([unboxed], "rf-d", VIEW_6D8D4), []);
+  const straddling = focusFrameForBoxes([[45700, 149740, 45800, 149760]], VIEW_6D8D4);
+  assert.deepEqual(straddling.keep, [45700, 149740, VIEW_6D8D4[2], VIEW_6D8D4[3]], "keep is what the frame draws");
+}
+
+{
+  // 04/33 (84194) from the live run: the model named a medium finding on the
+  // left, and the high 缺抗裂剂要求 mark landed under the open chat drawer.
+  // Boxes, frame and render size are the bridge's own numbers.
+  const view = [42055.034553, 149195.058023, 42896.034553, 149789.058023];
+  const pixels = [4862, 3434];
+  const scoped = { boxesAreForDrawing: true };
+  const high = findingMarkFrom({
+    finding_id: "rf-7e9e9774bc0f", title: "缺抗裂剂要求", severity: "high",
+    boxes: [[42265.0791, 149390.7736, 42375.5323, 149395.3758]],
+  }, "84194", scoped);
+  const raft = findingMarkFrom({
+    finding_id: "rf-1a25d1477727", title: "600mm筏板定大体积", severity: "medium",
+    boxes: [[42269.8101, 149513.1611, 42313.9914, 149517.7633]],
+  }, "84194", scoped);
+  const slag = findingMarkFrom({
+    finding_id: "rf-930b19dfed30", title: "矿渣粉掺量缺", severity: "medium",
+    boxes: [[42088.4078, 149341.2211, 42194.3457, 149345.8191], [42084.6299, 149305.9824, 42175.2015, 149310.5846]],
+  }, "84194", scoped);
+  const marks = [high, raft, slag];
+  // 1440×860 window: canvas wrap below the 48 px titlebar; chat drawer
+  // min(480, 25vw) = 360 wide at right: 1vw = 14.4; file drawer 21vw = 302.4.
+  const wrap = { left: 0, top: 48, right: 1440, bottom: 860, width: 1440, height: 812 };
+  const chrome = { top: 48, bottom: 56 };
+  const chat = { left: 1065.6, top: 58, right: 1425.6, bottom: 850, width: 360 };
+  const files = { left: 14.4, top: 58, right: 316.8, bottom: 850, width: 302.4 };
+  const options = {
+    marginPx: 32,
+    maxZoom: 2.5,
+    minZoom: 0.05,
+    minVisibleFraction: 0.25,
+    floorZoom: containZoom(pixels, 0, wrap.width, wrap.height),
+  };
+  const onScreen = (viewport, safe) => marks.every((mark) => mark.boxes.every((box) => {
+    const rect = worldBoxToLocalRect(box, viewport, view, pixels, 0);
+    return rect.left >= safe.left && rect.left + rect.width <= safe.left + safe.width
+      && rect.top >= safe.top && rect.top + rect.height <= safe.top + safe.height;
+  }));
+  const chatOpen = drawerFreeRect(wrap, null, chat, chrome);
+  const named = viewportForWorldBox(focusBoxForBoxes(slag.boxes, view), view, pixels, 0, chatOpen, options);
+  const hidden = worldBoxToLocalRect(high.boxes[0], named, view, pixels, 0);
+  assert.ok(hidden.left + hidden.width > chat.left, "the old framing of the named finding hid the high one");
+  const frames = revealFocusFrames(marks, "rf-930b19dfed30", view);
+  assert.deepEqual(frames[1].keep, high.boxes[0], "the fallback is the high finding, not the named medium one");
+  for (const [label, safe] of [
+    ["chat drawer open", chatOpen],
+    ["both drawers open", drawerFreeRect(wrap, files, chat, chrome)],
+  ]) {
+    const chosen = chooseFocusViewport(frames, view, pixels, 0, safe, options);
+    assert.equal(chosen.index, 0, `${label}: all three fit at fit-to-window zoom or closer`);
+    assert.ok(chosen.viewport.zoom >= options.floorZoom - 1e-9, `${label}: never further out than fit-to-window`);
+    assert.ok(onScreen(chosen.viewport, safe), `${label}: every mark clear of the drawers`);
+  }
+  // A low finding at the far right edge spreads the reveal across the sheet:
+  // the union no longer fits beside the chat drawer, so the high finding is
+  // framed alone and centred in the visible area.
+  const edge = findingMarkFrom({
+    finding_id: "rf-edge", title: "图边说明", severity: "low",
+    boxes: [[42860, 149700, 42890, 149705]],
+  }, "84194", scoped);
+  const spread = revealFocusFrames([...marks, edge], "rf-edge", view);
+  const chosen = chooseFocusViewport(spread, view, pixels, 0, chatOpen, options);
+  assert.equal(chosen.index, 1);
+  const shown = worldBoxToLocalRect(high.boxes[0], chosen.viewport, view, pixels, 0);
+  assert.ok(Math.abs(shown.left + shown.width / 2 - (chatOpen.left + chatOpen.width / 2)) < 1e-6, "most severe centred");
+  assert.ok(shown.left + shown.width <= chat.left, "and left of the chat drawer");
 }
 
 {

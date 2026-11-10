@@ -233,7 +233,8 @@ PLAN_LIST_INPUT = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+        # Larger limits are clamped to 20 with a warning by the executor.
+        "limit": {"type": "integer", "minimum": 1},
     },
 }
 PLAN_SECTIONS_INPUT = {
@@ -254,7 +255,8 @@ PLAN_SEARCH_INPUT = {
         "member_id": {"type": "string"},
         "param_type": {"type": "string"},
         "inbox_entry_id": {"type": "string"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+        # Larger limits are clamped to 20 with a warning by the executor.
+        "limit": {"type": "integer", "minimum": 1},
     },
 }
 PLAN_CROSS_INPUT = {
@@ -334,7 +336,8 @@ DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
             "additionalProperties": False,
             "properties": {
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                # Larger limits are clamped to 50 with a warning by the executor.
+                "limit": {"type": "integer", "minimum": 1},
                 "properties": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
@@ -380,7 +383,8 @@ FULL_PLAN_REVIEW_INPUT = {
                 },
                 "needs_model_review": {"type": "boolean"},
                 "properties": {"type": "array", "items": {"type": "string", "minLength": 1}},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                # Larger limits are clamped to 20 with a warning by the executor.
+                "limit": {"type": "integer", "minimum": 1},
                 "offset": {"type": "integer", "minimum": 0},
             },
         },
@@ -1168,7 +1172,10 @@ def _plan_query_spec(
 
 def _plan_list_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
-        "plan.list", "list ingested construction-plan documents (plan-side)", PLAN_LIST_INPUT, policy,
+        "plan.list",
+        "list ingested construction-plan documents (plan-side); 每页 limit 最多 20，超出按 20 返回",
+        PLAN_LIST_INPUT,
+        policy,
     )
 
 
@@ -1181,7 +1188,10 @@ def _plan_sections_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 
 def _plan_search_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
-        "plan.search", "search construction-plan parameters (plan-side)", PLAN_SEARCH_INPUT, policy,
+        "plan.search",
+        "search construction-plan parameters (plan-side); 每页 limit 最多 20，超出按 20 返回",
+        PLAN_SEARCH_INPUT,
+        policy,
     )
 
 
@@ -1208,7 +1218,8 @@ def _plan_cross_check_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 def _full_plan_review_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "review.full_plan_against_drawings",
-        "run a complete drawing-governed review of one ingested construction plan",
+        "run a complete drawing-governed review of one ingested construction plan; "
+        "每页 filters.limit 最多 20，超出按 20 返回，翻页用 filters.offset",
         FULL_PLAN_REVIEW_INPUT,
         policy,
         category="deterministic_compute",
@@ -1218,7 +1229,8 @@ def _full_plan_review_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 def _drawing_evidence_for_plan_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "review.drawing_evidence_for_plan",
-        "page all drawing-parsed facts for a model comparing the original plan document",
+        "page all drawing-parsed facts for a model comparing the original plan document; "
+        "每页 filters.limit 最多 50，超出按 50 返回，翻页用 filters.offset",
         DRAWING_EVIDENCE_FOR_PLAN_INPUT,
         policy,
         category="ground_query",
@@ -1301,7 +1313,7 @@ def _findings_list_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         discipline="common",
         purpose=(
             "列出已记录的审查问题卡片（不含坐标），可按方案、图纸、严重度、状态过滤，"
-            "附按严重度和按图纸的计数；limit 1～50，默认 20"
+            "附按严重度和按图纸的计数；limit 默认 20，最多 50，超出按 50 返回"
         ),
         input_schema=REVIEW_FINDINGS_LIST_INPUT,
         output_schema=envelope_output_schema(LIST_DATA_PROPERTIES),
@@ -1363,7 +1375,8 @@ def _plan_locate_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         discipline="common",
         purpose=(
             "把方案某段原文对应到图纸上的候选证据（图号、图名、原文、handle、fact_ref），"
-            "只给候选，不下结论；paragraph_id 与 query 至少给一个，query≤200 字，limit 1～20，默认 10"
+            "只给候选，不下结论；paragraph_id 与 query 至少给一个，query≤200 字，"
+            "limit 默认 10，最多 20，超出按 20 返回"
         ),
         input_schema=PLAN_LOCATE_INPUT,
         output_schema=envelope_output_schema(LOCATE_DATA_PROPERTIES),

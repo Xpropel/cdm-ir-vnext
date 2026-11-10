@@ -5,6 +5,7 @@ import type {
   RevealOverlayMode,
   WorldBox,
 } from "../api/bridge";
+import type { FocusFrame } from "./coords";
 
 export const SEVERITIES: readonly FindingSeverity[] = ["critical", "high", "medium", "low"];
 
@@ -28,7 +29,6 @@ export const SHOWN_IDS_MAX = 50;
 
 export const FOCUS_MARGIN_RATIO = 0.4;
 export const FOCUS_MIN_SIDE_RATIO = 0.18;
-export const FOCUS_UNION_MAX_RATIO = 0.5;
 export const CHIP_MAX_WIDTH = 220;
 
 type BoxLike = readonly [number, number, number, number];
@@ -513,31 +513,48 @@ export function focusBoxForBoxes(
   return [xmin, ymin, xmax, ymax];
 }
 
-function spansWithin(box: BoxLike, view: BoxLike, ratio: number): boolean {
-  const viewW = Math.abs(view[2] - view[0]);
-  const viewH = Math.abs(view[3] - view[1]);
-  const slack = Math.max(viewW, viewH) * 1e-9;
-  return box[2] - box[0] <= viewW * ratio + slack && box[3] - box[1] <= viewH * ratio + slack;
+/** Focus box for `boxes` plus the part of them the frame draws, which must stay on screen. */
+export function focusFrameForBoxes(boxes: readonly BoxLike[], view: BoxLike | null): FocusFrame | null {
+  const frame = focusBoxForBoxes(boxes, view);
+  const drawn = view
+    ? boxes.flatMap((box) => {
+      const clipped = clipBoxToView(box, view);
+      return clipped ? [clipped] : [];
+    })
+    : boxes;
+  const keep = unionWorldBox(drawn) ?? unionWorldBox(boxes);
+  return frame && keep ? { frame, keep } : null;
+}
+
+/** The most severe finding; the named focus wins among equally severe ones. */
+export function mostSevereMark(marks: readonly FindingMark[], focusFindingId: string | null): FindingMark | null {
+  const sorted = [...marks].sort(compareMarks);
+  const top = sorted[0];
+  if (!top) return null;
+  const focus = marks.find((mark) => mark.finding_id === focusFindingId);
+  return focus && severityRank(focus.severity) === severityRank(top.severity) ? focus : top;
 }
 
 /**
- * Where a reveal frames: all revealed boxes together while that frame spans at
- * most half the sheet each way, else just the focused finding (the most severe
- * when none is named). `fallback` (the bridge's focus_bbox) is used only when
- * no item carries a box.
+ * Frames a reveal can use, best first: every revealed box together, then the
+ * most severe finding alone. The canvas takes the first that fits its
+ * drawer-free area (coords.chooseFocusViewport). `fallback` (the bridge's
+ * focus_bbox) stands in only when no item carries a box.
  */
-export function revealFocusBox(
+export function revealFocusFrames(
   items: readonly FindingMark[],
   focusFindingId: string | null,
   view: BoxLike | null,
   fallback: BoxLike | null = null,
-): WorldBox | null {
+): FocusFrame[] {
   const boxed = items.filter((item) => item.boxes.length > 0);
-  if (!boxed.length) return fallback ? focusBoxForBoxes([fallback], view) : null;
-  const together = focusBoxForBoxes(boxed.flatMap((item) => item.boxes), view);
-  if (!view || (together && spansWithin(together, view, FOCUS_UNION_MAX_RATIO))) return together;
-  const target = boxed.find((item) => item.finding_id === focusFindingId) ?? [...boxed].sort(compareMarks)[0];
-  return focusBoxForBoxes(target.boxes, view);
+  const frames = !boxed.length
+    ? [fallback ? focusFrameForBoxes([fallback], view) : null]
+    : [
+      focusFrameForBoxes(boxed.flatMap((item) => item.boxes), view),
+      boxed.length > 1 ? focusFrameForBoxes(mostSevereMark(boxed, focusFindingId)?.boxes ?? [], view) : null,
+    ];
+  return frames.filter((frame): frame is FocusFrame => frame !== null);
 }
 
 /**

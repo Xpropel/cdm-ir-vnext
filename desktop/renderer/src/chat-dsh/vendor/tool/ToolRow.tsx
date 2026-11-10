@@ -14,6 +14,7 @@ export interface ToolRowProps {
   toolName?: string;
   icon: ReactNode;
   title: string;
+  titleTooltip?: string | undefined;
   summary: string;
   body: string | null;
   output?: string | null;
@@ -59,6 +60,7 @@ export function ToolRow({
   toolName,
   icon,
   title,
+  titleTooltip,
   summary,
   body,
   output,
@@ -84,6 +86,7 @@ export function ToolRow({
         chevronClassName={css.chevron}
         icon={leadingFor(state, icon)}
         title={title}
+        titleTooltip={titleTooltip}
         open={open}
         expandable={expandable}
         expandOnRowClick

@@ -595,17 +595,138 @@ export function sheetNumbersFromEnvelope(parsed: ParsedEnvelope | null): Array<[
   });
 }
 
+const EXTRACT_NAMES: Readonly<Record<string, string>> = {
+  "extract.annotation_extractor": "标注文字",
+  "extract.annotation_object_end": "标注指向构件",
+  "extract.area_note_extractor": "面积说明",
+  "extract.axis_extractor": "轴线（旧版）",
+  "extract.axis_grid": "轴网",
+  "extract.beam_extractor": "梁",
+  "extract.block_census_extractor": "图块统计",
+  "extract.column_extractor": "柱",
+  "extract.column_schedule_table": "柱表",
+  "extract.dimension_extractor": "尺寸标注",
+  "extract.door_extractor": "门",
+  "extract.door_window_schedule_extractor": "门窗表",
+  "extract.index_bubble": "索引符号",
+  "extract.index_crossref": "索引对照",
+  "extract.legend": "图例",
+  "extract.level_elevation": "标高",
+  "extract.line_bucket_extractor": "线型分组",
+  "extract.opening_sill_height": "洞口窗台高",
+  "extract.opening_symbol_extractor": "洞口符号",
+  "extract.parser_pack_ground": "解析包入库",
+  "extract.pingfa_beam_mark": "平法梁标注",
+  "extract.region_extractor": "图框区域",
+  "extract.section_index_reconcile": "剖切索引对图",
+  "extract.sheet_census": "图纸目录",
+  "extract.slab_extractor": "板",
+  "extract.storey_elevation_system": "层高对照",
+  "extract.storey_height": "层高",
+  "extract.structure_schedule_row_extractor": "结构表格行",
+  "extract.structure_specialist_ground": "结构专项候选",
+  "extract.structure_wall_band_extractor": "结构墙带",
+  "extract.table_extractor": "表格",
+  "extract.title_block_extractor": "图签",
+  "extract.vertical_system": "竖向体系",
+  "extract.wall_leaf_extractor": "墙线",
+  "extract.window_extractor": "窗",
+};
+
 const TOOL_TITLES: Readonly<Record<string, string>> = {
+  "plan.list": "方案清单",
+  "plan.sections": "方案目录",
   "plan.read": "阅读方案",
+  "plan.search": "方案检索",
   "plan.locate": "方案对应图纸",
-  "plan.annotate_review": "方案批注副本",
+  "plan.cross_check": "方案参数核对",
+  "plan.annotate_review": "生成批注版",
+  "plan.intake": "方案入库",
   "review.full_plan_against_drawings": "全方案对图审查",
   "review.drawing_evidence_for_plan": "方案相关图纸证据",
   "review.findings.record": "记录审查问题",
   "review.findings.list": "审查问题列表",
-  "ui.reveal_findings": "图上标出问题",
   "ui.catalog.documents": "已上传资料",
+  "ui.catalog.sheets": "图纸清单",
+  "ui.catalog.regions": "图纸区域",
+  "ui.show_sheet": "打开图纸",
+  "ui.show_scene": "打开三维",
+  "ui.show_plan_check": "显示方案核对",
+  "ui.state.get": "界面状态",
+  "ui.selection.resolve": "解析选中图元",
+  "ui.reset_view": "复位视图",
+  "ui.rotate_view": "旋转视图",
+  "ui.set_display_mode": "切换显示模式",
+  "ui.reveal_findings": "图上标出问题",
+  "ground.query": "图纸事实查询",
+  "ground.search_text": "图纸文字检索",
+  "ground.expand": "展开图纸事实",
+  "compute.measure_distance": "测量距离",
+  "compute.ground_index": "重建图纸索引",
+  "deterministic.compute.geometry": "几何计算",
+  "deterministic.compute.atomic_faces": "原子面计算",
+  "deterministic.compute.rectilinear_cells": "矩形单元计算",
+  "governance.validate": "规则校验",
+  "workspace.compose": "组装构件草稿",
+  "view.2d.descriptor": "视图：二维就绪",
+  "view.3d.readiness": "视图：三维就绪",
+  "view.answer.citations": "视图：回答引用",
+  "view.draft.preview": "视图：草稿预览",
+  "view.evidence.trace": "视图：证据追溯",
+  "view.export.request": "视图：导出",
+  "view.governance.summary": "视图：治理摘要",
+  "view.object.browse": "视图：构件浏览",
+  "view.object.card": "视图：构件卡片",
+  "view.object.documents": "视图：构件文档",
+  "view.object.properties": "视图：构件属性",
+  "view.object.relations": "视图：构件关系",
+  "view.render.request": "视图：渲染",
+  "view.render.scene": "视图：三维场景",
+  "view.sheet.render": "视图：图纸渲染",
+  ...Object.fromEntries(Object.entries(EXTRACT_NAMES).map(([id, name]) => [id, `图纸提取：${name}`])),
+  run_code: "运行代码",
+  bash: "终端命令",
+  pwsh: "终端命令",
+  read: "读取文件",
+  read_image: "查看图片",
+  write: "写入文件",
+  edit: "编辑文件",
+  str_replace_editor: "编辑文件",
+  grep: "文本搜索",
+  glob: "查找文件",
+  web_fetch: "读取网页",
+  web_search: "网络搜索",
+  todo_write: "更新待办",
+  ask_user_question: "询问用户",
+  skill: "调用技能",
+  subagent: "子任务",
+  subagent_fork: "子任务",
+  send_message: "发送消息",
+  list_agents: "子任务列表",
+  interrupt_agent: "中断子任务",
+  job_list: "后台任务列表",
+  job_output: "后台任务输出",
+  job_kill: "结束后台任务",
+  workflow: "工作流",
+  ralph: "循环执行",
+  create_goal: "设定目标",
+  get_goal: "查看目标",
+  update_goal: "更新目标",
+  exit_plan_mode: "结束规划",
 };
+
+const FAMILY_TITLES: ReadonlyArray<readonly [prefix: string, title: string]> = [
+  ["extract.", "图纸提取"],
+  ["view.", "视图"],
+  ["ui.", "界面操作"],
+  ["plan.", "方案工具"],
+  ["review.", "审查工具"],
+  ["ground.", "图纸事实"],
+  ["compute.", "计算"],
+  ["deterministic.", "计算"],
+  ["governance.", "规则校验"],
+  ["workspace.", "构件草稿"],
+];
 
 /** Same rule as cad-tools sanitizeToolName; DSH transcripts and rendered envelopes carry this form. */
 export function toolWireName(name: string): string {
@@ -613,18 +734,27 @@ export function toolWireName(name: string): string {
 }
 
 const KNOWN_BY_WIRE_NAME = new Map(
-  [...PLAN_CAPABILITIES, ...REVIEW_CAPABILITIES, ...Object.keys(TOOL_TITLES), "ui.selection.resolve"]
+  [...PLAN_CAPABILITIES, ...REVIEW_CAPABILITIES, ...Object.keys(TOOL_TITLES)]
     .map((id) => [toolWireName(id), id] as const),
 );
 
-/** Dotted id for capabilities this view formats; any other name passes through. */
+/** Dotted id for known capabilities (wire `a_b_c` and legacy `a__b` forms too); any other name passes through. */
 export function canonicalCapabilityId(name: string): string {
   const trimmed = String(name ?? "").trim();
-  return KNOWN_BY_WIRE_NAME.get(toolWireName(trimmed)) ?? trimmed;
+  return KNOWN_BY_WIRE_NAME.get(toolWireName(trimmed))
+    ?? KNOWN_BY_WIRE_NAME.get(toolWireName(trimmed.replace(/__/g, ".")))
+    ?? trimmed;
 }
 
+/** Chinese card title. Unknown tools get their family name or 工具调用 — never the raw id. */
 export function toolTitle(name: string): string {
-  return TOOL_TITLES[canonicalCapabilityId(name)] ?? name;
+  const id = canonicalCapabilityId(name);
+  if (Object.hasOwn(TOOL_TITLES, id)) return TOOL_TITLES[id];
+  const legacy = id.replace(/__/g, ".");
+  const family = FAMILY_TITLES.find(([prefix]) => (
+    legacy.startsWith(prefix) || legacy.startsWith(toolWireName(prefix))
+  ));
+  return family?.[1] ?? "工具调用";
 }
 
 export function emptyCopyFor(name: string): string {

@@ -76,11 +76,18 @@ export function bootstrapSheetView(
   return defaultSheetView(defaultKind, defaultRegionId);
 }
 
+/** A stored session region that is not one of the sheet's working sets opens the full sheet. */
 export function restoredSessionView(
   regionId: string | null,
+  regions: readonly RegionLike[],
 ): { kind: RenderKind; regionId: string | null } {
-  return {
-    kind: regionId ? "working_set" : "sheet",
-    regionId: regionId || null,
-  };
+  if (regionId && regions.some((item) => item.region_id === regionId)) {
+    return { kind: "working_set", regionId };
+  }
+  return { kind: "sheet", regionId: null };
+}
+
+/** Region a new chat session remembers: a working set only, never a full-sheet stand-in. */
+export function sessionRegionId(kind: RenderKind, regionId: string | null): string | null {
+  return kind === "working_set" && regionId ? regionId : null;
 }

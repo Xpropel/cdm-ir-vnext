@@ -67,12 +67,13 @@ import {
   clampWorldBox,
   verifyCoordContract,
   type DisplayRotation,
+  type FocusFrame,
   type WrapRect,
 } from "../display/coords";
 import {
   applyRevealMode,
   boxInsideView,
-  focusBoxForBoxes,
+  focusFrameForBoxes,
   formalSheetNumber,
   groupFindingsByDrawing,
   marksInView,
@@ -80,7 +81,7 @@ import {
   normalizeRevealCommand,
   normalizeStoredFindings,
   normalizeWorldBox,
-  revealFocusBox,
+  revealFocusFrames,
   sheetHeading,
   sheetNumbersOf,
   shownFindingIds,
@@ -104,6 +105,7 @@ import {
   lowestPaneId,
   PRIMARY_PANE_ID,
   restoredSessionView,
+  sessionRegionId,
   type DisplayLayoutPreset,
 } from "./viewState";
 import { cacheBustIfSame, createGenerationCounter, createSerialQueue, viewMatches } from "./viewLoad";
@@ -224,8 +226,8 @@ function mirrorsFromPane(pane: DisplayPane): Pick<AppState, PaneFieldKey> {
 
 export type DisplayTab = "2d" | "3d";
 export type DrawerPane = "files" | "plan" | "findings";
-/** One-shot "fit this world box"; Canvas2D applies it once its image is laid out. */
-export type ViewFocusRequest = { seq: number; drawingId: string; bbox: WorldBox };
+/** One-shot "fit one of these frames" (best first); Canvas2D picks and applies it once its image is laid out. */
+export type ViewFocusRequest = { seq: number; drawingId: string; frames: FocusFrame[] };
 export type StoredFindingsEntry = {
   status: "loading" | "ready" | "error" | "unavailable";
   items: FindingMark[];
@@ -292,16 +294,6 @@ function writeLastCatalog(): void {
   } catch {
     /* quota / private mode */
   }
-}
-
-function fallbackRegionId(snapshot: AppState = state): string | null {
-  if (snapshot.regionId) return snapshot.regionId;
-  const sheet = snapshot.sheets.find((item) => item.drawing_id === snapshot.drawingId);
-  return sheet?.default_region_id ?? snapshot.regions[0]?.region_id ?? null;
-}
-
-function requiredRegionId(snapshot: AppState = state): string {
-  return fallbackRegionId(snapshot) ?? snapshot.drawingId;
 }
 
 export const SKILL_PRESETS: Record<
@@ -1550,12 +1542,12 @@ export function requestViewFit(paneId?: string): void {
   applyPanePatch(targetId, { viewFitSeq: getPane(targetId).viewFitSeq + 1 });
 }
 
-export function requestViewFocus(bbox: WorldBox, paneId?: string): void {
+export function requestViewFocus(frames: FocusFrame[], paneId?: string): void {
   const targetId = resolvePaneId(paneId);
   const drawingId = getPane(targetId).drawingId;
-  if (!drawingId) return;
+  if (!drawingId || !frames.length) return;
   viewFocusSeq += 1;
-  applyPanePatch(targetId, { viewFocus: { seq: viewFocusSeq, drawingId, bbox } });
+  applyPanePatch(targetId, { viewFocus: { seq: viewFocusSeq, drawingId, frames } });
 }
 
 /** Canvas2D consumed the request; a later remount must not replay it. */
@@ -2112,7 +2104,7 @@ async function ensureSession(): Promise<string> {
   const created = await createSession({
     project_id: state.projectId,
     drawing_id: state.drawingId,
-    region_id: requiredRegionId(),
+    region_id: sessionRegionId(state.renderKind, state.regionId),
     skill_ids: preset.skill_ids,
     allowed_object_types: preset.allowed_object_types,
     provider: normalizeProvider(state.provider),
@@ -2279,7 +2271,7 @@ async function restoreDrawing(args: {
     drawingChanged || projectChanged
       ? await listRegions(args.projectId, args.drawingId)
       : { regions: state.regions };
-  const restored = restoredSessionView(args.regionId);
+  const restored = restoredSessionView(args.regionId, regionsResult.regions);
   set({
     drawingId: args.drawingId,
     regions: regionsResult.regions,
@@ -2340,7 +2332,7 @@ export async function startNewChat(): Promise<void> {
     const created = await createSession({
       project_id: state.projectId,
       drawing_id: state.drawingId,
-    region_id: requiredRegionId(),
+    region_id: sessionRegionId(state.renderKind, state.regionId),
     skill_ids: preset.skill_ids,
     allowed_object_types: preset.allowed_object_types,
     provider: normalizeProvider(state.provider),
@@ -3027,8 +3019,7 @@ async function applyRevealFindings(command: DisplayCommand): Promise<string | nu
   void ensureStoredFindings(reveal.drawing_id);
   if (state.findingIndex.status !== "idle") void loadFindingIndex();
   const view = worldFrame(paneId)?.view ?? null;
-  const focus = revealFocusBox(reveal.items, reveal.focus_finding_id, view, reveal.focus_bbox);
-  if (focus) requestViewFocus(focus, paneId);
+  requestViewFocus(revealFocusFrames(reveal.items, reveal.focus_finding_id, view, reveal.focus_bbox), paneId);
   const drawable = allBoxes.length > 0;
   return drawable && !hitIndexAlignedWithRender(pane.hitIndex, pane.render) ? "findings_unaligned" : null;
 }
@@ -3062,8 +3053,8 @@ export async function revealStoredFinding(findingId: string, drawingId: string):
   }
   set({ activeFinding: { drawingId, findingId, paneId } });
   const target = marksForDrawing(drawingId).find((mark) => mark.finding_id === findingId) ?? listed;
-  const focus = target ? focusBoxForBoxes(target.boxes, worldFrame(paneId)?.view ?? null) : null;
-  if (focus) requestViewFocus(focus, paneId);
+  const focus = target ? focusFrameForBoxes(target.boxes, worldFrame(paneId)?.view ?? null) : null;
+  if (focus) requestViewFocus([focus], paneId);
   void reportUiState();
 }
 

@@ -68,6 +68,20 @@ class IncompletePlanIndexError(RuntimeError):
     pass
 
 
+def clamp_page_limit(
+    limit: int, maximum: int, *, field: str = "limit", more: str = "",
+) -> tuple[int, list[str]]:
+    """Serve an over-limit page size at ``maximum`` with a warning instead of rejecting it.
+
+    DSH strips JSON-schema maximums from tool parameters, so the model only
+    learns a page cap from the purpose / L2 hint and may still ask for more.
+    """
+    if limit <= maximum:
+        return limit, []
+    note = f"{field} {limit} 超过每页上限 {maximum}，已按 {maximum} 返回"
+    return maximum, [f"{note}；{more}" if more else f"{note}。"]
+
+
 def plan_executors(
     index: Any | None = None,
     *,
@@ -114,13 +128,9 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 "plan.read", "invalid_args",
                 f"offset 必须为非负整数，limit 必须在1～{PLAN_READ_LIMIT_MAX}之间。",
             )
-        limit_warnings: list[str] = []
-        if limit > PLAN_READ_LIMIT_MAX:
-            limit_warnings.append(
-                f"limit {limit} 超过每页上限 {PLAN_READ_LIMIT_MAX}，已按 {PLAN_READ_LIMIT_MAX} 返回；"
-                "继续读请用 page.next_offset。"
-            )
-            limit = PLAN_READ_LIMIT_MAX
+        limit, limit_warnings = clamp_page_limit(
+            limit, PLAN_READ_LIMIT_MAX, more="继续读请用 page.next_offset。",
+        )
         document = inbox.get_document(inbox_entry_id)
         if document is None:
             return wrap_error(
@@ -502,7 +512,9 @@ def make_plan_list_executor(bound_index: Any | None = None):
                 "plan.list", "precondition_missing", "Ground 索引不存在，请先建立索引。",
             )
         try:
-            limit = min(CARD_LIMIT, max(1, int(parameters.get("limit") or CARD_LIMIT)))
+            limit, limit_warnings = clamp_page_limit(
+                max(1, int(parameters.get("limit") or CARD_LIMIT)), CARD_LIMIT,
+            )
         except (TypeError, ValueError):
             return wrap_error("plan.list", "invalid_args", "limit 必须是正整数。")
         scope = _context_scope(context)
@@ -529,6 +541,7 @@ def make_plan_list_executor(bound_index: Any | None = None):
                 "施工方案侧：项目内还没有方案文档。",
                 data,
                 refs=refs,
+                warnings=limit_warnings,
             )
         summary = f"施工方案侧：项目内 {total} 份方案，共 {param_count} 条参数。不得当图纸事实引用。"
         if truncated:
@@ -537,11 +550,13 @@ def make_plan_list_executor(bound_index: Any | None = None):
                 counts=empty_counts(total=total, returned=len(shown), truncated=True),
                 refs=refs,
                 page={"page": 1, "limit": limit, "next": 2},
+                warnings=limit_warnings,
             )
         return wrap_ok(
             "plan.list", summary, data,
             counts=empty_counts(total=total, returned=len(shown), truncated=False),
             refs=refs,
+            warnings=limit_warnings,
         )
 
     execute_plan_list.capability_id = "plan.list"
@@ -644,7 +659,10 @@ def make_plan_search_executor(bound_index: Any | None = None):
                 "plan.search", "precondition_missing", "Ground 索引不存在，请先建立索引。",
             )
         try:
-            limit = min(CARD_LIMIT, max(1, int(parameters.get("limit") or CARD_LIMIT)))
+            limit, limit_warnings = clamp_page_limit(
+                max(1, int(parameters.get("limit") or CARD_LIMIT)), CARD_LIMIT,
+                more="要看其余命中请加 param_type / inbox_entry_id 缩小范围。",
+            )
         except (TypeError, ValueError):
             return wrap_error("plan.search", "invalid_args", "limit 必须是正整数。")
         param_type = canonicalize_param_type(str(parameters.get("param_type") or ""))
@@ -700,6 +718,7 @@ def make_plan_search_executor(bound_index: Any | None = None):
                 f"施工方案侧：查过了，方案中没有「{label}」。",
                 data,
                 refs=refs,
+                warnings=limit_warnings,
             )
         summary = f"施工方案侧：{label} 命中 {total} 条参数。不得当图纸截面引用。"
         if truncated:
@@ -708,11 +727,13 @@ def make_plan_search_executor(bound_index: Any | None = None):
                 counts=empty_counts(total=total, returned=len(shown), truncated=True),
                 refs=refs,
                 page={"page": 1, "limit": limit, "next": 2},
+                warnings=limit_warnings,
             )
         return wrap_ok(
             "plan.search", summary, data,
             counts=empty_counts(total=total, returned=len(shown), truncated=False),
             refs=refs,
+            warnings=limit_warnings,
         )
 
     execute_plan_search.capability_id = "plan.search"
@@ -1405,6 +1426,7 @@ __all__ = [
     "LayoutPlanInbox",
     "MemoryPlanInbox",
     "PlanInboxPort",
+    "clamp_page_limit",
     "plan_executors",
     "invoke_plan_tool",
     "match_plan_documents",
