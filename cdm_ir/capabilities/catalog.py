@@ -16,6 +16,7 @@ from cdm_ir.capabilities.envelope import (
 from cdm_ir.capabilities.extract_tools import SEARCH_TEXT_MAX_ITEMS, extract_executors
 from cdm_ir.capabilities.paging import (
     ENVELOPE_ITEM_LIMIT,
+    INLINE_BUDGET,
     REGION_DEFAULT_LIMIT,
     REGION_MAX_LIMIT,
     page_policy,
@@ -37,7 +38,12 @@ from cdm_ir.capabilities.review_findings_tools import (
     REVIEW_FINDINGS_RECORD_INPUT,
     findings_executors,
 )
-from cdm_ir.capabilities.review_tools import MAX_EVIDENCE_CARDS, MAX_FINDING_CARDS, review_executors
+from cdm_ir.capabilities.review_tools import (
+    MAX_COVERAGE_DETAILS,
+    MAX_EVIDENCE_CARDS,
+    MAX_FINDING_CARDS,
+    review_executors,
+)
 from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.capabilities.stubs import not_enabled_executor
@@ -342,7 +348,7 @@ DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
             "additionalProperties": False,
             "properties": {
                 "offset": {"type": "integer", "minimum": 0},
-                # Larger limits are clamped to 50 with a warning by the executor.
+                # Larger limits are clamped to MAX_EVIDENCE_CARDS with a warning by the executor.
                 "limit": {"type": "integer", "minimum": 1},
                 "properties": {
                     "type": "array",
@@ -399,7 +405,10 @@ FULL_PLAN_REVIEW_INPUT = {
             "additionalProperties": False,
             "properties": {
                 "plan_status": {"type": "string", "enum": ["complete", "partial"]},
-                "include_details": {"type": "boolean"},
+                "include_details": {
+                    "type": "boolean",
+                    "description": f"附上各图纸覆盖记录的 status 与计数（最多 {MAX_COVERAGE_DETAILS} 条）",
+                },
             },
         },
     },
@@ -568,21 +577,22 @@ def build_full_catalog(
 
 
 def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
-    search_policy = page_policy(SEARCH_TEXT_MAX_ITEMS, 65536)
+    search_policy = page_policy(SEARCH_TEXT_MAX_ITEMS)
     extract_policy = ResultSizePolicy(max_items=50, max_bytes=65536, overflow="fail")
     intake_policy = ResultSizePolicy(
         max_items=80, max_bytes=65536, overflow="truncate_with_warning",
     )
     rows: list[tuple[CapabilitySpec, str, bool]] = []
     census_policy = ResultSizePolicy(
-        max_items=80, max_bytes=65536, overflow="truncate_with_warning",
+        max_items=80, max_bytes=INLINE_BUDGET, overflow="truncate_with_warning",
     )
-    region_policy = page_policy(REGION_MAX_LIMIT, 65536)
-    identity_policy = page_policy(ENVELOPE_ITEM_LIMIT, 65536)
-    # Every emitted ref is returned, in three copies: ~230 bytes per
-    # published candidate.
+    region_policy = page_policy(REGION_MAX_LIMIT)
+    identity_policy = page_policy(ENVELOPE_ITEM_LIMIT)
+    # Every emitted ref is returned, in three copies (~230 bytes per published
+    # candidate), so a whole-project run goes over the inline budget and is
+    # flagged.
     specialist_ground_policy = ResultSizePolicy(
-        max_items=800, max_bytes=262144, overflow="truncate_with_warning",
+        max_items=800, max_bytes=INLINE_BUDGET, overflow="truncate_with_warning",
     )
     rows.append((_search_text_spec(search_policy), "llm", True))
     rows.append((_axis_grid_spec(extract_policy), "llm", True))
@@ -634,29 +644,23 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
         rows.append((_internal_spec(capability_id, category, purpose), "internal", False))
     rows.append((_plan_intake_spec(intake_policy), "internal", True))
     plan_policy = ResultSizePolicy(
-        max_items=20, max_bytes=16384, overflow="truncate_with_warning",
+        max_items=20, max_bytes=INLINE_BUDGET, overflow="truncate_with_warning",
     )
     review_policy = ResultSizePolicy(
-        max_items=20, max_bytes=65536, overflow="truncate_with_warning",
+        max_items=20, max_bytes=INLINE_BUDGET, overflow="truncate_with_warning",
     )
-    rows.append((_plan_list_spec(page_policy(CARD_LIMIT, 65536)), "llm", True))
-    rows.append((_plan_read_spec(page_policy(PLAN_READ_LIMIT_MAX, 131072)), "llm", True))
-    rows.append((_plan_sections_spec(page_policy(CARD_LIMIT, 32768)), "llm", True))
-    rows.append((_plan_search_spec(page_policy(CARD_LIMIT, 65536)), "llm", True))
+    rows.append((_plan_list_spec(page_policy(CARD_LIMIT)), "llm", True))
+    rows.append((_plan_read_spec(page_policy(PLAN_READ_LIMIT_MAX)), "llm", True))
+    rows.append((_plan_sections_spec(page_policy(CARD_LIMIT)), "llm", True))
+    rows.append((_plan_search_spec(page_policy(CARD_LIMIT)), "llm", True))
     rows.append((_plan_cross_check_spec(plan_policy), "llm", True))
-    rows.append((_full_plan_review_spec(page_policy(MAX_FINDING_CARDS, 131072)), "llm", True))
-    # Each evidence card carries its drawing context verbatim (~1.6-4.7 KB),
-    # so a full page runs up to ~240 KB.
-    rows.append((
-        _drawing_evidence_for_plan_spec(page_policy(MAX_EVIDENCE_CARDS, 262144)),
-        "llm",
-        True,
-    ))
+    rows.append((_full_plan_review_spec(page_policy(MAX_FINDING_CARDS)), "llm", True))
+    rows.append((_drawing_evidence_for_plan_spec(page_policy(MAX_EVIDENCE_CARDS)), "llm", True))
     rows.append((_plan_annotation_spec(review_policy), "llm", True))
     rows.append((_findings_record_spec(review_policy), "llm", True))
-    rows.append((_findings_list_spec(page_policy(LIST_LIMIT_MAX, 131072)), "llm", True))
+    rows.append((_findings_list_spec(page_policy(LIST_LIMIT_MAX)), "llm", True))
     rows.append((_catalog_documents_spec(review_policy), "llm", True))
-    rows.append((_plan_locate_spec(page_policy(LOCATE_LIMIT_MAX, 65536)), "llm", True))
+    rows.append((_plan_locate_spec(page_policy(LOCATE_LIMIT_MAX)), "llm", True))
     return tuple(rows)
 
 
@@ -1252,7 +1256,7 @@ def _full_plan_review_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "review.full_plan_against_drawings",
         "run a complete drawing-governed review of one ingested construction plan; "
-        "每页 filters.limit 最多 20，超出按 20 返回，翻页用 filters.offset",
+        f"每页 filters.limit 最多 {MAX_FINDING_CARDS}，超出按 {MAX_FINDING_CARDS} 返回，翻页用 filters.offset",
         FULL_PLAN_REVIEW_INPUT,
         policy,
         category="deterministic_compute",
@@ -1262,8 +1266,10 @@ def _full_plan_review_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 def _drawing_evidence_for_plan_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "review.drawing_evidence_for_plan",
-        "page all drawing-parsed facts for a model comparing the original plan document; "
-        "每页 filters.limit 最多 50，超出按 50 返回，翻页用 filters.offset",
+        "read drawing-parsed facts for a model comparing the original plan document; "
+        "先用 filters 缩小范围，"
+        f"每页 filters.limit 最多 {MAX_EVIDENCE_CARDS}，超出按 {MAX_EVIDENCE_CARDS} 返回，翻页用 filters.offset；"
+        "不能直接判定的卡片带 decision_eligibility_reasons",
         DRAWING_EVIDENCE_FOR_PLAN_INPUT,
         policy,
         category="ground_query",

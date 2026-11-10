@@ -898,7 +898,7 @@ class RegistryAndRuntimeTests(ReviewFixture):
         # capability_id: (registry, arguments, field, cap, takes a page / offset)
         calls = {
             "review.drawing_evidence_for_plan": (
-                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 50, True,
+                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 20, True,
             ),
             "review.full_plan_against_drawings": (
                 plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 20, True,
@@ -921,7 +921,7 @@ class RegistryAndRuntimeTests(ReviewFixture):
             spec, _executor = target.resolve(capability_id, "1.0.0")
             self.assertIn(f"最多 {cap}", spec.purpose, capability_id)
         within = self._run(plan_only, "review.drawing_evidence_for_plan", {
-            "inbox_entry_id": ENTRY_ID, "filters": {"limit": 50},
+            "inbox_entry_id": ENTRY_ID, "filters": {"limit": 20},
         })
         self.assertFalse([item for item in within["warnings"] if "已调整为" in item])
         with self.assertRaises(ToolRuntimeDenied):

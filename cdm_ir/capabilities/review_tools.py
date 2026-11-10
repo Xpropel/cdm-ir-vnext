@@ -42,10 +42,14 @@ from cdm_ir.review.full_audit import FINDING_CLASSES, full_plan_review
 
 CAPABILITY_ID = "review.full_plan_against_drawings"
 DRAWING_EVIDENCE_CAPABILITY_ID = "review.drawing_evidence_for_plan"
+# A full page has to stay under the DSH host's 50,000-byte inline limit as
+# rendered: on real drawings the heaviest page of 20 finding cards comes to
+# ~45 KB, and of 20 drawing-evidence cards to ~41 KB.
 MAX_FINDING_CARDS = 20
-MAX_EVIDENCE_CARDS = 50
-MAX_RETURNED_IDS = 20
+MAX_EVIDENCE_CARDS = 20
 MAX_COVERAGE_DETAILS = 20
+MAX_RELATED_PLAN_CLAIMS = 3
+RAW_TEXT_MAX = 240
 ALLOWED_PARAMETERS = frozenset({"inbox_entry_id", "filters", "coverage"})
 PRIORITIES = frozenset({"P0", "P1", "insufficient"})
 PLAN_COVERAGE_STATUSES = frozenset({"complete", "partial"})
@@ -243,7 +247,7 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
             requested_limit, MAX_EVIDENCE_CARDS, field="filters.limit",
             more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
         )
-        cards = [_candidate_card(item) for item in page_rows]
+        cards = [_drawing_card(item) for item in page_rows]
         refs = empty_refs()
         refs["facts"] = [
             str(item.get("ground_fact_ref") or "")
@@ -272,9 +276,14 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
             total=len(filtered), returned=len(cards), truncated=next_offset is not None,
         )
         if not cards:
+            if filtered:
+                summary = (
+                    f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(filtered)} 条；"
+                    f"filters.offset {offset} 已超出末尾，本轮没有内容。"
+                )
             return wrap_empty(
-                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, refs=refs,
-                warnings=limit_warnings,
+                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, total=len(filtered),
+                refs=refs, warnings=limit_warnings,
             )
         if next_offset is not None:
             return wrap_truncated(
@@ -409,43 +418,19 @@ def make_full_plan_review_executor(bound_index: Any | None = None):
             requested_limit, MAX_FINDING_CARDS, field="filters.limit",
             more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
         ))
-        all_remaining_ids = [
-            str(item.get("finding_id") or "")
-            for item in findings[offset + len(page_findings):]
-        ]
-        remaining_ids = all_remaining_ids[:MAX_RETURNED_IDS]
         coverage_details = bool((parameters.get("coverage") or {}).get("include_details", False))
-        model_review_ids = [
-            str(item.get("finding_id") or "")
-            for item in findings if item.get("needs_model_review")
-        ]
-        # The comparison engine only prepares and ranks evidence.  The product
-        # model remains the final reviewer for every card, including cards for
-        # which deterministic comparison found an exact value conflict.
-        model_verdict_ids = [
-            str(item.get("finding_id") or "") for item in findings
-        ]
         data = {
             "schema_version": review.get("schema_version"),
             "governance": review.get("governance"),
             "decision_policy": "model_final_over_drawing_ground_truth",
             "inbox_entry_id": inbox_entry_id,
             "findings": cards,
-            "finding_ids": remaining_ids,
             "summary_counts": _summary_counts(findings),
             "source_counts": {
                 "plan_params": len(plan_claims),
                 "drawing_candidates": len(drawing_candidates),
                 "drawing_coverage": len(drawing_coverage),
             },
-            "omitted_finding_id_count": max(0, len(all_remaining_ids) - len(remaining_ids)),
-            "model_review_queue": model_review_ids[:MAX_RETURNED_IDS],
-            "omitted_model_review_id_count": max(
-                0, len(model_review_ids) - MAX_RETURNED_IDS,
-            ),
-            "model_verdict_queue": model_verdict_ids[
-                offset:offset + MAX_RETURNED_IDS
-            ],
             "page": {
                 "offset": offset,
                 "limit": limit,
@@ -456,7 +441,10 @@ def make_full_plan_review_executor(bound_index: Any | None = None):
                 {
                     "plan_status": plan_status,
                     "plan_ground_status": ground_plan_status,
-                    "drawing": drawing_coverage[:MAX_COVERAGE_DETAILS],
+                    "drawing": [
+                        _coverage_detail(row)
+                        for row in drawing_coverage[:MAX_COVERAGE_DETAILS]
+                    ],
                     "drawing_record_count": len(drawing_coverage),
                     "drawing_details_truncated": len(drawing_coverage) > MAX_COVERAGE_DETAILS,
                 }
@@ -483,7 +471,7 @@ def make_full_plan_review_executor(bound_index: Any | None = None):
             )
             if str(row.get("record_id") or "")
         ))
-        summary = _summary_text(findings, len(cards))
+        summary = _summary_text(findings, len(cards), offset)
         if not findings:
             return wrap_empty(
                 CAPABILITY_ID,
@@ -494,6 +482,10 @@ def make_full_plan_review_executor(bound_index: Any | None = None):
                 recovery_hint=(
                     "查看 coverage 与 source_counts；没有发现不等于已证明全部一致。"
                 ),
+            )
+        if not cards:
+            return wrap_empty(
+                CAPABILITY_ID, summary, data, total=len(findings), refs=refs, warnings=warnings,
             )
         if next_offset is not None:
             return wrap_truncated(
@@ -822,15 +814,21 @@ def _finding_card(finding: Mapping[str, Any]) -> dict[str, Any]:
     card["subject"] = _compact_json(card.get("subject"))
     card["scope"] = _compact_json(card.get("scope"))
     card["provisional_classification"] = card.get("classification")
+    # The comparison engine only prepares and ranks evidence.  The product
+    # model remains the final reviewer for every card, including cards for
+    # which deterministic comparison found an exact value conflict.
     card["model_verdict_required"] = True
-    card["plan_claim"] = _candidate_card(finding.get("plan_claim"))
-    card["drawing_fact"] = _candidate_card(finding.get("drawing_fact"))
+    card["plan_claim"] = _claim_card(finding.get("plan_claim"))
+    card["drawing_fact"] = _drawing_card(finding.get("drawing_fact"))
     related = finding.get("related_plan_claims")
     if isinstance(related, Sequence) and not isinstance(related, (str, bytes)):
-        card["related_plan_claim_ids"] = [
-            str(item.get("candidate_id") or "")
-            for item in related if isinstance(item, Mapping)
-        ][:10]
+        own = (card["plan_claim"] or {}).get("fact_ref")
+        others = [
+            _related_claim(item) for item in related
+            if isinstance(item, Mapping) and item.get("ground_fact_ref") != own
+        ]
+        card["related_plan_claim_count"] = len(others)
+        card["related_plan_claims"] = others[:MAX_RELATED_PLAN_CLAIMS]
     related_drawings = finding.get("related_drawing_facts")
     if isinstance(related_drawings, Sequence) and not isinstance(
         related_drawings, (str, bytes)
@@ -849,49 +847,128 @@ def _finding_card(finding: Mapping[str, Any]) -> dict[str, Any]:
         ][:20]
     if isinstance(finding.get("quantification"), Mapping):
         card["quantification"] = dict(finding["quantification"])
-    return card
+    return _pruned(card)
 
 
-def _candidate_card(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, Mapping):
-        return None
-    source = raw.get("source") if isinstance(raw.get("source"), Mapping) else {}
-    drawing_number = _formal_drawing_number(source.get("drawing_number"))
-    drawing_title = str(source.get("drawing_title") or "").strip()
-    if drawing_number and drawing_title:
-        drawing_reference = f"{drawing_number}《{drawing_title}》"
-    else:
-        drawing_reference = drawing_number or drawing_title or None
-    return {
-        "candidate_id": raw.get("candidate_id"),
+def _statement(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """What a candidate states: property, subject, scope, value and its source text."""
+
+    text = str(raw.get("raw_text") or "")
+    card = {
         "fact_ref": raw.get("ground_fact_ref"),
-        "extractor_id": raw.get("extractor_id"),
         "property": raw.get("property"),
         "subject": _compact_json(raw.get("subject") or {}),
         "scope": _compact_json(raw.get("scope") or {}),
-        "source_property": raw.get("source_property"),
         "operator": raw.get("operator"),
         "value": _compact_json(raw.get("value")),
         "unit": raw.get("unit"),
         "modality": raw.get("modality"),
-        "raw_text": str(raw.get("raw_text") or "")[:240],
-        "source": {
-            # Internal frame IDs are intentionally not model-visible.  They are
-            # implementation locators, not user-facing drawing numbers.
-            "drawing_number": drawing_number or None,
-            "drawing_title": drawing_title or None,
-            "drawing_reference": drawing_reference,
-            "formal_reference_missing": drawing_reference is None,
-            "section": source.get("section"),
-            "source_refs": list(source.get("source_refs") or ())[:8],
-            "bbox": source.get("bbox"),
-            "handle": source.get("handle"),
-            "locator": _compact_json(source.get("locator")),
-        },
-        "confidence": raw.get("confidence"),
-        "unresolved": list(raw.get("unresolved") or ()),
-        "review_metadata": _compact_json(raw.get("review_metadata") or {}),
+        "raw_text": text[:RAW_TEXT_MAX],
     }
+    if len(text) > RAW_TEXT_MAX:
+        card["raw_text_clipped"] = True
+    return card
+
+
+def _drawing_card(raw: Any) -> dict[str, Any] | None:
+    """A drawing candidate as the model reads it, empty fields dropped.
+
+    The source keeps what the model cites or copies into a finding: the drawing
+    number and title and the CAD handle. Boxes are resolved server-side from
+    fact_ref, and the locator's ids and spans have no reader on the model side;
+    from it the card keeps only the clause the fact was read from (when
+    raw_text is a larger block) and the title-block number (when the drawing
+    number is an internal frame id).
+    """
+
+    if not isinstance(raw, Mapping):
+        return None
+    source = raw.get("source") if isinstance(raw.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    card = _statement(raw)
+    clause = str(locator.get("clause_text") or "").strip()
+    if clause and clause != card["raw_text"]:
+        card["clause_text"] = clause[:RAW_TEXT_MAX]
+        if len(clause) > RAW_TEXT_MAX:
+            card["clause_text_clipped"] = True
+    card["confidence"] = raw.get("confidence")
+    card["unresolved"] = list(raw.get("unresolved") or ())
+    # A collision leaves the record resolved and confident, so this is the only
+    # field that tells such a card apart from a decision-eligible one.
+    metadata = raw.get("review_metadata") if isinstance(raw.get("review_metadata"), Mapping) else {}
+    card["decision_eligibility_reasons"] = list(metadata.get("decision_eligibility_reasons") or ())
+    drawing_number = _formal_drawing_number(source.get("drawing_number"))
+    formal = _formal_drawing_number(locator.get("title_block_drawing_number"))
+    card["source"] = {
+        "drawing_number": drawing_number,
+        "formal_drawing_number": formal if formal != drawing_number else None,
+        "drawing_title": source.get("drawing_title"),
+        "handle": source.get("handle"),
+    }
+    return _pruned(card)
+
+
+def _claim_card(raw: Any) -> dict[str, Any] | None:
+    """A scheme claim cut to the claim itself and the paragraph it was read from.
+
+    Subject and scope are left to the finding card, which takes them from the
+    plan claim (full_audit._finding).
+    """
+
+    if not isinstance(raw, Mapping):
+        return None
+    source = raw.get("source") if isinstance(raw.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    card = _statement(raw)
+    card.pop("subject")
+    card.pop("scope")
+    if raw.get("value") in (raw.get("raw_text"), {"text": raw.get("raw_text")}):
+        card["value"] = None
+    card["paragraph_id"] = locator.get("paragraph_id")
+    card["section_path"] = locator.get("section_path") or source.get("section")
+    return _pruned(card)
+
+
+def _related_claim(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Where to read another scheme claim: its Ground ref and its paragraph."""
+
+    source = raw.get("source") if isinstance(raw.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    return _pruned({
+        "fact_ref": raw.get("ground_fact_ref"),
+        "paragraph_id": locator.get("paragraph_id"),
+    })
+
+
+def _coverage_detail(row: Mapping[str, Any]) -> dict[str, Any]:
+    """One drawing-coverage record cut to what it covers, its status and counts.
+
+    The full record carries every source ref it was built from (up to ~0.9 MB
+    each on real drawings); those stay in Ground.
+    """
+
+    return _pruned({
+        key: row.get(key)
+        for key in (
+            "extractor_id", "drawing_id", "region_id", "status",
+            "candidate_count", "unresolved_count",
+        )
+    })
+
+
+def _pruned(value: Any) -> Any:
+    """``value`` without null, empty-string, empty-list or empty-object members, at any depth."""
+
+    if isinstance(value, Mapping):
+        kept = {str(key): _pruned(child) for key, child in value.items()}
+        return {key: child for key, child in kept.items() if not _is_empty(child)}
+    if isinstance(value, list):
+        return [_pruned(child) for child in value]
+    return value
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or (isinstance(value, (str, list, dict)) and not value)
 
 
 def _formal_drawing_number(raw: Any) -> str:
@@ -972,14 +1049,19 @@ def _summary_counts(findings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _summary_text(findings: Sequence[Mapping[str, Any]], returned: int) -> str:
+def _summary_text(findings: Sequence[Mapping[str, Any]], returned: int, offset: int) -> str:
     counts = _summary_counts(findings)
     kinds = counts["classifications"]
+    page = (
+        f"filters.offset {offset} 已超出末尾，本轮没有内容。"
+        if findings and not returned
+        else f"本轮返回 {returned} 条。"
+    )
     return (
         f"以图纸 Ground 事实审查方案：共 {len(findings)} 条，直接冲突 "
         f"{kinds['direct_conflict']}，方案缺失 {kinds['missing_in_plan']}，"
         f"范围待核 {kinds['scope_mismatch']}，模型复核 {counts['model_review']}；"
-        f"本轮返回 {returned} 条。"
+        + page
     )
 
 

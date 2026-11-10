@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping
 
 from cdm_ir.spatial.axis_geometry import bbox as bbox4
@@ -227,11 +228,7 @@ PLAN_DATA_PROPERTIES = {
     "governance": {"type": ["string", "null"]},
     "decision_policy": {"type": "string"},
     "source_counts": {"type": "object"},
-    "model_review_queue": _STR_LIST,
-    "model_verdict_queue": _STR_LIST,
     "page": {"type": "object"},
-    "omitted_finding_id_count": {"type": "integer", "minimum": 0},
-    "omitted_model_review_id_count": {"type": "integer", "minimum": 0},
     "coverage": {"type": "object"},
     "artifact_ref": {"type": "string"},
     "artifact_relpath": {"type": "string"},
@@ -941,8 +938,50 @@ def is_envelope(value: Any) -> bool:
     )
 
 
+def host_rendered_text(value: Any) -> str:
+    """The text the DSH cad-tools plugin puts in the model's context for ``value``.
+
+    Mirrors renderEnvelope / slimEnvelope in desktop/dsh/plugins/cad-tools/src/invoke.ts:
+    the summary, a non-empty recovery hint, then the envelope as indent-2 JSON
+    without empty refs or a null page. Python prints a few floats differently
+    from JSON.stringify (``1.0`` for ``1``), so the size is within a few bytes.
+    """
+
+    if not (
+        isinstance(value, Mapping)
+        and isinstance(value.get("ok"), bool)
+        and all(isinstance(value.get(key), str) for key in ("status", "summary", "capability_id"))
+    ):
+        return json.dumps(value, ensure_ascii=False, indent=2)
+    lines = [value["summary"]]
+    error = value.get("error")
+    hint = error.get("recovery_hint") if isinstance(error, Mapping) else None
+    if isinstance(hint, str) and hint:
+        lines.append(hint)
+    slim = dict(value)
+    refs = slim.get("refs")
+    if not isinstance(refs, Mapping) or all(
+        not isinstance(item, list) or not item for item in refs.values()
+    ):
+        slim.pop("refs", None)
+    if slim.get("page") is None:
+        slim.pop("page", None)
+    lines.append(json.dumps(slim, ensure_ascii=False, indent=2))
+    return "\n".join(lines)
+
+
+def host_rendered_bytes(value: Any) -> int:
+    return len(host_rendered_text(value).encode("utf-8"))
+
+
 def fact_card(record: Mapping[str, Any], *, extra: bool = False) -> dict[str, Any]:
     payload = _record_payload(record)
+    candidate = payload.get("candidate")
+    if extra and isinstance(candidate, Mapping) and not payload.get("text") and candidate.get("raw_text"):
+        # A published plan claim keeps its source text only in the candidate.
+        # Query cards leave it there: 50 of them with 200-character titles go
+        # over a query page's budget.
+        payload = {**payload, "text": candidate["raw_text"]}
     ref = str(record.get("fact_ref") or record.get("record_id") or "").strip()
     card: dict[str, Any] = {
         "fact_ref": ref,
@@ -970,6 +1009,7 @@ def fact_card(record: Mapping[str, Any], *, extra: bool = False) -> dict[str, An
     scalars = {card.get(key) for key in ("label", "text", "mark")}
     if len(title) > CARD_TITLE_MAX and (not extra or title in scalars):
         card["title"] = title[: CARD_TITLE_MAX - 1] + "…"
+        card["title_clipped"] = True
     return {key: value for key, value in card.items() if value not in (None, "")}
 
 
@@ -997,18 +1037,21 @@ def wrap_empty(
     summary: str,
     data: Mapping[str, Any] | None = None,
     *,
+    total: int = 0,
     refs: Mapping[str, Any] | None = None,
     page: Mapping[str, Any] | None = None,
     warnings: list[str] | None = None,
     next_hints: list[Mapping[str, str]] | None = None,
     recovery_hint: str | None = None,
 ) -> dict[str, Any]:
+    """Nothing returned. ``total`` is what the query matched: 0, or more for a page past the end."""
+
     payload = dict(data or {})
     if recovery_hint:
         payload["recovery_hint"] = recovery_hint
     return _build(
         capability_id, True, "empty", summary, payload,
-        counts=empty_counts(total=0, returned=0, truncated=False),
+        counts=empty_counts(total=total, returned=0, truncated=False),
         refs=refs, page=page, warnings=warnings,
         next_hints=next_hints, error=None, provenance=None,
         recovery_hint=recovery_hint,
@@ -1122,23 +1165,42 @@ def _schema_properties(schema: Any) -> Mapping[str, Any]:
     return properties if isinstance(properties, Mapping) else {}
 
 
-def size_narrowing_advice(input_schema: Mapping[str, Any] | None) -> str:
-    """How to ask this tool for a smaller result, naming only parameters it takes ("" if none)."""
+def size_narrowing_advice(
+    input_schema: Mapping[str, Any] | None,
+    arguments: Mapping[str, Any] | None = None,
+) -> str:
+    """How to ask this tool for a smaller result ("" if it takes nothing that narrows it).
+
+    Names only parameters the tool takes; given the call's ``arguments``, only
+    ones that act in its mode: a call that named fact_refs is told to send fewer,
+    since ground.query ignores limit then; a call that asked for coverage
+    details is told to drop them first, since they come with every page.
+    """
 
     properties = _schema_properties(input_schema)
+    args = arguments if isinstance(arguments, Mapping) else {}
+    if "fact_refs" in properties and args.get("fact_refs"):
+        return "少传 fact_refs，分批查询"
+    coverage = args.get("coverage")
+    if (
+        "include_details" in _schema_properties(properties.get("coverage"))
+        and isinstance(coverage, Mapping)
+        and coverage.get("include_details")
+    ):
+        return "去掉 coverage.include_details 后重查，仍超出时再用更小的 filters.limit 分页读取"
     if "limit" in properties:
         if {"page", "offset"} & set(properties):
-            return "用更小的 limit 分页"
+            return "用更小的 limit 分页读取"
         if set(properties) - {"limit"}:
-            return "用更小的 limit 或更具体的条件"
-        return "用更小的 limit"
+            return "用更小的 limit 或更具体的条件重查"
+        return "用更小的 limit 重查"
     if "limit" in _schema_properties(properties.get("filters")):
-        return "用更小的 filters.limit 分页"
+        return "用更小的 filters.limit 分页读取"
     if "fact_refs" in properties:
-        return "少传 fact_refs、分批查"
+        return "少传 fact_refs，分批查询"
     narrowing = [name for name in ("drawing_id", "region_id") if name in properties]
     if narrowing:
-        return f"指定 {' / '.join(narrowing)} 缩小范围"
+        return f"指定 {' / '.join(narrowing)} 缩小范围后重查"
     return ""
 
 
@@ -1148,7 +1210,7 @@ def result_size_recovery(input_schema: Mapping[str, Any] | None) -> str:
     advice = size_narrowing_advice(input_schema)
     lead = "结果超出该工具的单次大小上限，本次未返回内容；"
     if advice:
-        return lead + f"请{advice}后再查。"
+        return lead + f"请{advice}。"
     return lead + "该工具没有可缩小范围的参数，不要原样重试。"
 
 
@@ -1270,6 +1332,8 @@ def _refine(
         return _refine_door_window_schedule(raw)
     if capability_id == "extract.section_index_reconcile":
         return _refine_section_index_reconcile(raw)
+    if capability_id == "extract.structure_specialist_ground":
+        return _refine_structure_specialist_ground(raw)
     if capability_id == "compute.measure_distance":
         return _refine_measure(raw, arguments)
     if capability_id == "workspace.compose":
@@ -1468,6 +1532,12 @@ def _refine_query(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
     if missing:
         warnings.append("partial_not_found")
         data["missing_refs"] = missing
+    clipped = sum(1 for item in cards if item.get("title_clipped"))
+    if clipped:
+        warnings.append(
+            f"title_clipped：{clipped} 条事实的 title 超过 {CARD_TITLE_MAX} 字，只保留前 {CARD_TITLE_MAX - 1} 字"
+            "并标 title_clipped: true，不能当原文引用；原文全文请用 ground.expand 按 fact_ref 取。"
+        )
     if not cards:
         text = str(arguments.get("text") or "").strip()
         query = f"『{text}』" if text else "给定条件"
@@ -2057,6 +2127,26 @@ def _refine_section_index_reconcile(raw: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _refine_structure_specialist_ground(raw: dict[str, Any]) -> dict[str, Any] | None:
+    listed = [str(item) for item in (raw.get("emitted_fact_refs") or ()) if str(item).strip()]
+    if not listed:
+        return None
+    total = max(int(raw.get("emitted_fact_ref_count") or 0), len(listed))
+    summary = (
+        f"已发布 {total} 个 Ground 事实，其中图纸候选 {int(raw.get('parsed_count') or 0)} 条"
+        f"（{int(raw.get('unresolved_count') or 0)} 条需模型复核）。"
+    )
+    if len(listed) < total:
+        summary += f"fact_ref 只列出 {len(listed)} 个，其余都已在 Ground 中，可用 ground.query 查询。"
+    return wrap_ok(
+        "extract.structure_specialist_ground", summary, _generic_data(raw),
+        counts=empty_counts(total=total, returned=len(listed), truncated=len(listed) < total),
+        refs=_refs_from_emitted(raw),
+        warnings=[str(item) for item in (raw.get("warnings") or ()) if str(item).strip()],
+        provenance=_written_provenance("extract.structure_specialist_ground", raw),
+    )
+
+
 def _refine_measure(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
     distance = raw.get("distance")
     unit = str(raw.get("unit") or "mm")
@@ -2232,6 +2322,7 @@ def _refine_view(
         shown = cards[:VIEW_BROWSE_LIMIT]
         data = {"cards": shown, "publication_state": inner, "view_status": inner}
         refs = _view_refs(raw, shown)
+        refs["objects"] = [str(card["ref"]) for card in shown if card.get("ref")]
         if truncated:
             return wrap_truncated(
                 capability_id,
@@ -2793,7 +2884,7 @@ def _ui_error_message(capability_id: str, reason: str, warnings: list[str]) -> s
 def _as_card(item: Mapping[str, Any], *, extra: bool = False) -> dict[str, Any]:
     if item.get("fact_ref") and item.get("fact_kind") and "content_hash" not in item:
         allowed = {
-            "fact_ref", "fact_kind", "title", "producer", "unit", "bbox",
+            "fact_ref", "fact_kind", "title", "title_clipped", "producer", "unit", "bbox",
             "n_points", "evidence_class", "label", "text", "mark",
         }
         card = {key: value for key, value in item.items() if key in allowed}
@@ -3010,6 +3101,8 @@ __all__ = [
     "from_executor_payload",
     "from_runtime_denied",
     "hints",
+    "host_rendered_bytes",
+    "host_rendered_text",
     "is_envelope",
     "is_envelope_schema",
     "recovery_hint_for",

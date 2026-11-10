@@ -49,7 +49,9 @@ JSON_OBJECT = {"$schema": JSON_SCHEMA, "type": "object"}
 GROUND_QUERY_LIMIT_DEFAULT = 20
 GROUND_QUERY_LIMIT_MAX = 50
 GROUND_QUERY_REFS_MAX = 50
-GROUND_EXPAND_REFS_MAX = 10
+# An expand card keeps the fact's full text (up to ~9 KB): the 4 heaviest real
+# facts render to ~40 KB, under the DSH host's 50,000-byte inline limit.
+GROUND_EXPAND_REFS_MAX = 4
 GROUND_QUERY_INPUT_SCHEMA = {
     "$schema": JSON_SCHEMA,
     "type": "object",
@@ -623,8 +625,8 @@ def _core_capabilities() -> tuple[CapabilitySpec, ...]:
         ),
         (
             "ground.expand",
-            f"expand allowlisted structured Ground facts; fact_refs 每次最多 {GROUND_EXPAND_REFS_MAX} 个，"
-            f"超出只展开前 {GROUND_EXPAND_REFS_MAX} 个，其余分批再展开",
+            f"expand allowlisted structured Ground facts with their full text; fact_refs 每次最多 "
+            f"{GROUND_EXPAND_REFS_MAX} 个，超出只展开前 {GROUND_EXPAND_REFS_MAX} 个，其余分批再展开",
             GROUND_EXPAND_INPUT_SCHEMA,
             envelope_output_schema(GROUND_DATA_PROPERTIES),
         ),
@@ -656,12 +658,10 @@ def _core_capabilities() -> tuple[CapabilitySpec, ...]:
             failure_modes=("invalid_input", "evidence_outside_closure"),
             evidence_requirements=("permission_header", "closed_fact_refs", "scope"),
             derivation_outputs=derivation_outputs,
-            # An expand card keeps the fact's full text (up to ~9 KB); a
-            # query card clips its title.
             result_size_policy=(
-                page_policy(GROUND_QUERY_LIMIT_MAX, 65536)
+                page_policy(GROUND_QUERY_LIMIT_MAX)
                 if capability_id == "ground.query"
-                else page_policy(GROUND_EXPAND_REFS_MAX, 131072)
+                else page_policy(GROUND_EXPAND_REFS_MAX)
                 if capability_id == "ground.expand"
                 else ResultSizePolicy()
             ),

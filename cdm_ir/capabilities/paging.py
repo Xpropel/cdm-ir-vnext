@@ -14,6 +14,14 @@ REGION_DEFAULT_LIMIT = 16
 REGION_MAX_LIMIT = 40
 SELECTION_DEFAULT_LIMIT = 20
 SELECTION_MAX_LIMIT = 50
+# The DSH host keeps a tool result in the model's context only up to this many
+# UTF-8 bytes of rendered text (spill-policy maxInlineBytes in
+# third_party/deepseek-harness/packages/bundle/base/cordis.patch.yml); past it
+# the model sees about 25 KB from each end and the middle goes to a file.
+HOST_INLINE_BYTES = 50_000
+# Byte budget, in rendered bytes, of a model-facing result: under the inline
+# limit with room for the runtime's own over-budget warning.
+INLINE_BUDGET = 48_000
 
 
 def limit_warnings(
@@ -46,11 +54,12 @@ def clamp_page_limit(
     return min(limit, maximum), limit_warnings(limit, maximum, field=field, more=more)
 
 
-def page_policy(page_cap: int, max_bytes: int) -> ResultSizePolicy:
+def page_policy(page_cap: int, max_bytes: int = INLINE_BUDGET) -> ResultSizePolicy:
     """Size policy for a tool whose executor pages its own results.
 
-    It has to hold one full page of real cards at the cap, or the runtime
-    flags a page the executor served as designed.
+    One full page of real cards at the cap has to fit ``max_bytes`` as the host
+    renders it, or the model only sees the head and tail of a page the executor
+    served as designed.
     """
     return ResultSizePolicy(
         max_items=page_cap, max_bytes=max_bytes, overflow="truncate_with_warning",
@@ -59,6 +68,8 @@ def page_policy(page_cap: int, max_bytes: int) -> ResultSizePolicy:
 
 __all__ = [
     "ENVELOPE_ITEM_LIMIT",
+    "HOST_INLINE_BYTES",
+    "INLINE_BUDGET",
     "REGION_DEFAULT_LIMIT",
     "REGION_MAX_LIMIT",
     "SELECTION_DEFAULT_LIMIT",

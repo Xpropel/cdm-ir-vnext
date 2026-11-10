@@ -24,6 +24,11 @@ from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
 
 
 CAPABILITY_ID = "extract.structure_specialist_ground"
+# The result goes to the model whole, with every listed ref in it three times;
+# all published facts stay queryable in Ground. The refs listed are the ones
+# admission takes from a result: the first 50 in sorted order
+# (harness.admission.EMITTED_REF_LIMIT).
+LISTED_FACT_REFS = 50
 
 
 def make_structure_specialist_ground_executor(intake_port: Any):
@@ -209,7 +214,8 @@ def make_structure_specialist_ground_executor(intake_port: Any):
         for item in visible:
             reason_counts.update(item["decision_reasons"])
         return {
-            "emitted_fact_refs": emitted,
+            "emitted_fact_refs": sorted(set(emitted))[:LISTED_FACT_REFS],
+            "emitted_fact_ref_count": len(emitted),
             "warnings": warnings,
             "count": len(emitted),
             "written_count": len(emitted) - reused_count,

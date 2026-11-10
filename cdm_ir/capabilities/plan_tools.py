@@ -146,7 +146,6 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 "section": item.section_label or item.section_path,
                 "source": item.source,
                 "text": item.text,
-                "anchor_text": item.text,
                 "char_start": item.char_start,
                 "char_end": item.char_end,
             }
@@ -170,7 +169,6 @@ def make_plan_read_executor(inbox: PlanInboxPort):
             "original_name": document.original_name,
             "parse_status": parsed.parse_status,
             "chunks": chunks,
-            "items": chunks,
             "sections": [{"path": path, "trail": trails.get(path, path)} for path in page_paths],
             "page": {
                 "offset": offset,
@@ -200,8 +198,13 @@ def make_plan_read_executor(inbox: PlanInboxPort):
             truncated=next_offset is not None,
         )
         if not chunks:
+            if paragraphs:
+                summary = (
+                    f"模型原文阅读：{document.original_name} 共 {len(paragraphs)} 个文本段，"
+                    f"offset {offset} 已超出末尾，本轮没有内容。"
+                )
             return wrap_empty(
-                "plan.read", summary, data, warnings=reading_warnings,
+                "plan.read", summary, data, total=len(paragraphs), warnings=reading_warnings,
             )
         if next_offset is not None:
             return wrap_truncated(

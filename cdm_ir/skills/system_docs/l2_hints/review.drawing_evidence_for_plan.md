@@ -1,5 +1,5 @@
 # when_to_use
-模型依据图纸解析结果审查技术方案时调用。只返回图纸侧结构化候选，支持 filters.offset / filters.limit（每页最多 50，传更大值按 50 返回）以及 property、object_class、drawing_number 过滤。完整审查应把 filters.offset 设为上页的 page.next_offset，分页到 next_offset 为 null；模型再与 plan.read 的原文自行比较。
+模型依据图纸解析结果审查技术方案、plan.locate 给出的候选不够时调用。只返回图纸侧结构化候选。先用 filters.properties、filters.object_classes、filters.drawing_numbers、filters.review_routes 缩小范围，再按 filters.offset / filters.limit 分页（每页最多 20，传更大值按 20 返回；下一页把 filters.offset 设为 data.page.next_offset），只翻到够用为止，不要全量翻页。每张卡片给出 fact_ref、property、subject、scope、operator、value、unit、modality、raw_text、confidence、unresolved、decision_eligibility_reasons 和 source{drawing_number, formal_drawing_number（图签正式图号，已知时才有）, drawing_title, handle}；空字段不返回。decision_eligibility_reasons 列出该候选不能直接用于确定性判定的原因（candidate_unresolved 有未决字段，confidence_below_threshold 置信度低于阈值，candidate_id_collision 同一 candidate_id 有内容不同的候选）；有原因的卡片 review_route 为 model_review_required，没有的为 deterministic_or_model。raw_text 超过 240 字时截断并标 raw_text_clipped: true，全文用 ground.expand 按 fact_ref 取；raw_text 是整段表格或说明时，clause_text 给出该事实所在的那一条（超过 240 字同样截断并标 clause_text_clipped: true）。模型再与 plan.read 的原文自行比较。
 
 # do_not
 不得传入方案数值，不得按 confidence 丢弃图纸候选，不得把预分类当最终结论。低置信度、未决字段和同ID冲突候选都应作为证据质量信息交给模型。

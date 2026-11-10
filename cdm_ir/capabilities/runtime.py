@@ -14,6 +14,7 @@ from cdm_ir.harness.runtime import extract_fact_refs
 from .context import CapabilityContext
 from .envelope import (
     from_executor_payload,
+    host_rendered_bytes,
     is_envelope,
     is_envelope_schema,
     size_narrowing_advice,
@@ -26,6 +27,7 @@ from .models import (
     payload_hash,
     utc_now,
 )
+from .paging import HOST_INLINE_BYTES, INLINE_BUDGET
 from .registry import CapabilityRegistry
 
 
@@ -88,6 +90,7 @@ class ToolRuntime:
             result = self._apply_result_size_policy(
                 result, spec.result_size_policy,
                 capability_id=spec.capability_id, input_schema=spec.input_schema,
+                arguments=dict(action.parameters),
             )
         except Exception as exc:
             code = self._error_code(exc)
@@ -152,8 +155,15 @@ class ToolRuntime:
         *,
         capability_id: str = "",
         input_schema: Mapping[str, Any] | None = None,
+        arguments: Mapping[str, Any] | None = None,
     ) -> Any:
-        """Hold one result to ``policy``: items returned and serialized bytes.
+        """Hold one result to ``policy``: items returned and bytes.
+
+        ``fail`` raises over budget, except for plan.intake, which has already
+        written Ground by then. A result the model reads (an ``llm`` tool) has
+        its bytes counted as the DSH host renders it, against ``max_bytes`` held
+        to INLINE_BUDGET, since the host shows only the head and tail of a
+        result over HOST_INLINE_BYTES; other results count compact JSON bytes.
 
         An envelope is measured by ``counts.returned``, the page its executor
         chose; its top-level lists are warnings, hints and ref mirrors. Over
@@ -161,17 +171,21 @@ class ToolRuntime:
         page cursor and ref mirrors consistent with what is left: it passes
         whole with a ``result_over_budget`` warning naming what was exceeded.
         A plain result over ``max_items`` has its top-level lists cut and
-        labelled ``result_size_truncated``; over ``max_bytes`` alone it is
-        flagged the same way as an envelope. ``fail`` raises instead, except
-        for plan.intake, which has already written Ground by then.
+        labelled ``result_size_truncated``; over bytes alone it is flagged the
+        same way as an envelope.
         """
 
-        encoded = json.dumps(result, ensure_ascii=False, sort_keys=True)
-        byte_len = len(encoded.encode("utf-8"))
         envelope = is_envelope(result)
         items = self._returned_count(result) if envelope else self._item_count(result)
         over_items = items > policy.max_items
-        if not over_items and byte_len <= policy.max_bytes:
+        shown = policy.overflow != "fail" and self.registry.disposition(capability_id) == "llm"
+        if shown:
+            byte_len = host_rendered_bytes(result)
+            max_bytes = min(policy.max_bytes, INLINE_BUDGET)
+        else:
+            byte_len = len(json.dumps(result, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            max_bytes = policy.max_bytes
+        if not over_items and byte_len <= max_bytes:
             return result
         if policy.overflow == "fail" and capability_id != "plan.intake":
             raise ResultSizeExceeded(
@@ -179,7 +193,11 @@ class ToolRuntime:
                 f"bytes={byte_len}/{policy.max_bytes}"
             )
         if envelope or not over_items:
-            return self._flag_over_budget(result, items, byte_len, policy, input_schema)
+            return self._flag_over_budget(
+                result, items, byte_len,
+                max_items=policy.max_items, max_bytes=max_bytes, shown=shown,
+                advice=size_narrowing_advice(input_schema, arguments),
+            )
         truncated = self._truncate(result, policy.max_items)
         if isinstance(truncated, dict):
             warnings = list(truncated.get("warnings") or [])
@@ -197,23 +215,36 @@ class ToolRuntime:
         result: Any,
         items: int,
         byte_len: int,
-        policy: ResultSizePolicy,
-        input_schema: Mapping[str, Any] | None,
+        *,
+        max_items: int,
+        max_bytes: int,
+        shown: bool,
+        advice: str,
     ) -> Any:
+        """``result`` plus one warning, worded by whether the host will show it whole."""
+
         if not isinstance(result, dict):
             return result
         over = []
-        if items > policy.max_items:
-            over.append(f"返回 {items} 条（单次上限 {policy.max_items} 条）")
-        if byte_len > policy.max_bytes:
-            over.append(f"共 {byte_len} 字节（单次上限 {policy.max_bytes} 字节）")
-        advice = size_narrowing_advice(input_schema)
-        warning = (
-            f"result_over_budget：本次结果{'、'.join(over)}，超出该工具的单次结果预算；"
-            "内容已全部返回，未截断。"
+        if items > max_items:
+            over.append(f"返回 {items} 条（单次上限 {max_items} 条）")
+        if byte_len > max_bytes:
+            measure = "按宿主显示共" if shown else "共"
+            over.append(f"{measure} {byte_len} 字节（单次预算 {max_bytes} 字节）")
+        lead = f"result_over_budget：本次结果{'、'.join(over)}，超出该工具的单次结果预算；"
+        warnings = list(result.get("warnings") or ())
+        if shown:
+            spilled = {**result, "warnings": [*warnings, lead + (
+                f"超过宿主单次 {HOST_INLINE_BYTES} 字节的显示上限，宿主只显示开头和结尾各约 25 KB，"
+                "中间部分不在你的上下文里。"
+                + (f"要完整看到请{advice}。" if advice else "")
+            )]}
+            if host_rendered_bytes(spilled) > HOST_INLINE_BYTES:
+                return spilled
+        return {**result, "warnings": [*warnings, lead + (
+            "本次内容已全部返回，未截断。"
             + (f"需要更小的结果时请{advice}。" if advice else "")
-        )
-        return {**result, "warnings": [*(result.get("warnings") or ()), warning]}
+        )]}
 
     @staticmethod
     def _returned_count(envelope: Mapping[str, Any]) -> int:
