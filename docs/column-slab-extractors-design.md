@@ -18,6 +18,16 @@
 - **待决问题 7**：约 1000 条 `slab_panel` 全部写入 Ground。
 - **待决问题 11**：标高名称归并只做一套（A1），三处共用。
 - 其余待决问题（2、5、8、10）按正文建议执行；4、9 属于 P3，到时再定。
+- **2026-11-10 补充（跨图补全、全项目骨架、模型设定）**：`docs/cross-sheet-completion-design.md` 已被采纳为基础（其中第 10.1 节的决定同为暂定）。它改了本文下列条目，正文各处已加"2026-11-10 更新"的注；不一致时以这里和该文档为准。
+  - **3.1、3.2**：确定性事实层增加 `cross_sheet_value`（代码从同一套图的别的图上得出的取值，范围已由代码核对）；`provenance` 增加 `cross_sheet`，属性形状增加 `source_drawing_id`。
+  - **3.3、3.4**：现有事实的字段不动。两类覆盖事实增加 `gaps[]`；`uncovered` 字符串保留到下游改完再删。
+  - **5.1（A1）**：候选选项来自全项目骨架的标高表；输出同时写成"名称未解"类缺口的处理结果；加一道平面核对。
+  - **6.2、6.3**：输出增加 `gaps[]` 和跨图取值（柱、板的 `concrete_grade`；带号板另有 `impermeability`、`cushion`）。
+  - **板读图器在比例未证实时的行为**：视图的比例没有证实（`unit_unresolved`）时，板读图器只返回图级的 `slab_field`，不出区格，原因写 `unit_unresolved`。正文 3.2 和 6.3 原来的写法是保留区格、毫米字段为空，作废。柱工具不变。
+  - **7.4**：跨图找到的不同说法同样全部保留，不设"图面说明优先于总说明"的规则。
+  - **8.3**：跨图证据一张图一个证据项，框画在原文所在的图上。
+  - **8.5、WP-K**：三维的平面位置和标高证据改为从全项目骨架取（该文档第 11、12 节，工作包 K5、K6）。
+  - **模型设定（业主 2026-11-10 定）**：目标配置是 DeepSeek V4.1 Flash、思考 MAX、输出上限 128K、上下文 1M，智能体会话和工具内部调用（A1、A2）都用这一套；工具内部调用的默认值在集成时切换。思考 MAX 单次调用实测中位 115 秒，所以 A1 在后台任务里运行，提取器只读已存的提案；11.1 风险 10 说的"30 s 内同步完成"不再适用。
 
 项目原则在本设计中的落点：
 - 图纸事实、方案主张、模型结论、人工决定分开存。
@@ -246,11 +256,15 @@ KZ-1 的四行（`%%139` 是钢筋符号的 CAD 转义）：
 
 工具返回时把两层合在一起给模型看，但每个字段都标明出处。
 
+**2026-11-10 更新**：确定性事实层增加一类 `cross_sheet_value`。它记录代码从同一套图的别的图上得出的取值（例如柱的混凝土强度等级来自 01/33 的强度等级表），适用范围由代码逐项核对后才写，由两个工具各写各的。上面五种事实的字段不变。形状见 `docs/cross-sheet-completion-design.md` 5.3。
+
 ### 3.2 通用字段约定
 
 - 坐标：`bbox`、`outline` 一律用 DWG 世界坐标（图面单位），与 presenter-view 一致，这样点选和证据框不用换算。
 - 尺寸：`*_mm` 字段是真实毫米，只在比例确认后才给；比例未确认时这些字段为 null，并带 `unit_unresolved`。
+  - **2026-11-10 更新**：这一条对柱不变。对板改为：视图的比例没有证实时，板读图器只返回图级的 `slab_field`，不出区格（见 6.3 的更新）。
 - 每个属性的形状：`{"value": …, "raw": 原文, "basis": 规则名, "handles": […], "provenance": "deterministic" | "llm_assisted", "assist_ref": …}`。
+  - **2026-11-10 更新**：`provenance` 增加第三个值 `cross_sheet`（代码从别的图得出，不是模型结果）。这类属性多带 `source_drawing_id`、`source_formal_number`（值来自哪张图）和 `value_ref`（对应的 `cross_sheet_value` 事实）。
 - 状态用枚举，不给数值置信度。另给一个三档的 `confidence_class`，由状态机械映射：
 
 | confidence_class | 条件 |
@@ -399,6 +413,8 @@ KZ-1 的四行（`%%139` 是钢筋符号的 CAD 转义）：
 
 **`slab_extraction_coverage`**：每张图一条，含区格分类计数、`h=` 归属数、配筋文字归属数与歧义数、未覆盖项（悬挑板、未切分的子图）。
 
+**2026-11-10 更新**：`column_extraction_coverage` 和 `slab_extraction_coverage` 各增加 `gaps[]`：本图给不出或给不全的内容，按（视图，字段，需求特征）聚合，每条带处理结果（规则跨图补全、冲突、有候选、不在本套图内、未写明、未解）。形状见 `docs/cross-sheet-completion-design.md` 5.1。现有的未覆盖项字符串保留到下游改完再删。
+
 ### 3.5 与建筑模型类的对应（第二阶段）
 
 | Ground 事实 | 建筑模型对象 | 说明 |
@@ -543,6 +559,8 @@ KZ-1 的四行（`%%139` 是钢筋符号的 CAD 转义）：
 原则：只在“规则实测到失败、而且语言理解确实能补”的子判断上放辅助；几何问题不交给 LLM。
 
 ### 5.1 辅助点 A1：标高名称归并（`level_alias`）
+
+**2026-11-10 更新**（`docs/cross-sheet-completion-design.md` 第 9、11 节）：A1 保留为独立任务，改四处。候选从全项目证据索引取，选项就是全项目骨架的标高表（封闭）。名称逐字相同且全项目数值唯一的由规则先解（主屋面 22.50），A1 只处理规则定不了的。校验加一道平面核对：绑定到某个标高的柱号必须出现在那个标高对应的视图里。结果同时写成"名称未解"类缺口的处理结果。按业主的模型设定（思考 MAX），A1 在后台任务里运行，实测 12 题 0 错、三遍答案相同，单次 85–117 秒。
 
 - **实测到的失败**：
   - 柱表 210 行里 56 行的端点是名称（35 行“基础顶面”、21 行“楼梯屋面”）。
@@ -740,12 +758,14 @@ result = assist.run(
   - `panels`：`fact_ref`、分类与线索、bbox、毫米尺寸、轴间位置、板厚及出处、标高及出处、配筋原文。
   - `instances`：板号、板厚、板底和板顶标高、混凝土、各图上的出现、轴线范围。
 - `counts`、`coverage`、`assist`、`warnings`：同柱工具。
+- **2026-11-10 更新**（两个工具相同，`docs/cross-sheet-completion-design.md` 5.4）：输出增加 `gaps[]`；条目增加跨图取值（柱和板的 `concrete_grade`；带号板另有 `impermeability`、`cushion`），带来源图号和句柄；冲突时值为空并列出各处说法。入参 `assist` 已按实施决定去掉。
 
 写入：`slab_field`、`slab_panel`、`slab_instance`、`slab_extraction_coverage`。
 
 失败与空结果：
 - 图上没有板说明也没有板号 → 空结果，`reason: no_slab_definition_on_sheet`。
 - 多子图且轴网未解 → 只返回 `fields`，区格计数为 null，`warnings` 含 `subview_grid_unresolved`。
+- **2026-11-10 更新**：视图的比例没有证实 → 只返回该图的 `fields`（图级的 `slab_field`），不出区格，区格计数为 null，原因写 `unit_unresolved`。这里不沿用柱工具"仍返回实例、毫米字段为 null"的做法：板区格的划分和判别用的是毫米阈值（等效宽度 650 mm 等），比例不可靠时区格本身就不可靠。
 - 其余同柱工具。
 
 ### 6.4 `extract.column_schedule_table` 的配套调整
@@ -783,6 +803,7 @@ result = assist.run(
 
 - 图纸内部不一致（LZ-36 对 KZ-36、P6 对 P8、板厚文字与说明不一致）一律两处都保留，记为冲突。
 - 工具不裁决。裁决属于人工决定层，或作为审查问题提出。
+- **2026-11-10 更新**：跨图找到的不同说法同样全部保留，不设"图面说明优先于总说明"的规则。例：BPB01 的抗渗等级，06/33 图面说明写 P6，04/33 总说明写"本工程" P8，01/33 写"P8 仅用于电梯基坑处"，三张图五句全部列出，记为冲突。模型在冲突上的读法只作为待确认的提示附在旁边，不是取值。
 
 ---
 
@@ -820,6 +841,7 @@ P2 之后，柱和板同时有 Ledger 对象。现有逻辑是 Ledger 命中优�
 P1（不改接口）：
 - 新事实带 `scope.drawing_ref` 和 `value.source`，`resolve_fact_boxes` 现有逻辑就能把事实引用解析成框。
 - 筏板例子：证据 `{"drawing_id": "05/33", "fact_refs": ["<BPB01 的 slab_instance 引用>"]}`。
+- **2026-11-10 更新**：跨图证据一张图一个证据项，框画在原文所在的图上。`cross_sheet_value` 带 `occurrences[]`，按证据项的 `drawing_id` 取对应的框，做法与 `slab_instance` 相同（`docs/cross-sheet-completion-design.md` 4.6）。
 - 需要一处小改：让事实可以声明“显示框”。
   - 现有逻辑优先用 `source.handle` 的框（对 BPB01 是板号文字那一小块）。
   - 希望圈出整个筏板轮廓时，在 `value.source` 里加可选的 `display_bbox`；`resolve_fact_boxes` 见到它就用它。
@@ -878,6 +900,8 @@ P2（小扩展）：
 
 适配器（`shower3d/column.py`、`shower3d/slab.py`）已存在。预计只需小改：板的直角多边形轮廓；柱分段的显示。
 
+**2026-11-10 更新**（`docs/cross-sheet-completion-design.md` 第 11、12 节）：三维的平面位置和标高证据改为从全项目骨架取。骨架是全套图共用的一张轴网、一张标高表，加每个视图画的是哪一层哪一块。实测：27 个带轴号的平面视图全部配准到一个坐标系，残差不超过 0.002 毫米；同一根柱在不同图上叠合，偏差中位数 0.0 毫米。上面第 2 条说的"允许构件自带的标高文字作为证据"改为"标高表里有出处的一行可以作为高度证据"。按通高柱和柱表行算，主楼 393 段柱里 297 段两端都由代码定；633 个板区格在 6 个标高上直接可立。先走运行时目录验证（该文档 K5），再并入编译流程（K6）。
+
 结论：3D 是独立的第三阶段。先做 P1、P2 不会返工，因为 P3 用的就是 P1 的事实和 P2 的对象。
 
 ### 8.6 catalog、宪章、L2 提示、清单重生成
@@ -909,6 +933,8 @@ P2（小扩展）：
 ## 9. 评测与验收
 
 ### 9.1 金样（可人工核对的小样本）
+
+**2026-11-10 更新**：增加跨图金样（规则正例 GX-1 到 GX-12、规则反例 GN-1 到 GN-8）、骨架金样（GK-1 到 GK-10）和三维验收（G3D-1 到 G3D-8），见 `docs/cross-sheet-completion-design.md` 7.2。
 
 柱：
 
@@ -999,6 +1025,14 @@ P2（小扩展）：
 | WP-I 编译器候选与建模 | 8.4 节第 1、2 项 | `cdm_ir/observations/candidates.py`、`extractors/column.py`、`extractors/slab.py`、`extractors/column_projection.py`、`extractors/slab_projection.py`、`cdm_ir/model/builder.py`、`tests/test_building_model_columns_slabs.py` | 候选新增 `plan_bbox_world`、`length_unit` | 在 `/tmp` 副本上重建：ColumnRun 81 个（另计 33/33）、ColumnDesignSegment 与柱表段对应、SlabInstance 约 900 加筏板 1；梁对象数量不变 | WP-B、WP-C | L |
 | WP-J 导入与策略 | 8.4 节第 3、4 项 | `cdm_ir/vnext/building_model_import.py`、`cdm_ir/validation/policies.py`、`tests/test_building_model_import_columns_slabs.py` | 策略新增字段 | “KZ-1”只带出 KZ-1 的柱表行；无号板不产生 `mark_unbound`；几何事实的 bbox 是图面坐标 | WP-I 的对象形状（可按约定并行） | M |
 | WP-K 3D | 8.5 节 | `cdm_ir/extractors/common/storey_height.py`、`extractors/common/level_elevation.py`、`extractors/common/vertical_system.py`、`cdm_ir/vertical/view.py`、`cdm_ir/solids/project.py`、`disciplines/structure/shower3d/column.py`、`disciplines/structure/shower3d/slab.py`、`cdm_ir/vnext/render3d.py`、`tests/test_solids_columns_slabs.py` | 实体的标高证据可来自构件自带文字 | 154 个数字标高段的柱立起来，高度等于柱表范围；主楼各层板在说明标高处；名称标高未解的不立体；梁的尺度与柱一致 | WP-I、WP-J；比例修正对梁的回归 | L |
+
+**2026-11-10 更新**（`docs/cross-sheet-completion-design.md` 第 8 节）：
+
+- WP-D 增量：写 `cross_sheet_value`、覆盖事实加 `gaps[]`、条目带跨图取值（该文档 X4）；3D 批次再加"构件事实带统一坐标系位置"（K2）。
+- WP-E 增量：A1 的候选和核对改用骨架；新增跨图通读等任务；模型调用在后台任务里运行（X7、X9）。
+- WP-F、WP-H、WP-G 各有小增量（X6、X5、K4）。
+- WP-K 改为接全项目骨架：先做运行时旁路验证和降级显示（K5），再并入编译链（K6）。验收里"154 个数字标高段的柱立起来"按新的口径是"主楼 297 段两端有出处的柱段立起来"。
+- 新增读图库文件 `readers/skeleton.py`、`readers/evidence_index.py`、`readers/gaps.py`、`readers/cross_sheet_rules.py`、`readers/statement_scope.py`，由新工作包独占，不改 WP-A、WP-B、WP-C 的文件。
 
 并行关系：
 - 第一批同时开工：WP-A、WP-B、WP-C（B、C 先按 A 的接口约定写），WP-G、WP-H（按第 3 节事实形状用夹具写）。
