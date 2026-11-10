@@ -1654,3 +1654,385 @@ html[data-theme="light"] .cdm-send {
 .cdm-plan-section-tree .cdm-tree-row span {
   min-width: 0;
 }
+
+/* Review findings. Severity colours ignore the theme: the canvas is always white. */
+html {
+  --cdm-sev-critical: #e0283c;
+  --cdm-sev-high: #f0582a;
+  --cdm-sev-medium: #d99100;
+  --cdm-sev-low: #8a94a6;
+}
+
+.cdm-finding-mark,
+.cdm-finding-chip,
+.cdm-finding-badge,
+.cdm-finding-popover {
+  --cdm-sev: var(--cdm-sev-medium);
+}
+
+:is(.cdm-finding-mark, .cdm-finding-chip, .cdm-finding-badge, .cdm-finding-popover)[data-severity="critical"] {
+  --cdm-sev: var(--cdm-sev-critical);
+}
+
+:is(.cdm-finding-mark, .cdm-finding-chip, .cdm-finding-badge, .cdm-finding-popover)[data-severity="high"] {
+  --cdm-sev: var(--cdm-sev-high);
+}
+
+:is(.cdm-finding-mark, .cdm-finding-chip, .cdm-finding-badge, .cdm-finding-popover)[data-severity="low"] {
+  --cdm-sev: var(--cdm-sev-low);
+}
+
+.cdm-finding-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.cdm-finding-mark {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  pointer-events: none;
+  border: 2px solid var(--cdm-sev);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--cdm-sev) 10%, transparent);
+}
+
+.cdm-finding-mark[data-revealed="true"] {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cdm-sev) 26%, transparent);
+}
+
+.cdm-finding-mark[data-active="true"] {
+  background: color-mix(in srgb, var(--cdm-sev) 18%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cdm-sev) 40%, transparent);
+}
+
+.cdm-finding-chip {
+  position: absolute;
+  z-index: 6;
+  display: block;
+  height: 18px;
+  max-width: 220px;
+  padding: 0 7px 0 5px;
+  border: 1px solid color-mix(in srgb, var(--cdm-sev) 65%, transparent);
+  border-left: 3px solid var(--cdm-sev);
+  border-radius: 5px;
+  background: rgba(12, 18, 32, 0.84);
+  color: #e8eef7;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(7, 11, 18, 0.25);
+}
+
+.cdm-finding-chip:hover,
+.cdm-finding-chip[data-focus="true"] {
+  outline: 2px solid color-mix(in srgb, var(--cdm-sev) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.cdm-finding-chip[data-active="true"] {
+  background: var(--cdm-sev);
+  color: #fff;
+}
+
+.cdm-finding-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #fff;
+  background: var(--cdm-sev);
+}
+
+.cdm-finding-popover {
+  --cdm-surface: rgba(12, 18, 32, 0.92);
+  --cdm-border: rgba(46, 230, 214, 0.22);
+  --cdm-text: #e8eef7;
+  --cdm-text-muted: #9aa6b8;
+  --cdm-accent: #2ee6d6;
+  --cdm-accent-dim: rgba(46, 230, 214, 0.18);
+  position: absolute;
+  z-index: 15;
+  overflow: auto;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--cdm-border);
+  border-top: 3px solid var(--cdm-sev);
+  border-radius: 12px;
+  background: var(--cdm-surface);
+  color: var(--cdm-text);
+  box-shadow: 0 12px 32px rgba(7, 11, 18, 0.35);
+  backdrop-filter: blur(var(--cdm-blur));
+  -webkit-backdrop-filter: blur(var(--cdm-blur));
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: default;
+}
+
+.cdm-finding-popover-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.cdm-finding-popover-head strong {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.cdm-finding-popover-head .cdm-finding-badge {
+  margin-top: 2px;
+}
+
+.cdm-finding-popover-close,
+.cdm-upload-dismiss {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  color: var(--cdm-text-muted);
+  line-height: 1;
+}
+
+.cdm-finding-popover-close:hover,
+.cdm-upload-dismiss:hover {
+  color: var(--cdm-text);
+  background: var(--cdm-accent-dim);
+}
+
+.cdm-finding-popover-meta {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--cdm-text-muted);
+}
+
+.cdm-finding-popover section {
+  margin-top: 10px;
+}
+
+.cdm-finding-popover h4 {
+  margin: 0 0 3px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  color: var(--cdm-text-muted);
+}
+
+.cdm-finding-popover p {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cdm-finding-quote {
+  margin: 0;
+  padding: 6px 8px;
+  border-left: 2px solid var(--cdm-accent);
+  border-radius: 0 8px 8px 0;
+  background: var(--cdm-accent-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cdm-finding-evidence {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cdm-finding-evidence li {
+  display: grid;
+  gap: 2px;
+}
+
+.cdm-finding-evidence code {
+  font-family: var(--cdm-mono);
+  font-size: 10px;
+  color: var(--cdm-text-muted);
+  word-break: break-all;
+}
+
+.cdm-finding-evidence small {
+  font-size: 11px;
+  color: var(--cdm-text-muted);
+}
+
+.cdm-finding-popover-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
+.cdm-finding-locate {
+  padding: 4px 10px;
+  border: 1px solid var(--cdm-border);
+  border-radius: 7px;
+  color: var(--cdm-text);
+  background: var(--cdm-accent-dim);
+}
+
+.cdm-finding-locate:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cdm-finding-tools {
+  position: absolute;
+  left: 12px;
+  bottom: 56px;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.cdm-finding-tools > * {
+  pointer-events: auto;
+}
+
+.cdm-shell-body[data-left-open="true"][data-pane-count="1"] .cdm-finding-tools {
+  left: calc(var(--cdm-drawer-gap-x) + var(--cdm-drawer-w) + 12px);
+}
+
+.cdm-finding-toggle,
+.cdm-finding-hint {
+  --cdm-surface: rgba(12, 18, 32, 0.78);
+  --cdm-border: rgba(46, 230, 214, 0.22);
+  --cdm-text: #e8eef7;
+  --cdm-text-muted: #9aa6b8;
+  --cdm-shadow: 0 10px 28px rgba(7, 11, 18, 0.22);
+  color: var(--cdm-text);
+}
+
+.cdm-finding-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+
+.cdm-finding-toggle[data-on="false"] {
+  color: var(--cdm-text-muted);
+}
+
+.cdm-finding-toggle-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  color: #fff;
+  background: var(--cdm-sev-high);
+}
+
+.cdm-finding-toggle[data-on="false"] .cdm-finding-toggle-count {
+  background: rgba(154, 166, 184, 0.35);
+}
+
+.cdm-finding-hint {
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #f5c14a;
+  white-space: nowrap;
+}
+
+.cdm-finding-list {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.cdm-finding-group {
+  margin-bottom: 10px;
+}
+
+.cdm-finding-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--cdm-text);
+}
+
+.cdm-finding-group-head small {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--cdm-text-muted);
+}
+
+.cdm-finding-group-head em {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--cdm-text-muted);
+}
+
+.cdm-finding-row {
+  align-items: flex-start;
+  padding: 6px 8px;
+}
+
+.cdm-finding-row > span:last-child {
+  flex: 1;
+  color: var(--cdm-text);
+  word-break: break-word;
+}
+
+.cdm-finding-row .cdm-finding-badge {
+  margin-top: 1px;
+}
+
+.cdm-upload-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--cdm-border);
+  border-radius: 8px;
+  font-size: 11px;
+  color: var(--cdm-text);
+  background: var(--cdm-surface-strong);
+}
+
+.cdm-upload-status > span {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.cdm-upload-status[data-status="ingested"] > span {
+  color: var(--cdm-ok);
+}
+
+.cdm-upload-status[data-status="failed"] > span {
+  color: var(--cdm-danger);
+}

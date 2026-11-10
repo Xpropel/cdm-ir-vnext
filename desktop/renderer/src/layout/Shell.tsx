@@ -8,6 +8,7 @@ import { Model3DTab } from "../display/Model3DTab";
 import { SettingsModal } from "../settings/SettingsModal";
 import {
   cancelBoxDraft,
+  clearActiveFinding,
   closeFocusedDrawer,
   closePane,
   fillEmptySlot,
@@ -33,6 +34,11 @@ export function Shell() {
       if (event.key !== "Escape") return;
       if (getState().settingsOpen) return;
       if (cancelBoxDraft()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (clearActiveFinding()) {
         event.preventDefault();
         event.stopImmediatePropagation();
         return;

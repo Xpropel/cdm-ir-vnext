@@ -59,6 +59,16 @@ function isBridgeError(error: unknown): error is BridgeError {
 }
 
 /**
+ * A bridge older than ui/state 1.3.0 answers the finding_overlay block with a
+ * 400 naming the field or the schema version. Backoff would replay that
+ * forever, so the caller drops to 1.2.0 instead of retrying.
+ */
+export function isUiStateSchemaRejection(error: unknown): boolean {
+  if (!isBridgeError(error) || error.status !== 400) return false;
+  return /finding_overlay|schema_version/.test(error.message);
+}
+
+/**
  * Failure reason for the client log. Keeps the HTTP status and the bridge's
  * response text (envelope error message) so a 400 rejection is diagnosable
  * from client.jsonl, plus the request id for joining with bridge-access.jsonl.

@@ -1,24 +1,45 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
+  clientToWorld,
   displayedPixelSize,
+  inflateRect,
   initialRotationForPixels,
   pngToDisplayed,
+  viewportForWorldBox,
+  worldBoxToLocalRect,
   worldToLocal,
   worldToPng,
   type DisplayRotation,
+  type PixelRect,
 } from "./coords";
+import {
+  chipText,
+  compareMarks,
+  estimateChipWidth,
+  findingAtWorld,
+  marksInView,
+  mergeMarks,
+  stackChips,
+} from "./findingMarks";
+import { FindingOverlayToggle } from "./FindingOverlayToggle";
+import { FindingPopover, type PopoverPlacement } from "./FindingPopover";
 import { hitIndexAlignedWithRender } from "./hitQuery";
 import { formatPickPayload } from "./pickPayload";
 import { RotateButton } from "./RotateButton";
 import {
   boxClickAtClient,
+  clearActiveFinding,
   cycleDisplayRotation,
+  focusFindingInPlan,
   formatCanvasSelection,
   initDisplayRotationFromPixels,
   MAX_ZOOM,
   MIN_ZOOM,
   pickAtClient,
+  selectFindingMark,
   setActivePane,
+  setFindingOverlayVisible,
+  settleViewFocus,
   setViewport,
   useApp,
 } from "../state/store";
@@ -28,9 +49,69 @@ export const WHEEL_ZOOM_DAMPING = 0.01;
 export { MIN_ZOOM, MAX_ZOOM };
 const HUD_IDLE_MS = 2400;
 const PICK_DRAG_PX = 4;
+/** Full-sheet zoom (~0.1–0.2) shrinks a text note to a few pixels; marks never go below this. */
+const MARK_MIN_PX = 14;
+const MARK_PAD_PX = 3;
+const CHIP_H = 18;
+const FOCUS_MARGIN_PX = 32;
+const FOCUS_MAX_ZOOM = 2.5;
+const POPOVER_W = 320;
+const CHROME_TOP_PX = 48;
+const CHROME_BOTTOM_PX = 56;
 
 function clampZoom(value: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+/** Wrap-local area that no open drawer or canvas chrome covers. */
+function visibleCanvasRect(wrap: HTMLElement): PixelRect {
+  const box = wrap.getBoundingClientRect();
+  const drawerRect = (id: string): DOMRect | null => {
+    const drawer = document.getElementById(id);
+    if (!drawer || drawer.dataset.open !== "true") return null;
+    const rect = drawer.getBoundingClientRect();
+    return rect.width > 0 && rect.bottom > box.top && rect.top < box.bottom ? rect : null;
+  };
+  let left = Math.max(0, (drawerRect("cdm-drawer-left")?.right ?? box.left) - box.left);
+  let right = Math.min(box.width, (drawerRect("cdm-drawer-right")?.left ?? box.right) - box.left);
+  if (right - left < Math.min(240, box.width / 2)) {
+    left = 0;
+    right = box.width;
+  }
+  const top = Math.min(CHROME_TOP_PX, box.height / 4);
+  const bottom = box.height - Math.min(CHROME_BOTTOM_PX, box.height / 4);
+  return { left, top, width: right - left, height: Math.max(1, bottom - top) };
+}
+
+function unionRect(a: PixelRect, b: PixelRect): PixelRect {
+  const left = Math.min(a.left, b.left);
+  const top = Math.min(a.top, b.top);
+  return {
+    left,
+    top,
+    width: Math.max(a.left + a.width, b.left + b.width) - left,
+    height: Math.max(a.top + a.height, b.top + b.height) - top,
+  };
+}
+
+/** Beside the anchor (right, else left), inside the visible area; top-left of it without an anchor. */
+function placePopover(anchor: PixelRect | null, safe: PixelRect): PopoverPlacement {
+  const width = Math.max(200, Math.min(POPOVER_W, safe.width - 16));
+  const minLeft = safe.left + 8;
+  const maxLeft = safe.left + safe.width - width - 8;
+  const bottom = safe.top + safe.height - 8;
+  if (!anchor) {
+    return { left: minLeft, top: safe.top + 8, width, maxHeight: Math.max(160, bottom - safe.top - 8) };
+  }
+  let left = anchor.left + anchor.width + 10;
+  if (left > maxLeft) left = anchor.left - width - 10;
+  left = clamp(left, minLeft, maxLeft);
+  const top = clamp(anchor.top, safe.top + 8, bottom - 240);
+  return { left, top, width, maxHeight: Math.max(160, bottom - top) };
 }
 
 export function Canvas2D({ paneId }: { paneId: string }) {
@@ -56,7 +137,23 @@ export function Canvas2D({ paneId }: { paneId: string }) {
   const hitHint = pane?.hitHint ?? app.hitHint;
   const displayRotation = pane?.displayRotation ?? app.displayRotation;
   const viewFitSeq = pane?.viewFitSeq ?? app.viewFitSeq;
+  const hitIndexStatus = pane?.hitIndexStatus ?? app.hitIndexStatus;
+  const viewFocus = pane?.viewFocus ?? null;
   const isActive = app.activePaneId === paneId;
+  const { findingOverlayVisible, activeFinding } = app;
+  const storedEntry =
+    drawingId && Object.hasOwn(app.storedFindings, drawingId) ? app.storedFindings[drawingId] : undefined;
+  const revealedEntry =
+    drawingId && Object.hasOwn(app.revealedFindings, drawingId) ? app.revealedFindings[drawingId] : undefined;
+  const marks = useMemo(
+    () => mergeMarks(storedEntry?.items ?? [], revealedEntry?.items ?? []),
+    [storedEntry, revealedEntry],
+  );
+  // Most severe first: chips stack in this order, so severe ones stay nearest their boxes.
+  const drawableMarks = useMemo(
+    () => marks.filter((mark) => mark.boxes.length > 0).sort(compareMarks),
+    [marks],
+  );
   const wrapRef = useRef<HTMLDivElement>(null);
   const wrapSizeRef = useRef({ w: 0, h: 0 });
   const skipFitFromHiddenRef = useRef(false);
@@ -162,6 +259,7 @@ export function Canvas2D({ paneId }: { paneId: string }) {
     const wrap = wrapRef.current;
     if (!wrap) return;
     const onWheel = (event: WheelEvent) => {
+      if (event.target instanceof Element && event.target.closest(".cdm-finding-popover")) return;
       event.preventDefault();
       if (!isActive) setActivePane(paneId);
       pokeHud();
@@ -251,6 +349,10 @@ export function Canvas2D({ paneId }: { paneId: string }) {
     const gesture = drag.current;
     drag.current = null;
     setPanning(false);
+    if (gesture && !gesture.moved && interactionMode === "shower" && event.type === "pointerup") {
+      selectMarkAtClient(event.clientX, event.clientY);
+      return;
+    }
     if (!gesture || interactionMode !== "interactor") return;
     const wrap = wrapRef.current?.getBoundingClientRect();
     if (!wrap) return;
@@ -310,6 +412,88 @@ export function Canvas2D({ paneId }: { paneId: string }) {
   const viewBox = aligned ? hitIndex?.view_xyxy : (render?.world_xyxy ?? null);
   const pixels = aligned ? hitIndex?.pixel_size : (render?.pixel_size ?? null);
   const view = viewportNow();
+
+  const focusRequest = viewFocus && viewFocus.drawingId === drawingId ? viewFocus : null;
+  useEffect(() => {
+    if (!focusRequest || !natural.w || !viewBox || !pixels) return;
+    // One frame later so onImageLoad's fit and the portrait auto-rotation have settled.
+    const frame = requestAnimationFrame(() => {
+      const wrap = wrapRef.current;
+      if (!wrap?.clientWidth || !wrap.clientHeight) return;
+      const next = viewportForWorldBox(focusRequest.bbox, viewBox, pixels, rotationRef.current, visibleCanvasRect(wrap), {
+        marginPx: FOCUS_MARGIN_PX,
+        maxZoom: FOCUS_MAX_ZOOM,
+        minZoom: MIN_ZOOM,
+      });
+      if (next) {
+        commitZoom(next.zoom);
+        commitPan({ x: next.pan_x, y: next.pan_y });
+      }
+      settleViewFocus(focusRequest.seq, paneId);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusRequest?.seq, natural.w, natural.h, displayRotation, viewBox, pixels]);
+
+  const framedMarks = useMemo(() => marksInView(drawableMarks, viewBox), [drawableMarks, viewBox]);
+  const alignmentSettled = hitIndex !== null || hitIndexStatus === "unavailable";
+  const marksOn = findingOverlayVisible && aligned && natural.w > 0 && Boolean(viewBox && pixels);
+  const unalignedHint =
+    findingOverlayVisible && framedMarks.length > 0 && alignmentSettled && !aligned ? "标注位置可能不准" : null;
+  const focusFindingId = revealedEntry?.focus_finding_id ?? null;
+  const markBoxes =
+    marksOn && viewBox && pixels
+      ? framedMarks.flatMap((mark) =>
+          mark.boxes.map((box, index) => ({
+            key: `${mark.finding_id}:${index}`,
+            mark,
+            rect: inflateRect(worldBoxToLocalRect(box, view, viewBox, pixels, displayRotation), MARK_PAD_PX, MARK_MIN_PX),
+          })),
+        )
+      : [];
+  const chipAnchors = new Map<string, PixelRect>();
+  for (const { mark, rect } of markBoxes) {
+    const prev = chipAnchors.get(mark.finding_id);
+    if (!prev || rect.top < prev.top || (rect.top === prev.top && rect.left < prev.left)) {
+      chipAnchors.set(mark.finding_id, rect);
+    }
+  }
+  const chips = stackChips(
+    framedMarks.flatMap((mark) => {
+      const anchor = chipAnchors.get(mark.finding_id);
+      if (!anchor) return [];
+      return [{
+        id: mark.finding_id,
+        left: anchor.left,
+        top: anchor.top - CHIP_H - 2,
+        width: estimateChipWidth(chipText(mark)),
+        height: CHIP_H,
+      }];
+    }),
+  );
+  const markById = new Map(framedMarks.map((mark) => [mark.finding_id, mark]));
+  const activeMark =
+    activeFinding && activeFinding.paneId === paneId && activeFinding.drawingId === drawingId
+      ? (marks.find((mark) => mark.finding_id === activeFinding.findingId) ?? null)
+      : null;
+  const activeChip = activeMark ? chips.find((chip) => chip.id === activeMark.finding_id) : undefined;
+  const activeAnchor = activeMark ? chipAnchors.get(activeMark.finding_id) : undefined;
+  const popoverPlacement =
+    activeMark && wrapRef.current
+      ? placePopover(
+          activeChip && activeAnchor ? unionRect(activeChip, activeAnchor) : (activeAnchor ?? null),
+          visibleCanvasRect(wrapRef.current),
+        )
+      : null;
+
+  const selectMarkAtClient = (clientX: number, clientY: number): void => {
+    const wrap = wrapRef.current?.getBoundingClientRect();
+    if (!wrap || !marksOn || !viewBox || !pixels) return;
+    const world = clientToWorld(clientX, clientY, wrap, view, viewBox, pixels, displayRotation);
+    const pixelsPerWorld = (pixels[0] / Math.max(Math.abs(viewBox[2] - viewBox[0]), 1e-9)) * zoom;
+    const hit = world ? findingAtWorld(framedMarks, world.x, world.y, MARK_MIN_PX / 2 / pixelsPerWorld) : null;
+    if (hit) selectFindingMark(hit.finding_id, paneId);
+    else if (activeMark) clearActiveFinding();
+  };
   const stageW = natural.w || pixels?.[0] || 0;
   const stageH = natural.h || pixels?.[1] || 0;
   const [dispW, dispH] = stageW ? displayedPixelSize([stageW, stageH], displayRotation) : [0, 0];
@@ -454,8 +638,59 @@ export function Canvas2D({ paneId }: { paneId: string }) {
       {draftBox ? (
         <div className="cdm-box-draft" style={draftBox} />
       ) : null}
+      {markBoxes.length ? (
+        <div className="cdm-finding-layer">
+          {[...markBoxes].reverse().map(({ key, mark, rect }) => (
+            <div
+              key={key}
+              className="cdm-finding-mark"
+              data-severity={mark.severity}
+              data-revealed={mark.revealed}
+              data-active={activeMark?.finding_id === mark.finding_id}
+              style={rect}
+            />
+          ))}
+          {chips.map((chip) => {
+            const mark = markById.get(chip.id);
+            if (!mark) return null;
+            const active = activeMark?.finding_id === mark.finding_id;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                className="cdm-finding-chip"
+                data-severity={mark.severity}
+                data-active={active}
+                data-focus={focusFindingId === mark.finding_id}
+                style={{ left: chip.left, top: chip.top }}
+                title={mark.title}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={() => (active ? clearActiveFinding() : selectFindingMark(mark.finding_id, paneId))}
+              >
+                {chipText(mark)}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
       {showMask ? <div className="cdm-overlay">渲染中</div> : null}
       {pngSrc ? <RotateButton rotation={displayRotation} onCycle={onRotate} /> : null}
+      {pngSrc && framedMarks.length ? (
+        <FindingOverlayToggle
+          visible={findingOverlayVisible}
+          count={framedMarks.length}
+          hint={unalignedHint}
+          onToggle={() => setFindingOverlayVisible(!findingOverlayVisible)}
+        />
+      ) : null}
+      {activeMark && popoverPlacement ? (
+        <FindingPopover
+          mark={activeMark}
+          placement={popoverPlacement}
+          onClose={() => clearActiveFinding()}
+          onLocatePlan={() => void focusFindingInPlan(activeMark)}
+        />
+      ) : null}
       {caption || pickPayload ? (
         <div
           className="cdm-sheet-hud cdm-glass"

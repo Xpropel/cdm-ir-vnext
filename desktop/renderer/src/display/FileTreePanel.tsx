@@ -1,6 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listSheets, type InboxEntry, type SheetSummary } from "../api/bridge";
-import { activateSheet, loadInbox, setDrawerPane, useApp } from "../state/store";
+import {
+  activateSheet,
+  dismissPlanUpload,
+  loadInbox,
+  openUploadedPlan,
+  setDrawerPane,
+  uploadPlan,
+  useApp,
+} from "../state/store";
+import { FindingListPanel } from "./FindingListPanel";
 import { PlanPanel } from "./PlanPanel";
 
 function FolderIcon() {
@@ -109,9 +118,89 @@ export function FileTreePanel() {
           >
             方案
           </button>
+          <button
+            type="button"
+            role="tab"
+            className="cdm-drawer-tab"
+            data-pane="findings"
+            data-active={drawerPane === "findings"}
+            aria-selected={drawerPane === "findings"}
+            onClick={() => setDrawerPane("findings")}
+          >
+            问题
+          </button>
         </div>
       </header>
-      {drawerPane === "plan" ? <PlanPanel /> : <FileInboxAndSheets />}
+      {drawerPane === "plan" ? (
+        <PlanPanel />
+      ) : drawerPane === "findings" ? (
+        <FindingListPanel />
+      ) : (
+        <FileInboxAndSheets />
+      )}
+    </div>
+  );
+}
+
+function PlanUploadButton() {
+  const { projectId, planUpload } = useApp();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const label =
+    planUpload.status === "uploading" ? "上传中…" : planUpload.status === "processing" ? "入库中…" : "上传施工方案";
+  return (
+    <>
+      <button
+        type="button"
+        className="cdm-plan-check-btn"
+        disabled={!projectId || planUpload.status === "uploading" || planUpload.status === "processing"}
+        onClick={() => inputRef.current?.click()}
+      >
+        {label}
+      </button>
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        hidden
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void uploadPlan(file);
+        }}
+      />
+    </>
+  );
+}
+
+function PlanUploadStatus() {
+  const { planUpload } = useApp();
+  const { status, name, entryId, message } = planUpload;
+  if (status === "idle") return null;
+  const file = name ?? "文件";
+  const text =
+    status === "uploading"
+      ? `正在上传 ${file}`
+      : status === "processing"
+        ? `${file} 已上传，正在入库…`
+        : status === "ingested"
+          ? `${file} 已入库${message ? ` · ${message}` : ""}`
+          : status === "failed"
+            ? `${file} ${entryId ? "入库失败" : "上传失败"}${message ? `：${message}` : ""}`
+            : `${file} 仍在入库，稍后在「方案」页查看`;
+  const settled = status !== "uploading" && status !== "processing";
+  return (
+    <div className="cdm-upload-status" data-status={status} role="status">
+      <span>{text}</span>
+      {status === "ingested" || status === "timeout" ? (
+        <button type="button" className="cdm-plan-ref" onClick={() => void openUploadedPlan()}>
+          查看
+        </button>
+      ) : null}
+      {settled ? (
+        <button type="button" className="cdm-upload-dismiss" aria-label="关闭" onClick={dismissPlanUpload}>
+          ×
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -181,7 +270,11 @@ function FileInboxAndSheets() {
           overflow: "auto",
         }}
       >
-        <header className="cdm-panel-head">文件</header>
+        <header className="cdm-panel-head">
+          <span>文件</span>
+          <PlanUploadButton />
+        </header>
+        <PlanUploadStatus />
         {inboxError ? <div className="cdm-error">{inboxError}</div> : null}
         {inboxLoading && inbox.length === 0 && !inboxError ? (
           <div className="cdm-history-empty">正在加载…</div>

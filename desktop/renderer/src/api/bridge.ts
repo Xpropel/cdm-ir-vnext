@@ -390,7 +390,7 @@ export type UiSelectionRegion = {
   render_kind?: "working_set" | "sheet";
 };
 
-export type UiStateSchemaVersion = "1.0.0" | "1.1.0" | "1.2.0";
+export type UiStateSchemaVersion = "1.0.0" | "1.1.0" | "1.2.0" | "1.3.0";
 
 export type UiPlanCheckPointer = {
   plan_filename: string | null;
@@ -398,6 +398,15 @@ export type UiPlanCheckPointer = {
   finding_count: number;
   p0_count: number;
   active_finding_id: string | null;
+};
+
+/** 1.3.0 pointer block: ids only, never finding content. */
+export type UiFindingOverlayPointer = {
+  drawing_id: string;
+  visible: boolean;
+  shown_finding_ids: string[];
+  active_finding_id: string | null;
+  revealed_request_id: string | null;
 };
 
 export type UiStateSnapshot = {
@@ -422,6 +431,7 @@ export type UiStateSnapshot = {
   selection_region: UiSelectionRegion | null;
   updated_at: string;
   plan_check?: UiPlanCheckPointer | null;
+  finding_overlay?: UiFindingOverlayPointer | null;
 };
 
 export type HitIndexResult = {
@@ -449,8 +459,66 @@ export type HitIndexResult = {
   }>;
 };
 
+export type FindingSeverity = "critical" | "high" | "medium" | "low";
+
+export type FindingCategory =
+  | "drawing_conflict"
+  | "missing_in_plan"
+  | "scope_mismatch"
+  | "plan_internal"
+  | "needs_confirmation";
+
+/** DWG world [xmin, ymin, xmax, ymax], y up: the presenter-view / hit-index frame. */
+export type WorldBox = [number, number, number, number];
+
+export type ReviewFindingEvidence = {
+  drawing_id: string;
+  drawing_title?: string | null;
+  handles?: string[];
+  note?: string | null;
+  boxes?: WorldBox[];
+};
+
+/**
+ * A review finding as reveal_findings carries it. The findings route returns
+ * the same fields plus inbox_entry_id, recorded_at, status and evidence.
+ */
+export type ReviewFindingItem = {
+  finding_id: string;
+  label: string;
+  title: string;
+  severity: FindingSeverity | string;
+  category: FindingCategory | string;
+  reason?: string | null;
+  suggestion?: string | null;
+  plan_quote?: string | null;
+  plan_section?: string | null;
+  plan_title?: string | null;
+  boxes?: WorldBox[];
+  inbox_entry_id?: string | null;
+  recorded_at?: string | null;
+  status?: "open" | "withdrawn" | string;
+  evidence?: ReviewFindingEvidence[];
+};
+
+export type ReviewFindingsResult = {
+  project_id: string;
+  drawing_id?: string | null;
+  findings: ReviewFindingItem[];
+};
+
+export type RevealOverlayMode = "replace" | "append";
+
 export type DisplayCommand = {
-  action: "show_sheet" | "show_scene" | "rotate_view" | "reset_view" | "set_display_mode" | "show_plan_check" | string;
+  action:
+    | "show_sheet"
+    | "show_scene"
+    | "rotate_view"
+    | "reset_view"
+    | "set_display_mode"
+    | "show_plan_check"
+    | "reveal_findings"
+    | string;
   request_id: string;
   session_ref?: string | null;
   turn_id?: string;
@@ -481,6 +549,11 @@ export type DisplayCommand = {
   findings?: PlanFindingCard[];
   summary_counts?: PlanCheckCounts | null;
   issue_only?: boolean;
+  items?: ReviewFindingItem[];
+  focus_finding_id?: string | null;
+  focus_bbox?: WorldBox | null;
+  /** reveal_findings only. Never `mode`: set_display_mode owns that key. */
+  overlay_mode?: RevealOverlayMode;
 };
 
 export type UiStatePostResult = {
@@ -653,7 +726,8 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
     headers: {
       Accept: "application/json",
       ...(requestIdHeaderMode === "on" ? { "X-Request-Id": requestId } : {}),
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      // FormData bodies must keep the browser's multipart boundary header.
+      ...(typeof init?.body === "string" ? { "Content-Type": "application/json" } : {}),
       ...init?.headers,
     },
   });
@@ -794,6 +868,73 @@ export function listSheets(projectId: string): Promise<SheetsResult> {
 
 export function getInbox(projectId: string): Promise<InboxResult> {
   return api<InboxResult>(`/api/v1/projects/${encodeSeg(projectId)}/inbox`);
+}
+
+/** The inbox manifest row register_inbox_bytes returns. */
+export type InboxUploadResult = {
+  entry_id: string;
+  kind: string;
+  stored_name: string;
+  original_name?: string;
+  title?: string;
+  bytes: number;
+  received_at: string;
+  status: string;
+  media_type?: string;
+  sha256?: string;
+};
+
+export function uploadPlanDocument(projectId: string, file: File): Promise<InboxUploadResult> {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  return api<InboxUploadResult>(`/api/v1/projects/${encodeSeg(projectId)}/inbox`, {
+    method: "POST",
+    body: form,
+  });
+}
+
+export type PlanIntakeStatus = "ingested" | "pending" | "failed";
+
+export type ProjectPlanDocument = {
+  inbox_entry_id: string;
+  original_name?: string | null;
+  stored_name?: string | null;
+  title?: string | null;
+  sha256?: string | null;
+  bytes?: number | null;
+  received_at?: string | null;
+  media_type?: string | null;
+  intake_status?: PlanIntakeStatus | string | null;
+  intake_error?: string | null;
+  section_count?: number | null;
+  paragraph_count?: number | null;
+  table_count?: number | null;
+  image_count?: number | null;
+  images_transcribed?: boolean;
+  fact_ref?: string | null;
+};
+
+export type ProjectDocumentsResult = {
+  plans: ProjectPlanDocument[];
+  drawing_set?: { sheet_count?: number; hint?: string } | null;
+  counts?: { plans?: number; ingested?: number } | null;
+};
+
+export function listProjectDocuments(projectId: string): Promise<ProjectDocumentsResult> {
+  return api<ProjectDocumentsResult>(`/api/v1/projects/${encodeSeg(projectId)}/documents`);
+}
+
+/** Open findings; without a drawing id every finding comes back, grouped by evidence[].drawing_id. */
+export function listReviewFindings(
+  projectId: string,
+  drawingId?: string | null,
+): Promise<ReviewFindingsResult> {
+  return api<ReviewFindingsResult>(
+    `/api/v1/projects/${encodeSeg(projectId)}/review/findings${query({
+      drawing_id: drawingId ?? undefined,
+      status: "open",
+    })}`,
+  );
 }
 
 export function listRegions(projectId: string, drawingId: string): Promise<RegionsResult> {

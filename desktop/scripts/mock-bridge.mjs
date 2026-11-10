@@ -10,7 +10,7 @@ import { createServer } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const HOST = "127.0.0.1";
@@ -129,8 +129,16 @@ function lineEntity(drawingId, handle, x0, y0, x1, y1, label = null) {
   return row;
 }
 
+// Full sheets with an aligned (presenter_cache) index, so finding marks draw;
+// every other full sheet stays compiler_preview to exercise the unaligned hint.
+const ALIGNED_FULL_SHEETS = new Set(["example-structure:B03"]);
+
+function fullSheetAligned(projectId, drawingId) {
+  return ALIGNED_FULL_SHEETS.has(`${projectId}:${drawingId}`);
+}
+
 function mockHitIndex(projectId, drawingId, kind, regionId, dpi) {
-  if (kind === "sheet") {
+  if (kind === "sheet" && !fullSheetAligned(projectId, drawingId)) {
     return {
       schema_version: "1.0.0",
       project_id: projectId,
@@ -163,14 +171,15 @@ function mockHitIndex(projectId, drawingId, kind, regionId, dpi) {
   entities.push(textEntity(drawingId, "LB2", "LB2", 220, 200));
   entities.push(textEntity(drawingId, "KL1", "KL1", 360, 140));
   entities.push(textEntity(drawingId, "LB1", "LB1", 500, 260));
+  const sheet = kind === "sheet";
   return {
     schema_version: "1.0.0",
     project_id: projectId,
     drawing_id: drawingId,
-    kind: "working_set",
-    region_id: regionId || "主体1",
+    kind: sheet ? "sheet" : "working_set",
+    region_id: sheet ? null : regionId || "主体1",
     dpi,
-    source: "shower_cache",
+    source: sheet ? "presenter_cache" : "shower_cache",
     cache_key: "mock-hit-index",
     view_xyxy: MOCK_VIEW,
     pixel_size: MOCK_PIXELS,
@@ -181,7 +190,14 @@ function mockHitIndex(projectId, drawingId, kind, regionId, dpi) {
     entities,
   };
 }
-const UI_STATE_SCHEMA_VERSIONS = new Set(["1.0.0", "1.1.0", "1.2.0"]);
+const UI_STATE_SCHEMA_VERSIONS = new Set(["1.0.0", "1.1.0", "1.2.0", "1.3.0"]);
+const FINDING_OVERLAY_KEYS = new Set([
+  "drawing_id",
+  "visible",
+  "shown_finding_ids",
+  "active_finding_id",
+  "revealed_request_id",
+]);
 const UI_STATE_KEYS = new Set([
   "schema_version",
   "client_id",
@@ -204,6 +220,7 @@ const UI_STATE_KEYS = new Set([
   "display_mode",
   "updated_at",
   "plan_check",
+  "finding_overlay",
 ]);
 const INTERACTION_MODES = new Set(["shower", "interactor"]);
 const DISPLAY_MODES = new Set(["shower", "interactor", "building"]);
@@ -684,6 +701,262 @@ function planToolEnvelope(capabilityId, summary, data, extras = {}) {
     warnings: extras.warnings || [],
     error: extras.error || null,
   };
+}
+
+function pngBoxToWorld(x0, y0, x1, y1) {
+  const [ax, ay] = pngToWorld(x0, y0);
+  const [bx, by] = pngToWorld(x1, y1);
+  return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+}
+
+const Y7_PLAN = {
+  inbox_entry_id: "inbox:reference:y7-formwork-plan",
+  plan_title: "Y-7楼模板及支撑体系专项施工方案",
+};
+
+// Review findings as GET review/findings serves them (spec §5). B03's full
+// sheet is aligned; S01 is not, so its marks fall back to the hint.
+const REVIEW_FINDINGS = {
+  "example-structure": [
+    {
+      finding_id: "rf-mock-kl1-prop",
+      label: "KL1 梁底支撑",
+      title: "方案未写 KL1 梁底支撑立杆间距",
+      severity: "critical",
+      category: "missing_in_plan",
+      reason: "B03 中 KL1 跨度较大，图纸要求梁底加密支撑；方案第 5 节只写了板底立杆间距。",
+      suggestion: "补充 KL1 梁底立杆纵横间距和水平杆步距。",
+      plan_quote: "立杆纵横间距不大于 900mm",
+      plan_section: "5 支撑",
+      ...Y7_PLAN,
+      recorded_at: "2026-11-10T02:10:00Z",
+      status: "open",
+      evidence: [
+        {
+          drawing_id: "B03",
+          drawing_title: "屋面梁配筋图",
+          handles: ["KL1", "BEAM0"],
+          note: "KL1 及其所在梁线",
+          boxes: [pngBoxToWorld(345, 130, 375, 150), pngBoxToWorld(80, 137, 780, 143)],
+        },
+      ],
+    },
+    {
+      finding_id: "rf-mock-lb2-thick",
+      label: "LB2 板厚",
+      title: "方案写 LB2 板厚 100mm，图纸为 120mm",
+      severity: "high",
+      category: "drawing_conflict",
+      reason: "B03 标注 LB2 h=120；方案 4.2 节写 h=100。",
+      suggestion: "按图纸改为 120mm，或附设计变更依据。",
+      plan_quote: "楼板厚度 h=100mm",
+      plan_section: "4.2 板厚",
+      ...Y7_PLAN,
+      recorded_at: "2026-11-10T02:00:00Z",
+      status: "open",
+      evidence: [
+        { drawing_id: "B03", drawing_title: "屋面梁配筋图", handles: ["LB2"], note: "LB2 h=120", boxes: [pngBoxToWorld(205, 190, 235, 210)] },
+      ],
+    },
+    {
+      finding_id: "rf-mock-lb1-scope",
+      label: "LB1 适用范围",
+      title: "方案把 LB1 做法套用到楼梯间，图纸楼梯板另有详图",
+      severity: "medium",
+      category: "scope_mismatch",
+      reason: "方案 4 节写“各层楼板统一按 LB1 做法”，S01 楼梯板有独立配筋详图。",
+      suggestion: "楼梯板单独说明，引用 S01 详图。",
+      plan_quote: "各层楼板统一按 LB1 做法施工",
+      plan_section: "4 模板",
+      ...Y7_PLAN,
+      recorded_at: "2026-11-10T01:50:00Z",
+      status: "open",
+      evidence: [
+        { drawing_id: "B03", drawing_title: "屋面梁配筋图", handles: ["LB1"], note: null, boxes: [pngBoxToWorld(488, 250, 512, 270)] },
+        { drawing_id: "S01", drawing_title: "楼梯详图", handles: ["T1"], note: "楼梯板详图", boxes: [pngBoxToWorld(600, 380, 700, 420)] },
+      ],
+    },
+    {
+      finding_id: "rf-mock-stair-note",
+      label: "楼梯说明",
+      title: "楼梯详图说明与方案表述可能不一致，需人工确认",
+      severity: "low",
+      category: "needs_confirmation",
+      reason: "说明文字被图框遮挡，无法确认是否要求先浇平台梁。",
+      suggestion: "请设计确认施工顺序。",
+      plan_quote: null,
+      plan_section: null,
+      ...Y7_PLAN,
+      recorded_at: "2026-11-10T01:40:00Z",
+      status: "open",
+      evidence: [
+        { drawing_id: "S01", drawing_title: "楼梯详图", handles: ["N1"], note: null, boxes: [pngBoxToWorld(120, 460, 300, 480)] },
+      ],
+    },
+    {
+      finding_id: "rf-mock-plan-internal",
+      label: "混凝土等级",
+      title: "方案前后混凝土等级不一致（C30 / C35）",
+      severity: "medium",
+      category: "plan_internal",
+      reason: "4 节写 C30，5 节写 C35。",
+      suggestion: "统一为图纸要求的等级。",
+      plan_quote: "混凝土强度等级 C30",
+      plan_section: "4 模板",
+      ...Y7_PLAN,
+      recorded_at: "2026-11-10T01:30:00Z",
+      status: "open",
+      evidence: [],
+    },
+  ],
+};
+
+function reviewFindingRows(projectId, drawingId, status = "open") {
+  const rows = (REVIEW_FINDINGS[projectId] ?? []).filter((row) => row.status === status);
+  if (!drawingId) return rows.map((row) => ({ ...row, boxes: row.evidence.flatMap((item) => item.boxes) }));
+  return rows.flatMap((row) => {
+    const evidence = row.evidence.filter((item) => item.drawing_id === drawingId);
+    return evidence.length ? [{ ...row, evidence, boxes: evidence.flatMap((item) => item.boxes) }] : [];
+  });
+}
+
+function paddedUnion(boxes, ratio = 0.6) {
+  if (!boxes.length) return null;
+  const xmin = Math.min(...boxes.map((box) => box[0]));
+  const ymin = Math.min(...boxes.map((box) => box[1]));
+  const xmax = Math.max(...boxes.map((box) => box[2]));
+  const ymax = Math.max(...boxes.map((box) => box[3]));
+  const pad = Math.max(xmax - xmin, ymax - ymin, MOCK_PAD * 20) * ratio;
+  return [xmin - pad, ymin - pad, xmax + pad, ymax + pad];
+}
+
+/**
+ * The real ui.reveal_findings tool resolves items server-side; a hand-posted
+ * command may carry only drawing_id / finding_ids, so fill the rest here.
+ */
+function completeRevealCommand(projectId, command) {
+  if (command.action !== "reveal_findings" || Array.isArray(command.items)) return command;
+  const wanted = Array.isArray(command.finding_ids) ? new Set(command.finding_ids) : null;
+  const firstWanted = wanted ? reviewFindingRows(projectId, null).find((row) => wanted.has(row.finding_id)) : null;
+  const drawingId = command.drawing_id || firstWanted?.evidence[0]?.drawing_id || "B03";
+  const items = reviewFindingRows(projectId, drawingId)
+    .filter((row) => !wanted || wanted.has(row.finding_id))
+    .map(({ finding_id, label, title, severity, category, reason, suggestion, plan_quote, plan_section, plan_title, boxes }) => ({
+      finding_id, label, title, severity, category, reason, suggestion, plan_quote, plan_section, plan_title, boxes,
+    }));
+  const focusId = command.focus_finding_id || items[0]?.finding_id || null;
+  const focusItem = items.find((item) => item.finding_id === focusId);
+  return {
+    project_id: projectId,
+    resolved_title: (SHEETS[projectId] ?? []).find((item) => item.drawing_id === drawingId)?.title ?? null,
+    region_id: null,
+    render_kind: "sheet",
+    overlay_mode: "replace",
+    ...command,
+    drawing_id: drawingId,
+    items,
+    focus_finding_id: focusId,
+    focus_bbox: command.focus_bbox ?? paddedUnion(focusItem?.boxes ?? []),
+  };
+}
+
+const PLAN_UPLOADS = new Map();
+const PLAN_INTAKE_MS = 4000;
+
+function uploadIntakeStatus(upload) {
+  if (Date.now() - upload.received_ms < PLAN_INTAKE_MS) return "pending";
+  return /fail|失败/i.test(upload.original_name) ? "failed" : "ingested";
+}
+
+function settleUploadIntake(projectId, upload) {
+  if (upload.settled || uploadIntakeStatus(upload) !== "ingested") return;
+  upload.settled = true;
+  const docs = PLAN_DOCS[projectId] ?? (PLAN_DOCS[projectId] = []);
+  docs.push({
+    inbox_entry_id: upload.entry_id,
+    title: upload.original_name.replace(/\.docx$/i, ""),
+    stored_name: upload.stored_name,
+    original_name: upload.original_name,
+    media_type: upload.media_type,
+    parse_status: "ready",
+    section_count: 2,
+    param_count: 0,
+    fact_ref: `ground:plan_doc:${upload.entry_id.split(":").pop()}`,
+  });
+  PLAN_SECTIONS[upload.entry_id] = [
+    { path: "1 工程概况", title: "工程概况", level: 1, parent_path: null, param_count: 0, fact_ref: null },
+    { path: "2 施工部署", title: "施工部署", level: 1, parent_path: null, param_count: 0, fact_ref: null },
+  ];
+}
+
+function projectDocuments(projectId) {
+  const uploads = PLAN_UPLOADS.get(projectId) ?? [];
+  for (const upload of uploads) settleUploadIntake(projectId, upload);
+  const uploadedIds = new Set(uploads.map((upload) => upload.entry_id));
+  const plans = [
+    ...(PLAN_DOCS[projectId] ?? [])
+      .filter((doc) => !uploadedIds.has(doc.inbox_entry_id))
+      .map((doc) => ({
+        inbox_entry_id: doc.inbox_entry_id,
+        original_name: doc.original_name,
+        stored_name: doc.stored_name,
+        title: doc.title,
+        media_type: doc.media_type,
+        intake_status: "ingested",
+        intake_error: null,
+        section_count: doc.section_count,
+        fact_ref: doc.fact_ref,
+      })),
+    ...uploads.map((upload) => {
+      const status = uploadIntakeStatus(upload);
+      return {
+        inbox_entry_id: upload.entry_id,
+        original_name: upload.original_name,
+        stored_name: upload.stored_name,
+        title: null,
+        sha256: upload.sha256,
+        bytes: upload.bytes,
+        received_at: upload.received_at,
+        media_type: upload.media_type,
+        intake_status: status,
+        intake_error: status === "failed" ? "mock: 文件名含 fail，模拟入库失败" : null,
+        section_count: status === "ingested" ? 2 : null,
+        fact_ref: null,
+      };
+    }),
+  ];
+  return {
+    plans,
+    drawing_set: { sheet_count: (SHEETS[projectId] ?? []).length, hint: null },
+    counts: { plans: plans.length, ingested: plans.filter((plan) => plan.intake_status === "ingested").length },
+  };
+}
+
+/** Just enough multipart parsing for one `file` part: its filename and bytes. */
+function parseMultipartFile(req, raw) {
+  const boundary = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(req.headers["content-type"] || "");
+  const marker = boundary ? `--${boundary[1] || boundary[2]}` : null;
+  if (!marker) return null;
+  const text = raw.toString("latin1");
+  for (const part of text.split(marker)) {
+    const split = part.indexOf("\r\n\r\n");
+    if (split < 0) continue;
+    const head = part.slice(0, split);
+    if (!/;\s*name="(file|inbox)"/i.test(head)) continue;
+    const name = /filename="([^"]*)"/i.exec(head)?.[1] ?? "upload.bin";
+    const body = Buffer.from(part.slice(split + 4).replace(/\r\n$/, ""), "latin1");
+    return { filename: Buffer.from(name, "latin1").toString("utf8"), body };
+  }
+  return null;
+}
+
+function readRawBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
 }
 
 function broadcastDisplayCommand(projectId, command) {
@@ -1179,6 +1452,63 @@ async function handle(req, res, port) {
     sendJson(res, 200, envelope({ project_id: m[1], entries: INBOX[m[1]] ?? [] }, requestId));
     return;
   }
+  if (req.method === "POST" && m) {
+    const projectId = m[1];
+    const file = parseMultipartFile(req, await readRawBody(req));
+    if (!file) {
+      sendJson(res, 400, fail("bad_request", "multipart field `file` is required", requestId, "BridgeError"));
+      return;
+    }
+    if (!/\.(docx|pdf|txt|md)$/i.test(file.filename)) {
+      sendJson(res, 500, fail("internal", `unsupported inbox file suffix: ${file.filename}`, requestId, "ValueError"));
+      return;
+    }
+    const sha256 = createHash("sha256").update(file.body).digest("hex");
+    const suffix = file.filename.slice(file.filename.lastIndexOf(".")).toLowerCase();
+    const record = {
+      schema_version: "1.0.0",
+      entry_id: `inbox:reference:${sha256.slice(0, 16)}`,
+      kind: "reference",
+      filename: `${sha256.slice(0, 16)}${suffix}`,
+      stored_name: `${sha256.slice(0, 16)}${suffix}`,
+      sha256,
+      bytes: file.body.length,
+      received_at: nowIso(),
+      status: "registered",
+      original_name: file.filename,
+      media_type: suffix === ".docx"
+        ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        : "application/octet-stream",
+      title: null,
+      notes: null,
+    };
+    (INBOX[projectId] ?? (INBOX[projectId] = [])).push({ ...record, category: "reference" });
+    if (suffix === ".docx" || suffix === ".pdf") {
+      const uploads = PLAN_UPLOADS.get(projectId) ?? [];
+      uploads.push({ ...record, received_ms: Date.now(), settled: false });
+      PLAN_UPLOADS.set(projectId, uploads);
+    }
+    sendJson(res, 200, envelope(record, requestId));
+    return;
+  }
+
+  m = path.match(/^\/api\/v1\/projects\/([^/]+)\/documents$/);
+  if (req.method === "GET" && m) {
+    sendJson(res, 200, envelope(projectDocuments(m[1]), requestId));
+    return;
+  }
+
+  m = path.match(/^\/api\/v1\/projects\/([^/]+)\/review\/findings$/);
+  if (req.method === "GET" && m) {
+    const drawingId = url.searchParams.get("drawing_id") || null;
+    const status = url.searchParams.get("status") || "open";
+    sendJson(
+      res,
+      200,
+      envelope({ project_id: m[1], drawing_id: drawingId, findings: reviewFindingRows(m[1], drawingId, status) }, requestId),
+    );
+    return;
+  }
 
   m = path.match(/^\/api\/v1\/projects\/([^/]+)\/sheets$/);
   if (req.method === "GET" && m) {
@@ -1206,6 +1536,7 @@ async function handle(req, res, port) {
     const regionId = url.searchParams.get("region_id");
     const dpi = Number(url.searchParams.get("dpi") || 96);
     const stem = kind === "sheet" ? m[2] : regionId || "主体1";
+    const aligned = kind !== "sheet" || fullSheetAligned(m[1], m[2]);
     sendJson(
       res,
       200,
@@ -1216,12 +1547,12 @@ async function handle(req, res, port) {
           kind,
           region_id: kind === "working_set" ? stem : null,
           dpi,
-          source: kind === "sheet" ? "compiler_preview" : "shower_cache",
+          source: kind !== "sheet" ? "shower_cache" : aligned ? "presenter_cache" : "compiler_preview",
           pixel_size: [960, 600],
           png_url: `/api/v1/media/${m[1]}/${m[2]}/${stem}@${dpi}.png`,
           cache_hit: true,
           world_xyxy: [-154386.62, -16595.78, -119296.53, 5134.26],
-          hit_index_status: kind === "sheet" ? "unavailable" : "ready",
+          hit_index_status: aligned ? "ready" : "unavailable",
         },
         requestId,
       ),
@@ -1473,6 +1804,22 @@ async function handle(req, res, port) {
       sendJson(res, 400, fail("bad_request", "interaction_tool must be pick or box", requestId, "BridgeError"));
       return;
     }
+    const overlay = body.finding_overlay;
+    if (overlay !== undefined && overlay !== null) {
+      const valid =
+        body.schema_version === "1.3.0"
+        && typeof overlay === "object"
+        && Object.keys(overlay).every((key) => FINDING_OVERLAY_KEYS.has(key))
+        && typeof overlay.drawing_id === "string"
+        && typeof overlay.visible === "boolean"
+        && Array.isArray(overlay.shown_finding_ids)
+        && overlay.shown_finding_ids.length <= 50
+        && overlay.shown_finding_ids.every((id) => typeof id === "string");
+      if (!valid) {
+        sendJson(res, 400, fail("bad_request", "invalid finding_overlay", requestId, "BridgeError"));
+        return;
+      }
+    }
     const existing = uiStates.get(body.project_id);
     if (existing && Date.parse(body.updated_at) < Date.parse(existing.updated_at)) {
       sendJson(res, 200, envelope({ accepted: false, updated_at: existing.updated_at }, requestId));
@@ -1521,7 +1868,7 @@ async function handle(req, res, port) {
   if (req.method === "POST" && path === "/api/v1/ui/commands") {
     const body = await readBody(req);
     const projectId = body.project_id || "example-structure";
-    const command = body.command || {};
+    const command = completeRevealCommand(projectId, body.command || {});
     if (!command.action || !command.request_id) {
       sendJson(res, 400, fail("bad_request", "command.action and request_id required", requestId, "BridgeError"));
       return;

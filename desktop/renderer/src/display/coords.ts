@@ -152,6 +152,97 @@ export function worldToLocal(
   };
 }
 
+export type BoxXyxy = readonly [number, number, number, number];
+/** Axis-aligned rect; displayed-PNG or wrap-local CSS pixels depending on the caller. */
+export type PixelRect = { left: number; top: number; width: number; height: number };
+
+function rectAround(points: readonly WorldPoint[]): PixelRect {
+  const xs = points.map((point) => point.x);
+  const ys = points.map((point) => point.y);
+  const left = Math.min(...xs);
+  const top = Math.min(...ys);
+  return { left, top, width: Math.max(...xs) - left, height: Math.max(...ys) - top };
+}
+
+/** World box (y up) to its rect in the displayed, rotated but unscaled PNG. */
+export function worldBoxToDisplayedRect(
+  box: BoxXyxy,
+  view: ViewXyxy,
+  pixelSize: PixelSize,
+  rotation: DisplayRotation = 0,
+): PixelRect {
+  const [xmin, ymin, xmax, ymax] = box;
+  return rectAround(
+    [
+      worldToPng(xmin, ymin, view, pixelSize),
+      worldToPng(xmin, ymax, view, pixelSize),
+      worldToPng(xmax, ymin, view, pixelSize),
+      worldToPng(xmax, ymax, view, pixelSize),
+    ].map((point) => pngToDisplayed(point, pixelSize, rotation)),
+  );
+}
+
+/** World box to wrap-local CSS pixels: displayed position × zoom + pan. */
+export function worldBoxToLocalRect(
+  box: BoxXyxy,
+  viewport: ViewportLike,
+  view: ViewXyxy,
+  pixelSize: PixelSize,
+  rotation: DisplayRotation = 0,
+): PixelRect {
+  const shown = worldBoxToDisplayedRect(box, view, pixelSize, rotation);
+  return {
+    left: shown.left * viewport.zoom + viewport.pan_x,
+    top: shown.top * viewport.zoom + viewport.pan_y,
+    width: shown.width * viewport.zoom,
+    height: shown.height * viewport.zoom,
+  };
+}
+
+/** Grows a rect by `pad` on every side, then to at least `minSize` around its centre. */
+export function inflateRect(rect: PixelRect, pad: number, minSize = 0): PixelRect {
+  const width = Math.max(rect.width + pad * 2, minSize);
+  const height = Math.max(rect.height + pad * 2, minSize);
+  return {
+    left: rect.left + rect.width / 2 - width / 2,
+    top: rect.top + rect.height / 2 - height / 2,
+    width,
+    height,
+  };
+}
+
+export type FocusFitOptions = { marginPx?: number; maxZoom?: number; minZoom?: number };
+
+/**
+ * Zoom and pan that centre a world box in `safe` (wrap-local CSS pixels, i.e.
+ * the part of the canvas no drawer covers) with at least `marginPx` around it.
+ * Null when the frame or the safe area is degenerate.
+ */
+export function viewportForWorldBox(
+  box: BoxXyxy,
+  view: ViewXyxy,
+  pixelSize: PixelSize,
+  rotation: DisplayRotation,
+  safe: PixelRect,
+  options: FocusFitOptions = {},
+): ViewportLike | null {
+  if (!(pixelSize[0] > 0 && pixelSize[1] > 0) || !(safe.width > 0 && safe.height > 0)) return null;
+  if (!box.every((value) => Number.isFinite(value))) return null;
+  const shown = worldBoxToDisplayedRect(box, view, pixelSize, rotation);
+  const margin = Math.max(0, options.marginPx ?? 24);
+  const availW = Math.max(safe.width - margin * 2, 1);
+  const availH = Math.max(safe.height - margin * 2, 1);
+  const fit = Math.min(availW / Math.max(shown.width, 1e-9), availH / Math.max(shown.height, 1e-9));
+  const zoom = Math.min(options.maxZoom ?? 4, Math.max(options.minZoom ?? 0.05, fit));
+  const cx = shown.left + shown.width / 2;
+  const cy = shown.top + shown.height / 2;
+  return {
+    zoom,
+    pan_x: safe.left + safe.width / 2 - cx * zoom,
+    pan_y: safe.top + safe.height / 2 - cy * zoom,
+  };
+}
+
 export function clampWorldBox(
   a: WorldPoint,
   b: WorldPoint,

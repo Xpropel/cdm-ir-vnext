@@ -15,6 +15,8 @@ import {
   listSheets,
   listPlans,
   listPlanSections,
+  listProjectDocuments,
+  listReviewFindings,
   searchPlans,
   crossCheckPlans,
   mediaUrl,
@@ -24,6 +26,7 @@ import {
   postUiAck,
   postUiState,
   renderSheet,
+  uploadPlanDocument,
   type ChatItem,
   type DshSessionEvent,
   type DisplayCommand,
@@ -48,11 +51,15 @@ import {
   type SessionStatus,
   type SessionSummary,
   type SheetSummary,
+  type ProjectDocumentsResult,
+  type ProjectPlanDocument,
   type UiActiveObject,
+  type UiFindingOverlayPointer,
   type UiLastCommand,
   type UiSelectionRegion,
   type UiStateSnapshot,
   type UiViewport,
+  type WorldBox,
 } from "../api/bridge";
 import {
   clientToWorld,
@@ -62,9 +69,25 @@ import {
   type DisplayRotation,
   type WrapRect,
 } from "../display/coords";
+import {
+  applyRevealMode,
+  boxInsideView,
+  focusBoxForBoxes,
+  groupFindingsByDrawing,
+  marksInView,
+  mergeMarks,
+  normalizeRevealCommand,
+  normalizeStoredFindings,
+  normalizeWorldBox,
+  shownFindingIds,
+  unionWorldBox,
+  type FindingGroup,
+  type FindingMark,
+  type RevealedEntry,
+} from "../display/findingMarks";
 import { hitIndexAlignedWithRender, isHitIndexReady, pickPadWorldForZoom, queryPoint, type HitEntity, type HitIndexDocument } from "../display/hitQuery";
 import { activeObjectFromHit, withPickContext } from "../display/pickPayload";
-import { createReportRetry, describeUiStateError } from "./reportRetry";
+import { createReportRetry, describeUiStateError, isUiStateSchemaRejection } from "./reportRetry";
 import { createSessionPoll } from "./sessionPoll";
 import {
   bootstrapSheetView,
@@ -108,6 +131,7 @@ export type DisplayPane = {
   selectionRegion: UiSelectionRegion | null;
   boxDraft: BoxDraft | null;
   findingHighlights: HitEntity[];
+  viewFocus: ViewFocusRequest | null;
   loadError: string | null;
 };
 
@@ -129,6 +153,7 @@ const PANE_FIELD_KEYS = [
   "selectionRegion",
   "boxDraft",
   "findingHighlights",
+  "viewFocus",
 ] as const;
 
 type PaneFieldKey = (typeof PANE_FIELD_KEYS)[number];
@@ -153,6 +178,7 @@ function emptyDisplayPane(id: string): DisplayPane {
     selectionRegion: null,
     boxDraft: null,
     findingHighlights: [],
+    viewFocus: null,
     loadError: null,
   };
 }
@@ -186,11 +212,33 @@ function mirrorsFromPane(pane: DisplayPane): Pick<AppState, PaneFieldKey> {
     selectionRegion: pane.selectionRegion,
     boxDraft: pane.boxDraft,
     findingHighlights: pane.findingHighlights,
+    viewFocus: pane.viewFocus,
   };
 }
 
 export type DisplayTab = "2d" | "3d";
-export type DrawerPane = "files" | "plan";
+export type DrawerPane = "files" | "plan" | "findings";
+/** One-shot "fit this world box"; Canvas2D applies it once its image is laid out. */
+export type ViewFocusRequest = { seq: number; drawingId: string; bbox: WorldBox };
+export type StoredFindingsEntry = {
+  status: "loading" | "ready" | "error" | "unavailable";
+  items: FindingMark[];
+  error: string | null;
+};
+export type ActiveFinding = { drawingId: string; findingId: string; paneId: string };
+export type FindingIndexState = {
+  status: "idle" | "loading" | "ready" | "error" | "unavailable";
+  groups: FindingGroup[];
+  unplaced: FindingMark[];
+  total: number;
+  error: string | null;
+};
+export type PlanUploadState = {
+  status: "idle" | "uploading" | "processing" | "ingested" | "failed" | "timeout";
+  name: string | null;
+  entryId: string | null;
+  message: string | null;
+};
 export type DrawerId = "left" | "right";
 export type PlanCheckEmptyReason = "idle" | "no_doc" | "no_issues" | "insufficient";
 export type { InteractionMode, InteractionTool };
@@ -365,9 +413,22 @@ export type AppState = {
   planCheckCounts: PlanCheckCounts | null;
   planCheckEmptyReason: PlanCheckEmptyReason;
   findingHighlights: HitEntity[];
+  viewFocus: ViewFocusRequest | null;
+  /** App-wide 问题标注 switch; marks themselves live per drawing below. */
+  findingOverlayVisible: boolean;
+  /** reveal_findings payloads by drawing_id. */
+  revealedFindings: Record<string, RevealedEntry>;
+  /** GET review/findings?drawing_id= results by drawing_id. */
+  storedFindings: Record<string, StoredFindingsEntry>;
+  findingIndex: FindingIndexState;
+  activeFinding: ActiveFinding | null;
+  planUpload: PlanUploadState;
   panes: DisplayPane[];
   activePaneId: string;
 };
+
+const EMPTY_FINDING_INDEX: FindingIndexState = { status: "idle", groups: [], unplaced: [], total: 0, error: null };
+const IDLE_PLAN_UPLOAD: PlanUploadState = { status: "idle", name: null, entryId: null, message: null };
 
 function readClientId(): string {
   try {
@@ -467,6 +528,13 @@ let state: AppState = {
   planCheckCounts: null,
   planCheckEmptyReason: "idle",
   findingHighlights: [],
+  viewFocus: null,
+  findingOverlayVisible: true,
+  revealedFindings: {},
+  storedFindings: {},
+  findingIndex: EMPTY_FINDING_INDEX,
+  activeFinding: null,
+  planUpload: IDLE_PLAN_UPLOAD,
   panes: [emptyDisplayPane(PRIMARY_PANE_ID)],
   activePaneId: PRIMARY_PANE_ID,
 };
@@ -504,6 +572,14 @@ let viewportReportTimer: number | null = null;
 let reportInFlight = false;
 let reportQueued = false;
 const reportRetry = createReportRetry();
+/** False after a pre-1.3.0 bridge rejected finding_overlay; re-armed on SSE open. */
+let uiStateFindingOverlay = true;
+let viewFocusSeq = 0;
+let storedFindingsSeq = 0;
+const storedFindingsTokens = new Map<string, number>();
+let findingIndexSeq = 0;
+let planUploadSeq = 0;
+let documentsRouteMissing = false;
 let uiLifecycleBound = false;
 let uiChannelReady = false;
 let shuttingDown = false;
@@ -548,6 +624,7 @@ export function splitActivePane(): void {
     id,
     viewFitSeq: 0,
     boxDraft: null,
+    viewFocus: null,
   };
   const panes = [...state.panes, clone];
   set({
@@ -587,6 +664,7 @@ function clonePaneFrom(source: DisplayPane, id: string): DisplayPane {
     id,
     viewFitSeq: 0,
     boxDraft: null,
+    viewFocus: null,
     loadError: source.drawingId ? source.loadError : null,
   };
 }
@@ -1319,10 +1397,26 @@ function startPolling(sessionId: string): void {
   void tickPoll(sessionId, generation);
 }
 
+function findingOverlayPointer(): UiFindingOverlayPointer | null {
+  const drawingId = state.drawingId;
+  if (!drawingId || state.tab !== "2d") return null;
+  const pane = getPane();
+  const drawn = state.findingOverlayVisible && hitIndexAlignedWithRender(pane.hitIndex, pane.render);
+  const active = state.activeFinding;
+  return {
+    drawing_id: drawingId,
+    visible: state.findingOverlayVisible,
+    shown_finding_ids: drawn ? shownFindingIds(marksInView(marksForDrawing(drawingId), worldFrame()?.view)) : [],
+    active_finding_id:
+      active && active.drawingId === drawingId && active.paneId === pane.id ? active.findingId : null,
+    revealed_request_id: ownEntry(state.revealedFindings, drawingId)?.request_id ?? null,
+  };
+}
+
 function buildUiSnapshot(connected: boolean): UiStateSnapshot {
   const sheet = state.sheets.find((item) => item.drawing_id === state.drawingId);
   const snapshot: UiStateSnapshot = {
-    schema_version: "1.2.0",
+    schema_version: uiStateFindingOverlay ? "1.3.0" : "1.2.0",
     client_id: state.clientId,
     session_ref: state.sessionId,
     project_id: state.projectId,
@@ -1366,6 +1460,7 @@ function buildUiSnapshot(connected: boolean): UiStateSnapshot {
       reason_codes: state.readiness.reason_codes,
     };
   }
+  if (uiStateFindingOverlay) snapshot.finding_overlay = findingOverlayPointer();
   return snapshot;
 }
 
@@ -1387,6 +1482,7 @@ export async function reportUiState(options?: { connected?: boolean }): Promise<
     return;
   }
   reportInFlight = true;
+  let downgraded = false;
   try {
     do {
       reportQueued = false;
@@ -1394,16 +1490,23 @@ export async function reportUiState(options?: { connected?: boolean }): Promise<
     } while (reportQueued);
     reportRetry.reset();
   } catch (error) {
-    // A silently dropped snapshot leaves the bridge advertising stale state
-    // (e.g. "no object selected" chat turns after a bridge restart), so the
-    // failure retries with backoff and the reason — including a 400's response
-    // text — lands in client.jsonl via the errorReporter console hook. Still
-    // must not surface as loadError.
-    console.error(`ui/state report failed: ${describeUiStateError(error)}`);
-    reportRetry.scheduleRetry(() => void reportUiState());
+    if (uiStateFindingOverlay && isUiStateSchemaRejection(error)) {
+      uiStateFindingOverlay = false;
+      downgraded = true;
+      console.warn(`ui/state 1.3.0 rejected, falling back to 1.2.0: ${describeUiStateError(error)}`);
+    } else {
+      // A silently dropped snapshot leaves the bridge advertising stale state
+      // (e.g. "no object selected" chat turns after a bridge restart), so the
+      // failure retries with backoff and the reason — including a 400's response
+      // text — lands in client.jsonl via the errorReporter console hook. Still
+      // must not surface as loadError.
+      console.error(`ui/state report failed: ${describeUiStateError(error)}`);
+      reportRetry.scheduleRetry(() => void reportUiState());
+    }
   } finally {
     reportInFlight = false;
   }
+  if (downgraded) void reportUiState();
 }
 
 function scheduleViewportReport(): void {
@@ -1435,6 +1538,21 @@ export function initDisplayRotationFromPixels(width: number, height: number, pan
 export function requestViewFit(paneId?: string): void {
   const targetId = resolvePaneId(paneId);
   applyPanePatch(targetId, { viewFitSeq: getPane(targetId).viewFitSeq + 1 });
+}
+
+export function requestViewFocus(bbox: WorldBox, paneId?: string): void {
+  const targetId = resolvePaneId(paneId);
+  const drawingId = getPane(targetId).drawingId;
+  if (!drawingId) return;
+  viewFocusSeq += 1;
+  applyPanePatch(targetId, { viewFocus: { seq: viewFocusSeq, drawingId, bbox } });
+}
+
+/** Canvas2D consumed the request; a later remount must not replay it. */
+export function settleViewFocus(seq: number, paneId?: string): void {
+  const targetId = resolvePaneId(paneId);
+  if (getPane(targetId).viewFocus?.seq !== seq) return;
+  applyPanePatch(targetId, { viewFocus: null });
 }
 
 export const SCENE_CAMERA_EVENT = "cdm-shower3d-camera";
@@ -1559,6 +1677,8 @@ function connectUiEvents(): void {
   });
   source.onopen = () => {
     sseBackoffMs = SSE_BACKOFF_MIN_MS;
+    // A reconnect may mean a restarted, newer bridge: offer 1.3.0 again.
+    uiStateFindingOverlay = true;
     void reportUiState();
   };
   source.onerror = () => {
@@ -1628,6 +1748,7 @@ async function applyDisplayCommandNow(command: DisplayCommand): Promise<void> {
   if (!requestId) {
     return;
   }
+  let appliedReason: string | null = null;
   try {
     if (command.action === "show_plan_check") {
       await applyShowPlanCheck(command);
@@ -1671,6 +1792,8 @@ async function applyDisplayCommandNow(command: DisplayCommand): Promise<void> {
       else if (mode === "interactor") setInteractionMode("interactor");
       else if (mode === "building") showBuildingModel();
       else throw new DisplayCommandError("invalid_input");
+    } else if (command.action === "reveal_findings") {
+      appliedReason = await applyRevealFindings(command);
     } else if (command.action !== "show_sheet") {
       throw new DisplayCommandError("unsupported_view_mode");
     } else if (command.view_mode === "playbook") {
@@ -1711,6 +1834,7 @@ async function applyDisplayCommandNow(command: DisplayCommand): Promise<void> {
       && command.action !== "rotate_view"
       && command.action !== "reset_view"
       && command.action !== "set_display_mode"
+      && command.action !== "reveal_findings"
     ) {
       const keepMode = getState().interactionMode;
       clearInteraction();
@@ -1718,7 +1842,7 @@ async function applyDisplayCommandNow(command: DisplayCommand): Promise<void> {
         set({ interactionMode: "interactor" });
       }
     }
-    await ackDisplayCommand(requestId, "applied", null);
+    await ackDisplayCommand(requestId, "applied", appliedReason);
   } catch (error) {
     let reason = "sheet_render_failed";
     if (error instanceof DisplayCommandError) reason = error.reason_code;
@@ -1763,6 +1887,7 @@ async function loadRender(args: {
       displayRotation: 0,
       loadError: null,
     });
+    void ensureStoredFindings(args.drawingId, { projectId: args.projectId });
     await ensureHitIndex(token, targetId);
   } catch (error) {
     if (!generation.isCurrent(token)) return;
@@ -1868,6 +1993,7 @@ export async function selectSheet(drawingId: string): Promise<void> {
   const generation = paneGeneration(targetId);
   const viewToken = generation.next();
   discardLiveSession();
+  releasePaneFinding(targetId);
   try {
     const regionsResult = await listRegions(state.projectId, drawingId);
     if (!generation.isCurrent(viewToken)) return;
@@ -1902,6 +2028,7 @@ export async function selectWorkingSet(regionId: string): Promise<void> {
   const generation = paneGeneration(targetId);
   const viewToken = generation.next();
   discardLiveSession();
+  releasePaneFinding(targetId);
   applyPanePatch(targetId, {
     activeObject: null,
     selectionRegion: null,
@@ -1928,6 +2055,7 @@ export async function selectFullSheet(): Promise<void> {
   const generation = paneGeneration(targetId);
   const viewToken = generation.next();
   discardLiveSession();
+  releasePaneFinding(targetId);
   applyPanePatch(targetId, {
     activeObject: null,
     selectionRegion: null,
@@ -2076,7 +2204,7 @@ export function hydrateTheme(): void {
 
 async function adoptProject(projectId: string): Promise<void> {
   if (projectId === state.projectId) return;
-  set(idlePlanCheckPatch(null));
+  set({ ...idlePlanCheckPatch(null), ...idleFindingsPatch() });
   await reportUiState();
   const sheetsResult = await listSheets(projectId);
   const readiness = await getReadiness3d(projectId).catch(() => null);
@@ -2440,6 +2568,8 @@ export function setDrawerPane(pane: DrawerPane): void {
   });
   if (pane === "plan" && state.projectId) {
     void loadPlanDocs(state.projectId);
+  } else if (pane === "findings") {
+    void loadFindingIndex();
   }
 }
 
@@ -2624,28 +2754,24 @@ function applyHighlightQuery(query: string, finding: PlanFindingCard): void {
     });
     return;
   }
-  const bbox = finding.ground_ref?.bbox;
-  if (bbox && bbox.length === 4) {
-    const box: [number, number, number, number] = [
-      Number(bbox[0]),
-      Number(bbox[1]),
-      Number(bbox[2]),
-      Number(bbox[3]),
-    ];
+  const box = normalizeWorldBox(finding.ground_ref?.bbox);
+  if (box) {
+    // Only a highlight: active_object ids must be cad-entity:{drawing}:{handle},
+    // and a fabricated one makes every /ui/state post fail validation.
     set({
-      findingHighlights: [],
-      activeObject: {
-        object_id: finding.ground_ref?.fact_ref || "plan-locate",
-        object_namespace: "cad_entity",
-        drawing_id: state.drawingId,
-        region_id: finding.locate?.region_id ?? finding.ground_ref?.region_id ?? state.regionId,
+      findingHighlights: [{
+        object_id: `plan-locate:${finding.finding_id}`,
+        handle: null,
+        instance_id: null,
+        dxf: null,
         kind: "text",
         bbox: box,
         label: query,
-        fact_ref: null,
-      },
+      }],
+      activeObject: null,
       hitHint: null,
     });
+    void reportUiState();
     return;
   }
   set({
@@ -2709,4 +2835,399 @@ export async function mentionPlanFromPick(label: string | null | undefined): Pro
   } catch {
     /* pick reverse-lookup is best-effort */
   }
+}
+
+// ── Review findings (docs/review-findings-spec.md §3–§7) ─────────────────────
+
+const PLAN_INTAKE_POLL_MS = [1500, 2500, 4000, 6000, 8000, 10_000, 12_000, 15_000];
+
+function ownEntry<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+function isRouteUnavailable(error: unknown): boolean {
+  return error instanceof BridgeError && (error.status === 404 || error.status === 405);
+}
+
+/** Also orphans in-flight finding requests; only call it while committing the reset. */
+function idleFindingsPatch(): Partial<AppState> {
+  storedFindingsTokens.clear();
+  findingIndexSeq += 1;
+  planUploadSeq += 1;
+  return {
+    revealedFindings: {},
+    storedFindings: {},
+    findingIndex: EMPTY_FINDING_INDEX,
+    activeFinding: null,
+    planUpload: IDLE_PLAN_UPLOAD,
+  };
+}
+
+function releasePaneFinding(paneId: string): void {
+  if (state.activeFinding?.paneId === paneId) set({ activeFinding: null });
+}
+
+function shownDrawingIds(): string[] {
+  return [...new Set(state.panes.map((pane) => pane.drawingId).filter(Boolean))];
+}
+
+function patchStoredFindings(drawingId: string, entry: StoredFindingsEntry): void {
+  set({ storedFindings: { ...state.storedFindings, [drawingId]: entry } });
+}
+
+/** Stored and revealed marks for one sheet, revealed copies winning per finding_id. */
+export function marksForDrawing(drawingId: string, snapshot: AppState = state): FindingMark[] {
+  return mergeMarks(
+    ownEntry(snapshot.storedFindings, drawingId)?.items ?? [],
+    ownEntry(snapshot.revealedFindings, drawingId)?.items ?? [],
+  );
+}
+
+export async function ensureStoredFindings(
+  drawingId: string,
+  options: { force?: boolean; projectId?: string; keepItems?: FindingMark[] } = {},
+): Promise<void> {
+  const projectId = options.projectId ?? state.projectId;
+  if (!projectId || !drawingId || projectId !== state.projectId) return;
+  const cached = ownEntry(state.storedFindings, drawingId);
+  if (cached && cached.status !== "error" && !options.force) return;
+  const token = ++storedFindingsSeq;
+  storedFindingsTokens.set(drawingId, token);
+  const keepItems = options.keepItems ?? cached?.items ?? [];
+  patchStoredFindings(drawingId, { status: "loading", items: keepItems, error: null });
+  let entry: StoredFindingsEntry;
+  try {
+    const result = await listReviewFindings(projectId, drawingId);
+    entry = { status: "ready", items: normalizeStoredFindings(result, drawingId), error: null };
+  } catch (error) {
+    const unavailable = isRouteUnavailable(error);
+    entry = {
+      status: unavailable ? "unavailable" : "error",
+      items: keepItems,
+      error: unavailable ? null : error instanceof Error ? error.message : "无法加载问题标注",
+    };
+  }
+  if (state.projectId !== projectId || storedFindingsTokens.get(drawingId) !== token) return;
+  storedFindingsTokens.delete(drawingId);
+  patchStoredFindings(drawingId, entry);
+  if (drawingId === state.drawingId) void reportUiState();
+}
+
+/** Drops every cached sheet list; sheets on screen refetch in place without blanking. */
+function invalidateStoredFindings(): void {
+  const previous = state.storedFindings;
+  storedFindingsTokens.clear();
+  set({ storedFindings: {} });
+  for (const drawingId of shownDrawingIds()) {
+    void ensureStoredFindings(drawingId, { keepItems: ownEntry(previous, drawingId)?.items });
+  }
+}
+
+function boxTouchesView(box: WorldBox, view: readonly number[]): boolean {
+  return box[0] <= view[2] && box[2] >= view[0] && box[1] <= view[3] && box[3] >= view[1];
+}
+
+/**
+ * Leaves the active pane alone when it already shows the requested view;
+ * otherwise loads it. A working set that does not contain `box` falls back to
+ * the full sheet so the marks are never off-frame.
+ */
+async function showSheetForFinding(args: {
+  projectId: string;
+  drawingId: string;
+  regionId: string | null;
+  box: WorldBox | null;
+}): Promise<string> {
+  const pane = getPane();
+  const showing =
+    args.projectId === state.projectId
+    && pane.drawingId === args.drawingId
+    && pane.render !== null
+    && !pane.rendering
+    && !pane.loadError
+    && (args.regionId
+      ? pane.renderKind === "working_set" && pane.regionId === args.regionId
+      : pane.renderKind === "sheet");
+  if (showing) {
+    if (state.tab !== "2d") set({ tab: "2d" });
+    return pane.id;
+  }
+  if (args.regionId) {
+    await activateWorkingSet(args.projectId, args.drawingId, args.regionId);
+    const frame = worldFrame();
+    if (args.box && frame && !boxInsideView(args.box, frame.view)) {
+      await activateFullSheet(args.projectId, args.drawingId);
+    }
+  } else {
+    await activateFullSheet(args.projectId, args.drawingId);
+  }
+  return state.activePaneId;
+}
+
+async function applyRevealFindings(command: DisplayCommand): Promise<string | null> {
+  const parsed = normalizeRevealCommand(command);
+  if (!parsed.ok) throw new DisplayCommandError(parsed.reason);
+  const reveal = parsed.reveal;
+  const projectId = reveal.project_id || state.projectId;
+  if (!projectId) throw new DisplayCommandError("unknown_sheet");
+  // A reveal normally follows record_review_findings: every cached list is stale.
+  if (projectId === state.projectId) invalidateStoredFindings();
+  set({ loadError: null });
+  const allBoxes = reveal.items.flatMap((item) => item.boxes);
+  const paneId = await showSheetForFinding({
+    projectId,
+    drawingId: reveal.drawing_id,
+    regionId: reveal.render_kind === "working_set" ? reveal.region_id : null,
+    box: reveal.focus_bbox ?? unionWorldBox(allBoxes),
+  });
+  const pane = getPane(paneId);
+  if (pane.drawingId !== reveal.drawing_id) throw new DisplayCommandError("unknown_sheet");
+  if (pane.loadError || !pane.render) throw new DisplayCommandError("sheet_render_failed");
+  set({
+    revealedFindings: applyRevealMode(
+      state.revealedFindings,
+      {
+        request_id: reveal.request_id,
+        drawing_id: reveal.drawing_id,
+        items: reveal.items,
+        focus_finding_id: reveal.focus_finding_id,
+      },
+      reveal.overlay_mode,
+    ),
+    findingOverlayVisible: true,
+    activeFinding: null,
+  });
+  void ensureStoredFindings(reveal.drawing_id);
+  if (state.findingIndex.status !== "idle") void loadFindingIndex();
+  const view = worldFrame(paneId)?.view ?? null;
+  const focusItem = reveal.items.find((item) => item.finding_id === reveal.focus_finding_id);
+  const explicit = reveal.focus_bbox && (!view || boxTouchesView(reveal.focus_bbox, view)) ? reveal.focus_bbox : null;
+  const focus = explicit ?? focusBoxForBoxes(focusItem?.boxes.length ? focusItem.boxes : allBoxes, view);
+  if (focus) requestViewFocus(focus, paneId);
+  const drawable = allBoxes.length > 0;
+  return drawable && !hitIndexAlignedWithRender(pane.hitIndex, pane.render) ? "findings_unaligned" : null;
+}
+
+function listedFinding(findingId: string, drawingId: string): FindingMark | null {
+  const group = state.findingIndex.groups.find((item) => item.drawing_id === drawingId);
+  return group?.marks.find((mark) => mark.finding_id === findingId) ?? null;
+}
+
+/** 问题 list click: open that sheet in full, fit the finding, open its popover. */
+export async function revealStoredFinding(findingId: string, drawingId: string): Promise<void> {
+  const projectId = state.projectId;
+  if (!projectId || !findingId || !drawingId) return;
+  const listed = listedFinding(findingId, drawingId);
+  set({ findingOverlayVisible: true, loadError: null });
+  let paneId: string;
+  try {
+    paneId = await showSheetForFinding({ projectId, drawingId, regionId: null, box: null });
+  } catch (error) {
+    set({ loadError: error instanceof Error ? error.message : "无法打开图纸" });
+    return;
+  }
+  const pane = getPane(paneId);
+  if (state.projectId !== projectId || pane.drawingId !== drawingId || pane.loadError) return;
+  const entry = ownEntry(state.storedFindings, drawingId);
+  if (listed && !entry?.items.some((item) => item.finding_id === findingId)) {
+    // The sheet's cached list predates this finding; draw it now, refetch behind it.
+    const items = mergeMarks(entry?.items ?? [], [listed]);
+    patchStoredFindings(drawingId, { status: entry?.status ?? "loading", items, error: null });
+    void ensureStoredFindings(drawingId, { force: true, keepItems: items });
+  }
+  set({ activeFinding: { drawingId, findingId, paneId } });
+  const target = marksForDrawing(drawingId).find((mark) => mark.finding_id === findingId) ?? listed;
+  const focus = target ? focusBoxForBoxes(target.boxes, worldFrame(paneId)?.view ?? null) : null;
+  if (focus) requestViewFocus(focus, paneId);
+  void reportUiState();
+}
+
+export function setFindingOverlayVisible(visible: boolean): void {
+  if (state.findingOverlayVisible === visible) return;
+  set(visible ? { findingOverlayVisible: true } : { findingOverlayVisible: false, activeFinding: null });
+  void reportUiState();
+}
+
+export function selectFindingMark(findingId: string, paneId?: string): void {
+  const targetId = resolvePaneId(paneId);
+  const drawingId = getPane(targetId).drawingId;
+  if (!drawingId || !findingId) return;
+  if (targetId !== state.activePaneId) setActivePane(targetId);
+  const current = state.activeFinding;
+  if (current?.findingId === findingId && current.drawingId === drawingId && current.paneId === targetId) return;
+  set({ activeFinding: { drawingId, findingId, paneId: targetId } });
+  void reportUiState();
+}
+
+/** Escape handler: true when an on-screen popover was closed. */
+export function clearActiveFinding(): boolean {
+  const current = state.activeFinding;
+  if (!current) return false;
+  const onScreen = state.panes.some((pane) => pane.id === current.paneId && pane.drawingId === current.drawingId);
+  set({ activeFinding: null });
+  void reportUiState();
+  return onScreen;
+}
+
+function resolvePlanSectionPath(label: string): string {
+  const compact = (value: string) => value.replace(/\s+/g, "");
+  const target = compact(label);
+  const hit = state.planSections.find(
+    (section) => compact(section.path) === target || compact(`${section.path}${section.title ?? ""}`) === target,
+  );
+  return hit?.path ?? label;
+}
+
+export async function focusFindingInPlan(
+  mark: Pick<FindingMark, "plan_quote" | "plan_section" | "inbox_entry_id">,
+): Promise<void> {
+  const projectId = state.projectId;
+  const entryId = mark.inbox_entry_id;
+  if (projectId && entryId && entryId !== state.planActiveEntryId) {
+    if (!state.planDocs.some((doc) => doc.inbox_entry_id === entryId)) await loadPlanDocs(projectId);
+    if (state.projectId !== projectId) return;
+    if (state.planDocs.some((doc) => doc.inbox_entry_id === entryId)) await selectPlanDocument(entryId);
+  }
+  focusPlanQuote({
+    sectionPath: mark.plan_section ? resolvePlanSectionPath(mark.plan_section) : null,
+    quote: mark.plan_quote,
+  });
+}
+
+export async function loadFindingIndex(): Promise<void> {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const token = ++findingIndexSeq;
+  set({ findingIndex: { ...state.findingIndex, status: "loading", error: null } });
+  try {
+    const result = await listReviewFindings(projectId);
+    if (token !== findingIndexSeq || state.projectId !== projectId) return;
+    const listing = groupFindingsByDrawing(result, state.sheets.map((sheet) => sheet.drawing_id));
+    set({
+      findingIndex: {
+        status: "ready",
+        groups: listing.groups,
+        unplaced: listing.unplaced,
+        total: listing.total,
+        error: null,
+      },
+    });
+  } catch (error) {
+    if (token !== findingIndexSeq || state.projectId !== projectId) return;
+    if (isRouteUnavailable(error)) {
+      set({ findingIndex: { ...EMPTY_FINDING_INDEX, status: "unavailable" } });
+      return;
+    }
+    set({
+      findingIndex: {
+        ...state.findingIndex,
+        status: "error",
+        error: error instanceof Error ? error.message : "无法加载问题列表",
+      },
+    });
+  }
+}
+
+/** 问题 tab refresh: the list plus every sheet's marks. */
+export async function refreshFindings(): Promise<void> {
+  invalidateStoredFindings();
+  await loadFindingIndex();
+}
+
+type PlanIntakeResult = { status: "pending" | "ingested" | "failed"; message: string | null };
+
+function documentPlans(result: ProjectDocumentsResult | null | undefined): ProjectPlanDocument[] {
+  if (Array.isArray(result?.plans)) return result.plans;
+  const nested = (result as { data?: { plans?: unknown } } | null | undefined)?.data?.plans;
+  return Array.isArray(nested) ? (nested as ProjectPlanDocument[]) : [];
+}
+
+function sectionCountText(count: number | null | undefined): string | null {
+  return typeof count === "number" && count > 0 ? `${count} 节` : null;
+}
+
+async function readPlanIntake(projectId: string, entryId: string, name: string): Promise<PlanIntakeResult> {
+  const matches = (doc: { inbox_entry_id?: string | null; original_name?: string | null }) =>
+    entryId ? doc.inbox_entry_id === entryId : doc.original_name === name;
+  if (!documentsRouteMissing) {
+    try {
+      const plan = documentPlans(await listProjectDocuments(projectId)).find(matches);
+      const status = String(plan?.intake_status ?? "").toLowerCase();
+      if (status === "ingested") return { status: "ingested", message: sectionCountText(plan?.section_count) };
+      if (status === "failed") return { status: "failed", message: plan?.intake_error || null };
+      return { status: "pending", message: null };
+    } catch (error) {
+      if (!isRouteUnavailable(error)) return { status: "pending", message: null };
+      documentsRouteMissing = true;
+    }
+  }
+  try {
+    const envelope = await listPlans(projectId);
+    const doc = (envelope.data?.documents ?? envelope.data?.items ?? []).find(matches);
+    return doc
+      ? { status: "ingested", message: sectionCountText(doc.section_count) }
+      : { status: "pending", message: null };
+  } catch {
+    return { status: "pending", message: null };
+  }
+}
+
+/** 文件 tab upload: inbox POST, then poll intake for about a minute. */
+export async function uploadPlan(file: File): Promise<void> {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const token = ++planUploadSeq;
+  const name = file.name;
+  if (!/\.docx$/i.test(name)) {
+    set({ planUpload: { status: "failed", name, entryId: null, message: "只支持 .docx" } });
+    return;
+  }
+  set({ planUpload: { status: "uploading", name, entryId: null, message: null } });
+  let entryId: string;
+  try {
+    entryId = String((await uploadPlanDocument(projectId, file)).entry_id || "");
+  } catch (error) {
+    if (token !== planUploadSeq) return;
+    const message = isRouteUnavailable(error)
+      ? "文件库暂不可用"
+      : error instanceof Error
+        ? error.message
+        : "上传失败";
+    set({ planUpload: { status: "failed", name, entryId: null, message } });
+    return;
+  }
+  const current = () => token === planUploadSeq && state.projectId === projectId;
+  if (!current()) return;
+  set({ planUpload: { status: "processing", name, entryId: entryId || null, message: null } });
+  void loadInbox(projectId);
+  for (const delay of PLAN_INTAKE_POLL_MS) {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
+    if (!current()) return;
+    const intake = await readPlanIntake(projectId, entryId, name);
+    if (!current()) return;
+    if (intake.status === "pending") continue;
+    set({ planUpload: { status: intake.status, name, entryId: entryId || null, message: intake.message } });
+    void loadInbox(projectId);
+    if (state.planActiveEntryId) void loadPlanDocs(projectId);
+    return;
+  }
+  set({ planUpload: { status: "timeout", name, entryId: entryId || null, message: null } });
+}
+
+export async function openUploadedPlan(): Promise<void> {
+  const projectId = state.projectId;
+  const entryId = state.planUpload.entryId;
+  if (!projectId) return;
+  await loadPlanDocs(projectId);
+  if (state.projectId !== projectId) return;
+  if (entryId && state.planDocs.some((doc) => doc.inbox_entry_id === entryId)) {
+    await selectPlanDocument(entryId);
+  } else {
+    setDrawerPane("plan");
+  }
+}
+
+export function dismissPlanUpload(): void {
+  planUploadSeq += 1;
+  set({ planUpload: IDLE_PLAN_UPLOAD });
 }

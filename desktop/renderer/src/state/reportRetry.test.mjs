@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   createReportRetry,
   describeUiStateError,
+  isUiStateSchemaRejection,
   REPORT_RETRY_BASE_MS,
   REPORT_RETRY_MAX_MS,
 } from "./reportRetry.ts";
@@ -133,5 +134,24 @@ assert.equal(
   "POST /ui/state failed: TypeError: Failed to fetch",
 );
 assert.equal(describeUiStateError("boom"), "POST /ui/state failed: boom");
+
+// A pre-1.3.0 bridge rejects the finding_overlay block (display.py
+// validate_ui_state): those 400s mean "downgrade", not "retry".
+{
+  const bridgeError = (status, message) =>
+    Object.assign(new Error(message), { name: "BridgeError", status, code: "bad_request", request_id: "r" });
+  assert.equal(isUiStateSchemaRejection(bridgeError(400, "unknown fields: ['finding_overlay']")), true);
+  assert.equal(
+    isUiStateSchemaRejection(bridgeError(400, "schema_version must be 1.0.0, 1.1.0, or 1.2.0")),
+    true,
+  );
+  assert.equal(
+    isUiStateSchemaRejection(bridgeError(400, "active_object.object_id must be cad-entity:{drawing_id}:{handle|instance_id}")),
+    false,
+    "other 400s keep the normal retry",
+  );
+  assert.equal(isUiStateSchemaRejection(bridgeError(500, "unknown fields: ['finding_overlay']")), false);
+  assert.equal(isUiStateSchemaRejection(new TypeError("Failed to fetch")), false);
+}
 
 console.log("reportRetry.test.mjs passed");
