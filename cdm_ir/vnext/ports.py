@@ -1003,6 +1003,11 @@ def _infer_view_scope(view_service: Any) -> RecordScope:
 
 
 def _record_by_ref(store: Any, fact_ref: str) -> Mapping[str, Any] | None:
+    lookup = getattr(store, "get_record", None)
+    if callable(lookup):
+        found = lookup(fact_ref)
+        raw = found.to_record() if hasattr(found, "to_record") else found
+        return raw if isinstance(raw, Mapping) else None
     if store is None or not hasattr(store, "iter_records"):
         return None
     for item in store.iter_records():

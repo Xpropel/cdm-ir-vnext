@@ -21,6 +21,22 @@ def _building_model_import_lock(root: str | Path) -> threading.Lock:
             _BUILDING_MODEL_IMPORT_LOCKS[key] = lock
         return lock
 
+
+_GROUND_LOCKS: dict[str, Any] = {}
+_GROUND_LOCKS_GUARD = threading.Lock()
+# Playbooks that append to Ground and then index what they appended.
+_GROUND_WRITING_PLAYBOOKS = frozenset(("intake_pipeline", "plan_intake"))
+
+
+def _ground_lock(root: str | Path) -> Any:
+    key = str(Path(root).expanduser().resolve())
+    with _GROUND_LOCKS_GUARD:
+        lock = _GROUND_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _GROUND_LOCKS[key] = lock
+        return lock
+
 from cdm_ir.capabilities import CapabilityRegistry
 from cdm_ir.capabilities.models import CapabilitySpec, GroundedAction, ObjectAssemblySpec
 from cdm_ir.commit import CommitEngine, CommitResult
@@ -28,7 +44,7 @@ from cdm_ir.dependency import Change, DependencyGraph, InvalidationEngine
 from cdm_ir.governance import GovernanceStore, Issue
 from cdm_ir.ground import DeterministicDerivation, GroundFact, GroundStore
 from cdm_ir.ground.importers import LegacyGroundImporter, ParserPackGroundImporter
-from cdm_ir.ground.index import GroundIndex, build_ground_index
+from cdm_ir.ground.index import GroundIndex, build_ground_index, update_ground_index
 from cdm_ir.harness import ContextSnapshot, ModelConfig, RequestHeader, RunResult
 from cdm_ir.kernel import CommitAuthority, RecordOrigin, RecordScope, stable_id
 from cdm_ir.ledger import CanonicalObjectRevision, LedgerStore
@@ -361,7 +377,20 @@ class ProjectRuntime:
         layout.ensure_space()
         return cls(layout)
 
+    def ground_lock(self) -> Any:
+        """Per-project lock over Ground imports, intake playbooks and index builds.
+
+        Shared by every ProjectRuntime opened on this root in the process: the
+        desktop bridge reopens runtimes (and imports or indexes) while a
+        background plan intake on the previous instance may still be writing.
+        """
+        return _ground_lock(self.layout.root)
+
     def import_ground(self, source: str | Path) -> dict[str, Any]:
+        with self.ground_lock():
+            return self._import_ground(source)
+
+    def _import_ground(self, source: str | Path) -> dict[str, Any]:
         source_path = Path(source).expanduser().resolve()
         manifest_path = source_path / "manifest.json"
         if manifest_path.is_file():
@@ -506,7 +535,13 @@ class ProjectRuntime:
             return payload
 
     def index_ground(self) -> dict[str, Any]:
-        return build_ground_index(self.layout.ground, self.layout.ground_index)
+        with self.ground_lock():
+            return build_ground_index(self.layout.ground, self.layout.ground_index)
+
+    def refresh_ground_index(self) -> dict[str, Any]:
+        """Index facts appended since the last build; full rebuild only when required."""
+        with self.ground_lock():
+            return update_ground_index(self.layout.ground, self.layout.ground_index)
 
     def _has_plan_doc(self) -> bool:
         try:
@@ -694,6 +729,18 @@ class ProjectRuntime:
         *,
         search_text: str | None = None,
     ) -> Any:
+        if playbook_id not in _GROUND_WRITING_PLAYBOOKS:
+            return self._run_playbook(header, playbook_id, search_text=search_text)
+        with self.ground_lock():
+            return self._run_playbook(header, playbook_id, search_text=search_text)
+
+    def _run_playbook(
+        self,
+        header: RequestHeader,
+        playbook_id: str,
+        *,
+        search_text: str | None = None,
+    ) -> Any:
         from cdm_ir.deterministic import DeterministicRunner
         from cdm_ir.deterministic.bridge import DeterministicCommitBridge
         from cdm_ir.harness.events import SessionEventStore
@@ -725,12 +772,12 @@ class ProjectRuntime:
                 intake_catalog_hash=self._compiler_catalog_hash(),
             )
             if self.layout.ground.is_file():
-                self.index_ground()
+                self.refresh_ground_index()
         if playbook_id == "plan_intake" and (
             result.stop_reason is StopReason.COMPLETED or self._has_plan_doc()
         ):
             if self.layout.ground.is_file():
-                self.index_ground()
+                self.refresh_ground_index()
             self.rebuild_digest()
         return result
 

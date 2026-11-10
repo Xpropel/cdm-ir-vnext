@@ -282,14 +282,17 @@ def ensure_runtime(
     runtime.set_compiler_outputs_ref(
         readonly, auto_import=not defer_building_model_import
     )
-    if not runtime.layout.ground.is_file():
-        runtime.layout.ground.parent.mkdir(parents=True, exist_ok=True)
-        runtime.layout.ground.write_text("", encoding="utf-8")
-    if import_ground:
-        runtime.import_ground(readonly)
-        runtime.index_ground()
-    elif not runtime.layout.ground_index.is_file():
-        runtime.index_ground()
+    # A background plan intake on an earlier runtime for this project may
+    # still be appending; the lock is per project root, not per instance.
+    with runtime.ground_lock():
+        if not runtime.layout.ground.is_file():
+            runtime.layout.ground.parent.mkdir(parents=True, exist_ok=True)
+            runtime.layout.ground.touch()
+        if import_ground:
+            runtime.import_ground(readonly)
+            runtime.refresh_ground_index()
+        elif not runtime.layout.ground_index.is_file():
+            runtime.refresh_ground_index()
     return runtime
 
 

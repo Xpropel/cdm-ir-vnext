@@ -3,36 +3,104 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from cdm_ir.kernel.contracts import verify_content_hash
 
 
 SCHEMA_VERSION = "1.1.0"
+PAYLOAD_POLICY = "canonical_jsonl_locator_only"
+# How much of the stream the index covers, and the SHA-256 of exactly those bytes.
+INDEXED_BYTES_KEY = "ground_indexed_bytes"
+INDEXED_SHA256_KEY = "ground_indexed_sha256"
 
 
 def build_ground_index(
     ground_jsonl: str | Path,
     database_path: str | Path,
 ) -> dict[str, Any]:
+    ground, database = _resolve_paths(ground_jsonl, database_path)
+    with _builder_lock(database):
+        return _rebuild(ground, database, _stream_boundary(ground))
+
+
+def update_ground_index(
+    ground_jsonl: str | Path,
+    database_path: str | Path,
+) -> dict[str, Any]:
+    """Index only the records appended since the index was last built or updated.
+
+    Valid only while the stream still starts with exactly the bytes the index
+    covers (checked against the stored SHA-256); a missing or older index, a
+    schema/policy/resource change, or a shrunk or rewritten stream falls back
+    to the full rebuild. The tail is inserted in one transaction, so readers
+    see all of the appended facts or none of them.
+    """
+
+    ground, database = _resolve_paths(ground_jsonl, database_path)
+    with _builder_lock(database):
+        end = _stream_boundary(ground)
+        if database.is_file():
+            summary = _append_to_index(ground, database, end)
+            if summary is not None:
+                return summary
+        summary = _rebuild(ground, database, end)
+        return {**summary, "mode": "full", "indexed_facts": summary["facts"]}
+
+
+def _resolve_paths(
+    ground_jsonl: str | Path, database_path: str | Path
+) -> tuple[Path, Path]:
     ground = Path(ground_jsonl).expanduser().resolve()
     database = Path(database_path).expanduser().resolve()
     if not ground.is_file():
         raise FileNotFoundError(ground)
     database.parent.mkdir(parents=True, exist_ok=True)
+    return ground, database
+
+
+@contextmanager
+def _builder_lock(database: Path) -> Iterator[None]:
+    """One index builder per database at a time, across threads and processes.
+
+    Full rebuilds share one temporary path, and an update racing a rebuild
+    could commit to the database file the rebuild is about to replace.
+    """
+
+    descriptor = os.open(
+        database.with_name(database.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o644
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _stream_boundary(ground: Path) -> int:
+    """Stream size between appends: appenders hold LOCK_EX while they write."""
+
+    with ground.open("rb") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
+        return os.fstat(stream.fileno()).st_size
+
+
+def _rebuild(ground: Path, database: Path, end: int) -> dict[str, Any]:
     temporary = database.with_name(database.name + ".tmp")
     if temporary.exists():
         temporary.unlink()
     connection = sqlite3.connect(temporary)
     try:
-        summary = _populate_ground_index(connection, ground, database)
+        summary = _populate_ground_index(connection, ground, database, end)
         connection.commit()
     except BaseException:
         connection.rollback()
@@ -46,7 +114,7 @@ def build_ground_index(
 
 
 def _populate_ground_index(
-    connection: sqlite3.Connection, ground: Path, database: Path
+    connection: sqlite3.Connection, ground: Path, database: Path, end: int
 ) -> dict[str, Any]:
     connection.execute("PRAGMA foreign_keys=ON")
     _create_schema(connection)
@@ -56,13 +124,130 @@ def _populate_ground_index(
         "INSERT INTO resources(resource_id, relative_path) VALUES(1, ?)",
         (resource_path,),
     )
+    digest = hashlib.sha256()
+    fact_count, relation_count, spatial_count = _index_stream(
+        connection, ground, 0, end, digest
+    )
+    connection.executemany(
+        "INSERT INTO metadata(key, value) VALUES(?, ?)",
+        (
+            ("schema_version", SCHEMA_VERSION),
+            ("fts_mode", fts_mode),
+            ("payload_policy", PAYLOAD_POLICY),
+            (INDEXED_BYTES_KEY, str(end)),
+            (INDEXED_SHA256_KEY, digest.hexdigest()),
+        ),
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "facts": fact_count,
+        "relations": relation_count,
+        "spatial_entries": spatial_count,
+        "fts_mode": fts_mode,
+        "payload_policy": PAYLOAD_POLICY,
+        "ground_resource": resource_path,
+    }
+
+
+def _append_to_index(ground: Path, database: Path, end: int) -> dict[str, Any] | None:
+    """Insert ground[indexed:end) into the live index; None when it must be rebuilt."""
+
+    connection = sqlite3.connect(database, isolation_level=None, timeout=60.0)
+    try:
+        try:
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            prefix = _indexed_prefix(connection, ground, database, end)
+        except sqlite3.DatabaseError:
+            prefix = None
+        if prefix is None:
+            return None
+        try:
+            start, digest, fts_mode = prefix
+            fact_count = 0
+            if start < end:
+                fact_count = _index_stream(connection, ground, start, end, digest)[0]
+                connection.executemany(
+                    "UPDATE metadata SET value = ? WHERE key = ?",
+                    ((str(end), INDEXED_BYTES_KEY), (digest.hexdigest(), INDEXED_SHA256_KEY)),
+                )
+            totals = [
+                int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                for table in ("facts", "relations", "fact_bounds")
+            ]
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+    finally:
+        connection.close()
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "facts": totals[0],
+        "relations": totals[1],
+        "spatial_entries": totals[2],
+        "fts_mode": fts_mode,
+        "payload_policy": PAYLOAD_POLICY,
+        "ground_resource": os.path.relpath(ground, database.parent),
+        "mode": "incremental" if start < end else "current",
+        "indexed_facts": fact_count,
+    }
+
+
+def _indexed_prefix(
+    connection: sqlite3.Connection, ground: Path, database: Path, end: int
+) -> tuple[int, Any, str] | None:
+    """(covered bytes, running SHA-256 of them, fts_mode) if the index can be extended."""
+
+    metadata = dict(connection.execute("SELECT key, value FROM metadata").fetchall())
+    resources = connection.execute(
+        "SELECT resource_id, relative_path FROM resources"
+    ).fetchall()
+    if (
+        metadata.get("schema_version") != SCHEMA_VERSION
+        or metadata.get("payload_policy") != PAYLOAD_POLICY
+        or metadata.get("fts_mode") not in ("fts5", "like-fallback")
+        or resources != [(1, os.path.relpath(ground, database.parent))]
+    ):
+        return None
+    try:
+        start = int(metadata[INDEXED_BYTES_KEY])
+        expected = str(metadata[INDEXED_SHA256_KEY])
+    except (KeyError, ValueError):
+        return None
+    if not 0 <= start <= end:
+        return None
+    digest = hashlib.sha256()
+    with ground.open("rb") as stream:
+        remaining = start
+        while remaining:
+            chunk = stream.read(min(remaining, 1 << 20))
+            if not chunk:
+                return None
+            digest.update(chunk)
+            remaining -= len(chunk)
+    if digest.hexdigest() != expected:
+        return None
+    return start, digest, str(metadata["fts_mode"])
+
+
+def _index_stream(
+    connection: sqlite3.Connection, ground: Path, start: int, end: int, digest: Any
+) -> tuple[int, int, int]:
+    """Index the records in ground[start:end), feeding every byte read to ``digest``."""
+
     fact_count = relation_count = spatial_count = 0
     with ground.open("rb") as stream:
-        while True:
-            offset = stream.tell()
-            line = stream.readline()
+        stream.seek(start)
+        offset = start
+        while offset < end:
+            line = stream.readline(end - offset)
             if not line:
-                break
+                raise RuntimeError(f"Ground stream shrank while indexing: {ground}")
+            digest.update(line)
+            line_offset = offset
+            offset += len(line)
             if not line.strip():
                 continue
             record = json.loads(line)
@@ -98,7 +283,7 @@ def _populate_ground_index(
                 """,
                 (
                     record["record_id"], record["stable_key"], record["revision"], 1,
-                    offset, len(line), record["content_hash"], scope.get("project_ref"),
+                    line_offset, len(line), record["content_hash"], scope.get("project_ref"),
                     scope.get("drawing_ref"), scope.get("sheet_ref"), scope.get("region_ref"),
                     scope.get("discipline"), fact_kind, namespace,
                     record.get("producer"), record.get("origin"), record.get("status"),
@@ -131,23 +316,7 @@ def _populate_ground_index(
                     (fact_rowid, min_x, max_x, min_y, max_y, min_z, max_z),
                 )
                 spatial_count += 1
-    connection.executemany(
-        "INSERT INTO metadata(key, value) VALUES(?, ?)",
-        (
-            ("schema_version", SCHEMA_VERSION),
-            ("fts_mode", fts_mode),
-            ("payload_policy", "canonical_jsonl_locator_only"),
-        ),
-    )
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "facts": fact_count,
-        "relations": relation_count,
-        "spatial_entries": spatial_count,
-        "fts_mode": fts_mode,
-        "payload_policy": "canonical_jsonl_locator_only",
-        "ground_resource": resource_path,
-    }
+    return fact_count, relation_count, spatial_count
 
 
 class GroundIndex:

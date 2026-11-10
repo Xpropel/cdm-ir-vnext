@@ -863,8 +863,9 @@ def _intake_one(
         "warnings": list(dict.fromkeys(warnings)),
         "drawing_mentions": list(parsed.drawing_mentions),
     }
-    doc_ref, doc_reused = _append_fact(
-        writer, context,
+    # Refs are final when staged, so the whole document is one Ground append.
+    facts = writer.fact_batch(context=context)
+    doc_ref, doc_reused = facts.add(
         stable_key=doc_key,
         scope=fact_scope,
         fact_kind="plan_doc",
@@ -896,7 +897,7 @@ def _intake_one(
             "source_revision_hash": revision,
             "input_refs": (doc_ref,),
         })
-    section_results = _append_facts(writer, context, section_specs)
+    section_results = facts.add_many(section_specs)
     for section, (sec_ref, sec_reused) in zip(parsed.sections, section_results):
         emitted.append(sec_ref)
         reused += int(sec_reused)
@@ -946,7 +947,7 @@ def _intake_one(
             "input_refs": tuple(inputs),
             "unit": param.get("unit"),
         })
-    for pref, preused in _append_facts(writer, context, param_specs):
+    for pref, preused in facts.add_many(param_specs):
         emitted.append(pref)
         reused += int(preused)
     claim_refs: list[str] = []
@@ -970,16 +971,14 @@ def _intake_one(
             "input_refs": (doc_ref,),
             "unit": claim.get("unit"),
         })
-    for cref, creused in _append_facts(writer, context, claim_specs):
+    for cref, creused in facts.add_many(claim_specs):
         emitted.append(cref)
         claim_refs.append(cref)
         reused += int(creused)
     coverage_key = stable_id(
         "ground.plan-claim-coverage", fact_scope.project_ref, document.entry_id,
     )
-    coverage_ref, coverage_reused = _append_fact(
-        writer,
-        context,
+    coverage_ref, coverage_reused = facts.add(
         stable_key=coverage_key,
         scope=fact_scope,
         fact_kind="plan_claim_coverage",
@@ -998,6 +997,7 @@ def _intake_one(
     )
     emitted.append(coverage_ref)
     reused += int(coverage_reused)
+    facts.commit()
     return emitted, reused, warnings
 
 
@@ -1043,96 +1043,6 @@ def _has_plan_structure_claims(writer: Any, entry_id: str) -> bool:
         str(_fact_payload(fact).get("inbox_entry_id") or "") == entry_id
         for fact in facts_of_kind("plan_claim_coverage")
     )
-
-
-def _append_fact(
-    writer: Any,
-    context: Any,
-    *,
-    stable_key: str,
-    scope: Any,
-    fact_kind: str,
-    value: Mapping[str, Any],
-    source_revision_hash: str,
-    input_refs: tuple[str, ...] = (),
-    unit: str | None = None,
-) -> tuple[str, bool]:
-    latest = writer.latest_fact(stable_key)
-    fields = writer.next_revision_fields(stable_key)
-    receipt = writer.append_fact(
-        context=context,
-        stable_key=stable_key,
-        scope=scope,
-        fact_kind=fact_kind,
-        value=dict(value),
-        source_revision_hash=source_revision_hash,
-        input_refs=input_refs,
-        unit=unit,
-        **fields,
-    )
-    ref = receipt[0][0]
-    reused = latest is not None and ref == str(latest.to_record()["record_id"])
-    return ref, reused
-
-
-def _append_facts(
-    writer: Any,
-    context: Any,
-    specs: list[Mapping[str, Any]],
-) -> list[tuple[str, bool]]:
-    if not specs:
-        return []
-    append_many = getattr(writer, "append_facts", None)
-    if callable(append_many):
-        positions: dict[str, list[int]] = {}
-        for index, spec in enumerate(specs):
-            positions.setdefault(str(spec["stable_key"]), []).append(index)
-        duplicate_indices = {
-            index
-            for indexes in positions.values()
-            if len(indexes) > 1
-            for index in indexes
-        }
-        if duplicate_indices:
-            results: list[tuple[str, bool] | None] = [None] * len(specs)
-            unique_specs = [
-                (index, spec)
-                for index, spec in enumerate(specs)
-                if index not in duplicate_indices
-            ]
-            if unique_specs:
-                payloads = [
-                    {
-                        **dict(spec),
-                        **writer.next_revision_fields(str(spec["stable_key"])),
-                    }
-                    for _index, spec in unique_specs
-                ]
-                for (index, _spec), receipt in zip(
-                    unique_specs,
-                    append_many(payloads, context=context),
-                ):
-                    results[index] = receipt
-            # Same-key sections are a legacy parser shape.  Preserve their
-            # ordered revision chain instead of assigning duplicate revisions
-            # inside one append_many batch.
-            for index in sorted(duplicate_indices):
-                results[index] = _append_fact(
-                    writer, context, **dict(specs[index]),
-                )
-            return [item for item in results if item is not None]
-        payloads: list[dict[str, Any]] = []
-        for spec in specs:
-            stable_key = str(spec["stable_key"])
-            payloads.append({
-                **dict(spec),
-                **writer.next_revision_fields(stable_key),
-            })
-        return list(append_many(payloads, context=context))
-    return [
-        _append_fact(writer, context, **dict(spec))
-        for spec in specs
-    ]
 
 
 def _latest_facts(index: Any, fact_kind: str, scope: RecordScope | None) -> list[dict[str, Any]]:
