@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from dataclasses import dataclass
@@ -19,16 +20,28 @@ CURSOR_BIN_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_CURSOR_BIN"
 CODEX_BIN_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_CODEX_BIN"
 CONCURRENCY_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_MAX_CONCURRENCY"
 TIMEOUT_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_TIMEOUT_S"
+HTTP_TIMEOUT_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_TIMEOUT_S"
+HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_MAX_TOKENS"
 
 DEFAULT_BACKEND = "cursor"
+DEEPSEEK_BACKEND = "deepseek"
+HTTP_BACKENDS = frozenset({DEEPSEEK_BACKEND})
 CURSOR_MODEL = "cursor-grok-4.6-xhigh-fast"
 CODEX_MODEL = "gpt-5.6-sol"
+DEEPSEEK_MODEL = "deepseek-flash"
+# deepseek-v4-pro answers HTTP 200 but silently drops image parts.
+VISION_MODELS = frozenset({DEEPSEEK_MODEL})
 CURSOR_REASONING_EFFORT = "xhigh"
 CODEX_REASONING_EFFORT = "high"
+DEEPSEEK_REASONING_EFFORT = "none"
+DEEPSEEK_KEY_REF = "file:deepseek"
 DEFAULT_CODEX_BINARY = Path("/opt/homebrew/bin/codex")
 
 DEFAULT_MAX_CONCURRENT_INVOCATIONS = 10
 DEFAULT_INVOKE_TIMEOUT_S = 180
+DEFAULT_HTTP_TIMEOUT_S = 20.0
+HTTP_CONNECT_TIMEOUT_S = 5.0
+DEFAULT_HTTP_MAX_TOKENS = 4096
 _CONCURRENCY_CEILING = 32
 
 
@@ -38,8 +51,10 @@ def normalize_backend(value: str) -> str:
         return "cursor"
     if raw in {"codex", "codex-cli"}:
         return "codex"
+    if raw == DEEPSEEK_BACKEND:
+        return DEEPSEEK_BACKEND
     raise ValueError(
-        f"unknown LLM backend {value!r}; expected 'cursor' or 'codex'"
+        f"unknown LLM backend {value!r}; expected 'cursor', 'codex' or 'deepseek'"
     )
 
 
@@ -49,12 +64,27 @@ def resolve_backend() -> str:
     )
 
 
+def _environment_selects(backend: str) -> bool:
+    try:
+        return resolve_backend() == backend
+    except ValueError:
+        return False
+
+
 def stock_model(backend: str) -> str:
-    return CURSOR_MODEL if backend == "cursor" else CODEX_MODEL
+    if backend == "cursor":
+        return CURSOR_MODEL
+    if backend == DEEPSEEK_BACKEND:
+        return DEEPSEEK_MODEL
+    return CODEX_MODEL
 
 
 def default_reasoning(backend: str) -> str:
-    return CURSOR_REASONING_EFFORT if backend == "cursor" else CODEX_REASONING_EFFORT
+    if backend == "cursor":
+        return CURSOR_REASONING_EFFORT
+    if backend == DEEPSEEK_BACKEND:
+        return DEEPSEEK_REASONING_EFFORT
+    return CODEX_REASONING_EFFORT
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +104,10 @@ def resolve_llm_settings(
     """Read the live process configuration. Env changes take effect immediately.
 
     Precedence: constructor arguments, then ``CDM_IR_LLM_*`` environment
-    variables, then the stock model for that backend.
+    variables, then the stock model for that backend. ``CDM_IR_LLM_MODEL`` applies
+    to the CLI backends as it always has; an HTTP backend honours it only when
+    ``CDM_IR_LLM_BACKEND`` selects that same backend, so a model picked for the
+    agent session never reaches internal HTTP calls (§3.15).
     """
 
     resolved_backend = (
@@ -84,6 +117,8 @@ def resolve_llm_settings(
         resolved_model = model
     else:
         env_model = os.environ.get(MODEL_ENVIRONMENT_VARIABLE, "").strip()
+        if resolved_backend in HTTP_BACKENDS and not _environment_selects(resolved_backend):
+            env_model = ""
         resolved_model = env_model or stock_model(resolved_backend)
     return LLMSettings(
         backend=resolved_backend,
@@ -134,6 +169,43 @@ def resolve_invoke_timeout() -> float | None:
     if value <= 0:
         return None
     return value
+
+
+def resolve_http_base_url(backend: str) -> str:
+    if backend == DEEPSEEK_BACKEND:
+        # Imported on use: cdm_ir.vnext imports cdm_ir.llm.
+        from cdm_ir.vnext.http_provider import DEEPSEEK_BASE_URL
+
+        return DEEPSEEK_BASE_URL
+    raise ValueError(f"backend {backend!r} is not an HTTP backend")
+
+
+def resolve_http_key_ref(backend: str) -> str:
+    if backend == DEEPSEEK_BACKEND:
+        return DEEPSEEK_KEY_REF
+    raise ValueError(f"backend {backend!r} is not an HTTP backend")
+
+
+def resolve_http_timeout() -> float:
+    """Default total budget of one HTTP call; always bounded."""
+
+    raw = os.environ.get(HTTP_TIMEOUT_ENVIRONMENT_VARIABLE, "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_HTTP_TIMEOUT_S
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_HTTP_TIMEOUT_S
+    return value
+
+
+def resolve_http_max_tokens() -> int:
+    raw = os.environ.get(HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE, "")
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_HTTP_MAX_TOKENS
+    return value if value > 0 else DEFAULT_HTTP_MAX_TOKENS
 
 
 _IMPORT_SETTINGS = resolve_llm_settings()

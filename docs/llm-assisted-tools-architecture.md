@@ -53,6 +53,14 @@
 
 一个容易踩的细节：`complete` 在 `sample_index=None` 时会按请求键自增采样号，同一进程第二次发同样的请求会得到新的采样号而不命中缓存。辅助调用必须显式传 `sample_index=0`。
 
+**WP0-1 落地后的变化（2026-11-10）。** 上表是规划时的快照，下面几条以代码为准：
+
+- 后端多了 `deepseek`（`cdm_ir/llm/backends/openai_http.py`，OpenAI 兼容 HTTP）。`LLMProvider.deepseek(...)` 或 `backend="deepseek"`；`complete(..., images=(), timeout_s=None)` 可带图片；有 `output_schema` 时返回值按 schema 校验。
+- `timeout_s` 是整次调用的墙钟上限，域名解析、连接、握手、发送、接收、一次重试、图片预处理都算在内。默认 `CDM_IR_LLM_HTTP_TIMEOUT_S`（20 秒）。
+- 失败统一为 `HttpBackendError`，带 `.kind`（`timeout`、`network`、`rate_limited`、`server_error`、`invalid_json`、`schema_mismatch`、`unsupported_image` 等）。
+- 设 `CDM_IR_LLM_BACKEND=deepseek` 会把**所有**走默认后端的调用点（包括编译流水线）都切到 DeepSeek，不只是辅助调用。`CDM_IR_LLM_MODEL` 只在它和 `CDM_IR_LLM_BACKEND` 指向同一个后端时才对 HTTP 后端生效。
+- DeepSeek 后端固定温度 0，同一请求的多次采样结果相同。靠多采样投票的任务在这个后端上等于单次采样。
+
 ### 1.2 官方数据上的实际状态（实测，只读）
 
 - `outputs/official-structure/knowledge/reading_trace.json`：`llm_semantic_proposals_enabled: false`，`llm_call_total: 0`。
@@ -173,6 +181,8 @@ D2 做完后，如果还有表头认不出，把它作为 U2 的一个闭集任�
 ### 2.5 门控实验
 
 **E1 编译期休眠任务试跑。** Phase 0 的 HTTP 后端让它几乎零成本：设 `CDM_IR_LLM_BACKEND=deepseek`，在 `/tmp` 的副本上编译一次，对比指标。只看有真实输入的任务：标高基准（17 个候选）、表格分类（4 个未分类）、标高体系（18 个标高全部 `unresolved_no_llm_proposal`）。平法标注 4766 个候选量太大，默认排除。说明条款任务没有输入（`note_items` 为空），不测。达不到 5.2 的门槛就保持关闭。
+
+试跑时注意两点：DeepSeek 后端温度固定为 0，多次采样得到同一个答案，采样一致率这类指标没有意义，只看单次结果对不对；编译期任务用 `complete_many` 成批发请求，批量大于并发数时要显式传足够的 `timeout_s`，否则排在后面的请求会因为排队时间耗尽预算而超时。
 
 标高这一块与 A1 是同一件事。**标高名称归并只保留 A1 一套实现**，提案只存一份。Phase 1 只有柱/板工具读它；`extract.storey_elevation_system` 和编译期要不要也读，等 A1 过了门槛再定，要读也是读这一份。E1 对标高体系的试跑只作对照，不产生第二套提示词。
 
