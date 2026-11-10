@@ -16,6 +16,12 @@ from jsonschema.exceptions import ValidationError
 
 from cdm_ir.capabilities.envelope import UI_DATA_PROPERTIES, envelope_output_schema
 from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
+from cdm_ir.capabilities.paging import (
+    SELECTION_DEFAULT_LIMIT,
+    SELECTION_MAX_LIMIT,
+    limit_warnings,
+    page_policy,
+)
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.kernel.contracts import stable_id
 from cdm_ir.preview.shower3d_scope import UI_SCENE_SCOPE_PATTERN
@@ -188,7 +194,14 @@ RESOLVE_INPUT_SCHEMA = _closed_schema(
                 "y": {"type": "number"},
             },
         },
-        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "description": (
+                f"默认 {SELECTION_DEFAULT_LIMIT}，最多 {SELECTION_MAX_LIMIT}，"
+                f"超出按 {SELECTION_MAX_LIMIT} 返回"
+            ),
+        },
     },
 )
 SHEET_RENDER_INPUT_SCHEMA = _closed_schema(
@@ -382,7 +395,9 @@ def ui_capability_specs() -> tuple[CapabilitySpec, ...]:
         ),
         _spec(
             "ui.selection.resolve",
-            "把当前点选 handle（可配 drawing_id 锁定图纸）/ 3D building_object_id 或框选 bbox 解析成命中列表。source=ledger 时带 object_revision_ref 可再调 view.object.card；source=ground_fact（轴线等）无参数卡，直接用 preview（轴线含 label/family/orientation/bbox/spacing/drawing_id）作答。point 仅作共享 handle / 框选消歧，不能单独查询；未命中如实返回空",
+            "把当前点选 handle（可配 drawing_id 锁定图纸）/ 3D building_object_id 或框选 bbox 解析成命中列表。source=ledger 时带 object_revision_ref 可再调 view.object.card；source=ground_fact（轴线等）无参数卡，直接用 preview（轴线含 label/family/orientation/bbox/spacing/drawing_id）作答。point 仅作共享 handle / 框选消歧，不能单独查询；未命中如实返回空；"
+            f"limit 默认 {SELECTION_DEFAULT_LIMIT}，最多 {SELECTION_MAX_LIMIT}，"
+            f"超出按 {SELECTION_MAX_LIMIT} 返回，不分页",
             RESOLVE_INPUT_SCHEMA,
             read_only=True,
             timeout_seconds=30.0,
@@ -392,7 +407,7 @@ def ui_capability_specs() -> tuple[CapabilitySpec, ...]:
             evidence_requirements=("permission_header", "scope"),
             derivation_outputs=("none",),
             invalidation=("ui_state", "ledger"),
-            result_size_policy=state_policy,
+            result_size_policy=page_policy(SELECTION_MAX_LIMIT, 65536),
         ),
         _spec(
             "ui.catalog.sheets",
@@ -687,7 +702,6 @@ class UiCapabilityExecutor:
         self, parameters: Mapping[str, Any], context: Any
     ) -> dict[str, Any]:
         from cdm_ir.vnext.selection_resolve import (
-            DEFAULT_LIMIT,
             MISS_NO_SELECTION,
             cad_entity_id,
             load_compiler_objects,
@@ -695,6 +709,8 @@ class UiCapabilityExecutor:
             resolve_selection,
         )
 
+        requested_limit = int(parameters.get("limit") or SELECTION_DEFAULT_LIMIT)
+        limit = min(requested_limit, SELECTION_MAX_LIMIT)
         project_id, error = self._project_id(context, "ui.selection.resolve")
         session_ref = _session_ref(context)
         if error is not None:
@@ -723,7 +739,7 @@ class UiCapabilityExecutor:
             handle=handle,
             object_id=object_id,
             bbox=bbox,
-            limit=parameters.get("limit", DEFAULT_LIMIT),
+            limit=limit,
             project_ref=project_ref,
             building_object_id=str(parameters.get("building_object_id") or ""),
             building_object_ids=parameters.get("building_object_ids"),
@@ -736,7 +752,8 @@ class UiCapabilityExecutor:
                 hits=[],
                 miss_reason=MISS_NO_SELECTION,
                 truncated=False,
-                limit=DEFAULT_LIMIT,
+                limit=limit,
+                warnings=limit_warnings(requested_limit, SELECTION_MAX_LIMIT, paged=False),
             )
         facts, objects, bindings = self._resolve_sources(project_ref)
         result = resolve_selection(
@@ -753,7 +770,13 @@ class UiCapabilityExecutor:
             miss_reason=result.miss_reason or None,
             truncated=result.truncated,
             limit=result.limit,
-            warnings=(result.warning,) if result.warning else (),
+            warnings=[
+                *limit_warnings(
+                    requested_limit, SELECTION_MAX_LIMIT, paged=False,
+                    more="还有命中未返回，请缩小选择范围后再查。" if result.truncated else "",
+                ),
+                *((result.warning,) if result.warning else ()),
+            ],
         )
         return payload
 

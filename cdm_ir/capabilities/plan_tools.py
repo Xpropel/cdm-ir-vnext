@@ -21,6 +21,7 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
+from cdm_ir.capabilities.paging import limit_warnings
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
 from cdm_ir.plan.cross_check import (
     FINDING_STATUSES,
@@ -66,20 +67,6 @@ STALE_PARSE_WARNING = (
 
 class IncompletePlanIndexError(RuntimeError):
     pass
-
-
-def clamp_page_limit(
-    limit: int, maximum: int, *, field: str = "limit", more: str = "",
-) -> tuple[int, list[str]]:
-    """Serve an over-limit page size at ``maximum`` with a warning instead of rejecting it.
-
-    DSH strips JSON-schema maximums from tool parameters, so the model only
-    learns a page cap from the purpose / L2 hint and may still ask for more.
-    """
-    if limit <= maximum:
-        return limit, []
-    note = f"{field} {limit} 超过每页上限 {maximum}，已按 {maximum} 返回"
-    return maximum, [f"{note}；{more}" if more else f"{note}。"]
 
 
 def plan_executors(
@@ -128,9 +115,7 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 "plan.read", "invalid_args",
                 f"offset 必须为非负整数，limit 必须在1～{PLAN_READ_LIMIT_MAX}之间。",
             )
-        limit, limit_warnings = clamp_page_limit(
-            limit, PLAN_READ_LIMIT_MAX, more="继续读请用 page.next_offset。",
-        )
+        requested_limit, limit = limit, min(limit, PLAN_READ_LIMIT_MAX)
         document = inbox.get_document(inbox_entry_id)
         if document is None:
             return wrap_error(
@@ -168,7 +153,13 @@ def make_plan_read_executor(inbox: PlanInboxPort):
             for item in page_rows
         ]
         embedded_media_count = _embedded_media_count(document)
-        reading_warnings = limit_warnings + list(parsed.warnings)
+        reading_warnings = [
+            *limit_warnings(
+                requested_limit, PLAN_READ_LIMIT_MAX,
+                more=f"继续读请用 offset = {next_offset}。" if next_offset is not None else "",
+            ),
+            *parsed.warnings,
+        ]
         if embedded_media_count:
             reading_warnings.append("embedded_images_not_transcribed_by_plan_read")
         trails = section_trails(parsed)
@@ -512,11 +503,10 @@ def make_plan_list_executor(bound_index: Any | None = None):
                 "plan.list", "precondition_missing", "Ground 索引不存在，请先建立索引。",
             )
         try:
-            limit, limit_warnings = clamp_page_limit(
-                max(1, int(parameters.get("limit") or CARD_LIMIT)), CARD_LIMIT,
-            )
+            requested_limit = max(1, int(parameters.get("limit") or CARD_LIMIT))
         except (TypeError, ValueError):
             return wrap_error("plan.list", "invalid_args", "limit 必须是正整数。")
+        limit = min(requested_limit, CARD_LIMIT)
         scope = _context_scope(context)
         try:
             docs = _latest_facts(index, "plan_doc", scope)
@@ -528,6 +518,10 @@ def make_plan_list_executor(bound_index: Any | None = None):
         total = len(cards)
         truncated = total > limit
         shown = cards[:limit]
+        warnings = limit_warnings(
+            requested_limit, CARD_LIMIT, paged=False,
+            more="还有方案未列出，全部文档用 ui.catalog.documents 查看。" if truncated else "",
+        )
         data = {
             "documents": shown,
             "items": shown,
@@ -541,22 +535,24 @@ def make_plan_list_executor(bound_index: Any | None = None):
                 "施工方案侧：项目内还没有方案文档。",
                 data,
                 refs=refs,
-                warnings=limit_warnings,
+                warnings=warnings,
             )
         summary = f"施工方案侧：项目内 {total} 份方案，共 {param_count} 条参数。不得当图纸事实引用。"
         if truncated:
             return wrap_truncated(
-                "plan.list", summary, data,
+                "plan.list",
+                f"施工方案侧：项目内 {total} 份方案，只列出前 {len(shown)} 份，"
+                f"共 {param_count} 条参数。不得当图纸事实引用。",
+                data,
                 counts=empty_counts(total=total, returned=len(shown), truncated=True),
                 refs=refs,
-                page={"page": 1, "limit": limit, "next": 2},
-                warnings=limit_warnings,
+                warnings=warnings,
             )
         return wrap_ok(
             "plan.list", summary, data,
             counts=empty_counts(total=total, returned=len(shown), truncated=False),
             refs=refs,
-            warnings=limit_warnings,
+            warnings=warnings,
         )
 
     execute_plan_list.capability_id = "plan.list"
@@ -625,10 +621,12 @@ def make_plan_sections_executor(bound_index: Any | None = None):
         summary = f"施工方案侧：方案目录 {len(cards)} 节。"
         if truncated:
             return wrap_truncated(
-                "plan.sections", summary, data,
+                "plan.sections",
+                f"施工方案侧：方案目录 {len(cards)} 节，只列出前 {len(shown)} 节；"
+                "其余章节见 plan.read 各页的 data.sections。",
+                data,
                 counts=empty_counts(total=len(cards), returned=len(shown), truncated=True),
                 refs=refs,
-                page={"page": 1, "limit": CARD_LIMIT, "next": 2},
                 warnings=warnings,
             )
         return wrap_ok(
@@ -659,12 +657,10 @@ def make_plan_search_executor(bound_index: Any | None = None):
                 "plan.search", "precondition_missing", "Ground 索引不存在，请先建立索引。",
             )
         try:
-            limit, limit_warnings = clamp_page_limit(
-                max(1, int(parameters.get("limit") or CARD_LIMIT)), CARD_LIMIT,
-                more="要看其余命中请加 param_type / inbox_entry_id 缩小范围。",
-            )
+            requested_limit = max(1, int(parameters.get("limit") or CARD_LIMIT))
         except (TypeError, ValueError):
             return wrap_error("plan.search", "invalid_args", "limit 必须是正整数。")
+        limit = min(requested_limit, CARD_LIMIT)
         param_type = canonicalize_param_type(str(parameters.get("param_type") or ""))
         if param_type and param_type not in PARAM_TYPES:
             return wrap_error(
@@ -708,6 +704,10 @@ def make_plan_search_executor(bound_index: Any | None = None):
         total = len(hits)
         truncated = total > limit
         shown = hits[:limit]
+        warnings = limit_warnings(
+            requested_limit, CARD_LIMIT, paged=False,
+            more="还有命中未返回，请加 param_type / inbox_entry_id 缩小范围。" if truncated else "",
+        )
         data = {"hits": shown, "items": shown}
         refs = empty_refs()
         refs["facts"] = [str(item.get("fact_ref")) for item in shown if item.get("fact_ref")]
@@ -718,22 +718,23 @@ def make_plan_search_executor(bound_index: Any | None = None):
                 f"施工方案侧：查过了，方案中没有「{label}」。",
                 data,
                 refs=refs,
-                warnings=limit_warnings,
+                warnings=warnings,
             )
         summary = f"施工方案侧：{label} 命中 {total} 条参数。不得当图纸截面引用。"
         if truncated:
             return wrap_truncated(
-                "plan.search", summary, data,
+                "plan.search",
+                f"施工方案侧：{label} 命中 {total} 条参数，只返回前 {len(shown)} 条。不得当图纸截面引用。",
+                data,
                 counts=empty_counts(total=total, returned=len(shown), truncated=True),
                 refs=refs,
-                page={"page": 1, "limit": limit, "next": 2},
-                warnings=limit_warnings,
+                warnings=warnings,
             )
         return wrap_ok(
             "plan.search", summary, data,
             counts=empty_counts(total=total, returned=len(shown), truncated=False),
             refs=refs,
-            warnings=limit_warnings,
+            warnings=warnings,
         )
 
     execute_plan_search.capability_id = "plan.search"
@@ -1426,7 +1427,6 @@ __all__ = [
     "LayoutPlanInbox",
     "MemoryPlanInbox",
     "PlanInboxPort",
-    "clamp_page_limit",
     "plan_executors",
     "invoke_plan_tool",
     "match_plan_documents",

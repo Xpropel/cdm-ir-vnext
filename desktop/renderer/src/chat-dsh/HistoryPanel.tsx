@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import type { SessionSummary } from "../api/bridge";
 import { loadSessions, openHistorySession, startNewChat, useApp } from "../state/store";
+import { titleWithoutInjectedContext } from "./injectedContext";
 
 const FIXTURE_SESSIONS: SessionSummary[] = [
   {
@@ -116,7 +117,7 @@ export function HistoryPanel({
                 void openHistorySession(item).finally(() => onNavigated?.());
               }}
             >
-              <strong>{item.title || "未命名"}</strong>
+              <strong>{titleWithoutInjectedContext(item.title) || "未命名"}</strong>
               <small>
                 {item.project_id} · {formatWhen(item.created_at)}
               </small>

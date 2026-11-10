@@ -27,9 +27,9 @@ from jsonschema import Draft202012Validator
 
 from cdm_ir.capabilities.catalog import _catalog_specs
 from cdm_ir.capabilities.ground_writer import CapabilityGroundWriter
+from cdm_ir.capabilities.paging import clamp_page_limit
 from cdm_ir.capabilities.plan_tools import (
     STALE_PARSE_WARNING,
-    clamp_page_limit,
     make_plan_intake_executor,
     make_plan_list_executor,
     make_plan_read_executor,
@@ -323,10 +323,10 @@ class PlanToolAgreementTests(unittest.TestCase):
 
     def test_plan_list_and_search_clamp_large_limits(self) -> None:
         self.assertEqual(clamp_page_limit(20, 20), (20, []))
-        self.assertEqual(clamp_page_limit(60, 20), (20, ["limit 60 超过每页上限 20，已按 20 返回。"]))
+        self.assertEqual(clamp_page_limit(60, 20), (20, ["limit 60 超过每页上限 20，已调整为 20。"]))
         self.assertEqual(
             clamp_page_limit(60, 50, field="filters.limit", more="继续翻页。")[1],
-            ["filters.limit 60 超过每页上限 50，已按 50 返回；继续翻页。"],
+            ["filters.limit 60 超过每页上限 50，已调整为 50；继续翻页。"],
         )
         self.intake()
         specs = {spec.capability_id: spec for spec, _d, _e in _catalog_specs()}
@@ -336,11 +336,12 @@ class PlanToolAgreementTests(unittest.TestCase):
         }
         for capability_id, (make, parameters) in calls.items():
             spec = specs[capability_id]
-            self.assertIn("每页 limit 最多 20", spec.purpose)
+            self.assertIn("limit 最多 20，超出按 20 返回，不分页", spec.purpose)
+            self.assertNotIn("每页", spec.purpose)
             self.assertTrue(Draft202012Validator(spec.input_schema).is_valid(parameters), capability_id)
             result = make()(parameters, self.tool_context())
             self.assertEqual(result["status"], "ok", result)
-            self.assertIn("limit 60 超过每页上限 20，已按 20 返回", " ".join(result["warnings"]), capability_id)
+            self.assertIn("limit 60 超过上限 20，已调整为 20。", result["warnings"], capability_id)
         within = make_plan_search_executor()({"member_id": "KZ1", "limit": 20}, self.tool_context())
         self.assertEqual(within["warnings"], [])
 

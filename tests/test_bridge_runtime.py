@@ -3,8 +3,9 @@
 Covers the provider catalog self-heal (re-probe when the cached result was
 taken against another catalog, or is negative and older than the TTL), the
 session event ledger's append cache, sheet rows carrying the title-block
-number, the raised timeouts, and the once-per-process plan re-intake for
-plans parsed by an older parser.
+number, the raised timeouts, the once-per-process plan re-intake for
+plans parsed by an older parser, and session titles taken from what the user
+typed rather than the context lines prepended to the turn.
 
 Run::
     python -m unittest discover -s tests -v
@@ -323,6 +324,156 @@ class PlanReparseTests(unittest.TestCase):
         self.assertEqual(statuses["inbox:reference:stale"]["status"], "completed")
         self.assertEqual(statuses["inbox:reference:broken"]["status"], "failed")
         self.assertNotIn("inbox:reference:gone", statuses)
+
+
+class SessionTitleTests(unittest.TestCase):
+    PLAN_LINE = (
+        "（当前方案库 共 1 份：inbox_entry_id=inbox:reference:4f2a "
+        "title=混凝土工程施工方案 original_name=混凝土方案.docx）"
+    )
+    PICK_GOAL = "（当前点选 handle=6B8DC drawing_id=6D8D4 kind=text bbox=1,2,3,4）\n这个对象是什么？"
+
+    def test_strip_matches_the_renderer_split(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.pick_context import strip_injected_context
+
+        # Same cases as desktop/renderer/src/chat-dsh/injectedContext.test.mjs.
+        cases = {
+            f"{self.PLAN_LINE}\n帮我审查这份方案": "帮我审查这份方案",
+            "（当前方案库 共 1 份：inbox_entry_id=e1 title=筏板方案（修订版））\n审查一下": "审查一下",
+            "（当前点选 handle=6B8DC drawing_id=6D8D4 kind=text bbox=1,2,3,4 point=2,3）\n这个对象是什么？\n第二行":
+                "这个对象是什么？\n第二行",
+            "（当前框选 drawing_id=6D8D4 bbox=0,0,10,10）\r\n这些构件的截面": "这些构件的截面",
+            "（当前未选中任何对象：画布上没有 active_object，drawing_id=6D8D4）\n这个是什么": "这个是什么",
+            "（当前点选 handle=1）\n（当前点选 handle=1）\n这个": "这个",
+            "普通问题": "普通问题",
+            "请解释（当前点选）是什么": "请解释（当前点选）是什么",
+            self.PLAN_LINE: self.PLAN_LINE,
+            "": "",
+            "（当前框选的这些构件）\n请统计数量": "（当前框选的这些构件）\n请统计数量",
+            "（当前点选的柱子）\n是什么截面？": "（当前点选的柱子）\n是什么截面？",
+            "（当前方案库里有几份）\n列一下": "（当前方案库里有几份）\n列一下",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(strip_injected_context(text), expected)
+
+    def test_title_fallback_matches_the_renderer(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.pick_context import title_without_injected_context
+
+        # Same cases as titleWithoutInjectedContext in injectedContext.test.mjs.
+        cases = {
+            "（当前点选 handle=1 drawing_id=6D8D4）\n这个对象是什么？": "这个对象是什么？",
+            "（当前点选 handle=6B8DC drawing_id=6D8D4）这个对象是什么": "这个对象是什么",
+            "（当前点选 handle=1）这个（选中的）": "这个（选中的）",
+            "（当前方案库 共 1 份：inbox_entry_id=e1 title=筏板方案（修订版））审查一下": "审查一下",
+            "（当前方案库 共 1 份：title=甲）（当前框选 bbox=0,0,1,1）这些构件": "这些构件",
+            "（当前点选 handle=6B8DC drawing_id=6D8D4 kind=te": "点选对象提问",
+            self.PLAN_LINE: "方案库相关提问",
+            "（当前未选中任何对象：画布上没有 active_object，drawing_i": "未选中对象时的提问",
+            "（当前框选 drawing_id=6D8D4 bbox=0,0,10,10）": "框选范围提问",
+            "（当前点选的柱子）是什么截面？": "（当前点选的柱子）是什么截面？",
+            "（当前框选的这些构件）请统计数量": "（当前框选的这些构件）请统计数量",
+            "请解释（当前点选）是什么": "请解释（当前点选）是什么",
+            "新对话": "新对话",
+            "": "",
+        }
+        for title, expected in cases.items():
+            with self.subTest(title=title):
+                self.assertEqual(title_without_injected_context(title), expected)
+
+    def test_old_stored_titles_are_rederived_on_load(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import TITLE_CHARS, SessionHub, _public_summary
+
+        cut = self.PICK_GOAL.replace("\n", "")[:TITLE_CHARS]
+        glued = "（当前点选 handle=1）这个对象是什么"
+        rows = [
+            {"session_id": f"desktop:demo:{name}", "project_id": "demo", "title": title, "first_message": title}
+            for name, title in (("cut", cut), ("glued", glued), ("goal", cut), ("clean", "（当前点选的柱子）是什么截面？"))
+        ]
+        with tempfile.TemporaryDirectory(prefix="cdm-ir-titles-") as tmp:
+            root = Path(tmp)
+            (root / "demo" / "sessions").mkdir(parents=True)
+            SessionEventStore(root / "demo" / "sessions" / "events.jsonl").append(
+                session_id="desktop:demo:goal", turn_id="turn-1", step_id="header",
+                event_type=EventType.REQUEST_HEADER,
+                payload={"request_header": {"goal": self.PICK_GOAL, "scope": {}}},
+            )
+            hub = SimpleNamespace(
+                projects_root=root,
+                _read_index_rows=lambda project_id: rows,
+                _default_region=lambda project_id, drawing_id: None,
+                runtime=lambda project_id: SimpleNamespace(
+                    layout=SimpleNamespace(root=root), project_ref="project:demo",
+                ),
+                _turns_from_events=SessionHub._turns_from_events,
+            )
+            expected = {
+                "cut": "点选对象提问",
+                "glued": "这个对象是什么",
+                "goal": "这个对象是什么？",
+                "clean": "（当前点选的柱子）是什么截面？",
+            }
+            for name, title in expected.items():
+                with self.subTest(name=name):
+                    session = SessionHub._hydrate(hub, f"desktop:demo:{name}")
+                    self.assertEqual((session.title, session.first_message), (title, title))
+        listed = {row["session_id"]: _public_summary(row) for row in rows}
+        self.assertEqual(listed["desktop:demo:cut"]["title"], "点选对象提问")
+        self.assertEqual(listed["desktop:demo:glued"]["first_message"], "这个对象是什么")
+        self.assertEqual(listed["desktop:demo:clean"]["title"], "（当前点选的柱子）是什么截面？")
+
+    def test_every_composed_line_is_stripped(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.pick_context import strip_injected_context, with_pick_context
+
+        composed = [
+            with_pick_context("这个对象是什么", {"handle": "6B8DC", "drawing_id": "6D8D4", "bbox": [1, 2, 3, 4]}),
+            with_pick_context("这些构件的截面", None, region={"xmin": 0, "ymin": 0, "xmax": 10, "ymax": 10},
+                              drawing_id="6D8D4"),
+            with_pick_context("这个是什么", None, drawing_id="6D8D4", state_empty=True),
+            with_pick_context("这个方案的立杆间距", None,
+                              plan_documents=[{"inbox_entry_id": "e1", "title": "筏板方案（修订版）"}]),
+        ]
+        for text, typed in zip(composed, ("这个对象是什么", "这些构件的截面", "这个是什么", "这个方案的立杆间距")):
+            with self.subTest(typed=typed):
+                self.assertNotEqual(text, typed)
+                self.assertEqual(strip_injected_context(text), typed)
+
+    def test_titles_come_from_what_the_user_typed(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import SessionHub, SessionState, clip_title
+
+        self.assertEqual(clip_title(self.PICK_GOAL), "这个对象是什么？")
+        self.assertEqual(clip_title(f"{self.PLAN_LINE}\n帮我审查\n这份方案"), "帮我审查这份方案")
+        self.assertEqual(clip_title(self.PLAN_LINE), "方案库相关提问")
+
+        prompts: list[str] = []
+        hub = SimpleNamespace(
+            _upsert_index=lambda session: None,
+            dsh_host=lambda: SimpleNamespace(
+                session_prompt=lambda session_id, text, mode: prompts.append(text),
+            ),
+            _arm_timeout=lambda session: None,
+            _disarm_timeout=lambda session: None,
+        )
+        session = SessionState(
+            session_id="desktop:demo:1", project_id="demo", drawing_id="6D8D4", region_id=None,
+            sheet_ref=None, disciplines=[], skill_ids=(), allowed_object_types=(),
+            provider="scripted", runtime_root=Path(tempfile.gettempdir()), project_ref="project:demo",
+        )
+        SessionHub._post_dsh_message(hub, session, self.PICK_GOAL)
+        self.assertEqual((session.title, session.first_message), ("这个对象是什么？", "这个对象是什么？"))
+        self.assertEqual(prompts, [self.PICK_GOAL], "the model still receives the context line")
+
+        rows = [{
+            "session_id": "desktop:demo:2",
+            "event_type": "request_header",
+            "timestamp": "2026-11-10T00:00:00+00:00",
+            "payload": {"request_header": {"goal": self.PICK_GOAL, "scope": {}}},
+        }]
+        summary = SessionHub._summary_from_event_rows(
+            SimpleNamespace(_default_region=lambda project_id, drawing_id: None),
+            "desktop:demo:2", rows, "demo",
+        )
+        self.assertEqual((summary["title"], summary["first_message"]), ("这个对象是什么？", "这个对象是什么？"))
 
 
 if __name__ == "__main__":

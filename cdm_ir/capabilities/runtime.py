@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any
 
@@ -11,7 +12,12 @@ from jsonschema import Draft202012Validator
 from cdm_ir.harness.runtime import extract_fact_refs
 
 from .context import CapabilityContext
-from .envelope import from_executor_payload, is_envelope, is_envelope_schema
+from .envelope import (
+    from_executor_payload,
+    is_envelope,
+    is_envelope_schema,
+    size_narrowing_advice,
+)
 from .models import (
     GroundedAction,
     ResultSizePolicy,
@@ -80,7 +86,8 @@ class ToolRuntime:
                 )
             Draft202012Validator(spec.output_schema).validate(result)
             result = self._apply_result_size_policy(
-                result, spec.result_size_policy, capability_id=spec.capability_id,
+                result, spec.result_size_policy,
+                capability_id=spec.capability_id, input_schema=spec.input_schema,
             )
         except Exception as exc:
             code = self._error_code(exc)
@@ -144,42 +151,77 @@ class ToolRuntime:
         policy: ResultSizePolicy,
         *,
         capability_id: str = "",
+        input_schema: Mapping[str, Any] | None = None,
     ) -> Any:
+        """Hold one result to ``policy``: items returned and serialized bytes.
+
+        An envelope is measured by ``counts.returned``, the page its executor
+        chose; its top-level lists are warnings, hints and ref mirrors. Over
+        budget it is never cut, because only the executor can keep its counts,
+        page cursor and ref mirrors consistent with what is left: it passes
+        whole with a ``result_over_budget`` warning naming what was exceeded.
+        A plain result over ``max_items`` has its top-level lists cut and
+        labelled ``result_size_truncated``; over ``max_bytes`` alone it is
+        flagged the same way as an envelope. ``fail`` raises instead, except
+        for plan.intake, which has already written Ground by then.
+        """
+
         encoded = json.dumps(result, ensure_ascii=False, sort_keys=True)
         byte_len = len(encoded.encode("utf-8"))
-        items = self._item_count(result)
-        exceeded = items > policy.max_items or byte_len > policy.max_bytes
-        if not exceeded:
+        envelope = is_envelope(result)
+        items = self._returned_count(result) if envelope else self._item_count(result)
+        over_items = items > policy.max_items
+        if not over_items and byte_len <= policy.max_bytes:
             return result
-        # Deterministic playbook writers must not be aborted after Ground already wrote.
-        if policy.overflow == "fail" and capability_id == "plan.intake":
-            truncated = self._truncate(result, policy.max_items)
-            if isinstance(truncated, dict):
-                warnings = list(truncated.get("warnings") or [])
-                warnings.append("result_size_truncated")
-                counts = dict(truncated.get("counts") or {})
-                counts["returned"] = self._item_count(truncated)
-                counts["truncated"] = True
-                counts["total"] = items
-                return {**truncated, "warnings": warnings, "counts": counts}
-            return truncated
-        if policy.overflow == "fail":
+        if policy.overflow == "fail" and capability_id != "plan.intake":
             raise ResultSizeExceeded(
-                f"result_size_exceeded: items={items} bytes={byte_len}"
+                f"result_size_exceeded: items={items}/{policy.max_items} "
+                f"bytes={byte_len}/{policy.max_bytes}"
             )
+        if envelope or not over_items:
+            return self._flag_over_budget(result, items, byte_len, policy, input_schema)
         truncated = self._truncate(result, policy.max_items)
         if isinstance(truncated, dict):
             warnings = list(truncated.get("warnings") or [])
             warnings.append("result_size_truncated")
             returned = self._item_count(truncated)
-            prior = self._item_count(result)
             counts = dict(truncated.get("counts") or {})
             counts["returned"] = returned
             counts["truncated"] = True
-            if prior >= returned:
-                counts["total"] = prior
+            counts["total"] = items
             truncated = {**truncated, "warnings": warnings, "counts": counts}
         return truncated
+
+    @staticmethod
+    def _flag_over_budget(
+        result: Any,
+        items: int,
+        byte_len: int,
+        policy: ResultSizePolicy,
+        input_schema: Mapping[str, Any] | None,
+    ) -> Any:
+        if not isinstance(result, dict):
+            return result
+        over = []
+        if items > policy.max_items:
+            over.append(f"返回 {items} 条（单次上限 {policy.max_items} 条）")
+        if byte_len > policy.max_bytes:
+            over.append(f"共 {byte_len} 字节（单次上限 {policy.max_bytes} 字节）")
+        advice = size_narrowing_advice(input_schema)
+        warning = (
+            f"result_over_budget：本次结果{'、'.join(over)}，超出该工具的单次结果预算；"
+            "内容已全部返回，未截断。"
+            + (f"需要更小的结果时请{advice}。" if advice else "")
+        )
+        return {**result, "warnings": [*(result.get("warnings") or ()), warning]}
+
+    @staticmethod
+    def _returned_count(envelope: Mapping[str, Any]) -> int:
+        counts = envelope.get("counts")
+        returned = counts.get("returned") if isinstance(counts, Mapping) else None
+        if isinstance(returned, int) and not isinstance(returned, bool):
+            return returned
+        return 0
 
     @classmethod
     def _item_count(cls, value: Any) -> int:

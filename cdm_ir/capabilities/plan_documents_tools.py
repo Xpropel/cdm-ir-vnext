@@ -16,7 +16,15 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-from cdm_ir.capabilities.envelope import empty_counts, empty_refs, wrap_empty, wrap_error, wrap_ok
+from cdm_ir.capabilities.envelope import (
+    empty_counts,
+    empty_refs,
+    wrap_empty,
+    wrap_error,
+    wrap_ok,
+    wrap_truncated,
+)
+from cdm_ir.capabilities.paging import limit_warnings
 from cdm_ir.capabilities.plan_tools import (
     IncompletePlanIndexError,
     _context_scope,
@@ -24,7 +32,6 @@ from cdm_ir.capabilities.plan_tools import (
     _latest_facts,
     _resolve_index,
     _value,
-    clamp_page_limit,
 )
 from cdm_ir.capabilities.review_findings_tools import (
     compact_text,
@@ -396,12 +403,15 @@ def make_plan_locate_executor(
                     "Ground 索引不支持完整扫描，拒绝返回可能截断的图纸候选。",
                     details={"reason": str(error)},
                 )
-        limit, limit_warnings = clamp_page_limit(
-            int(parameters.get("limit") or LOCATE_LIMIT_DEFAULT), LOCATE_LIMIT_MAX,
-            more="要看更多候选请换更具体的 query 或加 drawing_ids。",
-        )
+        requested_limit = int(parameters.get("limit") or LOCATE_LIMIT_DEFAULT)
+        limit = min(requested_limit, LOCATE_LIMIT_MAX)
         ranked = rank_candidates(records, tokens, catalog=catalog, drawing_ids=wanted)
         candidates = [card for _score, card in ranked[:limit]]
+        truncated = len(ranked) > len(candidates)
+        warnings = limit_warnings(
+            requested_limit, LOCATE_LIMIT_MAX, paged=False,
+            more="还有候选未返回，请换更具体的 query 或加 drawing_ids。" if truncated else "",
+        )
         data = {"inbox_entry_id": entry_id, "plan": plan, "candidates": candidates}
         refs = empty_refs()
         refs["facts"] = [str(item["fact_ref"]) for item in candidates if item.get("fact_ref")]
@@ -410,7 +420,7 @@ def make_plan_locate_executor(
                 LOCATE_ID,
                 "没有找到与该段方案原文共享编号、数值或术语的图纸候选。",
                 data,
-                warnings=limit_warnings,
+                warnings=warnings,
                 recovery_hint=(
                     "换更具体的 query（构件编号、强度等级、尺寸），或用 "
                     "review.drawing_evidence_for_plan 分页浏览图纸候选。"
@@ -421,13 +431,14 @@ def make_plan_locate_executor(
             f"方案段落对应到 {len(candidates)} 条图纸候选（{len(drawings)} 张图，共命中 "
             f"{len(ranked)} 条）；只给候选，不下结论。"
         )
-        return wrap_ok(
+        wrap = wrap_truncated if truncated else wrap_ok
+        return wrap(
             LOCATE_ID, summary, data,
             counts=empty_counts(
-                total=len(ranked), returned=len(candidates), truncated=len(ranked) > len(candidates),
+                total=len(ranked), returned=len(candidates), truncated=truncated,
             ),
             refs=refs,
-            warnings=limit_warnings,
+            warnings=warnings,
             next_hints=[
                 {"tool": "review.findings.record", "why": "把确认的问题连同 handles/fact_refs 记下"},
             ],

@@ -25,6 +25,7 @@ from cdm_ir.capabilities.envelope import (
     fact_card,
 )
 from cdm_ir.capabilities.models import ResultSizePolicy, ToolCallRequest
+from cdm_ir.capabilities.paging import limit_warnings, page_policy
 from cdm_ir.capabilities.stubs import not_enabled_executor
 from cdm_ir.capabilities.ui_tools import NullDisplayPort, UiCapabilityFactory
 from cdm_ir.capabilities.view_tools import (
@@ -45,6 +46,10 @@ from .runtime import PreparedAssembly, ProjectRuntime
 
 JSON_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
 JSON_OBJECT = {"$schema": JSON_SCHEMA, "type": "object"}
+GROUND_QUERY_LIMIT_DEFAULT = 20
+GROUND_QUERY_LIMIT_MAX = 50
+GROUND_QUERY_REFS_MAX = 50
+GROUND_EXPAND_REFS_MAX = 10
 GROUND_QUERY_INPUT_SCHEMA = {
     "$schema": JSON_SCHEMA,
     "type": "object",
@@ -53,9 +58,13 @@ GROUND_QUERY_INPUT_SCHEMA = {
         "fact_refs": {
             "type": "array", "items": {"type": "string", "minLength": 1},
             "uniqueItems": True,
+            "description": f"每次最多 {GROUND_QUERY_REFS_MAX} 个，超出只查前 {GROUND_QUERY_REFS_MAX} 个",
         },
         "text": {"type": "string"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        "limit": {
+            "type": "integer", "minimum": 1,
+            "description": f"最多 {GROUND_QUERY_LIMIT_MAX} 条，超出按 {GROUND_QUERY_LIMIT_MAX} 返回",
+        },
     },
 }
 GROUND_EXPAND_INPUT_SCHEMA = {
@@ -67,6 +76,7 @@ GROUND_EXPAND_INPUT_SCHEMA = {
         "fact_refs": {
             "type": "array", "items": {"type": "string", "minLength": 1},
             "minItems": 1, "uniqueItems": True,
+            "description": f"每次最多 {GROUND_EXPAND_REFS_MAX} 个，超出只展开前 {GROUND_EXPAND_REFS_MAX} 个",
         },
     },
 }
@@ -496,19 +506,42 @@ def build_capability_registry(
             raise RuntimeError("Ground index is absent; run the index command first")
         refs = tuple(str(item) for item in (parameters.get("fact_refs") or ()) if str(item).strip())
         if refs:
-            return {"facts": _ground_cards(index, refs, extra=False)}
+            served = refs[:GROUND_QUERY_REFS_MAX]
+            return {
+                "facts": _ground_cards(index, served, extra=False),
+                "queried_refs": list(served),
+                "warnings": _fact_refs_cap_warnings(refs, GROUND_QUERY_REFS_MAX, "查"),
+            }
         text = str(parameters.get("text") or "")
-        limit = int(parameters.get("limit") or 20)
-        rows = index.search(text, limit=limit) if text else index.query(limit=limit)
+        requested = max(1, int(parameters.get("limit") or GROUND_QUERY_LIMIT_DEFAULT))
+        limit = min(requested, GROUND_QUERY_LIMIT_MAX)
+        rows = index.search(text, limit=limit + 1) if text else index.query(limit=limit + 1)
+        truncated = len(rows) > limit
+        rows = rows[:limit]
         locators = [str(row.get("record_id") or "") for row in rows if str(row.get("record_id") or "")]
-        return {"facts": _ground_cards(index, locators, extra=False, locators=rows)}
+        warnings = limit_warnings(
+            requested, GROUND_QUERY_LIMIT_MAX, paged=False,
+            more="还有结果未返回，请用更具体的 text 再查。" if truncated else "",
+        )
+        if truncated:
+            warnings.append("result_size_truncated")
+        return {
+            "facts": _ground_cards(index, locators, extra=False, locators=rows),
+            "warnings": warnings,
+            "truncated": truncated,
+        }
 
     def expand(parameters: Mapping[str, Any], context: Any = None) -> dict[str, Any]:
         del context
         if index is None:
             raise RuntimeError("Ground index is absent; run the index command first")
         refs = tuple(str(item) for item in (parameters.get("fact_refs") or ()) if str(item).strip())
-        return {"facts": _ground_cards(index, refs, extra=True)}
+        served = refs[:GROUND_EXPAND_REFS_MAX]
+        return {
+            "facts": _ground_cards(index, served, extra=True),
+            "queried_refs": list(served),
+            "warnings": _fact_refs_cap_warnings(refs, GROUND_EXPAND_REFS_MAX, "展开"),
+        }
 
     def compose(parameters: Mapping[str, Any], context: Any = None) -> dict[str, Any]:
         try:
@@ -580,8 +613,21 @@ def build_capability_registry(
 def _core_capabilities() -> tuple[CapabilitySpec, ...]:
     specs = []
     for capability_id, purpose, input_schema, output_schema in (
-        ("ground.query", "query structured Ground facts by closed references", GROUND_QUERY_INPUT_SCHEMA, envelope_output_schema(GROUND_DATA_PROPERTIES)),
-        ("ground.expand", "expand allowlisted structured Ground facts", GROUND_EXPAND_INPUT_SCHEMA, envelope_output_schema(GROUND_DATA_PROPERTIES)),
+        (
+            "ground.query",
+            f"query structured Ground facts by closed references; fact_refs 每次最多 {GROUND_QUERY_REFS_MAX} 个，"
+            f"超出只查前 {GROUND_QUERY_REFS_MAX} 个，其余分批再查；按 text 查询时 limit 默认 "
+            f"{GROUND_QUERY_LIMIT_DEFAULT}，最多 {GROUND_QUERY_LIMIT_MAX}，超出按 {GROUND_QUERY_LIMIT_MAX} 返回，不分页",
+            GROUND_QUERY_INPUT_SCHEMA,
+            envelope_output_schema(GROUND_DATA_PROPERTIES),
+        ),
+        (
+            "ground.expand",
+            f"expand allowlisted structured Ground facts; fact_refs 每次最多 {GROUND_EXPAND_REFS_MAX} 个，"
+            f"超出只展开前 {GROUND_EXPAND_REFS_MAX} 个，其余分批再展开",
+            GROUND_EXPAND_INPUT_SCHEMA,
+            envelope_output_schema(GROUND_DATA_PROPERTIES),
+        ),
         ("workspace.compose", "compose a proof-carrying object assembly draft", WORKSPACE_COMPOSE_INPUT_SCHEMA, envelope_output_schema(COMPOSE_DATA_PROPERTIES)),
         ("governance.validate", "request deterministic validation of a Workspace draft", JSON_OBJECT, JSON_OBJECT),
     ):
@@ -610,13 +656,13 @@ def _core_capabilities() -> tuple[CapabilitySpec, ...]:
             failure_modes=("invalid_input", "evidence_outside_closure"),
             evidence_requirements=("permission_header", "closed_fact_refs", "scope"),
             derivation_outputs=derivation_outputs,
+            # An expand card keeps the fact's full text (up to ~9 KB); a
+            # query card clips its title.
             result_size_policy=(
-                ResultSizePolicy(
-                    max_items=10 if capability_id == "ground.expand" else 20,
-                    max_bytes=16384,
-                    overflow="truncate_with_warning",
-                )
-                if capability_id in {"ground.query", "ground.expand"}
+                page_policy(GROUND_QUERY_LIMIT_MAX, 65536)
+                if capability_id == "ground.query"
+                else page_policy(GROUND_EXPAND_REFS_MAX, 131072)
+                if capability_id == "ground.expand"
                 else ResultSizePolicy()
             ),
         ))
@@ -627,6 +673,15 @@ def _core_capabilities() -> tuple[CapabilitySpec, ...]:
         validate_spec if item.capability_id == "governance.validate" else item
         for item in specs
     )
+
+
+def _fact_refs_cap_warnings(refs: Sequence[str], cap: int, verb: str) -> list[str]:
+    if len(refs) <= cap:
+        return []
+    return [
+        f"fact_refs 共 {len(refs)} 个，超过单次上限 {cap}，只{verb}了前 {cap} 个；"
+        f"其余 {len(refs) - cap} 个请分批再{verb}。"
+    ]
 
 
 def _ground_cards(

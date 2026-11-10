@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from cdm_ir.capabilities.cad_entity import cad_entity_key
+from cdm_ir.capabilities.paging import REGION_DEFAULT_LIMIT, REGION_MAX_LIMIT, limit_warnings
 from cdm_ir.kernel.contracts import canonical_hash, stable_id
 from cdm_ir.vnext.desktop_bridge.catalog import (
     SHEET_PACKAGE_PREFIX,
@@ -29,8 +30,6 @@ from cdm_ir.vnext.desktop_bridge.catalog import (
 LLM_TITLE_TASK = "title_block_text_organization"
 FIELD_SOURCES = frozenset({"ladder_recovered", "sheet_package", "sheet_context"})
 CENSUS_MAX_SHEETS = 80
-REGION_DEFAULT_LIMIT = 16
-REGION_MAX_LIMIT = 40
 
 
 @runtime_checkable
@@ -709,7 +708,8 @@ def make_region_extractor_executor(intake_port: IntakeCatalogPort | None = None)
         writer = getattr(context, "writer", None)
         if writer is None:
             raise RuntimeError("Ground writer is absent for extract.region_extractor")
-        requested_drawing, page, limit = _region_page_args(parameters)
+        requested_drawing, page, requested_limit = _region_page_args(parameters)
+        limit = min(requested_limit, REGION_MAX_LIMIT)
         scope_drawing = _scope_drawing_id(context)
         scope = _context_scope(context)
         revision_hash = _port_revision_hash(port)
@@ -721,10 +721,11 @@ def make_region_extractor_executor(intake_port: IntakeCatalogPort | None = None)
         ]
         return_drawing = requested_drawing or scope_drawing
         if requested_drawing and requested_drawing not in sheet_ids:
-            warnings.append("unknown_drawing")
             return _safe_result({
                 "emitted_fact_refs": [],
-                "warnings": warnings,
+                "warnings": [
+                    *limit_warnings(requested_limit, REGION_MAX_LIMIT), "unknown_drawing",
+                ],
                 "count": 0,
                 "labels": [],
                 "written_count": 0,
@@ -846,9 +847,16 @@ def make_region_extractor_executor(intake_port: IntakeCatalogPort | None = None)
         for item, (ref, reused) in zip(chunk, written):
             item["ref"] = ref
             reused_count += int(reused)
+        more = start + limit < len(candidates)
         payload: dict[str, Any] = {
             "emitted_fact_refs": [str(item["ref"]) for item in chunk],
-            "warnings": warnings,
+            "warnings": [
+                *limit_warnings(
+                    requested_limit, REGION_MAX_LIMIT,
+                    more=f"继续翻页请用 page = {page + 1}。" if more else "",
+                ),
+                *warnings,
+            ],
             "count": len(candidates),
             "labels": [str(item["label"]) for item in chunk],
             "written_count": len(chunk),
@@ -860,7 +868,7 @@ def make_region_extractor_executor(intake_port: IntakeCatalogPort | None = None)
         }
         if return_drawing:
             payload["drawing_id"] = return_drawing
-        if start + limit < len(candidates):
+        if more:
             payload["next_page"] = page + 1
         payload["items"] = [
             {
@@ -1072,6 +1080,8 @@ def _append_fact(
 
 
 def _region_page_args(parameters: Mapping[str, Any]) -> tuple[str, int, int]:
+    """drawing, page and the requested limit; the executor serves at most REGION_MAX_LIMIT."""
+
     drawing = str(parameters.get("drawing_id") or "").strip()
     try:
         page = int(parameters.get("page") or 1)
@@ -1083,8 +1093,7 @@ def _region_page_args(parameters: Mapping[str, Any]) -> tuple[str, int, int]:
         limit = REGION_DEFAULT_LIMIT
     if page < 1:
         page = 1
-    limit = max(1, min(limit, REGION_MAX_LIMIT))
-    return drawing, page, limit
+    return drawing, page, max(1, limit)
 
 
 def _scope_drawing_id(context: Any) -> str:

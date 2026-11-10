@@ -895,24 +895,27 @@ class RegistryAndRuntimeTests(ReviewFixture):
             FakeGroundIndex([row for row in ground_records() if row["fact_kind"] == "plan_doc"]),
         )
         self.record_ok(slab_finding())
+        # capability_id: (registry, arguments, field, cap, takes a page / offset)
         calls = {
             "review.drawing_evidence_for_plan": (
-                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 50,
+                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 50, True,
             ),
             "review.full_plan_against_drawings": (
-                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 20,
+                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 20, True,
             ),
-            "review.findings.list": (registry, {"limit": 60}, "limit", 50),
+            "review.findings.list": (registry, {"limit": 60}, "limit", 50, False),
             "plan.locate": (
-                registry, {"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "limit": 60}, "limit", 20,
+                registry, {"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "limit": 60}, "limit", 20, False,
             ),
-            "plan.search": (registry, {"text": "C35", "limit": 60}, "limit", 20),
-            "plan.list": (registry, {"limit": 60}, "limit", 20),
+            "plan.search": (registry, {"text": "C35", "limit": 60}, "limit", 20, False),
+            "plan.list": (registry, {"limit": 60}, "limit", 20, False),
         }
-        for capability_id, (target, parameters, field, cap) in calls.items():
+        for capability_id, (target, parameters, field, cap, paged) in calls.items():
             output = self._run(target, capability_id, parameters)
             self.assertIn(output["status"], {"ok", "truncated", "empty"}, (capability_id, output))
-            self.assertIn(f"{field} 60 超过每页上限 {cap}，已按 {cap} 返回", " ".join(output["warnings"]), capability_id)
+            ceiling = "每页上限" if paged else "上限"
+            # Every source here fits one page, so no warning may point at more.
+            self.assertIn(f"{field} 60 超过{ceiling} {cap}，已调整为 {cap}。", output["warnings"], capability_id)
             if output["data"].get("page"):
                 self.assertEqual(output["data"]["page"]["limit"], cap, capability_id)
             spec, _executor = target.resolve(capability_id, "1.0.0")
@@ -920,7 +923,7 @@ class RegistryAndRuntimeTests(ReviewFixture):
         within = self._run(plan_only, "review.drawing_evidence_for_plan", {
             "inbox_entry_id": ENTRY_ID, "filters": {"limit": 50},
         })
-        self.assertFalse([item for item in within["warnings"] if "超过每页上限" in item])
+        self.assertFalse([item for item in within["warnings"] if "已调整为" in item])
         with self.assertRaises(ToolRuntimeDenied):
             self._run(plan_only, "review.drawing_evidence_for_plan", {
                 "inbox_entry_id": ENTRY_ID, "filters": {"limit": 0},

@@ -29,7 +29,11 @@ import re
 from typing import Any, Mapping, Sequence
 
 __all__ = [
+    "CONTEXT_MARKERS",
+    "CONTEXT_OPENING_RE",
+    "CONTEXT_TITLES",
     "EMPTY_MARKER",
+    "LEADING_CONTEXT_RE",
     "PICK_MARKER",
     "PICK_REFERENCE_RE",
     "PLAN_DOCUMENT_LIMIT",
@@ -40,6 +44,8 @@ __all__ = [
     "pick_context_line",
     "plan_library_line",
     "region_context_line",
+    "strip_injected_context",
+    "title_without_injected_context",
     "with_pick_context",
 ]
 
@@ -60,9 +66,76 @@ PICK_MARKER = "当前点选"
 EMPTY_MARKER = "当前未选中任何对象"
 REGION_MARKER = "当前框选"
 PLAN_MARKER = "当前方案库"
+# What a session title says when a context line left none of the user's words;
+# the same wording as CONTEXT_KINDS in injectedContext.ts.
+CONTEXT_TITLES = {
+    PLAN_MARKER: "方案库相关提问",
+    PICK_MARKER: "点选对象提问",
+    REGION_MARKER: "框选范围提问",
+    EMPTY_MARKER: "未选中对象时的提问",
+}
+CONTEXT_MARKERS = tuple(CONTEXT_TITLES)
 # A library this long is already past the point where naming one more document
 # helps the model choose; plan.list is the tool for the whole roll.
 PLAN_DOCUMENT_LIMIT = 5
+# Mirrors CONTEXT_OPENING / LEADING_CONTEXT in
+# desktop/renderer/src/chat-dsh/injectedContext.ts. Every line composed here and
+# in pickPayload.ts opens with a marker and then " " or "：", so
+# 「（当前框选的这些构件）」 typed by the user is not one. A line ends at its
+# last ）since plan titles may carry their own parentheses.
+CONTEXT_OPENING_RE = re.compile("^（(" + "|".join(map(re.escape, CONTEXT_MARKERS)) + ")[ ：]")
+LEADING_CONTEXT_RE = re.compile(CONTEXT_OPENING_RE.pattern + r"[^\n]*）[ \t]*(?:\r?\n|\Z)")
+
+
+def strip_injected_context(text: str) -> str:
+    """What the user typed, without the context lines prepended to the turn.
+
+    Same rule as the renderer's ``splitInjectedContext``: only whole leading
+    lines count, and a turn that is nothing but context keeps its text.
+    """
+
+    original = str(text or "")
+    rest = original
+    while match := LEADING_CONTEXT_RE.match(rest):
+        rest = rest[match.end():]
+    return rest if rest.strip() else original
+
+
+def _closing_paren(text: str) -> int:
+    """Index of the ）closing the （ at 0, or -1 when the text ends first."""
+
+    depth = 0
+    for index, char in enumerate(text):
+        if char == "（":
+            depth += 1
+        elif char == "）":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def title_without_injected_context(title: str) -> str:
+    """A session title without the context lines; mirrors ``titleWithoutInjectedContext``.
+
+    Titles saved before ``clip_title`` dropped those lines are the first turn
+    with its line breaks removed and cut to 40 characters, so a context line
+    runs straight into the user's words, or fills the title and is cut before
+    its closing ）. When nothing the user typed survives, the title names the
+    kind of context instead.
+    """
+
+    rest = str(title or "").strip()
+    fallback = ""
+    while opening := CONTEXT_OPENING_RE.match(rest):
+        fallback = fallback or CONTEXT_TITLES[opening.group(1)]
+        # Without a line break, LEADING_CONTEXT_RE would run to a ）the user typed.
+        line = LEADING_CONTEXT_RE.match(rest)
+        end = line.end() if line and line.group(0).endswith("\n") else _closing_paren(rest) + 1
+        if end <= 0:
+            return fallback
+        rest = rest[end:].strip()
+    return rest or fallback
 
 
 def _text(value: Any) -> str:
@@ -242,12 +315,7 @@ def with_pick_context(
     What changes is which fact it gets instead of the pick.
     """
 
-    if (
-        PICK_MARKER in text
-        or EMPTY_MARKER in text
-        or REGION_MARKER in text
-        or PLAN_MARKER in text
-    ):
+    if any(marker in text for marker in CONTEXT_MARKERS):
         return text
     if PLAN_WORD in text:
         line = plan_library_line(plan_documents)

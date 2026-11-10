@@ -20,7 +20,8 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
-from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index, clamp_page_limit
+from cdm_ir.capabilities.paging import limit_warnings as page_limit_warnings
+from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
 from cdm_ir.review.evidence_boxes import (
@@ -384,9 +385,9 @@ def make_findings_list_executor(
             if drawing_token else None
         )
         status = str(parameters.get("status") or "open")
-        limit, limit_warnings = clamp_page_limit(
-            int(parameters.get("limit") or LIST_LIMIT_DEFAULT), LIST_LIMIT_MAX,
-        )
+        requested_limit = int(parameters.get("limit") or LIST_LIMIT_DEFAULT)
+        limit = min(requested_limit, LIST_LIMIT_MAX)
+        limit_warnings = page_limit_warnings(requested_limit, LIST_LIMIT_MAX, paged=False)
         rows = findings_store.query(
             inbox_entry_id=str(parameters.get("inbox_entry_id") or "").strip() or None,
             drawing_id=drawing_id,

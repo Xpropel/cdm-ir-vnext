@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from cdm_ir.capabilities.cad_entity import cad_entity_key
+from cdm_ir.capabilities.paging import limit_warnings
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
 from cdm_ir.spatial.axis_geometry import bbox, classify_axis_label
 from cdm_ir.spatial.grids import grid_axis_id, grid_system_id
@@ -73,17 +74,16 @@ def make_search_text_executor(bound_index: Any | None = None) -> Callable[..., A
         if index is None:
             raise RuntimeError("Ground index is absent; run the index command first")
         text = str(parameters.get("text") or "")
-        requested = int(parameters.get("limit") or SEARCH_TEXT_MAX_ITEMS)
-        limit = max(1, min(requested, SEARCH_TEXT_MAX_ITEMS))
+        requested = max(1, int(parameters.get("limit") or SEARCH_TEXT_MAX_ITEMS))
+        limit = min(requested, SEARCH_TEXT_MAX_ITEMS)
         scope = _context_scope(context)
-        fetch = min(limit + 1, SEARCH_TEXT_MAX_ITEMS + 1)
         rows = index.search(
             text,
             project_ref=scope.project_ref if scope else None,
             drawing_ref=scope.drawing_ref if scope else None,
             sheet_ref=scope.sheet_ref if scope else None,
             discipline=scope.discipline if scope else None,
-            limit=fetch,
+            limit=limit + 1,
         )
         truncated = len(rows) > limit
         rows = rows[:limit]
@@ -92,11 +92,17 @@ def make_search_text_executor(bound_index: Any | None = None) -> Callable[..., A
             _search_summary(row, record)
             for row, record in zip(rows, records)
         ]
-        warnings = ["result_size_truncated"] if truncated else []
+        warnings = limit_warnings(
+            requested, SEARCH_TEXT_MAX_ITEMS, paged=False,
+            more="还有命中未返回，请换更具体的 text 再查。" if truncated else "",
+        )
+        if truncated:
+            warnings.append("result_size_truncated")
         return {
             "facts": facts,
             "emitted_fact_refs": [str(row["record_id"]) for row in rows],
             "warnings": warnings,
+            "limit": limit,
         }
 
     execute_search_text.capability_id = "ground.search_text"

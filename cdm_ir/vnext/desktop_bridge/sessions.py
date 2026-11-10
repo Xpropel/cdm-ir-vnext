@@ -33,7 +33,13 @@ from cdm_ir.vnext.dsh_host import DshHostClient, DshHostError
 from .catalog import check_token, get_sheet, load_workspace, project_root
 from .display import DisplayHub
 from .errors import BridgeError
-from .pick_context import PLAN_WORD, with_pick_context
+from .pick_context import (
+    CONTEXT_OPENING_RE,
+    PLAN_WORD,
+    strip_injected_context,
+    title_without_injected_context,
+    with_pick_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,8 +137,20 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def readable_title(value: Any) -> Any:
+    """A title or first message without a context line glued to its front.
+
+    Titles saved before ``clip_title`` dropped the context lines still carry
+    them; any other value passes through untouched.
+    """
+
+    if isinstance(value, str) and CONTEXT_OPENING_RE.match(value.strip()):
+        return title_without_injected_context(value)
+    return value
+
+
 def clip_title(text: str) -> str:
-    return "".join(str(text or "").splitlines())[:TITLE_CHARS]
+    return readable_title("".join(strip_injected_context(str(text or "")).splitlines()))[:TITLE_CHARS]
 
 
 def resolve_agent_preset(value: Any) -> str:
@@ -183,7 +201,10 @@ def _ref_tail(value: Any, prefix: str) -> str:
 
 
 def _public_summary(row: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: row.get(key) for key in SUMMARY_FIELDS}
+    summary = {key: row.get(key) for key in SUMMARY_FIELDS}
+    for key in ("title", "first_message"):
+        summary[key] = readable_title(summary[key])
+    return summary
 
 
 def env_flag(name: str) -> bool:
@@ -2430,9 +2451,13 @@ class SessionHub:
         updated = str((index_row or {}).get("updated_at") or (events[-1].timestamp if events else created))
         title = str((index_row or {}).get("title") or TITLE_NEW)
         first_message = (index_row or {}).get("first_message")
-        if first_message is None and header_payload.get("goal"):
-            title = clip_title(str(header_payload.get("goal") or ""))
+        goal = str(header_payload.get("goal") or "")
+        if goal and (first_message is None or CONTEXT_OPENING_RE.match(title.strip())):
+            title = clip_title(goal)
             first_message = title
+        else:
+            title = readable_title(title)
+            first_message = readable_title(first_message)
         stored_kernel = str((index_row or {}).get("kernel") or KERNEL_DSH).strip().casefold()
         kernel = KERNEL_DSH if stored_kernel == KERNEL_DSH else stored_kernel or KERNEL_DSH
         dsh_session_id = (index_row or {}).get("dsh_session_id")

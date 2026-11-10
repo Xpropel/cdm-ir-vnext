@@ -21,6 +21,9 @@ ERROR_CODES = (
     "internal",
 )
 SUMMARY_MAX = 120
+# A cad_text title runs to several KB. Fact cards clip it unless it is the only
+# full copy (ground.expand keeps label / text / mark whole).
+CARD_TITLE_MAX = 200
 HINT_LIMIT = 3
 FORBIDDEN_DATA_KEYS = frozenset({"png_url", "file_path", "traceback", "filePath"})
 HASH_KEYS = frozenset({
@@ -447,7 +450,7 @@ _RECOVERY = {
     ),
     "not_authorized": "不要再调此工具。改用宪法内能力。",
     "repeated_identical_call": "结果已在上下文，请引用已有 toolresult，换参数或换工具。",
-    "result_size_exceeded": "加 limit/page 缩小范围后再查。",
+    "result_size_exceeded": "结果超出该工具的单次大小上限，本次未返回内容；缩小输入范围后再查，不要原样重试。",
     "timeout": "缩小查询范围或分页。",
     "internal": "换一条相关工具，或报告内部错误；不要根据猜测编造结果。",
 }
@@ -907,7 +910,7 @@ def hints(capability_id: str, status: str) -> list[dict[str, str]]:
         return []
     rows = list(table.get(capability_id) or ())
     if status == "truncated" and capability_id == "ground.search_text":
-        rows = [{"tool": "ground.search_text", "why": "用 page.next 或更小 limit 续取"}] + rows
+        rows = [{"tool": "ground.search_text", "why": "换更具体的 text 再查"}] + rows
     return rows[:HINT_LIMIT]
 
 
@@ -963,6 +966,10 @@ def fact_card(record: Mapping[str, Any], *, extra: bool = False) -> dict[str, An
             found = payload.get(key)
             if isinstance(found, (str, int, float)) and str(found).strip():
                 card[key] = str(found).strip()
+    title = card["title"]
+    scalars = {card.get(key) for key in ("label", "text", "mark")}
+    if len(title) > CARD_TITLE_MAX and (not extra or title in scalars):
+        card["title"] = title[: CARD_TITLE_MAX - 1] + "…"
     return {key: value for key, value in card.items() if value not in (None, "")}
 
 
@@ -1110,15 +1117,56 @@ def classify_error(code: str, message: str = "", capability_id: str = "") -> str
     return "internal"
 
 
-def from_runtime_denied(exc: Any, capability_id: str) -> dict[str, Any]:
+def _schema_properties(schema: Any) -> Mapping[str, Any]:
+    properties = schema.get("properties") if isinstance(schema, Mapping) else None
+    return properties if isinstance(properties, Mapping) else {}
+
+
+def size_narrowing_advice(input_schema: Mapping[str, Any] | None) -> str:
+    """How to ask this tool for a smaller result, naming only parameters it takes ("" if none)."""
+
+    properties = _schema_properties(input_schema)
+    if "limit" in properties:
+        if {"page", "offset"} & set(properties):
+            return "用更小的 limit 分页"
+        if set(properties) - {"limit"}:
+            return "用更小的 limit 或更具体的条件"
+        return "用更小的 limit"
+    if "limit" in _schema_properties(properties.get("filters")):
+        return "用更小的 filters.limit 分页"
+    if "fact_refs" in properties:
+        return "少传 fact_refs、分批查"
+    narrowing = [name for name in ("drawing_id", "region_id") if name in properties]
+    if narrowing:
+        return f"指定 {' / '.join(narrowing)} 缩小范围"
+    return ""
+
+
+def result_size_recovery(input_schema: Mapping[str, Any] | None) -> str:
+    """result_size_exceeded advice naming only parameters the tool actually takes."""
+
+    advice = size_narrowing_advice(input_schema)
+    lead = "结果超出该工具的单次大小上限，本次未返回内容；"
+    if advice:
+        return lead + f"请{advice}后再查。"
+    return lead + "该工具没有可缩小范围的参数，不要原样重试。"
+
+
+def from_runtime_denied(
+    exc: Any, capability_id: str, *, input_schema: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     code = classify_error(getattr(exc, "code", "") or "", str(exc), capability_id)
     message = _human_denied_message(capability_id, code, str(exc))
     details: dict[str, Any] = {}
     if code == "invalid_args":
         details["runtime_message"] = _one_line(str(exc))
+    if code == "result_size_exceeded" and input_schema is not None:
+        hint = result_size_recovery(input_schema)
+    else:
+        hint = recovery_hint_for(code, capability_id)
     return wrap_error(
         capability_id, code, message,
-        recovery_hint=recovery_hint_for(code, capability_id),
+        recovery_hint=hint,
         details=details or None,
     )
 
@@ -1311,13 +1359,19 @@ def _refine_ui(capability_id: str, raw: dict[str, Any]) -> dict[str, Any] | None
                         warnings=warnings,
                     )
                 summary = _ui_ok_summary(capability_id, inner, data, n)
+                if data.get("truncated"):
+                    return wrap_truncated(
+                        capability_id,
+                        f"{summary.rstrip('。')}；只列出前 {n} 条，还有命中未返回，请缩小选择范围后再查。",
+                        data,
+                        counts=empty_counts(total=None, returned=n, truncated=True),
+                        refs=refs,
+                        warnings=warnings,
+                        next_hints=_selection_ok_hints(hits),
+                    )
                 return wrap_ok(
                     capability_id, summary, data,
-                    counts=empty_counts(
-                        total=n,
-                        returned=n,
-                        truncated=bool(data.get("truncated")),
-                    ),
+                    counts=empty_counts(total=n, returned=n),
                     refs=refs,
                     warnings=warnings,
                     next_hints=_selection_ok_hints(hits),
@@ -1347,8 +1401,8 @@ def _refine_search(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, 
     }
     refs = empty_refs()
     refs["facts"] = [str(item) for item in data["emitted_fact_refs"] if item]
-    limit = arguments.get("limit")
-    page = {"page": 1, "limit": int(limit or len(facts) or 20), "next": 2 if truncated else None}
+    limit = raw.get("limit") or arguments.get("limit")
+    page = {"page": 1, "limit": int(limit or len(facts) or 20), "next": None}
     if not facts:
         query = f"『{text}』" if text else "给定条件"
         return wrap_empty(
@@ -1364,7 +1418,7 @@ def _refine_search(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, 
         warnings = list(dict.fromkeys([*warnings, "total_unknown"]))
         return wrap_truncated(
             "ground.search_text",
-            f"图面文本命中若干条「{text or '查询'}」，本次返回 {len(facts)}。用 page.next 续取。",
+            f"图面文本命中若干条「{text or '查询'}」，本次返回 {len(facts)}。要看其余命中请换更具体的 text。",
             data,
             counts=counts,
             refs=refs,
@@ -1382,14 +1436,26 @@ def _refine_search(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, 
     )
 
 
+def _named_refs(raw: Mapping[str, Any], arguments: Mapping[str, Any]) -> tuple[list[str], int]:
+    """The fact_refs the executor looked up, and how many over its cap it left unread."""
+
+    requested = [str(item) for item in (arguments.get("fact_refs") or ()) if str(item).strip()]
+    queried = raw.get("queried_refs")
+    if not isinstance(queried, (list, tuple)):
+        return requested, 0
+    named = [str(item) for item in queried if str(item).strip()]
+    return named, max(len(requested) - len(named), 0)
+
+
 def _refine_query(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
     cards = [_as_card(item) for item in (raw.get("facts") or ()) if isinstance(item, Mapping)]
-    named = [str(item) for item in (arguments.get("fact_refs") or ()) if str(item).strip()]
+    named, skipped = _named_refs(raw, arguments)
     found = {str(item.get("fact_ref") or "") for item in cards}
     missing = [item for item in named if item not in found]
-    data: dict[str, Any] = {"facts": cards, "items": cards}
+    data: dict[str, Any] = {"facts": cards}
     refs = empty_refs()
     refs["facts"] = [str(item.get("fact_ref")) for item in cards if item.get("fact_ref")]
+    warnings = list(raw.get("warnings") or [])
     if named and missing and not cards:
         return wrap_error(
             "ground.query", "not_found",
@@ -1397,8 +1463,8 @@ def _refine_query(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
             recovery_hint="先 catalog / search / browse 拿真 id。",
             data={"facts": [], "missing_refs": missing},
             details={"missing_refs": missing},
+            warnings=warnings,
         )
-    warnings = list(raw.get("warnings") or [])
     if missing:
         warnings.append("partial_not_found")
         data["missing_refs"] = missing
@@ -1416,6 +1482,24 @@ def _refine_query(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
     summary = f"查到 {len(cards)} 条 Ground 事实{unit_note}。"
     if missing:
         summary = f"查到 {len(cards)} 条，另有 {len(missing)} 个 ref 不在 Ground。"
+    if skipped:
+        return wrap_truncated(
+            "ground.query",
+            f"{summary.rstrip('。')}；另有 {skipped} 个 fact_ref 超过单次上限未查，请分批再查。",
+            data,
+            counts=empty_counts(total=None, returned=len(cards), truncated=True),
+            refs=refs,
+            warnings=warnings,
+        )
+    if raw.get("truncated"):
+        return wrap_truncated(
+            "ground.query",
+            f"查到 {len(cards)} 条 Ground 事实{unit_note}；还有结果未返回，请用更具体的 text 再查。",
+            data,
+            counts=empty_counts(total=None, returned=len(cards), truncated=True),
+            refs=refs,
+            warnings=list(dict.fromkeys([*warnings, "total_unknown"])),
+        )
     return wrap_ok(
         "ground.query", summary, data,
         counts=empty_counts(total=len(cards) + len(missing), returned=len(cards), truncated=False),
@@ -1430,12 +1514,13 @@ def _refine_expand(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, 
         for item in (raw.get("facts") or ())
         if isinstance(item, Mapping)
     ]
-    named = [str(item) for item in (arguments.get("fact_refs") or ()) if str(item).strip()]
+    named, skipped = _named_refs(raw, arguments)
     found = {str(item.get("fact_ref") or "") for item in cards}
     missing = [item for item in named if item not in found]
-    data: dict[str, Any] = {"facts": cards, "items": cards}
+    data: dict[str, Any] = {"facts": cards}
     refs = empty_refs()
     refs["facts"] = [str(item.get("fact_ref")) for item in cards if item.get("fact_ref")]
+    warnings = list(raw.get("warnings") or [])
     if named and missing and not cards:
         return wrap_error(
             "ground.expand", "not_found",
@@ -1443,16 +1528,26 @@ def _refine_expand(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, 
             recovery_hint="先 ground.search_text 拿真 id。",
             data={"facts": [], "missing_refs": missing},
             details={"missing_refs": missing},
+            warnings=warnings,
         )
-    warnings = list(raw.get("warnings") or [])
     if missing:
         warnings.append("partial_not_found")
         data["missing_refs"] = missing
     if not cards:
-        return wrap_empty("ground.expand", "没有可展开的 Ground 事实。", data, refs=refs)
+        return wrap_empty("ground.expand", "没有可展开的 Ground 事实。", data, refs=refs, warnings=warnings)
+    summary = f"展开 {len(cards)} 条 Ground 事实（含 label/text/mark 标量）。"
+    if skipped:
+        return wrap_truncated(
+            "ground.expand",
+            f"{summary.rstrip('。')}；另有 {skipped} 个 fact_ref 超过单次上限未展开，请分批再展开。",
+            data,
+            counts=empty_counts(total=None, returned=len(cards), truncated=True),
+            refs=refs,
+            warnings=warnings,
+        )
     return wrap_ok(
         "ground.expand",
-        f"展开 {len(cards)} 条 Ground 事实（含 label/text/mark 标量）。",
+        summary,
         data,
         counts=empty_counts(total=len(cards) + len(missing), returned=len(cards), truncated=False),
         refs=refs,
@@ -1690,6 +1785,48 @@ def _refine_title(raw: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _identity_page(
+    raw: Mapping[str, Any], data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bool]:
+    """paginate_items' cursor (also copied into ``data``); truncated iff a next page exists."""
+
+    if raw.get("page") is None:
+        return None, "result_size_truncated" in (raw.get("warnings") or ())
+    page = {
+        "page": int(raw["page"]),
+        "limit": int(raw.get("limit") or len(data.get("items") or ()) or 1),
+        "next": raw.get("next_page"),
+    }
+    data.update({"page": page["page"], "limit": page["limit"], "next_page": page["next"]})
+    return page, page["next"] is not None
+
+
+def _wrap_identity(
+    capability_id: str,
+    summary: str,
+    data: dict[str, Any],
+    raw: Mapping[str, Any],
+    *,
+    refs: Mapping[str, Any],
+    warnings: list[str],
+) -> dict[str, Any]:
+    page, truncated = _identity_page(raw, data)
+    returned = len(data.get("items") or ())
+    counts = empty_counts(total=data["count"], returned=returned, truncated=truncated)
+    provenance = _written_provenance(capability_id, raw)
+    if not truncated:
+        return wrap_ok(
+            capability_id, summary, data,
+            counts=counts, refs=refs, page=page, warnings=warnings, provenance=provenance,
+        )
+    if page is not None:
+        summary = f"{summary}本页 {returned}/{data['count']} 条，下一页用 page = {page['next']}。"
+    return wrap_truncated(
+        capability_id, summary, data,
+        counts=counts, refs=refs, page=page, warnings=warnings, provenance=provenance,
+    )
+
+
 def _refine_annotation_object_end(raw: dict[str, Any]) -> dict[str, Any]:
     warnings = list(raw.get("warnings") or [])
     items = list(raw.get("items") or [])
@@ -1719,13 +1856,10 @@ def _refine_annotation_object_end(raw: dict[str, Any]) -> dict[str, Any]:
             "当前范围没有可绑定的标注。",
             data, refs=refs, warnings=warnings,
         )
-    return wrap_ok(
+    return _wrap_identity(
         "extract.annotation_object_end",
         f"标注对象端配对 {paired}，未配对 {unpaired}。禁止就近回退。",
-        data,
-        counts=empty_counts(total=data["count"], returned=len(items), truncated=False),
-        refs=refs, warnings=warnings,
-        provenance=_written_provenance("extract.annotation_object_end", raw),
+        data, raw, refs=refs, warnings=warnings,
     )
 
 
@@ -1760,16 +1894,10 @@ def _refine_pingfa_beam_mark(raw: dict[str, Any]) -> dict[str, Any]:
         )
     sample = next((item.get("mark") for item in items if item.get("mark")), "")
     extra = f"，例如 {sample}" if sample else ""
-    return wrap_ok(
+    return _wrap_identity(
         "extract.pingfa_beam_mark",
         f"平法梁注写解析 {parsed} 条，未解 {unresolved} 条{extra}。",
-        data,
-        counts=empty_counts(
-            total=data["count"], returned=len(items),
-            truncated="result_size_truncated" in warnings,
-        ),
-        refs=refs, warnings=warnings,
-        provenance=_written_provenance("extract.pingfa_beam_mark", raw),
+        data, raw, refs=refs, warnings=warnings,
     )
 
 
@@ -1846,16 +1974,10 @@ def _refine_column_schedule_table(raw: dict[str, Any]) -> dict[str, Any]:
         )
     sample = next((item.get("mark") for item in items if item.get("mark")), "")
     extra = f"，例如 {sample}" if sample else ""
-    return wrap_ok(
+    return _wrap_identity(
         "extract.column_schedule_table",
         f"柱表身份行 {parsed} 条{extra}。禁止抄到平面。",
-        data,
-        counts=empty_counts(
-            total=data["count"], returned=len(items),
-            truncated="result_size_truncated" in warnings,
-        ),
-        refs=refs, warnings=warnings,
-        provenance=_written_provenance("extract.column_schedule_table", raw),
+        data, raw, refs=refs, warnings=warnings,
     )
 
 
@@ -1891,16 +2013,10 @@ def _refine_door_window_schedule(raw: dict[str, Any]) -> dict[str, Any]:
         )
     sample = next((item.get("mark") for item in items if item.get("mark")), "")
     extra = f"，例如 {sample}" if sample else ""
-    return wrap_ok(
+    return _wrap_identity(
         "extract.door_window_schedule_extractor",
         f"门窗表身份行 {parsed} 条{extra}。禁止抄到平面。",
-        data,
-        counts=empty_counts(
-            total=data["count"], returned=len(items),
-            truncated="result_size_truncated" in warnings,
-        ),
-        refs=refs, warnings=warnings,
-        provenance=_written_provenance("extract.door_window_schedule_extractor", raw),
+        data, raw, refs=refs, warnings=warnings,
     )
 
 
@@ -1934,16 +2050,10 @@ def _refine_section_index_reconcile(raw: dict[str, Any]) -> dict[str, Any]:
             "当前范围没有已发布的索引圈。",
             data, refs=refs, warnings=warnings,
         )
-    return wrap_ok(
+    return _wrap_identity(
         "extract.section_index_reconcile",
         f"索引对账 bound {bound}，unbound {unbound}。禁止就近猜绑。",
-        data,
-        counts=empty_counts(
-            total=data["count"], returned=len(items),
-            truncated="result_size_truncated" in warnings,
-        ),
-        refs=refs, warnings=warnings,
-        provenance=_written_provenance("extract.section_index_reconcile", raw),
+        data, raw, refs=refs, warnings=warnings,
     )
 
 
@@ -2903,6 +3013,8 @@ __all__ = [
     "is_envelope",
     "is_envelope_schema",
     "recovery_hint_for",
+    "result_size_recovery",
+    "size_narrowing_advice",
     "stub_recovery",
     "summarize",
     "wrap_empty",

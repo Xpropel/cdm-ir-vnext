@@ -402,7 +402,7 @@ def _invoke_capability_impl(
     try:
         record = port.runtime.execute(action, bound)
     except ToolRuntimeDenied as error:
-        return invoke_ok(from_runtime_denied(error, capability_id))
+        return invoke_ok(from_runtime_denied(error, capability_id, input_schema=spec.input_schema))
     except Exception as error:
         # Unconditional full error chain: the envelope only carries the type,
         # so without this line a tool crash was undiagnosable from logs.

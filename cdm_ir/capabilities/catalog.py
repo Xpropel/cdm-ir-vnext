@@ -13,23 +13,31 @@ from cdm_ir.capabilities.envelope import (
     PLAN_DATA_PROPERTIES,
     envelope_output_schema,
 )
-from cdm_ir.capabilities.extract_tools import extract_executors
+from cdm_ir.capabilities.extract_tools import SEARCH_TEXT_MAX_ITEMS, extract_executors
+from cdm_ir.capabilities.paging import (
+    ENVELOPE_ITEM_LIMIT,
+    REGION_DEFAULT_LIMIT,
+    REGION_MAX_LIMIT,
+    page_policy,
+)
 from cdm_ir.capabilities.plan_documents_tools import (
     CATALOG_DOCUMENTS_INPUT,
     DOCUMENTS_DATA_PROPERTIES,
     LOCATE_DATA_PROPERTIES,
+    LOCATE_LIMIT_MAX,
     PLAN_LOCATE_INPUT,
     plan_documents_executors,
 )
-from cdm_ir.capabilities.plan_tools import plan_executors
+from cdm_ir.capabilities.plan_tools import CARD_LIMIT, PLAN_READ_LIMIT_MAX, plan_executors
 from cdm_ir.capabilities.review_findings_tools import (
     LIST_DATA_PROPERTIES,
+    LIST_LIMIT_MAX,
     RECORD_DATA_PROPERTIES,
     REVIEW_FINDINGS_LIST_INPUT,
     REVIEW_FINDINGS_RECORD_INPUT,
     findings_executors,
 )
-from cdm_ir.capabilities.review_tools import review_executors
+from cdm_ir.capabilities.review_tools import MAX_EVIDENCE_CARDS, MAX_FINDING_CARDS, review_executors
 from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.capabilities.stubs import not_enabled_executor
@@ -139,7 +147,10 @@ REGION_INPUT = {
     "properties": {
         "drawing_id": {"type": "string", "minLength": 1},
         "page": {"type": "integer", "minimum": 1},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 40},
+        "limit": {
+            "type": "integer", "minimum": 1,
+            "description": f"每页最多 {REGION_MAX_LIMIT} 条，超出按 {REGION_MAX_LIMIT} 返回",
+        },
     },
 }
 DRAWING_FACT_INPUT = {
@@ -167,30 +178,25 @@ DRAWING_FACT_PAGE_INPUT = {
             "uniqueItems": True,
         },
         "page": {"type": "integer", "minimum": 1},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 40},
+        "limit": {
+            "type": "integer", "minimum": 1,
+            "description": f"每页最多 {ENVELOPE_ITEM_LIMIT} 条，超出按 {ENVELOPE_ITEM_LIMIT} 返回",
+        },
     },
 }
+IDENTITY_PAGE_NOTE = (
+    f"每页 limit 默认且最多 {ENVELOPE_ITEM_LIMIT}，超出按 {ENVELOPE_ITEM_LIMIT} 返回，翻页用 page"
+)
 SEARCH_TEXT_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
     "properties": {
         "text": {"type": "string"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-    },
-}
-SEARCH_TEXT_OUTPUT = {
-    "$schema": JSON_SCHEMA,
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["facts", "emitted_fact_refs", "warnings"],
-    "properties": {
-        "facts": {"type": "array", "items": {"type": "object"}},
-        "emitted_fact_refs": {
-            "type": "array",
-            "items": {"type": "string", "minLength": 1},
+        "limit": {
+            "type": "integer", "minimum": 1,
+            "description": f"最多 {SEARCH_TEXT_MAX_ITEMS} 条，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回",
         },
-        "warnings": {"type": "array", "items": {"type": "string", "minLength": 1}},
     },
 }
 MEASURE_INPUT = {
@@ -562,9 +568,7 @@ def build_full_catalog(
 
 
 def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
-    search_policy = ResultSizePolicy(
-        max_items=20, max_bytes=65536, overflow="truncate_with_warning",
-    )
+    search_policy = page_policy(SEARCH_TEXT_MAX_ITEMS, 65536)
     extract_policy = ResultSizePolicy(max_items=50, max_bytes=65536, overflow="fail")
     intake_policy = ResultSizePolicy(
         max_items=80, max_bytes=65536, overflow="truncate_with_warning",
@@ -573,14 +577,12 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     census_policy = ResultSizePolicy(
         max_items=80, max_bytes=65536, overflow="truncate_with_warning",
     )
-    region_policy = ResultSizePolicy(
-        max_items=40, max_bytes=16384, overflow="truncate_with_warning",
-    )
-    identity_policy = ResultSizePolicy(
-        max_items=40, max_bytes=65536, overflow="truncate_with_warning",
-    )
+    region_policy = page_policy(REGION_MAX_LIMIT, 65536)
+    identity_policy = page_policy(ENVELOPE_ITEM_LIMIT, 65536)
+    # Every emitted ref is returned, in three copies: ~230 bytes per
+    # published candidate.
     specialist_ground_policy = ResultSizePolicy(
-        max_items=800, max_bytes=131072, overflow="truncate_with_warning",
+        max_items=800, max_bytes=262144, overflow="truncate_with_warning",
     )
     rows.append((_search_text_spec(search_policy), "llm", True))
     rows.append((_axis_grid_spec(extract_policy), "llm", True))
@@ -637,18 +639,24 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     review_policy = ResultSizePolicy(
         max_items=20, max_bytes=65536, overflow="truncate_with_warning",
     )
-    rows.append((_plan_list_spec(plan_policy), "llm", True))
-    rows.append((_plan_read_spec(review_policy), "llm", True))
-    rows.append((_plan_sections_spec(plan_policy), "llm", True))
-    rows.append((_plan_search_spec(plan_policy), "llm", True))
+    rows.append((_plan_list_spec(page_policy(CARD_LIMIT, 65536)), "llm", True))
+    rows.append((_plan_read_spec(page_policy(PLAN_READ_LIMIT_MAX, 131072)), "llm", True))
+    rows.append((_plan_sections_spec(page_policy(CARD_LIMIT, 32768)), "llm", True))
+    rows.append((_plan_search_spec(page_policy(CARD_LIMIT, 65536)), "llm", True))
     rows.append((_plan_cross_check_spec(plan_policy), "llm", True))
-    rows.append((_full_plan_review_spec(review_policy), "llm", True))
-    rows.append((_drawing_evidence_for_plan_spec(review_policy), "llm", True))
+    rows.append((_full_plan_review_spec(page_policy(MAX_FINDING_CARDS, 131072)), "llm", True))
+    # Each evidence card carries its drawing context verbatim (~1.6-4.7 KB),
+    # so a full page runs up to ~240 KB.
+    rows.append((
+        _drawing_evidence_for_plan_spec(page_policy(MAX_EVIDENCE_CARDS, 262144)),
+        "llm",
+        True,
+    ))
     rows.append((_plan_annotation_spec(review_policy), "llm", True))
     rows.append((_findings_record_spec(review_policy), "llm", True))
-    rows.append((_findings_list_spec(review_policy), "llm", True))
+    rows.append((_findings_list_spec(page_policy(LIST_LIMIT_MAX, 131072)), "llm", True))
     rows.append((_catalog_documents_spec(review_policy), "llm", True))
-    rows.append((_plan_locate_spec(review_policy), "llm", True))
+    rows.append((_plan_locate_spec(page_policy(LOCATE_LIMIT_MAX, 65536)), "llm", True))
     return tuple(rows)
 
 
@@ -658,7 +666,11 @@ def _search_text_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="ground_query",
         discipline="common",
-        purpose="search Ground text and return summaries for closed-set admission",
+        purpose=(
+            "search Ground text and return summaries for closed-set admission; "
+            f"limit 默认且最多 {SEARCH_TEXT_MAX_ITEMS}，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回，"
+            "不分页，要看其余命中请换更具体的 text"
+        ),
         input_schema=SEARCH_TEXT_INPUT,
         output_schema=envelope_output_schema(GROUND_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -742,7 +754,12 @@ def _region_extractor_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="common",
-        purpose="extract per-sheet working-set frames (title-block/detail/notes boxes); not the project sheet census",
+        purpose=(
+            "extract per-sheet working-set frames (title-block/detail/notes boxes); "
+            "not the project sheet census; "
+            f"每页 limit 默认 {REGION_DEFAULT_LIMIT}，最多 {REGION_MAX_LIMIT}，"
+            f"超出按 {REGION_MAX_LIMIT} 返回，翻页用 page"
+        ),
         input_schema=REGION_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -798,7 +815,10 @@ def _annotation_object_end_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="common",
-        purpose="bind annotation indicator paths at the object end only; unpaired stays unpaired",
+        purpose=(
+            "bind annotation indicator paths at the object end only; unpaired stays unpaired; "
+            + IDENTITY_PAGE_NOTE
+        ),
         input_schema=DRAWING_FACT_PAGE_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -826,7 +846,10 @@ def _pingfa_beam_mark_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="structure",
-        purpose="parse 22G101 drawing beam marks into Ground (not plan-side); no LLM",
+        purpose=(
+            "parse 22G101 drawing beam marks into Ground (not plan-side); no LLM; "
+            + IDENTITY_PAGE_NOTE
+        ),
         input_schema=DRAWING_FACT_PAGE_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -882,7 +905,10 @@ def _column_schedule_table_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="structure",
-        purpose="extract 22G101 column-schedule identity rows (mark/section/elevation); do not copy onto plan",
+        purpose=(
+            "extract 22G101 column-schedule identity rows (mark/section/elevation); "
+            "do not copy onto plan; " + IDENTITY_PAGE_NOTE
+        ),
         input_schema=DRAWING_FACT_PAGE_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -910,7 +936,10 @@ def _door_window_schedule_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="architecture",
-        purpose="project compiler door/window schedule identity rows (mark/width/height); do not copy onto plan",
+        purpose=(
+            "project compiler door/window schedule identity rows (mark/width/height); "
+            "do not copy onto plan; " + IDENTITY_PAGE_NOTE
+        ),
         input_schema=DRAWING_FACT_PAGE_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -938,7 +967,10 @@ def _section_index_reconcile_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="common",
-        purpose="reconcile index circles to sheet numbers; unbound stays unbound with reason",
+        purpose=(
+            "reconcile index circles to sheet numbers; unbound stays unbound with reason; "
+            + IDENTITY_PAGE_NOTE
+        ),
         input_schema=DRAWING_FACT_PAGE_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -1173,7 +1205,7 @@ def _plan_query_spec(
 def _plan_list_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "plan.list",
-        "list ingested construction-plan documents (plan-side); 每页 limit 最多 20，超出按 20 返回",
+        "list ingested construction-plan documents (plan-side); limit 最多 20，超出按 20 返回，不分页",
         PLAN_LIST_INPUT,
         policy,
     )
@@ -1181,7 +1213,8 @@ def _plan_list_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 
 def _plan_sections_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
-        "plan.sections", "list construction-plan chapter tree (plan-side)",
+        "plan.sections",
+        "list construction-plan chapter tree (plan-side); 只列前 20 节，不分页",
         PLAN_SECTIONS_INPUT, policy,
     )
 
@@ -1189,7 +1222,7 @@ def _plan_sections_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 def _plan_search_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "plan.search",
-        "search construction-plan parameters (plan-side); 每页 limit 最多 20，超出按 20 返回",
+        "search construction-plan parameters (plan-side); limit 最多 20，超出按 20 返回，不分页",
         PLAN_SEARCH_INPUT,
         policy,
     )

@@ -20,13 +20,13 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
+from cdm_ir.capabilities.paging import limit_warnings as page_limit_warnings
 from cdm_ir.capabilities.plan_tools import (
     IncompletePlanIndexError,
     _context_scope,
     _latest_facts,
     _resolve_index,
     _value,
-    clamp_page_limit,
 )
 from cdm_ir.disciplines.structure.extractors.contracts import (
     CANDIDATE_SCHEMA_VERSION,
@@ -162,10 +162,7 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
                 "invalid_args",
                 f"offset 必须为非负整数，limit 必须为正整数（每页最多 {MAX_EVIDENCE_CARDS}）。",
             )
-        limit, limit_warnings = clamp_page_limit(
-            limit, MAX_EVIDENCE_CARDS, field="filters.limit",
-            more="继续翻页请用 filters.offset = page.next_offset。",
-        )
+        requested_limit, limit = limit, min(limit, MAX_EVIDENCE_CARDS)
         index = _resolve_index(context, bound_index)
         if index is None:
             return wrap_error(
@@ -242,6 +239,10 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
         next_offset = offset + len(page_rows)
         if next_offset >= len(filtered):
             next_offset = None
+        limit_warnings = page_limit_warnings(
+            requested_limit, MAX_EVIDENCE_CARDS, field="filters.limit",
+            more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
+        )
         cards = [_candidate_card(item) for item in page_rows]
         refs = empty_refs()
         refs["facts"] = [
@@ -252,7 +253,6 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
             "inbox_entry_id": inbox_entry_id,
             "decision_policy": "model_compares_verbatim_plan_to_drawing_ground_truth",
             "drawing_evidence": cards,
-            "items": cards,
             "source_counts": {
                 "drawing_candidates_total": len(candidates),
                 "drawing_candidates_filtered": len(filtered),
@@ -397,17 +397,18 @@ def make_full_plan_review_executor(bound_index: Any | None = None):
         )
         findings = _filter_findings(review.get("findings") or (), parameters.get("filters"))
         findings.sort(key=_finding_sort_key)
-        limit, limit_warnings = clamp_page_limit(
-            _finding_limit(parameters.get("filters")), MAX_FINDING_CARDS, field="filters.limit",
-            more="继续翻页请用 filters.offset = page.next_offset。",
-        )
-        warnings.extend(limit_warnings)
+        requested_limit = _finding_limit(parameters.get("filters"))
+        limit = min(requested_limit, MAX_FINDING_CARDS)
         offset = _finding_offset(parameters.get("filters"))
         page_findings = findings[offset:offset + limit]
         cards = [_finding_card(item) for item in page_findings]
         next_offset = offset + len(page_findings)
         if next_offset >= len(findings):
             next_offset = None
+        warnings.extend(page_limit_warnings(
+            requested_limit, MAX_FINDING_CARDS, field="filters.limit",
+            more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
+        ))
         all_remaining_ids = [
             str(item.get("finding_id") or "")
             for item in findings[offset + len(page_findings):]

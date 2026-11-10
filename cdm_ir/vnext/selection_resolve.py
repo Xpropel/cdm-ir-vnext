@@ -23,11 +23,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from cdm_ir.capabilities.paging import (
+    SELECTION_DEFAULT_LIMIT as DEFAULT_LIMIT,
+    SELECTION_MAX_LIMIT as MAX_LIMIT,
+)
 from cdm_ir.ground.models import GroundFact
 from cdm_ir.vnext.logging_setup import emit_trace, trace_enabled
-
-DEFAULT_LIMIT = 20
-MAX_LIMIT = 50
 HANDLE_RE = re.compile(r"^[0-9A-Fa-f]{3,12}$")
 NOT_COMMITTED_MAPPED = frozenset({"beam", "wall"})
 NOT_COMMITTED_COMPILER_PREFIXES = ("Beam", "Wall")

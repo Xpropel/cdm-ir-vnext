@@ -11,18 +11,18 @@ from typing import Any
 from cdm_ir.bindings.span_supports import parse_mark_span_text
 from cdm_ir.capabilities.cad_entity import cad_entity_key, handle_from_ref
 from cdm_ir.capabilities.intake_tools import _append_facts, _context_scope, _port_revision_hash
+from cdm_ir.capabilities.paging import ENVELOPE_ITEM_LIMIT, clamp_page_limit
 from cdm_ir.kernel.contracts import stable_id
 from cdm_ir.spatial.annotation_kinds import is_pairable_kind
 
 AWAITING_OPENING_SYMBOL = "awaiting_opening_symbol"
-ENVELOPE_ITEM_LIMIT = 40
 
 
 DRAWING_FACT_INPUT_KEYS = ("drawing_id", "fact_refs")
 
 
 def page_args(parameters: Mapping[str, Any]) -> tuple[int, int]:
-    """page/limit with the same clamping rules as extract.region_extractor."""
+    """page and requested limit; paginate_items serves at most ENVELOPE_ITEM_LIMIT."""
 
     try:
         page = int(parameters.get("page") or 1)
@@ -34,8 +34,7 @@ def page_args(parameters: Mapping[str, Any]) -> tuple[int, int]:
         limit = ENVELOPE_ITEM_LIMIT
     if page < 1:
         page = 1
-    limit = max(1, min(limit, ENVELOPE_ITEM_LIMIT))
-    return page, limit
+    return page, max(1, limit)
 
 
 def paginate_items(
@@ -45,9 +44,14 @@ def paginate_items(
 
     Facts are always written in full; only the LLM-visible window is sliced.
     ``emitted_fact_refs`` must match the visible slice — returning all refs
-    (hundreds on a real sheet) trips the envelope size gate.
+    (hundreds on a real sheet) trips the envelope size gate. A limit over
+    ENVELOPE_ITEM_LIMIT is served at the cap with a warning.
     """
 
+    more = page * min(limit, ENVELOPE_ITEM_LIMIT) < len(items)
+    limit, warnings = clamp_page_limit(
+        limit, ENVELOPE_ITEM_LIMIT, more=f"继续翻页请用 page = {page + 1}。" if more else "",
+    )
     start = (page - 1) * limit
     chunk = [dict(item) for item in items[start:start + limit]]
     payload: dict[str, Any] = {
@@ -58,11 +62,11 @@ def paginate_items(
         "emitted_fact_refs": [
             str(item["fact_ref"]) for item in chunk if item.get("fact_ref")
         ],
-        "warnings": [],
+        "warnings": warnings,
     }
-    if start + limit < len(items):
+    if more:
         payload["next_page"] = page + 1
-        payload["warnings"] = ["result_size_truncated"]
+        payload["warnings"].append("result_size_truncated")
     return payload
 
 

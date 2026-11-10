@@ -751,7 +751,7 @@
     },
     {
       "capability_id": "extract.annotation_object_end",
-      "purpose": "bind annotation indicator paths at the object end only; unpaired stays unpaired",
+      "purpose": "bind annotation indicator paths at the object end only; unpaired stays unpaired; 每页 limit 默认且最多 40，超出按 40 返回，翻页用 page",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -778,7 +778,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 40
+            "description": "每页最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -1149,7 +1149,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n需要把指示路径绑到对象端，确认标注是否 paired / unbound 时。ok 返回即证据。配不上给 reason，不要猜。\n\n# do_not\n禁止就近文字、就近对象回退。表区/说明区不配。不要解析平法。",
+      "l2_hint": "# when_to_use\n需要把指示路径绑到对象端，确认标注是否 paired / unbound 时。ok 返回即证据。配不上给 reason，不要猜。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止就近文字、就近对象回退。表区/说明区不配。不要解析平法。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -3522,7 +3522,7 @@
     },
     {
       "capability_id": "extract.column_schedule_table",
-      "purpose": "extract 22G101 column-schedule identity rows (mark/section/elevation); do not copy onto plan",
+      "purpose": "extract 22G101 column-schedule identity rows (mark/section/elevation); do not copy onto plan; 每页 limit 默认且最多 40，超出按 40 返回，翻页用 page",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -3549,7 +3549,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 40
+            "description": "每页最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -3920,7 +3920,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问 KZ 截面、柱表行、标高段、配筋原文时，直接调本能力。ok 信封含 mark / section / elevation_range。没有柱号就不是身份行。\n\n# do_not\n禁止把表行抄到平面。禁止就近给 B01 无号柱补号。柱涂黑是院内方言，不升格身份。",
+      "l2_hint": "# when_to_use\n用户问 KZ 截面、柱表行、标高段、配筋原文时，直接调本能力。ok 信封含 mark / section / elevation_range。没有柱号就不是身份行。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止把表行抄到平面。禁止就近给 B01 无号柱补号。柱涂黑是院内方言，不升格身份。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -4717,7 +4717,7 @@
     },
     {
       "capability_id": "extract.door_window_schedule_extractor",
-      "purpose": "project compiler door/window schedule identity rows (mark/width/height); do not copy onto plan",
+      "purpose": "project compiler door/window schedule identity rows (mark/width/height); do not copy onto plan; 每页 limit 默认且最多 40，超出按 40 返回，翻页用 page",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -4744,7 +4744,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 40
+            "description": "每页最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -5115,7 +5115,7 @@
           }
         }
       },
-      "l2_hint": "",
+      "l2_hint": "# when_to_use\n需要门窗表身份行（编号 / 宽 / 高）时调用。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n不要把门窗表行抄到方案侧。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -7911,7 +7911,7 @@
     },
     {
       "capability_id": "extract.pingfa_beam_mark",
-      "purpose": "parse 22G101 drawing beam marks into Ground (not plan-side); no LLM",
+      "purpose": "parse 22G101 drawing beam marks into Ground (not plan-side); no LLM; 每页 limit 默认且最多 40，超出按 40 返回，翻页用 page",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -7938,7 +7938,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 40
+            "description": "每页最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -8309,7 +8309,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问 KL / WKL / L 是什么梁、截面、跨数时，本回合必须先调本能力再作答。drawing_id 可省；不要传 unknown。不要先 ground.search_text，不要用快照 plan_param。ok 信封含 mark / span_count / section_mm。\n\n# do_not\n不要用图层名或颜色当规则。不要让 LLM 当 producer。不要把未解析编号写成梁身份。快照方案参数不是图纸截面；只加来源声明不算作答。",
+      "l2_hint": "# when_to_use\n用户问 KL / WKL / L 是什么梁、截面、跨数时，本回合必须先调本能力再作答。drawing_id 可省；不要传 unknown。不要先 ground.search_text，不要用快照 plan_param。ok 信封含 mark / span_count / section_mm。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n不要用图层名或颜色当规则。不要让 LLM 当 producer。不要把未解析编号写成梁身份。快照方案参数不是图纸截面；只加来源声明不算作答。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -8318,7 +8318,7 @@
     },
     {
       "capability_id": "extract.region_extractor",
-      "purpose": "extract per-sheet working-set frames (title-block/detail/notes boxes); not the project sheet census",
+      "purpose": "extract per-sheet working-set frames (title-block/detail/notes boxes); not the project sheet census; 每页 limit 默认 16，最多 40，超出按 40 返回，翻页用 page",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -8337,7 +8337,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 40
+            "description": "每页最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -8708,7 +8708,7 @@
           }
         }
       },
-      "l2_hint": "",
+      "l2_hint": "# when_to_use\n需要某页的工作集分区框（图框/详图/说明区）时调用；drawing_id 省略时取当前作用域的图纸，作用域也没有图纸时扫全部页。每页 limit 默认 16，最多 40（传更大值按 40 返回）；分区多于一页时用 page = page.next 续取，直到 page.next 为空。\n\n# do_not\n不要把分区框当成项目图纸清单（那是 extract.sheet_census）。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -8717,7 +8717,7 @@
     },
     {
       "capability_id": "extract.section_index_reconcile",
-      "purpose": "reconcile index circles to sheet numbers; unbound stays unbound with reason",
+      "purpose": "reconcile index circles to sheet numbers; unbound stays unbound with reason; 每页 limit 默认且最多 40，超出按 40 返回，翻页用 page",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -8744,7 +8744,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 40
+            "description": "每页最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -9115,7 +9115,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问剖面/索引指哪一页、索引圈绑上几条时，直接调本能力。ok 信封含 bound/unbound 与 reason_counts。\n\n# do_not\n禁止就近猜页。配不上给 unresolved + reason。索引圈同径不必在轴线延长线上，直径是证据不是唯一门槛。",
+      "l2_hint": "# when_to_use\n用户问剖面/索引指哪一页、索引圈绑上几条时，直接调本能力。ok 信封含 bound/unbound 与 reason_counts。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止就近猜页。配不上给 unresolved + reason。索引圈同径不必在轴线延长线上，直径是证据不是唯一门槛。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -14078,7 +14078,7 @@
     },
     {
       "capability_id": "ground.expand",
-      "purpose": "expand allowlisted structured Ground facts",
+      "purpose": "expand allowlisted structured Ground facts; fact_refs 每次最多 10 个，超出只展开前 10 个，其余分批再展开",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -14096,7 +14096,8 @@
               "minLength": 1
             },
             "minItems": 1,
-            "uniqueItems": true
+            "uniqueItems": true,
+            "description": "每次最多 10 个，超出只展开前 10 个"
           }
         }
       },
@@ -14347,7 +14348,7 @@
     },
     {
       "capability_id": "ground.query",
-      "purpose": "query structured Ground facts by closed references",
+      "purpose": "query structured Ground facts by closed references; fact_refs 每次最多 50 个，超出只查前 50 个，其余分批再查；按 text 查询时 limit 默认 20，最多 50，超出按 50 返回，不分页",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -14361,7 +14362,8 @@
               "type": "string",
               "minLength": 1
             },
-            "uniqueItems": true
+            "uniqueItems": true,
+            "description": "每次最多 50 个，超出只查前 50 个"
           },
           "text": {
             "type": "string"
@@ -14369,7 +14371,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 50
+            "description": "最多 50 条，超出按 50 返回"
           }
         }
       },
@@ -14611,7 +14613,7 @@
           }
         }
       },
-      "l2_hint": "",
+      "l2_hint": "# when_to_use\n按 fact_refs 读取 Ground 事实卡，或按 text 查询 Ground 事实。fact_refs 每次最多 50 个（超出只查前 50 个，其余分批再查）。按 text 查询时 limit 默认 20，最多 50（传更大值按 50 返回），不分页；要看其余结果请换更具体的 text。\n\n# do_not\n不要编造 fact_ref；不要传 path。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -14620,7 +14622,7 @@
     },
     {
       "capability_id": "ground.search_text",
-      "purpose": "search Ground text and return summaries for closed-set admission",
+      "purpose": "search Ground text and return summaries for closed-set admission; limit 默认且最多 20，超出按 20 返回，不分页，要看其余命中请换更具体的 text",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -14634,7 +14636,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 20
+            "description": "最多 20 条，超出按 20 返回"
           }
         }
       },
@@ -14876,7 +14878,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n需要按文本检索 Ground 摘要、再由 Supervisor admit 进闭集时。只读可同轮并行。\n\n# do_not\n不要把检索结果当成已授权事实；不要传 path。",
+      "l2_hint": "# when_to_use\n需要按文本检索 Ground 摘要、再由 Supervisor admit 进闭集时。只读可同轮并行。limit 默认且最多 20（传更大值按 20 返回），不分页；命中被截断时换更具体的 text 再查。\n\n# do_not\n不要把检索结果当成已授权事实；不要传 path。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -16123,7 +16125,7 @@
     },
     {
       "capability_id": "plan.list",
-      "purpose": "list ingested construction-plan documents (plan-side); 每页 limit 最多 20，超出按 20 返回",
+      "purpose": "list ingested construction-plan documents (plan-side); limit 最多 20，超出按 20 返回，不分页",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -17188,7 +17190,7 @@
     },
     {
       "capability_id": "plan.search",
-      "purpose": "search construction-plan parameters (plan-side); 每页 limit 最多 20，超出按 20 返回",
+      "purpose": "search construction-plan parameters (plan-side); limit 最多 20，超出按 20 返回，不分页",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -17585,7 +17587,7 @@
     },
     {
       "capability_id": "plan.sections",
-      "purpose": "list construction-plan chapter tree (plan-side)",
+      "purpose": "list construction-plan chapter tree (plan-side); 只列前 20 节，不分页",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -17964,7 +17966,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n已有 inbox_entry_id 时看施工方案目录。目录是方案侧。只读可同轮并行。\n\n# do_not\n不要编造章节号；不要把目录当已对账；方案值不得当图纸事实。",
+      "l2_hint": "# when_to_use\n已有 inbox_entry_id 时看施工方案目录。目录是方案侧。只列前 20 节，不分页；其余章节见 plan.read 各页的 data.sections。只读可同轮并行。\n\n# do_not\n不要编造章节号；不要把目录当已对账；方案值不得当图纸事实。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -21404,7 +21406,7 @@
     },
     {
       "capability_id": "ui.selection.resolve",
-      "purpose": "把当前点选 handle（可配 drawing_id 锁定图纸）/ 3D building_object_id 或框选 bbox 解析成命中列表。source=ledger 时带 object_revision_ref 可再调 view.object.card；source=ground_fact（轴线等）无参数卡，直接用 preview（轴线含 label/family/orientation/bbox/spacing/drawing_id）作答。point 仅作共享 handle / 框选消歧，不能单独查询；未命中如实返回空",
+      "purpose": "把当前点选 handle（可配 drawing_id 锁定图纸）/ 3D building_object_id 或框选 bbox 解析成命中列表。source=ledger 时带 object_revision_ref 可再调 view.object.card；source=ground_fact（轴线等）无参数卡，直接用 preview（轴线含 label/family/orientation/bbox/spacing/drawing_id）作答。point 仅作共享 handle / 框选消歧，不能单独查询；未命中如实返回空；limit 默认 20，最多 50，超出按 50 返回，不分页",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -21484,7 +21486,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 50
+            "description": "默认 20，最多 50，超出按 50 返回"
           }
         }
       },
@@ -21789,7 +21791,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n点选、框选或 3D 点选后解析规范化对象。2D 用 handle/bbox，点选上下文给了 drawing_id 就一并传入（锁定图纸，避免共享 handle 命中别的页）；3D 用 building_object_id。point 仅作消歧（必须伴随 handle/bbox/building_object_id），siblings 标 related。只读可同轮并行。source=ledger 的命中再调 view.object.card。preview 带 adopted_via=grid_intersection 的命中是经轴交点收编的已入账对象（点选的图元本身未绑定，按最近轴交点定位）：同样调 view.object.card 读参数卡。柱命中会附带 mark 匹配的 schedule_row related 命中（preview 带 linked_via=member_mark）：把其中的标高段 elevation_range、配筋 rebar_text 合并进回答，多段表行都要给。source=ground_fact 的命中（轴线、平法标注 pingfa_mark、标注组 annotation_group、索引气泡 index_link、表格行 schedule_row）没有参数卡：直接引用 preview 里的观测参数和 fact_ref 作答，并说明该对象尚未入账。轴线 preview 含 label（轴号）、family、orientation（vertical/horizontal）、direction、position + position_key（定位坐标，竖轴是 x、横轴是 y）、bbox、spacing（与同图同族相邻轴间距，mm）、drawing_id：用这些字段回答轴号/方向/位置/间距，不要再去调 view.object.card。\n\n# do_not\n不要单独用 point 当查询。不要把未命中编造成参数卡。不要写 fact_ref。不要因共享 handle 放弃 sibling。3D 命中也不要说「原始 CAD 图元」。不要对 source=ground_fact 的命中调用 view.object.card（object_revision_ref 为空），也不要把它说成已入账对象。",
+      "l2_hint": "# when_to_use\n点选、框选或 3D 点选后解析规范化对象。2D 用 handle/bbox，点选上下文给了 drawing_id 就一并传入（锁定图纸，避免共享 handle 命中别的页）；3D 用 building_object_id。point 仅作消歧（必须伴随 handle/bbox/building_object_id），siblings 标 related。limit 默认 20，最多 50（传更大值按 50 返回），不分页；框选命中过多时缩小框选范围。只读可同轮并行。source=ledger 的命中再调 view.object.card。preview 带 adopted_via=grid_intersection 的命中是经轴交点收编的已入账对象（点选的图元本身未绑定，按最近轴交点定位）：同样调 view.object.card 读参数卡。柱命中会附带 mark 匹配的 schedule_row related 命中（preview 带 linked_via=member_mark）：把其中的标高段 elevation_range、配筋 rebar_text 合并进回答，多段表行都要给。source=ground_fact 的命中（轴线、平法标注 pingfa_mark、标注组 annotation_group、索引气泡 index_link、表格行 schedule_row）没有参数卡：直接引用 preview 里的观测参数和 fact_ref 作答，并说明该对象尚未入账。轴线 preview 含 label（轴号）、family、orientation（vertical/horizontal）、direction、position + position_key（定位坐标，竖轴是 x、横轴是 y）、bbox、spacing（与同图同族相邻轴间距，mm）、drawing_id：用这些字段回答轴号/方向/位置/间距，不要再去调 view.object.card。\n\n# do_not\n不要单独用 point 当查询。不要把未命中编造成参数卡。不要写 fact_ref。不要因共享 handle 放弃 sibling。3D 命中也不要说「原始 CAD 图元」。不要对 source=ground_fact 的命中调用 view.object.card（object_revision_ref 为空），也不要把它说成已入账对象。",
       "timeout_seconds": 30.0,
       "read_only": true,
       "concurrency_safe": true,
