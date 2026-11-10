@@ -10,9 +10,9 @@ provider. A ``finish_reason`` other than ``stop`` or a blank content is a failur
 the deadline: the DNS lookup runs on a daemon helper thread that is abandoned when its
 wait runs out, and every socket operation (connect, TLS handshake, each send and each
 receive) is given the time left as its timeout. A server that trickles bytes or sends
-DeepSeek's keep-alive blank lines therefore cannot stretch a call. DNS, each connect and
-the TLS handshake are also capped at ``HTTP_CONNECT_TIMEOUT_S``, so a dead route leaves
-budget for the one retry.
+DeepSeek's keep-alive blank lines therefore cannot stretch a call. DNS, each connect, a
+proxy CONNECT and the TLS handshake are also capped at ``HTTP_CONNECT_TIMEOUT_S``, so a
+dead route leaves budget for the one retry.
 """
 
 from __future__ import annotations
@@ -74,6 +74,8 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _HIGH_BIT_DEPTH_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N"})
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
 _HTTP_GATE = threading.BoundedSemaphore(MAX_CONCURRENT_INVOCATIONS)
+_LOOKUPS: dict[tuple[str, int], _Lookup] = {}
+_LOOKUPS_LOCK = threading.Lock()
 
 
 class HttpBackendError(LLMProviderError):
@@ -606,10 +608,10 @@ def _message_texts(messages: Sequence[Mapping[str, Any]]) -> list[str]:
         content = message.get("content")
         if isinstance(content, str):
             texts.append(content)
-        elif isinstance(content, Sequence):
+        else:
             texts.extend(
                 str(part.get("text") or "")
-                for part in content
+                for part in _content_parts(content)
                 if isinstance(part, Mapping) and part.get("type") == "text"
             )
     return texts
@@ -619,10 +621,15 @@ def _image_count(messages: Sequence[Mapping[str, Any]]) -> int:
     return sum(
         1
         for message in messages
-        if isinstance(message.get("content"), list)
-        for part in message["content"]
+        for part in _content_parts(message.get("content"))
         if isinstance(part, Mapping) and part.get("type") == "image_url"
     )
+
+
+def _content_parts(content: Any) -> Sequence[Any]:
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
+        return content
+    return ()
 
 
 def _resolve_key(key_resolver: Callable[[], str], backend: str) -> str:
@@ -711,26 +718,41 @@ class _Attempt:
 
 
 def _resolve(host: str, port: int, deadline: _Deadline) -> list[Any]:
-    """``getaddrinfo`` within the connect limit; a stuck lookup finishes on its own thread."""
+    """``getaddrinfo`` within the connect limit; a stuck lookup finishes on its own thread.
 
-    outcome: list[Any] = []
-    done = threading.Event()
+    Calls for a host and port whose lookup is still running wait on that lookup, so a
+    stuck resolver costs one thread per host and port, not one per call.
+    """
 
-    def lookup() -> None:
-        try:
-            outcome.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
-        except BaseException as error:  # noqa: BLE001 - handed to the waiting thread
-            outcome.append(error)
-        finally:
-            done.set()
-
-    threading.Thread(target=lookup, name="cdm-llm-dns", daemon=True).start()
-    if not done.wait(deadline.connect_limit()):
+    with _LOOKUPS_LOCK:
+        lookup = _LOOKUPS.get((host, port))
+        if lookup is None:
+            lookup = _LOOKUPS[(host, port)] = _Lookup(host, port)
+    if not lookup.done.wait(deadline.connect_limit()):
         raise TimeoutError(f"DNS lookup of {host!r} did not finish in time")
-    result = outcome[0]
-    if isinstance(result, BaseException):
-        raise result
-    return result
+    if isinstance(lookup.outcome, BaseException):
+        raise lookup.outcome.with_traceback(None)
+    return lookup.outcome
+
+
+class _Lookup:
+    def __init__(self, host: str, port: int) -> None:
+        self.done = threading.Event()
+        self.outcome: Any = None
+        threading.Thread(
+            target=self._run, args=(host, port), name="cdm-llm-dns", daemon=True
+        ).start()
+
+    def _run(self, host: str, port: int) -> None:
+        try:
+            self.outcome = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except BaseException as error:  # noqa: BLE001 - handed to the waiting threads
+            self.outcome = error
+        finally:
+            with _LOOKUPS_LOCK:
+                if _LOOKUPS.get((host, port)) is self:
+                    del _LOOKUPS[(host, port)]
+            self.done.set()
 
 
 def _arm(sock: Any) -> None:
@@ -786,6 +808,13 @@ class _DeadlineConnectionMixin:
 
     def set_debuglevel(self, level: int) -> None:
         del level
+
+    def _tunnel(self) -> None:
+        # A proxy CONNECT is part of connecting, so it gets the connect cap.
+        self._attempt.phase = "while opening the proxy tunnel"
+        self.sock.deadline = _Deadline(self._attempt.deadline.connect_limit())
+        super()._tunnel()
+        self.sock.deadline = self._attempt.deadline
 
     def getresponse(self) -> http.client.HTTPResponse:
         self._attempt.phase = "while waiting for the response"

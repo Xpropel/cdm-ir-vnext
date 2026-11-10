@@ -97,7 +97,12 @@ class LLMResponse:
 
 @dataclass(frozen=True, slots=True)
 class LLMRequest:
-    """One item for ``LLMProvider.complete_many`` (order-preserving)."""
+    """One item for ``LLMProvider.complete_many`` (order-preserving).
+
+    An explicit ``timeout_s`` counts from the ``complete_many`` call, so it includes
+    time queued behind other items; without one, each item gets the default HTTP
+    budget from the moment it starts running.
+    """
 
     prompt: str
     output_schema: str | Path | Mapping[str, Any] | None = None
@@ -430,7 +435,6 @@ class LLMProvider:
             raise ValueError("max_workers must be >= 1")
         if not requests:
             return []
-        # Every request's timeout_s counts from here, time spent queued included.
         started = time.monotonic()
         if len(requests) == 1:
             try:
@@ -461,7 +465,8 @@ class LLMProvider:
                 future.result()
         return [item if item is not None else RuntimeError("missing result") for item in results]
 
-    def _complete_request(self, request: LLMRequest, started: float) -> LLMResponse:
+    def _complete_request(self, request: LLMRequest, submitted: float) -> LLMResponse:
+        started = submitted if request.timeout_s is not None else time.monotonic()
         return self._complete(
             request.prompt,
             request.output_schema,

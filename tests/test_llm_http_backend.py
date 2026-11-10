@@ -1,12 +1,13 @@
 """HTTP chat/completions backend and LLMProvider extension (unittest, local fake server).
 
 Covers WP0-1 in docs/llm-assisted-tools-architecture.md §6.3: fixed request parameters,
-the wall-clock time budget (slow DNS, connect, TLS handshake, trickled headers and
-bodies, keep-alive blank lines), finish_reason / empty-content failures, HTTP error
-classification and the single bounded retry, client-side schema validation, image
-encoding and hashing, key redaction, the CDM_IR_REAL_LLM_DISABLED kill switch, and
-unchanged cursor/codex paths (faked subprocess, no real CLI). Nothing here touches the
-network; the TLS cases need the ``openssl`` command and skip without it.
+the wall-clock time budget over HTTP and HTTPS (slow DNS, connect, proxy tunnel, TLS
+handshake, stalled uploads, trickled headers and bodies, keep-alive blank lines),
+finish_reason / empty-content failures, HTTP error classification and the single
+bounded retry, client-side schema validation, image encoding and hashing, key
+redaction, the CDM_IR_REAL_LLM_DISABLED kill switch, and unchanged cursor/codex paths
+(faked subprocess, no real CLI). Nothing here touches the network; the TLS cases need
+the ``openssl`` command and skip without it.
 
 Run::
     python -m unittest tests.test_llm_http_backend -v
@@ -186,6 +187,14 @@ def keep_alive_lines(seconds: float) -> RawScript:
     return script
 
 
+TRICKLED_RESPONSES = (
+    ("slow headers", slow_headers, "while waiting for the response"),
+    ("slow body", slow_body, "while reading the response"),
+    ("body without length", slow_body_without_length, "while reading the response"),
+    ("keep-alive blank lines", keep_alive_lines(8.0), "while reading the response"),
+)
+
+
 def cut_off_mid_body(wfile: Any, stop: threading.Event) -> None:
     body = _answer()
     wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body[:20]))
@@ -204,7 +213,7 @@ def black_hole_connect(waits: list[float]) -> Callable[[socket.socket, Any], Non
 
 @contextlib.contextmanager
 def client_sockets() -> Iterator[list[socket.socket]]:
-    """Every TCP socket the backend opens inside the block."""
+    """Every socket, plain or TLS, the backend opens inside the block."""
 
     opened: list[socket.socket] = []
 
@@ -213,8 +222,57 @@ def client_sockets() -> Iterator[list[socket.socket]]:
             super().__init__(*args, **kwargs)
             opened.append(self)
 
-    with mock.patch.object(openai_http, "_DeadlineSocket", Tracked):
+    class TrackedTLS(openai_http._DeadlineSSLSocket):
+        @classmethod
+        def _create(cls, *args: Any, **kwargs: Any) -> ssl.SSLSocket:
+            sock = super()._create(*args, **kwargs)
+            opened.append(sock)
+            return sock
+
+    with mock.patch.object(openai_http, "_DeadlineSocket", Tracked), mock.patch.object(
+        openai_http, "_DeadlineSSLSocket", TrackedTLS
+    ):
         yield opened
+
+
+class SilentPeer:
+    """Accepts connections (and the TLS handshake) but never reads a byte of the request."""
+
+    def __init__(self, tls_context: ssl.SSLContext | None = None) -> None:
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # A small receive buffer keeps the amount a never-reading peer absorbs predictable.
+        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen()
+        self._listener.settimeout(0.05)
+        self._held: list[socket.socket] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._accept, args=(tls_context,), daemon=True)
+        self._thread.start()
+        self.port = self._listener.getsockname()[1]
+
+    def _accept(self, tls_context: ssl.SSLContext | None) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            conn.settimeout(5)
+            try:
+                self._held.append(
+                    tls_context.wrap_socket(conn, server_side=True) if tls_context else conn
+                )
+            except OSError:
+                conn.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+        for conn in self._held:
+            conn.close()
+        self._listener.close()
 
 
 def make_test_certificate(directory: Path) -> tuple[Path, Path] | None:
@@ -356,6 +414,9 @@ class _HermeticCase(unittest.TestCase):
 
 
 class _HttpCase(_HermeticCase):
+    BUDGET_S = 1.0
+    SLACK_S = 0.5
+
     def setUp(self) -> None:
         super().setUp()
         self.server = FakeChatServer()
@@ -398,6 +459,49 @@ class _HttpCase(_HermeticCase):
         for thread in lookups:
             thread.join(1.0)
         self.assertFalse([thread for thread in lookups if thread.is_alive()])
+
+    def assertTricklesEndAtTheDeadline(self) -> None:
+        for name, script, phase in TRICKLED_RESPONSES:
+            with self.subTest(name):
+                self.server.push(Reply(raw=script))
+                with client_sockets() as opened:
+                    error, elapsed = self.timed_failure(
+                        self.provider(), f"json {name}", timeout_s=self.BUDGET_S
+                    )
+
+                self.assertEqual(error.kind, "timeout")
+                self.assertIn(phase, str(error))
+                self.assertGreater(elapsed, self.BUDGET_S - 0.1)
+                self.assertLess(elapsed, self.BUDGET_S + self.SLACK_S)
+                self.assertTrue(opened)
+                self.assertEqual([sock.fileno() for sock in opened], [-1] * len(opened))
+        self.assertGateIsFree()
+        self.assertNoLookupThreads()
+
+    def assertUploadWaitsOutTheBudget(self, base_url: str) -> None:
+        budget_s = 1.5
+        prompt = "json " + "x" * 16_000_000
+        # Under a 0.3 s connect cap, a send that is not re-armed gives up long before
+        # the deadline, so both an early and a late end are failures.
+        with mock.patch.object(openai_http, "HTTP_CONNECT_TIMEOUT_S", 0.3), client_sockets() as opened:
+            started = time.monotonic()
+            with self.assertRaises(HttpBackendError) as caught:
+                invoke_openai_http(
+                    base_url=base_url,
+                    model="deepseek-flash",
+                    messages=[{"role": "user", "content": prompt}],
+                    key_resolver=lambda: FAKE_KEY,
+                    timeout_s=budget_s,
+                    max_tokens=8,
+                )
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertIn("while sending the request", str(caught.exception))
+        self.assertGreater(elapsed, budget_s - 0.1)
+        self.assertLess(elapsed, budget_s + self.SLACK_S)
+        self.assertEqual([sock.fileno() for sock in opened], [-1] * len(opened))
+        self.assertGateIsFree()
 
 
 class RequestShapeTest(_HttpCase):
@@ -498,7 +602,7 @@ class RequestShapeTest(_HttpCase):
             self.assertIsInstance(result, HttpBackendError)
             self.assertEqual(result.kind, "timeout")
 
-    def test_time_queued_in_complete_many_counts_against_the_budget(self) -> None:
+    def test_explicit_timeouts_count_time_queued_in_complete_many(self) -> None:
         self.server.push(Reply(delay_s=0.6), Reply(delay_s=0.6))
         requests = [LLMRequest(f"json queued {index}", SCHEMA, 0, timeout_s=1.0) for index in range(2)]
 
@@ -508,6 +612,16 @@ class RequestShapeTest(_HttpCase):
         self.assertEqual(first.data, {"answer": 42})
         self.assertIsInstance(second, HttpBackendError)
         self.assertEqual(second.kind, "timeout")
+
+    def test_default_budget_starts_when_each_queued_item_runs(self) -> None:
+        os.environ["CDM_IR_LLM_HTTP_TIMEOUT_S"] = "1.0"
+        self.server.push(*[Reply(delay_s=0.6)] * 4)
+        requests = [LLMRequest(f"json default {index}", SCHEMA, 0) for index in range(4)]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            results = self.provider().complete_many(requests, max_workers=2)
+
+        self.assertEqual([getattr(result, "kind", "ok") for result in results], ["ok"] * 4)
 
 
 class FailureTest(_HttpCase):
@@ -705,36 +819,27 @@ class FailureTest(_HttpCase):
         self.assertAlmostEqual(error.retry_after_s, 30, delta=1.5)
         self.assertEqual(len(self.server.requests), 1)
 
+    def test_response_over_8_mib_is_malformed(self) -> None:
+        answer = json.dumps(completion('{"answer": 42}')).encode("utf-8")
+        self.server.push(Reply(body=answer + b" " * (8 * 1024 * 1024 + 1 - len(answer))))
+
+        error = self.failure(self.provider())
+
+        self.assertEqual(error.kind, "malformed")
+        self.assertIn("exceeds", str(error))
+
 
 class DeadlineTest(_HttpCase):
     """``timeout_s`` bounds the whole call in wall-clock time, however the peer paces it."""
 
-    BUDGET_S = 1.0
-    SLACK_S = 0.5
-
     def test_trickled_responses_end_at_the_deadline(self) -> None:
-        cases = (
-            ("slow headers", slow_headers, "while waiting for the response"),
-            ("slow body", slow_body, "while reading the response"),
-            ("body without length", slow_body_without_length, "while reading the response"),
-            ("keep-alive blank lines", keep_alive_lines(8.0), "while reading the response"),
-        )
-        for name, script, phase in cases:
-            with self.subTest(name):
-                self.server.push(Reply(raw=script))
-                with client_sockets() as opened:
-                    error, elapsed = self.timed_failure(
-                        self.provider(), f"json {name}", timeout_s=self.BUDGET_S
-                    )
+        self.assertTricklesEndAtTheDeadline()
 
-                self.assertEqual(error.kind, "timeout")
-                self.assertIn(phase, str(error))
-                self.assertGreater(elapsed, self.BUDGET_S - 0.1)
-                self.assertLess(elapsed, self.BUDGET_S + self.SLACK_S)
-                self.assertEqual(len(opened), 1)
-                self.assertEqual(opened[0].fileno(), -1)
-        self.assertGateIsFree()
-        self.assertNoLookupThreads()
+    def test_upload_to_a_peer_that_never_reads_ends_at_the_deadline(self) -> None:
+        peer = SilentPeer()
+        self.addCleanup(peer.close)
+
+        self.assertUploadWaitsOutTheBudget(f"http://127.0.0.1:{peer.port}")
 
     def test_keep_alive_lines_before_the_answer_are_harmless(self) -> None:
         self.server.push(Reply(raw=keep_alive_lines(0.6)))
@@ -803,6 +908,67 @@ class DeadlineTest(_HttpCase):
         self.assertEqual(self.server.requests, [])
         self.assertGateIsFree()
 
+    def stuck_resolver(self) -> list[str]:
+        """Patch ``getaddrinfo`` to hang until cleanup; returns the hosts looked up."""
+
+        release = threading.Event()
+        lookups: list[str] = []
+
+        def stuck(host: str, *args: Any, **kwargs: Any) -> Any:
+            lookups.append(host)
+            release.wait(30)
+            raise socket.gaierror("released by the test")
+
+        patch = mock.patch.object(socket, "getaddrinfo", stuck)
+        patch.start()
+        self.addCleanup(release.set)
+        self.addCleanup(patch.stop)
+        return lookups
+
+    def test_stuck_dns_lookup_is_capped_and_shared_by_the_retry(self) -> None:
+        provider = self.provider(base_url=self.server.base_url.replace("127.0.0.1", "localhost"))
+        lookups = self.stuck_resolver()
+
+        with mock.patch.object(openai_http, "HTTP_CONNECT_TIMEOUT_S", 0.3):
+            error, elapsed = self.timed_failure(provider, timeout_s=3)
+
+        self.assertEqual(error.kind, "timeout")
+        self.assertIn("in the DNS lookup", str(error))
+        self.assertGreater(elapsed, 0.55)
+        self.assertLess(elapsed, 1.2)
+        self.assertEqual(lookups, ["localhost"])
+
+    def test_concurrent_calls_share_one_stuck_dns_lookup(self) -> None:
+        provider = self.provider(base_url=self.server.base_url.replace("127.0.0.1", "localhost"))
+        lookups = self.stuck_resolver()
+        requests = [LLMRequest(f"json stuck {index}", SCHEMA, 0, timeout_s=0.5) for index in range(4)]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            results = provider.complete_many(requests)
+
+        self.assertEqual([getattr(result, "kind", None) for result in results], ["timeout"] * 4)
+        self.assertEqual(lookups, ["localhost"])
+        self.assertGateIsFree()
+
+    def test_stalled_proxy_tunnel_is_capped_and_retried_once(self) -> None:
+        # Never accepted, so the CONNECT request is never answered.
+        proxy = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(proxy.close)
+        for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY", "HTTPS_PROXY"):
+            os.environ.pop(name, None)
+        os.environ["https_proxy"] = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+
+        with mock.patch.object(openai_http, "HTTP_CONNECT_TIMEOUT_S", 0.3):
+            error, elapsed = self.timed_failure(
+                self.provider(base_url="https://api.example.test"), timeout_s=3
+            )
+
+        self.assertEqual(error.kind, "timeout")
+        self.assertIn("timed out while opening the proxy tunnel", str(error))
+        self.assertGreater(elapsed, 0.55)
+        self.assertLess(elapsed, 1.2)
+        self.assertGateIsFree()
+
     def test_stalled_tls_handshake_is_capped_and_retried_once(self) -> None:
         # The kernel completes TCP handshakes for a listener that never accepts, so the
         # client's TLS hello goes unanswered.
@@ -835,7 +1001,7 @@ class DeadlineTest(_HttpCase):
         self.assertEqual(self.server.requests, [])
 
 
-class TlsTest(_HermeticCase):
+class TlsTest(_HttpCase):
     """The production HTTPS connection class against a local TLS server."""
 
     @classmethod
@@ -851,36 +1017,30 @@ class TlsTest(_HermeticCase):
         super().setUp()
         if self.certificate is None:
             self.skipTest("needs the openssl command to make a certificate")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(*self.certificate)
-        context.set_alpn_protocols(["h2", "http/1.1"])
-        self.server = FakeChatServer(tls_context=context)
+        self.server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.server_context.load_cert_chain(*self.certificate)
+        self.server_context.set_alpn_protocols(["h2", "http/1.1"])
+        self.server = FakeChatServer(tls_context=self.server_context)
         self.addCleanup(self.server.close)
 
-    def provider(self) -> LLMProvider:
-        return LLMProvider(
-            backend="deepseek",
-            base_url=self.server.base_url,
-            key_resolver=lambda: FAKE_KEY,
-            cache_dir=self.tmp / "cache",
-        )
+    def trusting(self) -> Any:
+        """Patch the backend to trust only the test certificate (verification stays on)."""
+
+        trusted = openai_http._build_tls_context(cafile=str(self.certificate[0]))
+        trusted.verify_flags |= ssl.VERIFY_X509_STRICT
+        return mock.patch.object(openai_http, "_tls_context", lambda: trusted)
 
     def test_self_signed_certificate_is_refused(self) -> None:
-        with self.assertRaises(HttpBackendError) as caught:
-            self.provider().complete("json please", output_schema=SCHEMA, sample_index=0)
+        error = self.failure(self.provider())
 
-        self.assertEqual(caught.exception.kind, "network")
-        self.assertIn("TLS certificate verification failed", str(caught.exception))
+        self.assertEqual(error.kind, "network")
+        self.assertIn("TLS certificate verification failed", str(error))
         self.assertEqual(self.server.requests, [])
 
     def test_trusted_server_answering_after_the_connect_cap_succeeds(self) -> None:
-        trusted = openai_http._build_tls_context(cafile=str(self.certificate[0]))
-        trusted.verify_flags |= ssl.VERIFY_X509_STRICT
         self.server.push(Reply(delay_s=0.6))
 
-        with mock.patch.object(openai_http, "_tls_context", lambda: trusted), mock.patch.object(
-            openai_http, "HTTP_CONNECT_TIMEOUT_S", 0.3
-        ):
+        with self.trusting(), mock.patch.object(openai_http, "HTTP_CONNECT_TIMEOUT_S", 0.3):
             response = self.provider().complete(
                 "json please", output_schema=SCHEMA, sample_index=0, timeout_s=5
             )
@@ -889,6 +1049,17 @@ class TlsTest(_HermeticCase):
         [request] = self.server.requests
         self.assertEqual(request["headers"]["authorization"], f"Bearer {FAKE_KEY}")
         self.assertEqual(request["alpn"], "http/1.1")
+
+    def test_trickled_responses_end_at_the_deadline(self) -> None:
+        with self.trusting():
+            self.assertTricklesEndAtTheDeadline()
+
+    def test_upload_to_a_peer_that_never_reads_ends_at_the_deadline(self) -> None:
+        peer = SilentPeer(self.server_context)
+        self.addCleanup(peer.close)
+
+        with self.trusting():
+            self.assertUploadWaitsOutTheBudget(f"https://127.0.0.1:{peer.port}")
 
 
 class CacheAndImageTest(_HttpCase):
@@ -1156,6 +1327,11 @@ class SecretAndSwitchTest(_HttpCase):
             self.provider().complete("json please", output_schema=SCHEMA, sample_index=0)
 
         self.assertEqual(stdout.getvalue(), "")
+        attempt = openai_http._Attempt(openai_http._Deadline(1.0))
+        for connection_class in (openai_http._DeadlineHTTPConnection, openai_http._DeadlineHTTPSConnection):
+            connection = connection_class("127.0.0.1", attempt=attempt)
+            connection.set_debuglevel(1)
+            self.assertEqual(connection.debuglevel, 0)
 
     def test_resolver_failures_do_not_chain_the_original_exception(self) -> None:
         def leaky() -> str:
@@ -1179,18 +1355,19 @@ class SecretAndSwitchTest(_HttpCase):
         )
 
     def test_direct_calls_refuse_images_for_text_only_models(self) -> None:
-        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        parts = ({"type": "text", "text": "json"}, {"type": "image_url", "image_url": {"url": "data:,"}})
 
-        with self.assertRaises(LLMProviderError):
-            invoke_openai_http(
-                base_url=self.server.base_url,
-                model="deepseek-v4-pro",
-                messages=[{"role": "user", "content": [{"type": "text", "text": "json"}, image]}],
-                key_resolver=lambda: FAKE_KEY,
-                timeout_s=5,
-                max_tokens=16,
-                json_mode=False,
-            )
+        for content in (list(parts), parts):
+            with self.subTest(type(content).__name__), self.assertRaises(LLMProviderError):
+                invoke_openai_http(
+                    base_url=self.server.base_url,
+                    model="deepseek-v4-pro",
+                    messages=[{"role": "user", "content": content}],
+                    key_resolver=lambda: FAKE_KEY,
+                    timeout_s=5,
+                    max_tokens=16,
+                    json_mode=False,
+                )
         self.assertEqual(self.server.requests, [])
 
 
