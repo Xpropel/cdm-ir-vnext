@@ -107,14 +107,24 @@ _LOCATE_VALIDATOR = Draft202012Validator(PLAN_LOCATE_INPUT)
 _STATS_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _STATS_LOCK = threading.Lock()
 
-# Literal tokens: member / grade codes (C35, P6, HRB400, KZ-1, BPB01),
-# numbers with a unit (600mm, 28d), and bare numbers with 3+ characters.
+# Literal tokens must be specific: member / grade codes (C35, P6, HRB400, KZ-1,
+# BPB01), numbers with a unit (600mm, 28d, -3.100m) and elevation-style
+# decimals (-3.100). Bare numbers ("300", "2017") match too much to count.
 _CODE_TOKEN = re.compile(r"(?<![a-z0-9])[a-z]{1,6}-?\d+[a-z0-9]*(?![a-z0-9])")
 _UNIT_TOKEN = re.compile(
     r"(?<![\d.a-z])\d+(?:\.\d+)? ?(?:mm|cm|mpa|kpa|kn/m2|kn|m|%|℃|d|天|h|小时)(?![a-z0-9])"
 )
-_BARE_NUMBER = re.compile(r"(?<![\d.a-z])-?(?:\d+\.\d+|\d{3,})(?![\d.])")
+_ELEVATION_NUMBER = re.compile(r"(?<![\d.a-z])[-+±]?\d{1,3}\.\d{3}(?![\d.])")
 _UNIT_POWER = re.compile(r"^(?:m|mm|cm|km|kn|t)\d$")
+# Member marks are ids (BPB01, KZ-1); a mark like "基础" is a word, not a member hit.
+_MEMBER_MARK = re.compile(r"[a-z0-9]")
+# AutoCAD text control codes: %%132 is a rebar grade symbol (so "4%%13920"
+# is 4Φ20, not "20%"), %%c diameter, %%d degree, %%p plus/minus.
+_CAD_CODE = re.compile(r"%%(\d{3}|[cdpuo%])", re.IGNORECASE)
+_CAD_SYMBOLS = {"c": "Φ", "d": "°", "p": "±", "u": "", "o": "", "%": "%"}
+# Locate tiers: handle + term, handle + literal, term without handle; literal
+# hits without a handle are only shown when nothing else matched.
+_TIER_LITERAL_NO_HANDLE = 3
 _SPECIFIC_TERMS = (
     "筏板", "底板", "顶板", "楼板", "现浇板", "侧墙", "外墙", "内墙", "剪力墙", "挡土墙",
     "框架柱", "框架梁", "基础梁", "承台", "独立基础", "条形基础", "桩基", "后浇带",
@@ -436,7 +446,7 @@ class LocateTokens:
 
 
 def match_tokens(text: str) -> LocateTokens:
-    """Literal codes / unit numbers / bare numbers and domain terms found in ``text``."""
+    """Specific literals (codes, unit numbers, elevations) and domain terms found in ``text``."""
 
     basis = compact_text(text).casefold()
     # Tokens come from the whitespace-preserving form so "KZ-1 HRB400" never
@@ -448,8 +458,8 @@ def match_tokens(text: str) -> LocateTokens:
     )
     units = tuple(dict.fromkeys(item.replace(" ", "") for item in _UNIT_TOKEN.findall(spaced)))
     numbers = tuple(
-        item for item in dict.fromkeys(_BARE_NUMBER.findall(spaced))
-        if not any(item.lstrip("-") in unit for unit in units)
+        item for item in dict.fromkeys(_ELEVATION_NUMBER.findall(spaced))
+        if not any(item.lstrip("-+±") in unit for unit in units)
     )
     return LocateTokens(
         basis=basis,
@@ -469,7 +479,7 @@ def rank_candidates(
     drawing_ids: set[str] | None = None,
 ) -> list[tuple[int, dict[str, Any]]]:
     wanted = {item.upper() for item in drawing_ids or ()}
-    ranked: list[tuple[int, str, str, dict[str, Any]]] = []
+    ranked: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
     for record in records:
         candidate = _candidate_payload(record)
         if not candidate or candidate.get("record_kind") == "claim":
@@ -481,25 +491,29 @@ def rank_candidates(
         raw_text = str(candidate.get("raw_text") or "")
         subject = candidate.get("subject") if isinstance(candidate.get("subject"), Mapping) else {}
         mark = compact_text(str(subject.get("object_mark") or "")).casefold()
-        joined = " ".join((raw_text, _value_text(candidate.get("value")), mark))
+        joined = cad_plain_text(" ".join((raw_text, _value_text(candidate.get("value")), mark)))
         haystack = compact_text(joined).casefold()
         spaced = _spaced(joined)
-        mark_hit = len(mark) >= 2 and mark in tokens.basis
+        mark_hit = len(mark) >= 2 and bool(_MEMBER_MARK.search(mark)) and mark in tokens.basis
         codes = [item for item in tokens.codes if _has_code(spaced, item)]
         units = [item for item in tokens.units if _has_number(haystack, item)]
         numbers = [item for item in tokens.numbers if _has_number(haystack, item)]
         terms = [item for item in tokens.terms if item in haystack]
         generic = [item for item in tokens.generic_terms if item in haystack]
+        term = mark_hit or bool(terms)
+        literal = bool(codes or units or numbers)
+        if not (term or literal):
+            continue
         score = (
             3 * int(mark_hit) + 3 * len(codes) + 2 * len(units) + len(numbers)
             + 2 * len(terms) + len(generic)
         )
-        if score == 0 or not (mark_hit or codes or units or numbers or terms):
-            continue
-        literal = bool(codes or units or numbers)
-        match = "term" if mark_hit or not literal else "literal"
         info = catalog.get(drawing)
         handle = normalize_handle(source.get("handle"))
+        if handle:
+            tier = 0 if term else 1
+        else:
+            tier = 2 if term else _TIER_LITERAL_NO_HANDLE
         card = {
             "drawing_id": drawing,
             "drawing_title": str(source.get("drawing_title") or (info.title if info else "")) or None,
@@ -508,27 +522,42 @@ def rank_candidates(
             "value": _compact_json(candidate.get("value")),
             "raw_text": raw_text[:RAW_TEXT_MAX],
             "handles": [handle] if handle else [],
-            "match": match,
+            "match": "term" if term else "literal",
         }
         number = (info.number if info else "") or _locator_number(source)
         if number:
             card["drawing_number"] = number
-        ranked.append((score, drawing, str(card["fact_ref"] or ""), card))
-    ranked.sort(key=lambda item: (-item[0], item[1], item[2]))
-    # Extraction / fact / review candidates often repeat one text line; keep its best card.
-    seen: set[tuple[str, str, str]] = set()
+        text_key = compact_text(cad_plain_text(raw_text)).casefold()
+        ranked.append((tier, score, drawing, str(card["fact_ref"] or ""), text_key, card))
+    if any(item[0] < _TIER_LITERAL_NO_HANDLE for item in ranked):
+        ranked = [item for item in ranked if item[0] < _TIER_LITERAL_NO_HANDLE]
+    ranked.sort(key=lambda item: (item[0], -item[1], item[2], item[3]))
+    # Extraction / fact / review candidates often repeat one text line; keep its
+    # best card and fold the other copies' handles into it.
+    kept: dict[tuple[str, str], dict[str, Any]] = {}
     unique: list[tuple[int, dict[str, Any]]] = []
-    for score, drawing, _ref, card in ranked:
+    for _tier, score, drawing, _ref, text_key, card in ranked:
         key = (
             drawing,
-            ",".join(card["handles"]) or card["raw_text"],
-            str(card.get("property") or ""),
+            text_key or f"{','.join(card['handles'])}|{card.get('property') or ''}",
         )
-        if key in seen:
+        best = kept.get(key)
+        if best is not None:
+            best["handles"].extend(item for item in card["handles"] if item not in best["handles"])
             continue
-        seen.add(key)
+        kept[key] = card
         unique.append((score, card))
     return unique
+
+
+def cad_plain_text(text: str) -> str:
+    """AutoCAD %% control codes as the symbols they draw (%%132 → Φ, %%c → Φ, %%d → °)."""
+
+    def symbol(match: re.Match[str]) -> str:
+        code = match.group(1)
+        return "Φ" if code.isdigit() else _CAD_SYMBOLS[code.casefold()]
+
+    return _CAD_CODE.sub(symbol, str(text or ""))
 
 
 def _plan_side(

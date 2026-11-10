@@ -317,7 +317,8 @@ PLAN_READ_INPUT = {
     "properties": {
         "inbox_entry_id": {"type": "string", "minLength": 1},
         "offset": {"type": "integer", "minimum": 0},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        # Larger limits are clamped to 50 with a warning by the executor.
+        "limit": {"type": "integer", "minimum": 1},
         "section": {"type": "string"},
     },
 }
@@ -1119,7 +1120,7 @@ def _plan_intake_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         idempotent=True,
         concurrency_safe=True,
         risk="medium",
-        timeout_seconds=30,
+        timeout_seconds=300,
         validators=("input_schema", "output_schema"),
         invalidation=("ground", "capability", "schema"),
         failure_modes=("invalid_input", "unknown_inbox_entry"),
@@ -1187,7 +1188,8 @@ def _plan_search_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 def _plan_read_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "plan.read",
-        "read paginated source-grounded plan paragraphs without extracting plan parameters",
+        "read paginated source-grounded plan paragraphs without extracting plan parameters; "
+        "每页 limit 最多 50，超出按 50 返回",
         PLAN_READ_INPUT,
         policy,
     )

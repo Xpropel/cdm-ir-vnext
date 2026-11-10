@@ -509,13 +509,16 @@ def compact_text(text: str) -> str:
 
 
 def section_labels(parsed: Any) -> dict[str, str]:
-    """Chapter path → "3.1混凝土质量要求" style label (path + heading title)."""
+    """Chapter path → heading as cited ("3.1混凝土质量要求", "三、施工部署")."""
 
     labels: dict[str, str] = {}
     for section in parsed.sections:
         path = str(section.path or "")
-        title = str(section.title or "").strip()
-        labels[path] = f"{path}{title}" if title and title != path else path
+        label = str(getattr(section, "label", "") or "").strip()
+        if not label:
+            title = str(section.title or "").strip()
+            label = f"{path}{title}" if title and title != path else path
+        labels.setdefault(path, label)
     return labels
 
 
@@ -531,7 +534,8 @@ def plan_text_rows(parsed: Any) -> list[tuple[Any, str, str]]:
         if len(body) < len(paragraph.text):
             body = paragraph.text
         path = str(paragraph.section_path or "")
-        rows.append((paragraph, compact_text(body), labels.get(path, path)))
+        label = str(getattr(paragraph, "section_label", "") or "") or labels.get(path, path)
+        rows.append((paragraph, compact_text(body), label))
     return rows
 
 

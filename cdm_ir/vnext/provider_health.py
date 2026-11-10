@@ -36,6 +36,8 @@ from cdm_ir.vnext.http_provider import (
 PREFERRED_PROVIDER_ID = "qwen38-max"
 PROBE_TIMEOUT_SECONDS = 4.0
 PROBE_WORKERS = 8
+# A probe that found nothing usable (or never finished) is retried at most this often.
+NEGATIVE_TTL_SECONDS = 5.0
 KNOWN_HTTP: dict[str, tuple[str, str]] = {
     **{item: (DASHSCOPE_BASE_URL, QWEN_WIRE_MODELS[item]) for item in BUILTIN_QWEN_IDS},
     **{item: (DEEPSEEK_BASE_URL, item) for item in BUILTIN_DEEPSEEK_IDS},
@@ -77,6 +79,24 @@ def filter_available(rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
         for row in rows
         if bool(row.get("available"))
     ]
+
+
+def has_live_provider(rows: list[Mapping[str, Any]]) -> bool:
+    """True when an available row is a real model (the scripted demo does not count)."""
+
+    return any(bool(row.get("available")) and _kind_of(row) != "scripted" for row in rows)
+
+
+def catalog_signature(rows: list[Mapping[str, Any]], source: Any) -> tuple[str, tuple[str, ...]]:
+    """What a probe result describes: catalog source plus provider ids."""
+
+    ids = {
+        str(row.get("id") or "").strip()
+        for row in rows
+        if isinstance(row, Mapping)
+    }
+    ids.discard("")
+    return str(source or ""), tuple(sorted(ids))
 
 
 def _kind_of(row: Mapping[str, Any]) -> str:
@@ -426,24 +446,37 @@ def overlay_health(
 
 
 class ProviderHealthCache:
-    """Process-wide probe results. Boot fills this asynchronously; refresh is explicit."""
+    """Process-wide probe results.
+
+    Boot fills this asynchronously and ``refresh`` is explicit; ``refresh_if_stale``
+    re-probes when a result no longer describes the catalog being served.
+    """
 
     def __init__(
         self,
         *,
         probe_fn: Callable[[list[Mapping[str, Any]]], list[dict[str, Any]]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._lock = threading.Lock()
         self._probe_fn = probe_fn
+        self._clock = clock
         self._by_id: dict[str, dict[str, Any]] = {}
         self._probed_at: str | None = None
         self._status = "pending"
         self._busy = False
+        self._signature: tuple[str, tuple[str, ...]] | None = None
+        self._since = clock()
 
     @property
     def status(self) -> str:
         with self._lock:
             return self._status
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._busy
 
     @property
     def probed_at(self) -> str | None:
@@ -477,8 +510,14 @@ class ProviderHealthCache:
                 self._probed_at = None
         return self.public_snapshot()
 
-    def refresh(self, targets: list[Mapping[str, Any]]) -> dict[str, Any]:
-        runner = self._probe_fn or (lambda items: probe_all(list(items), live=True))
+    def refresh(
+        self,
+        targets: list[Mapping[str, Any]],
+        *,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Probe now. ``source`` names the catalog the targets came from (dsh / registry)."""
+
         deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS + 2.0
         while True:
             with self._lock:
@@ -488,12 +527,58 @@ class ProviderHealthCache:
             if time.monotonic() >= deadline:
                 return self.public_snapshot()
             time.sleep(0.05)
+        return self._probe_claimed(lambda: targets, source)
+
+    def refresh_if_stale(
+        self,
+        catalog_rows: list[Mapping[str, Any]],
+        source: str,
+        *,
+        negative: bool,
+        targets: Callable[[], list[Mapping[str, Any]]],
+    ) -> bool:
+        """Re-probe when the cached result cannot describe ``catalog_rows``.
+
+        Stale means: probed against another catalog (e.g. DSH was unreachable at
+        probe time), or nothing usable (``negative`` / still pending) for at least
+        NEGATIVE_TTL_SECONDS. A probe already running is never stacked.
+        """
+
+        with self._lock:
+            if self._busy or not self._stale_locked(catalog_rows, source, negative):
+                return False
+            self._busy = True
+        self._probe_claimed(targets, source)
+        return True
+
+    def _stale_locked(
+        self,
+        catalog_rows: list[Mapping[str, Any]],
+        source: str,
+        negative: bool,
+    ) -> bool:
+        aged = self._clock() - self._since >= NEGATIVE_TTL_SECONDS
+        if self._status != "ready":
+            return aged
+        if self._signature is not None and self._signature != catalog_signature(catalog_rows, source):
+            return True
+        return negative and aged
+
+    def _probe_claimed(
+        self,
+        targets: Callable[[], list[Mapping[str, Any]]],
+        source: str | None,
+    ) -> dict[str, Any]:
+        runner = self._probe_fn or (lambda items: probe_all(list(items), live=True))
         try:
-            rows = runner(targets)
+            items = list(targets())
+            rows = runner(items)
             with self._lock:
                 self._by_id = {str(item["id"]): item for item in rows}
                 self._probed_at = _utc_now()
                 self._status = "ready"
+                self._signature = catalog_signature(items, source) if source is not None else None
+                self._since = self._clock()
         finally:
             with self._lock:
                 self._busy = False
@@ -504,6 +589,8 @@ class ProviderHealthCache:
             self._by_id = {}
             self._probed_at = None
             self._status = "pending"
+            self._signature = None
+            self._since = self._clock()
 
 
 def probe_dsh_isolated(client: Any, *, timeout: float = 1.5) -> tuple[bool, str]:
@@ -534,11 +621,14 @@ _install_isolated_dsh_probe()
 
 __all__ = [
     "DASHSCOPE_BASE_URL",
+    "NEGATIVE_TTL_SECONDS",
     "PREFERRED_PROVIDER_ID",
     "PROBE_TIMEOUT_SECONDS",
     "ProviderHealthCache",
+    "catalog_signature",
     "enrich_probe_targets",
     "filter_available",
+    "has_live_provider",
     "overlay_health",
     "pick_preferred_id",
     "probe_all",

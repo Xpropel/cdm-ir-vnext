@@ -552,6 +552,27 @@ class ProjectRuntime:
         except Exception:
             return False
 
+    def plan_entries_needing_reparse(self) -> list[str]:
+        """Inbox entries whose latest plan intake predates the current plan parser."""
+
+        from cdm_ir.capabilities.plan_tools import _fact_payload
+        from cdm_ir.plan.chapter_tree import PLAN_PARSE_VERSION
+
+        latest: dict[str, Any] = {}
+        for item in self.ground.iter_records():
+            if getattr(item, "fact_kind", None) != "plan_doc":
+                continue
+            current = latest.get(item.stable_key)
+            if current is None or item.revision > current.revision:
+                latest[item.stable_key] = item
+        entries: list[str] = []
+        for fact in latest.values():
+            payload = _fact_payload(fact)
+            entry_id = str(payload.get("inbox_entry_id") or "")
+            if entry_id and payload.get("parse_version") != PLAN_PARSE_VERSION:
+                entries.append(entry_id)
+        return entries
+
     def ground_index(self) -> GroundIndex:
         if not self.layout.ground_index.is_file():
             raise FileNotFoundError("Ground index is absent; run the index command first")

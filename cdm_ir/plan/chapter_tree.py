@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .headings import compact_text
 from .normalize import normalize_plan_text
 
 
@@ -14,6 +15,10 @@ HEADING_RE = re.compile(r"^(\d+(?:\.\d+)*)\s+(\S.*)$")
 ATX_RE = re.compile(r"^(#{1,6})\s+(\S.*)$")
 TABLE_LINE_SENTINEL = "\x1fTABLE\x1f"
 PARAGRAPH_FACT_LIMIT = 2048
+# Bump whenever the same bytes would parse to different section paths or
+# paragraph offsets; plan intake re-parses documents stamped with another value.
+PLAN_PARSE_VERSION = 2
+SECTION_LABEL_LIMIT = 80
 
 
 @dataclass
@@ -24,6 +29,7 @@ class PlanParagraph:
     char_end: int
     text: str
     source: str = "body"
+    section_label: str = ""
 
 
 @dataclass
@@ -36,6 +42,10 @@ class PlanSection:
     char_start: int
     char_end: int
     paragraph_ids: list[str] = field(default_factory=list)
+    # Heading as cited ("3.1混凝土质量要求") and its ancestry
+    # ("三、施工部署/3.1混凝土质量要求").
+    label: str = ""
+    trail: str = ""
 
 
 @dataclass
@@ -57,6 +67,25 @@ class ParsedPlan:
     drawing_mentions: list[str]
 
 
+@dataclass
+class _Heading:
+    level: int
+    number: tuple[int, ...]
+    title: str
+    label: str
+    start: int
+    end: int
+
+
+@dataclass
+class _Block:
+    start: int
+    end: int
+    text: str
+    source: str
+    owner: int
+
+
 def section_stable_id(entry_id: str, path: str) -> str:
     return hashlib.sha256(f"{entry_id}{path}".encode("utf-8")).hexdigest()[:16]
 
@@ -67,6 +96,81 @@ def paragraph_stable_id(entry_id: str, path: str, char_start: int) -> str:
     ).hexdigest()[:16]
 
 
+class PlanTreeBuilder:
+    """Headings and text blocks in reading order; section paths are assigned at build()."""
+
+    def __init__(self, entry_id: str) -> None:
+        self.entry_id = entry_id
+        self._parts: list[str] = []
+        self._offset = 0
+        self._headings: list[_Heading] = []
+        self._blocks: list[_Block] = []
+        self._tables: list[tuple[int, list[list[str]]]] = []
+
+    def add_heading(
+        self,
+        text: str,
+        *,
+        level: int,
+        number: tuple[int, ...] = (),
+        title: str = "",
+        label: str = "",
+    ) -> None:
+        start, end = self._append(text)
+        self._headings.append(_Heading(
+            level=max(1, int(level)),
+            number=tuple(number),
+            title=(title or text)[:SECTION_LABEL_LIMIT],
+            label=(label or text)[:SECTION_LABEL_LIMIT],
+            start=start,
+            end=end,
+        ))
+        self._blocks.append(_Block(start, end, text, "heading", len(self._headings) - 1))
+
+    def add_text(self, text: str, *, source: str = "body") -> None:
+        start, end = self._append(text)
+        self._blocks.append(_Block(start, end, text, source, len(self._headings) - 1))
+
+    def add_table(self, rows: list[list[str]]) -> None:
+        self._tables.append((len(self._headings) - 1, rows))
+
+    @property
+    def heading_count(self) -> int:
+        return len(self._headings)
+
+    def build(
+        self,
+        *,
+        title: str = "",
+        warnings: list[str] | None = None,
+        parse_status: str = "ok",
+    ) -> ParsedPlan:
+        plan, paths = _assemble(
+            "\n".join(self._parts),
+            entry_id=self.entry_id,
+            headings=self._headings,
+            blocks=self._blocks,
+            title=title,
+            warnings=warnings,
+            parse_status=parse_status,
+        )
+        plan.tables = [
+            PlanTable(
+                table_id=section_stable_id(self.entry_id, f"table:{index}"),
+                section_path=paths[owner] if owner >= 0 else "",
+                rows=rows,
+            )
+            for index, (owner, rows) in enumerate(self._tables)
+        ]
+        return plan
+
+    def _append(self, text: str) -> tuple[int, int]:
+        start = self._offset
+        self._parts.append(text)
+        self._offset = start + len(text) + 1
+        return start, start + len(text)
+
+
 def build_chapter_tree(
     text: str,
     *,
@@ -75,12 +179,11 @@ def build_chapter_tree(
     tables: list[PlanTable] | None = None,
     parse_status: str = "ok",
 ) -> ParsedPlan:
+    """Plain-text plans: "3.1 标题" and Markdown "## 标题" lines open sections."""
+
     normalized = normalize_plan_text(text)
-    sections: list[PlanSection] = []
-    paragraphs: list[PlanParagraph] = []
-    by_path: dict[str, PlanSection] = {}
-    title = ""
-    current_path = ""
+    headings: list[_Heading] = []
+    blocks: list[_Block] = []
     for line, start, end in _iter_lines(normalized):
         source = "body"
         if line.startswith(TABLE_LINE_SENTINEL):
@@ -90,51 +193,143 @@ def build_chapter_tree(
             end = start + len(line)
         heading = None if source == "table" else _heading(line)
         if heading is None:
-            if not line.strip():
-                continue
-            if not title:
-                title = line.strip()[:80]
-            if not current_path and not sections:
-                paragraphs.append(_paragraph(entry_id, "", start, end, line.strip(), "preamble"))
-                continue
-            paragraphs.append(
-                _paragraph(entry_id, current_path or "", start, end, line.strip(), source)
-            )
+            if line.strip():
+                blocks.append(_Block(start, end, line.strip(), source, len(headings) - 1))
             continue
-        path, remainder, level = heading
-        parent = _parent_path(path)
-        section = PlanSection(
-            section_id=section_stable_id(entry_id, path),
-            path=path,
-            title=(remainder or path)[:80],
+        number, remainder, level, label = heading
+        headings.append(_Heading(
             level=level,
-            parent_path=parent,
-            char_start=start,
-            char_end=end,
-        )
-        sections.append(section)
-        by_path[path] = section
-        current_path = path
-        if not title:
-            title = remainder[:80] if remainder else path
+            number=number,
+            title=(remainder or label)[:SECTION_LABEL_LIMIT],
+            label=label[:SECTION_LABEL_LIMIT],
+            start=start,
+            end=end,
+        ))
         if remainder:
             rel_start = start + line.find(remainder)
-            paragraphs.append(
-                _paragraph(entry_id, path, rel_start, rel_start + len(remainder), remainder, "heading")
-            )
-    _attach_paragraphs(sections, paragraphs)
+            blocks.append(_Block(
+                rel_start, rel_start + len(remainder), remainder, "heading", len(headings) - 1,
+            ))
+    plan, _paths = _assemble(
+        normalized,
+        entry_id=entry_id,
+        headings=headings,
+        blocks=blocks,
+        title="",
+        warnings=extra_warnings,
+        parse_status=parse_status,
+    )
+    plan.tables = list(tables or [])
+    return plan
+
+
+def _assemble(
+    normalized: str,
+    *,
+    entry_id: str,
+    headings: list[_Heading],
+    blocks: list[_Block],
+    title: str,
+    warnings: list[str] | None,
+    parse_status: str,
+) -> tuple[ParsedPlan, list[str]]:
+    parents = _heading_parents(headings)
+    paths = _heading_paths(headings, parents)
+    sections: list[PlanSection] = []
+    for index, heading in enumerate(headings):
+        parent = parents[index]
+        path = paths[index]
+        sections.append(PlanSection(
+            section_id=section_stable_id(entry_id, path),
+            path=path,
+            title=heading.title,
+            level=path.count(".") + 1,
+            parent_path=paths[parent] if parent >= 0 else "",
+            char_start=heading.start,
+            char_end=heading.end,
+            label=heading.label,
+            trail=(
+                f"{sections[parent].trail}/{heading.label}" if parent >= 0 else heading.label
+            ),
+        ))
+    paragraphs: list[PlanParagraph] = []
+    for block in blocks:
+        if block.owner < 0:
+            paragraphs.append(_paragraph(entry_id, "", block.start, block.end, block.text, "preamble"))
+            continue
+        section = sections[block.owner]
+        paragraph = _paragraph(
+            entry_id, section.path, block.start, block.end, block.text, block.source,
+            label=section.label,
+        )
+        paragraphs.append(paragraph)
+        section.paragraph_ids.append(paragraph.paragraph_id)
+        if paragraph.char_end > section.char_end:
+            section.char_end = paragraph.char_end
     _close_section_spans(sections, len(normalized))
-    warnings = list(extra_warnings or [])
-    return ParsedPlan(
+    if not title:
+        first = blocks[0].text if blocks else (headings[0].label if headings else "")
+        title = first.strip()[:SECTION_LABEL_LIMIT]
+    plan = ParsedPlan(
         title=title or "未命名方案",
         normalized_text=normalized,
         sections=sections,
         paragraphs=paragraphs,
-        tables=list(tables or []),
-        warnings=warnings,
+        tables=[],
+        warnings=list(warnings or []),
         parse_status=parse_status,
         drawing_mentions=[],
     )
+    return plan, paths
+
+
+def _heading_parents(headings: list[_Heading]) -> list[int]:
+    parents: list[int] = []
+    stack: list[int] = []
+    for index, heading in enumerate(headings):
+        while stack and headings[stack[-1]].level >= heading.level:
+            stack.pop()
+        parents.append(stack[-1] if stack else -1)
+        stack.append(index)
+    return parents
+
+
+def _heading_paths(headings: list[_Heading], parents: list[int]) -> list[str]:
+    """Dotted paths: written numbers when free, else a fresh ordinal under the parent.
+
+    "三、" is "3" and "3.1" stays "3.1"; the same number written twice with the
+    same heading text shares its path. Unnumbered headings take ordinals after
+    the highest number any sibling writes, so they never shadow a later one.
+    """
+
+    last_ordinal: dict[int, int] = {}
+    for index, heading in enumerate(headings):
+        if heading.number:
+            parent = parents[index]
+            last_ordinal[parent] = max(last_ordinal.get(parent, 0), heading.number[-1])
+    owners: dict[str, str] = {}
+    paths: list[str] = []
+    for index, heading in enumerate(headings):
+        parent = parents[index]
+        prefix = f"{paths[parent]}." if parent >= 0 else ""
+        candidates: list[str] = []
+        if len(heading.number) > 1:
+            candidates.append(".".join(str(item) for item in heading.number))
+            candidates.append(f"{prefix}{heading.number[-1]}")
+        elif heading.number:
+            candidates.append(f"{prefix}{heading.number[0]}")
+        key = compact_text(heading.label)
+        path = next(
+            (item for item in candidates if owners.get(item, key) == key),
+            None,
+        )
+        while path is None or (path in owners and owners[path] != key):
+            ordinal = last_ordinal.get(parent, 0) + 1
+            last_ordinal[parent] = ordinal
+            path = f"{prefix}{ordinal}"
+        owners.setdefault(path, key)
+        paths.append(path)
+    return paths
 
 
 def _paragraph(
@@ -144,6 +339,8 @@ def _paragraph(
     end: int,
     text: str,
     source: str,
+    *,
+    label: str = "",
 ) -> PlanParagraph:
     clipped = text if len(text) <= PARAGRAPH_FACT_LIMIT else text[:PARAGRAPH_FACT_LIMIT]
     return PlanParagraph(
@@ -153,22 +350,30 @@ def _paragraph(
         char_end=end,
         text=clipped,
         source=source,
+        section_label=label,
     )
 
 
-def _heading(line: str) -> tuple[str, str, int] | None:
+def _heading(line: str) -> tuple[tuple[int, ...], str, int, str] | None:
+    """(written number, title, level, label) of a plain-text heading line."""
+
     atx = ATX_RE.match(line)
     if atx:
-        level = len(atx.group(1))
         title = atx.group(2).strip()
-        path = ".".join(str(index) for index in range(1, level + 1))
-        return path, title, level
+        numbered = HEADING_RE.match(title)
+        number = _number_tuple(numbered.group(1)) if numbered else ()
+        return number, title, len(atx.group(1)), title
     numbered = HEADING_RE.match(line)
     if numbered:
-        path = numbered.group(1)
+        written = numbered.group(1)
         remainder = numbered.group(2).strip()
-        return path, remainder, path.count(".") + 1
+        number = _number_tuple(written)
+        return number, remainder, len(number), f"{written}{remainder}"
     return None
+
+
+def _number_tuple(written: str) -> tuple[int, ...]:
+    return tuple(int(item) for item in written.split("."))
 
 
 def _parent_path(path: str) -> str:
@@ -193,17 +398,6 @@ def _iter_lines(text: str) -> list[tuple[str, int, int]]:
     return rows
 
 
-def _attach_paragraphs(sections: list[PlanSection], paragraphs: list[PlanParagraph]) -> None:
-    by_path = {item.path: item for item in sections}
-    for paragraph in paragraphs:
-        section = by_path.get(paragraph.section_path)
-        if section is None:
-            continue
-        section.paragraph_ids.append(paragraph.paragraph_id)
-        if paragraph.char_end > section.char_end:
-            section.char_end = paragraph.char_end
-
-
 def _close_section_spans(sections: list[PlanSection], text_len: int) -> None:
     ordered = sorted(sections, key=lambda item: (item.char_start, item.level))
     for index, section in enumerate(ordered):
@@ -217,6 +411,15 @@ def _close_section_spans(sections: list[PlanSection], text_len: int) -> None:
         )
         if section.char_end < nxt:
             section.char_end = nxt
+
+
+def section_trails(plan: ParsedPlan) -> dict[str, str]:
+    """path → "三、施工部署/3.1混凝土质量要求"; the first section wins on a shared path."""
+
+    trails: dict[str, str] = {}
+    for section in plan.sections:
+        trails.setdefault(section.path, section.trail or section.label or section.path)
+    return trails
 
 
 def parsed_to_dict(plan: ParsedPlan) -> dict[str, Any]:

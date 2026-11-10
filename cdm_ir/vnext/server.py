@@ -249,37 +249,52 @@ class BridgeApp:
                 pass
         return {"providers": catalog_providers(), "source": "registry"}
 
-    def _probe_targets(self) -> list[dict[str, Any]]:
+    def _probe_targets(self, raw: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
         from cdm_ir.vnext.provider_health import enrich_probe_targets
         from cdm_ir.vnext.provider_registry import load_provider_records
 
-        raw = self._raw_provider_catalog()
+        catalog = raw if raw is not None else self._raw_provider_catalog()
         settings = list(self._settings_providers().get("providers") or [])
         return enrich_probe_targets(
-            list(raw.get("providers") or []),
+            list(catalog.get("providers") or []),
             settings,
             load_provider_records(),
         )
 
     def _provider_catalog(self) -> dict[str, Any]:
-        from cdm_ir.vnext.provider_health import filter_available, overlay_health
+        from cdm_ir.vnext.provider_health import filter_available, has_live_provider, overlay_health
 
         raw = self._raw_provider_catalog()
+        source = str(raw.get("source") or "")
+        catalog_rows = list(raw.get("providers") or [])
         cache = self.provider_health
         if cache.status != "ready" and not cache.by_id():
-            cache.apply_local(self._probe_targets())
-        rows = overlay_health(list(raw.get("providers") or []), cache.by_id())
+            cache.apply_local(self._probe_targets(raw))
+        rows = filter_available(overlay_health(catalog_rows, cache.by_id()))
+        try:
+            reprobed = cache.refresh_if_stale(
+                catalog_rows,
+                source,
+                negative=not has_live_provider(rows),
+                targets=lambda: self._probe_targets(raw),
+            )
+        except Exception:
+            _LOG.warning("provider catalog re-probe failed", exc_info=True)
+            reprobed = False
+        if reprobed:
+            rows = filter_available(overlay_health(catalog_rows, cache.by_id()))
         return {
-            "providers": filter_available(rows),
+            "providers": rows,
             "source": raw.get("source"),
             "health_status": cache.status,
             "probed_at": cache.probed_at,
         }
 
     def providers_health(self, *, refresh: bool = False) -> dict[str, Any]:
-        targets = self._probe_targets()
+        raw = self._raw_provider_catalog()
+        targets = self._probe_targets(raw)
         if refresh:
-            return self.provider_health.refresh(targets)
+            return self.provider_health.refresh(targets, source=str(raw.get("source") or ""))
         if self.provider_health.status != "ready":
             return self.provider_health.apply_local(targets)
         return self.provider_health.public_snapshot()
@@ -287,7 +302,10 @@ class BridgeApp:
     def start_health_probe(self) -> None:
         def run() -> None:
             try:
-                self.provider_health.refresh(self._probe_targets())
+                raw = self._raw_provider_catalog()
+                self.provider_health.refresh(
+                    self._probe_targets(raw), source=str(raw.get("source") or ""),
+                )
             except Exception:
                 return
 
@@ -522,10 +540,10 @@ class BridgeApp:
         status = _q(query, "status").strip() or "open"
         if status not in {"open", "withdrawn", "all"}:
             raise BridgeError("bad_request", "status must be open, withdrawn, or all")
+        catalog = drawing_catalog(self._review_outputs_dir(project_id, manifest))
         drawing_token = _q(query, "drawing_id").strip()
         drawing_id = None
         if drawing_token:
-            catalog = drawing_catalog(self._review_outputs_dir(project_id, manifest))
             drawing_id = resolve_drawing_id(catalog, drawing_token) or drawing_token
         store = ReviewFindingsStore(
             layout.review_findings,
@@ -536,10 +554,14 @@ class BridgeApp:
             drawing_id=drawing_id,
             status=status,
         )
+        numbers = {key: info.number for key, info in catalog.items() if info.number}
         return {
             "project_id": project_id,
             "drawing_id": drawing_id,
-            "findings": [finding_http_row(row, drawing_id=drawing_id) for row in rows],
+            "findings": [
+                finding_http_row(row, drawing_id=drawing_id, drawing_numbers=numbers)
+                for row in rows
+            ],
         }
 
     def _documents(self, project_id: str) -> dict[str, Any]:

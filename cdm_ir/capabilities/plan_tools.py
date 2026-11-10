@@ -29,8 +29,10 @@ from cdm_ir.plan.cross_check import (
     status_severity_matrix,
     summary_counts,
 )
+from cdm_ir.plan.chapter_tree import PLAN_PARSE_VERSION, section_trails
 from cdm_ir.plan.extractors import extract_plan_params
 from cdm_ir.plan.claims import extract_structure_plan_claims
+from cdm_ir.plan.headings import compact_text, parse_heading_number
 from cdm_ir.plan.inbox import (
     InboxDocument,
     LayoutPlanInbox,
@@ -44,6 +46,7 @@ from cdm_ir.plan.rules import PARAM_TYPES, canonicalize_param_type
 
 
 CARD_LIMIT = 20
+PLAN_READ_LIMIT_MAX = 50
 SEARCH_QUOTE_LIMIT = 240
 PLAN_FACT_QUERY_LIMIT = 5000
 PLAN_FACT_KINDS = frozenset({
@@ -55,6 +58,10 @@ PLAN_FACT_KINDS = frozenset({
 })
 INTAKE_ID = "plan.intake"
 INCOMPLETE_INDEX_MESSAGE = "Ground 索引不支持完整扫描，拒绝返回可能截断的方案结果。"
+STALE_PARSE_WARNING = (
+    "stale_plan_parse: 该方案的入库结果来自旧版解析器，章节号可能不准；"
+    "以 plan.read 的 section_path 为准，重新入库后自动更新。"
+)
 
 
 class IncompletePlanIndexError(RuntimeError):
@@ -97,16 +104,23 @@ def make_plan_read_executor(inbox: PlanInboxPort):
             return wrap_error("plan.read", "invalid_args", "缺少 inbox_entry_id。")
         try:
             offset = int(parameters.get("offset") or 0)
-            limit = int(parameters.get("limit") or 50)
+            limit = int(parameters.get("limit") or PLAN_READ_LIMIT_MAX)
         except (TypeError, ValueError):
             return wrap_error(
                 "plan.read", "invalid_args", "offset 和 limit 必须是整数。",
             )
-        if offset < 0 or not 1 <= limit <= 50:
+        if offset < 0 or limit < 1:
             return wrap_error(
                 "plan.read", "invalid_args",
-                "offset 必须为非负整数，limit 必须在1～50之间。",
+                f"offset 必须为非负整数，limit 必须在1～{PLAN_READ_LIMIT_MAX}之间。",
             )
+        limit_warnings: list[str] = []
+        if limit > PLAN_READ_LIMIT_MAX:
+            limit_warnings.append(
+                f"limit {limit} 超过每页上限 {PLAN_READ_LIMIT_MAX}，已按 {PLAN_READ_LIMIT_MAX} 返回；"
+                "继续读请用 page.next_offset。"
+            )
+            limit = PLAN_READ_LIMIT_MAX
         document = inbox.get_document(inbox_entry_id)
         if document is None:
             return wrap_error(
@@ -120,9 +134,10 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 details={"reason": str(error)},
             )
         section_path = _section_path_of(parsed, str(parameters.get("section") or ""))
+        in_section = _section_scope(parsed, section_path) if section_path else None
         paragraphs = [
             item for item in parsed.paragraphs
-            if not section_path or item.section_path == section_path
+            if in_section is None or item.section_path in in_section
         ]
         page_rows = paragraphs[offset:offset + limit]
         next_offset = offset + len(page_rows)
@@ -133,6 +148,7 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 "chunk_id": f"{inbox_entry_id}#paragraph:{item.paragraph_id}",
                 "paragraph_id": item.paragraph_id,
                 "section_path": item.section_path,
+                "section": item.section_label or item.section_path,
                 "source": item.source,
                 "text": item.text,
                 "anchor_text": item.text,
@@ -142,9 +158,11 @@ def make_plan_read_executor(inbox: PlanInboxPort):
             for item in page_rows
         ]
         embedded_media_count = _embedded_media_count(document)
-        reading_warnings = list(parsed.warnings)
+        reading_warnings = limit_warnings + list(parsed.warnings)
         if embedded_media_count:
             reading_warnings.append("embedded_images_not_transcribed_by_plan_read")
+        trails = section_trails(parsed)
+        page_paths = list(dict.fromkeys(item.section_path for item in page_rows if item.section_path))
         data = {
             "inbox_entry_id": inbox_entry_id,
             "stored_name": document.stored_name,
@@ -152,6 +170,7 @@ def make_plan_read_executor(inbox: PlanInboxPort):
             "parse_status": parsed.parse_status,
             "chunks": chunks,
             "items": chunks,
+            "sections": [{"path": path, "trail": trails.get(path, path)} for path in page_paths],
             "page": {
                 "offset": offset,
                 "limit": limit,
@@ -209,13 +228,33 @@ _LEADING_SECTION_PATH = re.compile(r"^\s*(\d+(?:\.\d+)*)")
 
 
 def _section_path_of(parsed: Any, raw: str) -> str:
-    """Accept a chapter path ("3.1") or a heading label that starts with one ("3.1混凝土质量要求")."""
+    """Section path for a path ("3.1"), heading ("3.1混凝土质量要求", "三、施工部署") or trail."""
 
     text = str(raw or "").strip()
     if not text or any(section.path == text for section in parsed.sections):
         return text
+    key = compact_text(text)
+    for section in parsed.sections:
+        names = (section.label, section.trail, section.title)
+        if any(name and compact_text(name) == key for name in names):
+            return section.path
+    number = parse_heading_number(text.rsplit("/", 1)[-1])
+    if number is not None:
+        path = ".".join(str(item) for item in number.number)
+        if any(section.path == path for section in parsed.sections):
+            return path
     match = _LEADING_SECTION_PATH.match(text)
     return match.group(1) if match else text
+
+
+def _section_scope(parsed: Any, path: str) -> set[str]:
+    """The section and every section nested under it."""
+
+    wanted = {path}
+    for section in parsed.sections:
+        if section.parent_path in wanted or section.path.startswith(f"{path}."):
+            wanted.add(section.path)
+    return wanted
 
 
 def _embedded_media_count(document: InboxDocument) -> int:
@@ -554,14 +593,20 @@ def make_plan_sections_executor(bound_index: Any | None = None):
             path = str(_value(item).get("section_path") or "")
             count_by_path[path] = count_by_path.get(path, 0) + 1
         cards = [_section_card(item, count_by_path) for item in sections]
-        cards.sort(key=lambda item: str(item.get("path") or ""))
+        cards.sort(key=lambda item: _path_sort_key(str(item.get("path") or "")))
         truncated = len(cards) > CARD_LIMIT
         shown = cards[:CARD_LIMIT]
         data = {"sections": shown, "items": shown}
         refs = empty_refs()
         refs["facts"] = [str(item.get("fact_ref")) for item in shown if item.get("fact_ref")]
+        warnings = (
+            [] if _value(docs[0]).get("parse_version") == PLAN_PARSE_VERSION
+            else [STALE_PARSE_WARNING]
+        )
         if not shown:
-            return wrap_empty("plan.sections", "施工方案侧：该方案没有章节。", data, refs=refs)
+            return wrap_empty(
+                "plan.sections", "施工方案侧：该方案没有章节。", data, refs=refs, warnings=warnings,
+            )
         summary = f"施工方案侧：方案目录 {len(cards)} 节。"
         if truncated:
             return wrap_truncated(
@@ -569,11 +614,13 @@ def make_plan_sections_executor(bound_index: Any | None = None):
                 counts=empty_counts(total=len(cards), returned=len(shown), truncated=True),
                 refs=refs,
                 page={"page": 1, "limit": CARD_LIMIT, "next": 2},
+                warnings=warnings,
             )
         return wrap_ok(
             "plan.sections", summary, data,
             counts=empty_counts(total=len(shown), returned=len(shown), truncated=False),
             refs=refs,
+            warnings=warnings,
         )
 
     execute_plan_sections.capability_id = "plan.sections"
@@ -809,6 +856,7 @@ def _intake_one(
         if (
             existing_sha
             and existing_sha == document.sha256
+            and _fact_payload(latest_doc).get("parse_version") == PLAN_PARSE_VERSION
             and _has_plan_structure_claims(writer, document.entry_id)
         ):
             return _reuse_existing_plan_facts(writer, document, latest_doc)
@@ -855,6 +903,7 @@ def _intake_one(
         "sha256": document.sha256,
         "bytes": document.bytes,
         "intake_playbook": "plan_intake",
+        "parse_version": PLAN_PARSE_VERSION,
         "parse_status": status,
         "section_count": len(parsed.sections),
         "paragraph_count": len(parsed.paragraphs),
@@ -886,8 +935,11 @@ def _intake_one(
             "fact_kind": "plan_section",
             "value": {
                 "inbox_entry_id": document.entry_id,
+                "parse_version": PLAN_PARSE_VERSION,
                 "path": section.path,
                 "title": section.title,
+                "label": section.label,
+                "trail": section.trail,
                 "level": section.level,
                 "parent_path": section.parent_path,
                 "char_start": section.char_start,
@@ -918,6 +970,7 @@ def _intake_one(
         )
         payload = {
             "inbox_entry_id": document.entry_id,
+            "parse_version": PLAN_PARSE_VERSION,
             "section_path": path,
             "paragraph_id": param["paragraph_id"],
             "char_start": param["char_start"],
@@ -965,6 +1018,7 @@ def _intake_one(
             "fact_kind": "plan_structure_claim",
             "value": {
                 "inbox_entry_id": document.entry_id,
+                "parse_version": PLAN_PARSE_VERSION,
                 "candidate": claim,
             },
             "source_revision_hash": revision,
@@ -984,6 +1038,7 @@ def _intake_one(
         fact_kind="plan_claim_coverage",
         value={
             "inbox_entry_id": document.entry_id,
+            "parse_version": PLAN_PARSE_VERSION,
             "status": "partial",
             "claim_count": len(claims),
             "unresolved_count": sum(bool(item.get("unresolved")) for item in claims),
@@ -1027,7 +1082,7 @@ def _reuse_existing_plan_facts(
             "plan_claim_coverage",
         ):
             for fact in facts_of_kind(kind):
-                if str(_fact_payload(fact).get("inbox_entry_id") or "") != entry_id:
+                if not _current_writer_fact(fact, entry_id, document.sha256):
                     continue
                 ref = str(fact.to_record()["record_id"])
                 if ref not in refs:
@@ -1040,12 +1095,42 @@ def _has_plan_structure_claims(writer: Any, entry_id: str) -> bool:
     if not callable(facts_of_kind):
         return False
     return any(
-        str(_fact_payload(fact).get("inbox_entry_id") or "") == entry_id
+        _current_writer_fact(fact, entry_id, None)
         for fact in facts_of_kind("plan_claim_coverage")
     )
 
 
+def _current_writer_fact(fact: Any, entry_id: str, sha256: str | None) -> bool:
+    payload = _fact_payload(fact)
+    if str(payload.get("inbox_entry_id") or "") != entry_id:
+        return False
+    if payload.get("parse_version") != PLAN_PARSE_VERSION:
+        return False
+    source = str(getattr(fact, "source_revision_hash", "") or "")
+    return not sha256 or not source or source == sha256
+
+
 def _latest_facts(index: Any, fact_kind: str, scope: RecordScope | None) -> list[dict[str, Any]]:
+    """Latest revision per stable key; plan facts only from each document's current parse.
+
+    Re-intake after a document or parser change writes new stable keys (paths
+    and offsets move) and leaves the old generation behind in append-only
+    Ground; those orphans must not resurface next to the current facts.
+    """
+
+    latest = _latest_by_stable_key(index, fact_kind, scope)
+    if fact_kind not in PLAN_FACT_KINDS or fact_kind == "plan_doc":
+        return latest
+    generations = {
+        str(_value(doc).get("inbox_entry_id") or ""): _plan_generation(doc)
+        for doc in _latest_by_stable_key(index, "plan_doc", scope)
+    }
+    return [item for item in latest if _in_current_generation(item, generations)]
+
+
+def _latest_by_stable_key(
+    index: Any, fact_kind: str, scope: RecordScope | None,
+) -> list[dict[str, Any]]:
     project = scope.project_ref if scope else None
     rows = _query_fact_rows(index, fact_kind, project)
     latest: dict[str, dict[str, Any]] = {}
@@ -1058,6 +1143,22 @@ def _latest_facts(index: Any, fact_kind: str, scope: RecordScope | None) -> list
         if current is None or int(record.get("revision") or 0) > int(current.get("revision") or 0):
             latest[key] = dict(record)
     return list(latest.values())
+
+
+def _plan_generation(record: Mapping[str, Any]) -> tuple[str, Any]:
+    return str(record.get("source_revision_hash") or ""), _value(record).get("parse_version")
+
+
+def _in_current_generation(
+    record: Mapping[str, Any], generations: Mapping[str, tuple[str, Any]],
+) -> bool:
+    current = generations.get(str(_value(record).get("inbox_entry_id") or ""))
+    if current is None:
+        return True
+    source, version = _plan_generation(record)
+    if version != current[1]:
+        return False
+    return not source or not current[0] or source == current[0]
 
 
 def _query_fact_rows(index: Any, fact_kind: str, project: str | None) -> list[dict[str, Any]]:
@@ -1213,7 +1314,7 @@ def _doc_card(record: Mapping[str, Any]) -> dict[str, Any]:
 def _section_card(record: Mapping[str, Any], counts: Mapping[str, int]) -> dict[str, Any]:
     value = _value(record)
     path = str(value.get("path") or "")
-    return {
+    card = {
         "path": path,
         "title": value.get("title"),
         "level": value.get("level"),
@@ -1221,6 +1322,15 @@ def _section_card(record: Mapping[str, Any], counts: Mapping[str, int]) -> dict[
         "param_count": counts.get(path, 0),
         "fact_ref": record.get("record_id"),
     }
+    if value.get("label"):
+        card["label"] = value.get("label")
+    if value.get("trail"):
+        card["trail"] = value.get("trail")
+    return card
+
+
+def _path_sort_key(path: str) -> tuple[Any, ...]:
+    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in path.split("."))
 
 
 def _hit_card(record: Mapping[str, Any]) -> dict[str, Any]:

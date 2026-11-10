@@ -95,6 +95,10 @@ class SessionEventStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path).expanduser().resolve()
+        # session_id → (last sequence, last event_hash), trusted only while the
+        # stream's fstat signature (taken under the lock) is the one it was built
+        # or advanced at; any other writer moves it and forces a full re-scan.
+        self._heads: tuple[tuple[int, ...], dict[str, tuple[int, str]]] | None = None
 
     def append(
         self,
@@ -114,11 +118,17 @@ class SessionEventStore:
         descriptor = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o644)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            events = self._read_and_recover_descriptor(descriptor)
-            self._validate_stream(events)
-            prior = [item for item in events if item.session_id == session_id]
-            sequence = len(prior) + 1
-            previous_hash = prior[-1].event_hash if prior else None
+            before = _descriptor_signature(descriptor)
+            cached = self._heads
+            if cached is not None and cached[0] == before:
+                heads = cached[1]
+            else:
+                events = self._read_and_recover_descriptor(descriptor)
+                self._validate_stream(events)
+                heads = {event.session_id: (event.sequence, event.event_hash) for event in events}
+                before = _descriptor_signature(descriptor)
+            last_sequence, previous_hash = heads.get(session_id, (0, None))
+            sequence = last_sequence + 1
             timestamp = datetime.now(timezone.utc).isoformat()
             incomplete = SessionEvent(
                 event_id=f"{session_id}:{sequence:08d}",
@@ -145,10 +155,16 @@ class SessionEventStore:
                 event_hash=canonical_hash(incomplete.to_dict(include_hash=False)),
             )
             raw = json.dumps(event.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
-            pending = memoryview(raw.encode("utf-8"))
+            encoded = raw.encode("utf-8")
+            pending = memoryview(encoded)
             while pending:
                 pending = pending[os.write(descriptor, pending) :]
             os.fsync(descriptor)
+            after = _descriptor_signature(descriptor)
+            if after[:2] == before[:2] and after[2] == before[2] + len(encoded):
+                self._heads = (after, {**heads, session_id: (sequence, event.event_hash)})
+            else:
+                self._heads = None
             return event
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
@@ -231,6 +247,11 @@ class SessionEventStore:
                 if event.previous_event_hash != previous_hash:
                     raise ValueError(f"broken event hash chain in session {session_id}")
                 previous_hash = event.event_hash
+
+
+def _descriptor_signature(descriptor: int) -> tuple[int, ...]:
+    stat = os.fstat(descriptor)
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 class ReplayEngine:

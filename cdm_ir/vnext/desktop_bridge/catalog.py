@@ -216,13 +216,23 @@ def sheet_drawing_id(path: Path, header: Mapping[str, Any]) -> str:
 
 
 def load_sheet_titles(root: Path) -> dict[str, str]:
-    titles: dict[str, str] = {}
+    return _sheet_context_values(root, "original_title")
+
+
+def load_sheet_numbers(root: Path) -> dict[str, str]:
+    """drawing id → title-block sheet number as written ("6/33")."""
+
+    return _sheet_context_values(root, "title_block_drawing_number")
+
+
+def _sheet_context_values(root: Path, field: str) -> dict[str, str]:
+    values: dict[str, str] = {}
     for row in iter_jsonl(root / "documents" / "sheet_contexts.jsonl"):
         drawing = str(row.get("drawing_number") or "").strip()
-        title = str(row.get("original_title") or "").strip()
-        if drawing and title and drawing not in titles:
-            titles[drawing] = title
-    return titles
+        value = str(row.get(field) or "").strip()
+        if drawing and value and drawing not in values:
+            values[drawing] = value
+    return values
 
 
 def default_view(root: Path, drawing_id: str, geometry_files: list[Path]) -> tuple[str, str | None]:
@@ -280,8 +290,11 @@ def list_projects(
 
 
 def list_sheets(outputs_dir: Path, project_id: str) -> dict[str, Any]:
+    from cdm_ir.review.evidence_boxes import formal_number_label
+
     root = project_root(outputs_dir, project_id)
     titles = load_sheet_titles(root)
+    numbers = load_sheet_numbers(root)
     sheets: list[dict[str, Any]] = []
     for path in sheet_package_paths(root):
         header = load_sheet_header(path)
@@ -290,7 +303,7 @@ def list_sheets(outputs_dir: Path, project_id: str) -> dict[str, Any]:
         kind, region_id = default_view(root, drawing_id, geos)
         title = str(header.get("title") or "").strip() or titles.get(drawing_id) or drawing_id
         scale = header.get("scale_factor")
-        sheets.append({
+        row = {
             "drawing_id": drawing_id,
             "sheet_ref": str(header.get("sheet_id") or "") or None,
             "title": title,
@@ -300,7 +313,14 @@ def list_sheets(outputs_dir: Path, project_id: str) -> dict[str, Any]:
             "working_set_count": len(geos),
             "default_kind": kind,
             "default_region_id": region_id,
-        })
+        }
+        number = (
+            str(header.get("title_block_drawing_number") or "").strip()
+            or numbers.get(drawing_id, "")
+        )
+        if number:
+            row["title_block_drawing_number"] = formal_number_label(number)
+        sheets.append(row)
     return {"project_id": project_id, "sheets": sheets}
 
 

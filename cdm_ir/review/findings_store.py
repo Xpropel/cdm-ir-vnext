@@ -387,9 +387,15 @@ def finding_http_row(
     record: Mapping[str, Any],
     *,
     drawing_id: str | None = None,
+    drawing_numbers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """``GET /review/findings`` row: display item + entry/status + per-drawing evidence."""
+    """``GET /review/findings`` row: display item + entry/status + per-drawing evidence.
 
+    ``drawing_numbers`` maps drawing_id → formal sheet number ("06/33"); evidence
+    items carry ``drawing_number`` = None when the sheet number is unknown.
+    """
+
+    numbers = drawing_numbers or {}
     row = finding_display_item(record, drawing_id=drawing_id)
     row["inbox_entry_id"] = record.get("inbox_entry_id")
     row["recorded_at"] = record.get("recorded_at")
@@ -397,6 +403,7 @@ def finding_http_row(
     row["evidence"] = [
         {
             "drawing_id": item.get("drawing_id"),
+            "drawing_number": numbers.get(str(item.get("drawing_id") or "")) or None,
             "drawing_title": item.get("drawing_title"),
             "handles": list(item.get("handles") or ()),
             "note": item.get("note"),

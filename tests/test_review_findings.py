@@ -693,6 +693,54 @@ class DocumentsAndLocateTests(ReviewFixture):
         generic = locate({"inbox_entry_id": ENTRY_ID, "query": "混凝土"}, tool_context())
         self.assertEqual(generic["status"], "empty")
 
+    def test_locate_prefers_handles_drops_blobs_and_merges_lines(self) -> None:
+        twin = "ground.structure-extraction-candidate:" + "8" * 32 + "@1"
+        blob = "ground.structure-extraction-candidate:" + "9" * 32 + "@1"
+        bare = "ground.structure-extraction-candidate:" + "a" * 32 + "@1"
+        rebar = "ground.structure-extraction-candidate:" + "b" * 32 + "@1"
+        index = FakeGroundIndex(ground_records() + [
+            candidate(twin, "6D8D4", "6B8DD", "1. 筏板混凝土等级C35,厚度为600mm,", "geometry.thickness", "600"),
+            candidate(blob, "84944", None, "C35 C30 HRB400 300 2017 说明", "note.text", "C35 C30"),
+            candidate(bare, "84944", "93FB0", "图纸目录 300 2017", "note.text", "300"),
+            candidate(rebar, "6D8D4", "6B8E0", "20%%13225 底筋", "rebar.spec", "20%%13225"),
+        ])
+        locate = make_plan_locate_executor(
+            plan_inbox=self.inbox, compiler_outputs_dir=self.outputs, bound_index=index,
+        )
+        parsed = parse_inbox_document_cached(self.document)
+        paragraph = next(p for p in parsed.paragraphs if p.text.startswith("基础筏板"))
+        result = locate({"inbox_entry_id": ENTRY_ID, "paragraph_id": paragraph.paragraph_id}, tool_context())
+        candidates = result["data"]["candidates"]
+        refs = [item["fact_ref"] for item in candidates]
+        self.assertTrue(candidates)
+        self.assertTrue(all(item["handles"] for item in candidates), candidates)
+        self.assertNotIn(blob, refs)
+        self.assertNotIn(FACT_OUTSIDE, refs)
+        self.assertNotIn(twin, refs)
+        slab = next(item for item in candidates if item["fact_ref"] == FACT_SLAB)
+        self.assertEqual(slab["handles"], ["6B8DC", "6B8DD"])
+        lines = [(item["drawing_id"], item["raw_text"]) for item in candidates]
+        self.assertEqual(len(lines), len(set(lines)))
+        self.assertEqual(candidates[0]["match"], "term")
+
+        only_literal = locate({"inbox_entry_id": ENTRY_ID, "query": "C30"}, tool_context())
+        self.assertEqual(
+            [(item["fact_ref"], item["handles"], item["match"]) for item in only_literal["data"]["candidates"]],
+            [(blob, [], "literal")],
+        )
+        self.assertEqual(locate({"inbox_entry_id": ENTRY_ID, "query": "300 2017"}, tool_context())["status"], "empty")
+        self.assertEqual(locate({"inbox_entry_id": ENTRY_ID, "query": "粉煤灰掺量20%"}, tool_context())["status"], "empty")
+
+    def test_cad_control_codes_read_as_symbols(self) -> None:
+        from cdm_ir.capabilities.plan_documents_tools import cad_plain_text, match_tokens
+
+        self.assertEqual(cad_plain_text("3%%13925"), "3Φ25")
+        self.assertEqual(cad_plain_text("%%c12@150 %%p0.000 90%%d 50%%%"), "Φ12@150 ±0.000 90° 50%")
+        tokens = match_tokens("板厚 300，2017 年版，柱 KZ-1 标高 -3.100，C35 P6 600mm")
+        self.assertEqual(tokens.codes, ("kz-1", "c35", "p6"))
+        self.assertEqual(tokens.units, ("600mm",))
+        self.assertEqual(tokens.numbers, ("-3.100",))
+
     def test_locate_errors(self) -> None:
         locate = make_plan_locate_executor(
             plan_inbox=self.inbox, compiler_outputs_dir=self.outputs, bound_index=self.index,
@@ -982,7 +1030,11 @@ class HttpRouteTests(unittest.TestCase):
         self.assertLessEqual(SPEC_ITEM_KEYS | {"inbox_entry_id", "recorded_at", "status", "evidence"}, set(row))
         self.assertEqual(row["boxes"], [[100.0, 199.0, 190.0, 212.0]])
         self.assertEqual([item["drawing_id"] for item in row["evidence"]], ["6D8D4"])
-        self.assertEqual(set(row["evidence"][0]), {"drawing_id", "drawing_title", "handles", "note", "boxes"})
+        self.assertEqual(
+            set(row["evidence"][0]),
+            {"drawing_id", "drawing_number", "drawing_title", "handles", "note", "boxes"},
+        )
+        self.assertEqual(row["evidence"][0]["drawing_number"], "06/33")
 
     def test_findings_route_accepts_formal_drawing_number(self) -> None:
         result = self.get(f"/api/v1/projects/{PROJECT_ID}/review/findings", {"drawing_id": "01/33"})

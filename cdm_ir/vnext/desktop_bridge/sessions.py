@@ -65,7 +65,7 @@ DESKTOP_INDEX = "desktop-index.jsonl"
 CHAT_KIND = "chat"
 TITLE_NEW = "新对话"
 TITLE_CHARS = 40
-DEFAULT_SESSION_TIMEOUT = 180
+DEFAULT_SESSION_TIMEOUT = 600
 KERNEL_LEGACY = "legacy"
 KERNEL_DSH = "dsh"
 AGENT_PRESET_DRAWING = "drawing"
@@ -1138,6 +1138,7 @@ class SessionHub:
         self._building_model_import_threads: dict[str, threading.Thread] = {}
         self._building_model_imports: dict[str, dict[str, Any]] = {}
         self._resolve_warmups: dict[str, dict[str, Any]] = {}
+        self._plan_reparse_projects: set[str] = set()
         self._runtime_load_locks: dict[str, threading.Lock] = {}
         self._prewarm_thread: threading.Thread | None = None
         # Last head_sequence seen per session; only maintained while the
@@ -1188,6 +1189,7 @@ class SessionHub:
             self._maybe_intake(project_id, runtime)
             with self._lock:
                 self._runtimes[project_id] = runtime
+            self._schedule_plan_reparse(project_id, runtime)
         self._schedule_resolve_warmup(project_id, runtime)
         self._schedule_building_model_import(project_id, runtime)
         return runtime
@@ -1254,6 +1256,61 @@ class SessionHub:
     def building_model_import_status(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {key: dict(value) for key, value in self._building_model_imports.items()}
+
+    def _schedule_plan_reparse(self, project_id: str, runtime: ProjectRuntime) -> None:
+        """Re-run plan intake, once per process, for plans parsed by an older parser.
+
+        plan.read / plan.locate / review findings parse the document live, while
+        plan.sections / plan.search read intake facts; a parser upgrade must not
+        leave the two disagreeing until someone re-uploads the plan.
+        """
+
+        with self._lock:
+            if project_id in self._plan_reparse_projects:
+                return
+            self._plan_reparse_projects.add(project_id)
+        threading.Thread(
+            target=self._plan_reparse_safe,
+            args=(project_id, runtime),
+            daemon=True,
+            name=f"plan-reparse-{project_id}",
+        ).start()
+
+    def _plan_reparse_safe(self, project_id: str, runtime: ProjectRuntime) -> None:
+        from cdm_ir.harness.contracts import StopReason
+        from cdm_ir.vnext.inbox import record_plan_intake_status
+
+        try:
+            entries = runtime.plan_entries_needing_reparse()
+        except Exception:
+            logger.warning("plan parse-version probe failed for %s", project_id, exc_info=True)
+            return
+        for entry_id in entries:
+            try:
+                if runtime.plan_inbox().get_document(entry_id) is None:
+                    continue
+                record_plan_intake_status(runtime.layout, entry_id, "running")
+                result = runtime.run_plan_intake(inbox_entry_id=entry_id)
+                stop_reason = getattr(result, "stop_reason", None)
+                if stop_reason is StopReason.COMPLETED:
+                    record_plan_intake_status(runtime.layout, entry_id, "completed")
+                else:
+                    reason = getattr(stop_reason, "value", None) or str(stop_reason)
+                    record_plan_intake_status(
+                        runtime.layout, entry_id, "failed", error=f"stop_reason={reason}",
+                    )
+            except Exception as error:
+                logger.warning(
+                    "plan re-parse failed project=%s entry=%s", project_id, entry_id,
+                    exc_info=True,
+                )
+                try:
+                    record_plan_intake_status(
+                        runtime.layout, entry_id, "failed",
+                        error=f"{type(error).__name__}: {error}",
+                    )
+                except OSError:
+                    pass
 
     def _schedule_building_model_import(
         self, project_id: str, runtime: ProjectRuntime

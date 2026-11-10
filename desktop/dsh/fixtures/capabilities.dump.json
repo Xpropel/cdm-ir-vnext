@@ -16115,7 +16115,7 @@
         }
       },
       "l2_hint": "",
-      "timeout_seconds": 30,
+      "timeout_seconds": 300,
       "read_only": false,
       "concurrency_safe": false,
       "idempotent": true,
@@ -16781,7 +16781,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、尺寸等，≤200 字），二者至少一个；可选 drawing_ids、limit 1～20（默认 10）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]；match=term 为术语/构件号命中，literal 为数字/文字命中。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选或 review.drawing_evidence_for_plan 返回的 handles / fact_refs 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
+      "l2_hint": "# when_to_use\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、带单位尺寸等，≤200 字），二者至少一个；可选 drawing_ids、limit 1～20（默认 10）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]。只按具体字面量（C35、P6、BPB01、600mm、-3.100m 等）和专业术语对应，裸数字不算；同一图同一行文字只给一条（handles 已合并）。排序：有 handle 且术语/构件号命中的在前，其次有 handle 的字面量命中，再次无 handle 的术语命中；无 handle 的纯字面量命中只在别无候选时给出。match=term 为与方案段共享构件号或专业术语（可能同时命中数值），literal 为只命中编号/带单位数值。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选或 review.drawing_evidence_for_plan 返回的 handles / fact_refs 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -16790,7 +16790,7 @@
     },
     {
       "capability_id": "plan.read",
-      "purpose": "read paginated source-grounded plan paragraphs without extracting plan parameters",
+      "purpose": "read paginated source-grounded plan paragraphs without extracting plan parameters; 每页 limit 最多 50，超出按 50 返回",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -16811,8 +16811,7 @@
           },
           "limit": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 50
+            "minimum": 1
           },
           "section": {
             "type": "string"
@@ -17181,7 +17180,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n模型需要阅读已入库技术方案原文时调用。先用 plan.list 或 ui.catalog.documents 取得 inbox_entry_id，再按 offset 分页读取，直到 data.page.next_offset 为 null；只读某一章时传 section（章节号，如 \"3.1\"）。返回文本段、表格行、章节路径和可复用的 anchor_text；这些是文档阅读内容，不是图纸事实或预先抽取的方案参数。\n\n# do_not\n不要把方案原文写入图纸 Ground，不要从方案值推断图纸参数。reading_coverage.embedded_images=not_transcribed 时，若模型没有直接获得原始文档的视觉输入，必须声明图片内容未覆盖。",
+      "l2_hint": "# when_to_use\n模型需要阅读已入库技术方案原文时调用。先用 plan.list 或 ui.catalog.documents 取得 inbox_entry_id，再按 offset 分页读取，直到 data.page.next_offset 为 null；每页 limit 最多 50（传更大值按 50 返回）。只读某一章时传 section（章节号如 \"3\" 或 \"3.1\"，也可传章节标题如 \"3.1混凝土质量要求\"），章包含其下各小节。每段返回 section_path（章节号）、section（所在章节标题，记录问题时原样填 plan_anchor.section）、文本、表格行和可复用的 anchor_text；data.sections 给出本页章节的完整路径（如 \"三、施工部署/3.1混凝土质量要求\"）。这些是文档阅读内容，不是图纸事实或预先抽取的方案参数。\n\n# do_not\n不要把方案原文写入图纸 Ground，不要从方案值推断图纸参数。reading_coverage.embedded_images=not_transcribed 时，若模型没有直接获得原始文档的视觉输入，必须声明图片内容未覆盖。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
