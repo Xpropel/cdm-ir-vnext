@@ -74,8 +74,18 @@
     compaction: true
     toolResultPruner: true
   config:
+    # 同 drawing preset：比例阈值吃满 1M 窗口；两条 DeepSeek 原生路由的摘要上限 65536，
+    # 溢出恢复时摘要请求仍在 1048576 窗口内（输入 + max_tokens 超窗会被直接拒绝）。
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
+      config:
+        modelPolicies:
+          - provider: deepseek-official
+            model: deepseek-flash
+            maxTokens: 65536
+          - provider: deepseek-official
+            model: deepseek-v4-pro
+            maxTokens: 65536
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'
@@ -99,12 +109,17 @@
     - id: tool-subagent-list-agents
       name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
 
+    # 同 drawing preset：子智能体固定 V4.1 Flash 原生路由和输出上限。
     - id: tool-subagent
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: spawn
         toolName: subagent
         backgroundMode: continuable
+        agentOptions:
+          provider: deepseek-official
+          model: deepseek-flash
+          maxTokens: 131072
 
     - id: tool-subagent-fork
       name: '@deepseek-ai/dsh-tool-subagent'
@@ -112,6 +127,10 @@
         provider: fork
         toolName: subagent_fork
         backgroundMode: continuable
+        agentOptions:
+          provider: deepseek-official
+          model: deepseek-flash
+          maxTokens: 131072
 
     - id: tool-subagent-codex
       name: '@deepseek-ai/dsh-tool-subagent'

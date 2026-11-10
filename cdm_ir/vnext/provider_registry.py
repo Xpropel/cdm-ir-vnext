@@ -55,10 +55,14 @@ BUILTIN_DEEPSEEK_ORDER = (
     "deepseek-v4-pro",
 )
 DEEPSEEK_DISPLAY_NAMES = {
-    "deepseek-chat": "DeepSeek Chat（官方现名 deepseek-v4-flash）",
+    "deepseek-chat": "DeepSeek Chat（旧名，官方现名 deepseek-flash）",
     "deepseek-reasoner": "DeepSeek Reasoner",
-    "deepseek-v4-flash": "DeepSeek V4 Flash",
+    "deepseek-v4-flash": "DeepSeek V4.1 Flash",
     "deepseek-v4-pro": "DeepSeek V4 Pro",
+}
+# Catalogue id -> API model id where they differ (GET /models lists deepseek-flash, not deepseek-v4-flash).
+DEEPSEEK_WIRE_MODELS = {
+    "deepseek-v4-flash": "deepseek-flash",
 }
 
 
@@ -310,7 +314,7 @@ def catalog_providers() -> list[dict[str, Any]]:
             "display_name": DEEPSEEK_DISPLAY_NAMES[provider_id],
             "kind": "deepseek",
             "available": deepseek_ok,
-            "model": provider_id,
+            "model": DEEPSEEK_WIRE_MODELS.get(provider_id, provider_id),
         })
     for record in overrides.values():
         rows.append({

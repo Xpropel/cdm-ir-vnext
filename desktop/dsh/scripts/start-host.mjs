@@ -3,17 +3,21 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
+  constants as fsConstants,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dshRpc, hostDescribeOk, waitForHost } from './rpc.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -51,37 +55,290 @@ const QWEN_PROVIDERS = [
 ]
 
 // DeepSeek 官方 OpenAI 兼容端点：模型 id "deepseek-flash" 即 DeepSeek-V4.1-Flash。
+// Cadh 会话跑在原生 llm-deepseek 路由 deepseek-official 上（cordis.patch.yml）。这条 pi-ai 路由
+// 只是旧会话日志里记的路由，也是桥模型目录里 provider id deepseek-v4-flash 的来源：pi-ai 对
+// deepseek.com 发 max_completion_tokens，DeepSeek 不执行，maxTokens 在这里只是能力声明。
 const DEEPSEEK_PROVIDERS = [
-  { id: 'deepseek-v4-flash', displayName: 'DeepSeek V4.1 Flash', model: 'deepseek-flash', contextWindow: 1048576, maxTokens: 32768, apiKeyEnv: 'DEEPSEEK_API_KEY', baseURL: 'https://api.deepseek.com' },
+  {
+    id: 'deepseek-v4-flash',
+    displayName: 'DeepSeek V4.1 Flash（旧路由）',
+    model: 'deepseek-flash',
+    contextWindow: 1048576,
+    maxTokens: 131072,
+    reasoning: 'max',
+    reasoningEfforts: { off: null, high: 'high', max: 'max' },
+    apiKeyEnv: 'DEEPSEEK_API_KEY',
+    baseURL: 'https://api.deepseek.com',
+  },
 ]
 
 const LLM_PROVIDERS = [...QWEN_PROVIDERS, ...DEEPSEEK_PROVIDERS]
 
-function providerYaml(item) {
-  return `    ${item.id}:
-      displayName: ${item.displayName}
-      apiKeyEnv: ${item.apiKeyEnv}
-      api: openai-completions
-      baseURL: ${item.baseURL}
-      models:
-        - id: ${item.model}
-          name: ${item.model}
-          contextWindow: ${item.contextWindow}
-          maxTokens: ${item.maxTokens}
-`
+function providerSection(item) {
+  return {
+    displayName: item.displayName,
+    apiKeyEnv: item.apiKeyEnv,
+    api: 'openai-completions',
+    baseURL: item.baseURL,
+    ...item.reasoning === undefined ? {} : { reasoning: item.reasoning },
+    models: [{
+      id: item.model,
+      name: item.model,
+      contextWindow: item.contextWindow,
+      maxTokens: item.maxTokens,
+      ...item.reasoningEfforts === undefined ? {} : { reasoningEfforts: { ...item.reasoningEfforts } },
+    }],
+  }
 }
 
-const SETTINGS_BLOCK = `llm-pi-ai:
-  providers:
-${LLM_PROVIDERS.map(providerYaml).join('')}`
+const MANAGED_SECTIONS = {
+  'ui-theme': { preference: 'dark' },
+  'agent-loop': { maxParallelToolCalls: 4 },
+}
 
-const THEME_BLOCK = `ui-theme:
-  preference: dark
-`
+// 2026-11-10 的一次性迁移：老板定的 V4.1 Flash / 思考 max / 输出 128K。只改仍等于旧托管值的字段
+// （HEAD 版本写的是 maxTokens 32768、显示名 "DeepSeek V4.1 Flash"、没有思考字段），并把 harness
+// 记下的 pi-ai 默认路由迁到原生路由。做过一次就记进 SETTINGS_MIGRATIONS_FILE，此后用户在 pi-ai 路由
+// 或更低强度上的选择不再被改写。
+export const SETTINGS_MIGRATION_ID = '2026-11-10-deepseek-v41-flash-max'
+export const SETTINGS_MIGRATIONS_FILE = '.cadh-settings-migrations.json'
+const LEGACY_DEEPSEEK = {
+  provider: 'deepseek-v4-flash',
+  model: 'deepseek-flash',
+  displayName: 'DeepSeek V4.1 Flash',
+  maxTokens: 32768,
+}
+const NATIVE_DEFAULT_PROVIDER = 'deepseek-official'
 
-const AGENT_LOOP_BLOCK = `agent-loop:
-  maxParallelToolCalls: 4
-`
+let yamlModule
+function yamlLib() {
+  yamlModule ??= createRequire(join(VENDOR, 'packages', 'settings', 'settings-file', 'package.json'))('yaml')
+  return yamlModule
+}
+
+function freshSettings() {
+  return {
+    'llm-pi-ai': { providers: Object.fromEntries(LLM_PROVIDERS.map((item) => [item.id, providerSection(item)])) },
+    ...structuredClone(MANAGED_SECTIONS),
+  }
+}
+
+// One bad indent cascades into a hundred parse errors; the first few locate it.
+const SHOWN_YAML_ERRORS = 3
+
+function describeYamlErrors(errors) {
+  const shown = errors.slice(0, SHOWN_YAML_ERRORS).map((error) => {
+    const at = error.linePos?.[0]
+    return at === undefined ? error.code : `${error.code} 第 ${String(at.line)} 行第 ${String(at.col)} 列`
+  })
+  if (errors.length > shown.length) shown.push(`共 ${String(errors.length)} 处，后面的多是前面的连锁反应`)
+  return shown.join('；')
+}
+
+/**
+ * Plan the settings.yaml upgrade for one start. Pure: the caller owns the file, the lock and the marker.
+ * @param {string | null} current - document text, or null when the file is missing.
+ * @param {{ migrated?: boolean }} [options] - migrated: the one-time migration already ran in this home.
+ * @returns {{ text: string, changed: boolean, fatal: boolean, problems: string[], edits: string[] }}
+ */
+export function migrateSettingsText(current, { migrated = false } = {}) {
+  const YAML = yamlLib()
+  if (current === null) {
+    return { text: new YAML.Document(freshSettings()).toString(), changed: true, fatal: false, problems: [], edits: ['create'] }
+  }
+  const bom = current.startsWith('\uFEFF')
+  const body = bom ? current.slice(1) : current
+  const crlf = body.includes('\r\n')
+  const doc = YAML.parseDocument(body, { prettyErrors: true })
+  const unchanged = (problems, fatal) => ({ text: current, changed: false, fatal, problems, edits: [] })
+  if (doc.errors.length > 0) {
+    return unchanged([`settings.yaml 不是合法 YAML（${describeYamlErrors(doc.errors)}），未迁移、未改动；对话内核读它会启动失败，请修正或移走后重启`], true)
+  }
+  if (doc.contents !== null && !YAML.isMap(doc.contents)) {
+    return unchanged(['settings.yaml 的根不是映射，未迁移、未改动；对话内核读它会启动失败，请修正或移走后重启'], true)
+  }
+  if (doc.contents === null) doc.contents = doc.createNode({})
+  const root = doc.contents
+  const problems = []
+  const edits = []
+  const isAbsent = (node) => node === undefined || (YAML.isScalar(node) && node.value === null)
+
+  let providers
+  let piAiAdded = false
+  const piAi = root.get('llm-pi-ai', true)
+  if (isAbsent(piAi)) {
+    root.set('llm-pi-ai', doc.createNode({ providers: {} }))
+    piAiAdded = true
+    edits.push('llm-pi-ai')
+  } else if (!YAML.isMap(piAi)) {
+    problems.push('llm-pi-ai 不是映射，托管路由未补')
+  }
+  const section = root.get('llm-pi-ai', true)
+  if (YAML.isMap(section)) {
+    const found = section.get('providers', true)
+    if (isAbsent(found)) {
+      section.set('providers', doc.createNode({}))
+      if (!piAiAdded) edits.push('llm-pi-ai.providers')
+    } else if (!YAML.isMap(found)) {
+      problems.push('llm-pi-ai.providers 不是映射，托管路由未补')
+    }
+    providers = YAML.isMap(section.get('providers', true)) ? section.get('providers', true) : undefined
+  }
+  const addedRoutes = new Set()
+  for (const item of providers === undefined ? [] : LLM_PROVIDERS) {
+    if (providers.has(item.id)) continue
+    providers.set(item.id, doc.createNode(providerSection(item)))
+    addedRoutes.add(item.id)
+    edits.push(`llm-pi-ai.providers.${item.id}`)
+  }
+  for (const [name, value] of Object.entries(MANAGED_SECTIONS)) {
+    if (root.has(name)) continue
+    root.set(name, doc.createNode(value))
+    edits.push(name)
+  }
+
+  if (!migrated) {
+    const route = providers?.get(LEGACY_DEEPSEEK.provider, true)
+    if (YAML.isMap(route) && !addedRoutes.has(LEGACY_DEEPSEEK.provider)) {
+      const managed = DEEPSEEK_PROVIDERS[0]
+      const prefix = `llm-pi-ai.providers.${LEGACY_DEEPSEEK.provider}`
+      if (route.get('displayName') === LEGACY_DEEPSEEK.displayName) {
+        route.set('displayName', managed.displayName)
+        edits.push(`${prefix}.displayName`)
+      }
+      if (!route.has('reasoning')) {
+        route.set('reasoning', managed.reasoning)
+        edits.push(`${prefix}.reasoning`)
+      }
+      const models = route.get('models', true)
+      for (const model of YAML.isSeq(models) ? models.items : []) {
+        if (!YAML.isMap(model) || model.get('id') !== LEGACY_DEEPSEEK.model) continue
+        if (model.get('maxTokens') === LEGACY_DEEPSEEK.maxTokens) {
+          model.set('maxTokens', managed.maxTokens)
+          edits.push(`${prefix}.models[${LEGACY_DEEPSEEK.model}].maxTokens`)
+        }
+        if (!model.has('reasoningEfforts')) {
+          model.set('reasoningEfforts', doc.createNode({ ...managed.reasoningEfforts }))
+          edits.push(`${prefix}.models[${LEGACY_DEEPSEEK.model}].reasoningEfforts`)
+        }
+      }
+    }
+    // pi-ai 路由不执行 max_tokens；用户显式写过的 reasoningEffort 原样保留。
+    const selected = root.get('agent-default-model', true)
+    if (YAML.isMap(selected)
+      && selected.get('provider') === LEGACY_DEEPSEEK.provider
+      && selected.get('model') === LEGACY_DEEPSEEK.model) {
+      selected.set('provider', NATIVE_DEFAULT_PROVIDER)
+      edits.push('agent-default-model.provider')
+    }
+  }
+
+  if (edits.length === 0) return { text: current, changed: false, fatal: false, problems, edits }
+  let text = doc.toString()
+  if (crlf) text = text.replace(/\r?\n/g, '\r\n')
+  if (bom) text = `\uFEFF${text}`
+  return { text, changed: text !== current, fatal: false, problems, edits }
+}
+
+function readMigrations(path) {
+  if (!existsSync(path)) return []
+  try {
+    const applied = JSON.parse(readFileSync(path, 'utf8'))?.applied
+    return Array.isArray(applied) ? applied.filter((item) => typeof item === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+// The harness's lock wait has no error code, only this message.
+const LOCK_TIMEOUT = /timed out waiting for the writer lock/
+
+function lockOwner(lockPath) {
+  try {
+    const pid = Number.parseInt(readFileSync(lockPath, 'utf8'), 10)
+    return Number.isInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Upgrade <home>/settings.yaml in place. The plan is made without the lock (the harness commits by
+ * rename, so a reader never sees half a file); only a start with something to write takes the
+ * harness's writer lock and plans again inside it, so a leftover settings.yaml.lock stops only a
+ * start that has to write. Writes go to a temp file and are renamed, the pre-migration document is
+ * kept once as settings.yaml.<id>.bak, and the one-time step is recorded in the migrations file.
+ * A document the harness could not parse is left untouched.
+ * @param {string} [home] - agent home holding settings.yaml.
+ * @returns {Promise<ReturnType<typeof migrateSettingsText>>}
+ */
+export async function ensureSettings(home = DSH_HOME) {
+  const path = join(home, 'settings.yaml')
+  const lockPath = `${path}.lock`
+  const markerPath = join(home, SETTINGS_MIGRATIONS_FILE)
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  const plan = () => {
+    const applied = readMigrations(markerPath)
+    const migrated = applied.includes(SETTINGS_MIGRATION_ID)
+    const current = existsSync(path) ? readFileSync(path, 'utf8') : null
+    return { applied, migrated, current, result: migrateSettingsText(current, { migrated }) }
+  }
+  const report = (result) => {
+    for (const problem of result.problems) console.warn(`Cadh settings: ${path}: ${problem}`)
+    return result
+  }
+
+  const outside = plan()
+  if (outside.result.fatal || (outside.migrated && !outside.result.changed)) {
+    const owner = existsSync(lockPath) ? lockOwner(lockPath) : null
+    if (owner !== null && !pidAlive(owner)) {
+      console.warn(`Cadh settings: 发现残留的写锁 ${lockPath}（记录的进程 ${String(owner)} 已不在运行）。`
+        + '这次启动不用改写 settings.yaml，照常启动；但对话内核之后保存默认模型等设置会等锁超时、保存不上。'
+        + '确认没有对话内核在运行后删除该 .lock。')
+    }
+    return report(outside.result)
+  }
+
+  const { withFileLock, writeFileAtomic } = await import(
+    pathToFileURL(join(VENDOR, 'packages', 'util', 'atomic-write', 'lib', 'index.js')).href
+  )
+  try {
+    return await withFileLock(path, async () => {
+      const { applied, migrated, current, result } = plan()
+      report(result)
+      if (result.fatal) return result
+      if (result.changed) {
+        if (current !== null && current.trim() !== '' && !migrated) {
+          const backup = `${path}.${SETTINGS_MIGRATION_ID}.bak`
+          if (!existsSync(backup)) {
+            copyFileSync(path, backup, fsConstants.COPYFILE_EXCL)
+            chmodSync(backup, 0o600)
+          }
+        }
+        await writeFileAtomic(path, result.text, { mode: 0o600, dirMode: 0o700 })
+        console.log(`Cadh settings: ${path}: ${result.edits.join(', ')}`)
+      }
+      if (!migrated) {
+        const record = { applied: [...applied, SETTINGS_MIGRATION_ID] }
+        await writeFileAtomic(markerPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+      }
+      return result
+    })
+  } catch (error) {
+    if (!(error instanceof Error) || !LOCK_TIMEOUT.test(error.message)) throw error
+    const owner = lockOwner(lockPath)
+    const holder = owner === null ? '' : `（记录的进程 ${String(owner)} ${pidAlive(owner) ? '仍在运行' : '已不在运行'}）`
+    return report({
+      ...outside.result,
+      changed: false,
+      fatal: true,
+      problems: [
+        ...outside.result.problems,
+        `settings.yaml 需要改写，但写锁 ${lockPath} 一直被占用${holder}，未改动；确认没有对话内核在运行后删除该 .lock 再启动`,
+      ],
+    })
+  }
+}
 
 function substitute(text) {
   return text
@@ -113,34 +370,6 @@ function syncProfile() {
     )
   }
   return dest
-}
-
-function ensureSettings() {
-  const path = join(DSH_HOME, 'settings.yaml')
-  mkdirSync(DSH_HOME, { recursive: true })
-  if (!existsSync(path)) {
-    writeFileSync(path, `${SETTINGS_BLOCK}\n${THEME_BLOCK}\n${AGENT_LOOP_BLOCK}`)
-    chmodSync(path, 0o600)
-    return
-  }
-  const current = readFileSync(path, 'utf8')
-  let next = current
-  if (!next.includes('llm-pi-ai:')) {
-    next = `${next.trimEnd()}\n\n${SETTINGS_BLOCK}`
-  } else {
-    for (const item of LLM_PROVIDERS) {
-      if (!next.includes(`${item.id}:`)) {
-        next = next.replace('  providers:\n', `  providers:\n${providerYaml(item)}`)
-      }
-    }
-  }
-  if (!next.includes('ui-theme:')) {
-    next = `${next.trimEnd()}\n\n${THEME_BLOCK}`
-  }
-  if (!next.includes('agent-loop:')) {
-    next = `${next.trimEnd()}\n\n${AGENT_LOOP_BLOCK}`
-  }
-  if (next !== current) writeFileSync(path, next)
 }
 
 function credentialKey(slot, envName) {
@@ -294,7 +523,8 @@ async function start() {
 
   const registration = { registration: registrationFingerprint(), startedAt: new Date().toISOString() }
   syncProfile()
-  ensureSettings()
+  const settings = await ensureSettings()
+  if (settings.fatal) throw new Error(`Cadh 对话内核未启动：${settings.problems.join('；')}`)
   const dashscope = credentialKey('dashscope', 'DASHSCOPE_API_KEY')
   const deepseek = credentialKey('deepseek', 'DEEPSEEK_API_KEY')
   const { bin } = findDshBin()
@@ -340,11 +570,22 @@ async function start() {
   console.log(`Cadh agent ready ${ORIGIN} pid=${String(child.pid)} version=${describe?.version || '?'} registration=${registration.registration}`)
 }
 
-if (process.argv.includes('--stop')) {
-  await stop()
-  console.log('Cadh agent stopped')
-} else if (process.argv.includes('--check-registration')) {
-  process.exitCode = checkRegistration()
-} else {
-  await start()
+function isMainModule() {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (isMainModule()) {
+  if (process.argv.includes('--stop')) {
+    await stop()
+    console.log('Cadh agent stopped')
+  } else if (process.argv.includes('--check-registration')) {
+    process.exitCode = checkRegistration()
+  } else {
+    await start()
+  }
 }

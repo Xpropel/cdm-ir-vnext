@@ -256,10 +256,287 @@ class TimeoutTests(unittest.TestCase):
         from cdm_ir.capabilities.catalog import _catalog_specs
         from cdm_ir.vnext.desktop_bridge.sessions import DEFAULT_SESSION_TIMEOUT, TIMEOUT_MAX
 
-        self.assertEqual(DEFAULT_SESSION_TIMEOUT, 600)
+        self.assertEqual(DEFAULT_SESSION_TIMEOUT, 900)
+        self.assertEqual(TIMEOUT_MAX, 900)
         self.assertLessEqual(DEFAULT_SESSION_TIMEOUT, TIMEOUT_MAX)
         intake = next(spec for spec, _d, _e in _catalog_specs() if spec.capability_id == "plan.intake")
         self.assertEqual(intake.timeout_seconds, 300)
+
+    def test_timeout_bounds_follow_the_constants(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import BridgeError, parse_timeout_seconds
+
+        self.assertEqual(parse_timeout_seconds(900), 900)
+        self.assertEqual(parse_timeout_seconds("600"), 600)
+        with self.assertRaises(BridgeError) as raised:
+            parse_timeout_seconds(901)
+        self.assertIn("15-900", raised.exception.message)
+        with self.assertRaises(BridgeError) as raised:
+            parse_timeout_seconds(1.5)
+        self.assertIn("15-900", raised.exception.message)
+
+
+class DeepSeekFlashCatalogTests(unittest.TestCase):
+    def test_v41_flash_runs_on_the_native_route(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import dsh_model_selection
+
+        self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-official", "deepseek-flash"))
+        self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-official", "deepseek-v4-pro"))
+
+    def test_registry_row_names_the_wire_model(self) -> None:
+        from cdm_ir.vnext.provider_registry import catalog_providers
+
+        row = next(item for item in catalog_providers() if item["id"] == "deepseek-v4-flash")
+        self.assertEqual(row["display_name"], "DeepSeek V4.1 Flash")
+        self.assertEqual(row["model"], "deepseek-flash")
+
+    def test_host_rows_keep_the_native_route_name(self) -> None:
+        from cdm_ir.vnext.provider_health import overlay_health
+
+        rows = overlay_health(
+            [
+                {"id": "deepseek-v4-flash", "display_name": "DeepSeek V4.1 Flash（旧路由）", "kind": "deepseek"},
+                {"id": "qwen38-max", "display_name": "Qwen 3.8 Max (intl)", "kind": "openai_compat"},
+            ],
+            {"deepseek-v4-flash": {"available": True}, "qwen38-max": {"available": True}},
+        )
+        self.assertEqual([row["display_name"] for row in rows], ["DeepSeek V4.1 Flash", "Qwen 3.8 Max (intl)"])
+
+
+class FakeDshHost:
+    """Records host RPCs in order; selectModel moves the global default like dsh does."""
+
+    def __init__(self, runtime_dir: Path, default: tuple[str, str]) -> None:
+        self.runtime_dir = runtime_dir
+        self.default = default
+        self.calls: list[tuple[str, ...]] = []
+        self._minted = 0
+
+    def host_describe(self, *, timeout: float | None = None) -> dict:
+        self.calls.append(("host.describe",))
+        return {"provider": self.default[0], "model": self.default[1]}
+
+    def session_create(self, *, session_id=None, cwd=None, agent_preset=None) -> dict:
+        self._minted += 1
+        sid = session_id or f"carrier-{self._minted}"
+        self.calls.append(("session.create", sid, f"default={self.default[0]}/{self.default[1]}"))
+        return {"sessionId": sid}
+
+    def session_select_model(self, session_id, provider, model, *, reasoning_effort=None) -> dict:
+        self.calls.append(("session.selectModel", session_id, provider, model))
+        self.default = (provider, model)
+        selected = {"provider": provider, "model": model}
+        if provider == "deepseek-official":
+            selected["reasoningEffort"] = "max"
+        return {"selected": selected}
+
+    def session_cancel(self, session_id) -> dict:
+        self.calls.append(("session.cancel", session_id))
+        return {}
+
+    def workspace_archive_session(self, session_id) -> dict:
+        self.calls.append(("workspace.archiveSession", session_id))
+        return {}
+
+
+class DshModelRouteTests(unittest.TestCase):
+    QWEN = ("qwen38-max", "qwen3.8-max")
+    NATIVE = ("deepseek-official", "deepseek-flash")
+
+    def setUp(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import SessionHub
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.host = FakeDshHost(self.root, self.QWEN)
+        self.write_host_record(pid=101, started="2026-11-10T00:00:00Z")
+        hub = SessionHub.__new__(SessionHub)
+        hub._dsh_host = self.host
+        hub.runtime_dir = self.root
+        hub._dsh_model_lock = threading.Lock()
+        self.hub = hub
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_host_record(self, *, pid: int, started: str) -> None:
+        (self.root / "dsh-host.json").write_text(
+            json.dumps({"origin": "http://127.0.0.1:1", "pid": pid, "startedAt": started}), encoding="utf-8",
+        )
+
+    def session(self, provider: str = "deepseek-v4-flash", *, session_id: str = "desktop:demo:1", **extra):
+        from cdm_ir.vnext.desktop_bridge.sessions import SessionState
+
+        return SessionState(
+            session_id=session_id, project_id="demo", drawing_id="d1", region_id=None,
+            sheet_ref=None, disciplines=[], skill_ids=(), allowed_object_types=(),
+            provider=provider, runtime_root=self.root, project_ref="p", **extra,
+        )
+
+    def test_create_moves_the_host_default_before_dsh_stamps_the_new_agent(self) -> None:
+        session = self.session()
+        self.hub._bind_dsh_session(session)
+        self.assertEqual(self.host.calls, [
+            ("host.describe",),
+            ("session.create", "carrier-1", "default=qwen38-max/qwen3.8-max"),
+            ("session.selectModel", "carrier-1", *self.NATIVE),
+            ("session.cancel", "carrier-1"),
+            ("workspace.archiveSession", "carrier-1"),
+            ("session.create", "desktop:demo:1", "default=deepseek-official/deepseek-flash"),
+            ("session.selectModel", "desktop:demo:1", *self.NATIVE),
+        ])
+        self.assertEqual(session.dsh_model, self.NATIVE)
+        self.assertEqual(session.reasoning_effort, "max")
+
+    def test_create_skips_the_carrier_when_the_default_already_matches(self) -> None:
+        self.host.default = self.NATIVE
+        self.hub._bind_dsh_session(self.session())
+        self.assertEqual([call[0] for call in self.host.calls], ["host.describe", "session.create", "session.selectModel"])
+
+    def test_post_reselects_only_when_the_host_may_run_another_route(self) -> None:
+        session = self.session()
+        self.hub._bind_dsh_session(session)
+        self.host.calls.clear()
+        self.hub._sync_dsh_model(session)
+        self.assertEqual(self.host.calls, [], "same host, same route: nothing to do")
+
+        session.provider = "qwen38-max"
+        self.hub._sync_dsh_model(session)
+        self.assertEqual(self.host.calls, [("session.selectModel", "desktop:demo:1", *self.QWEN)])
+
+        self.host.calls.clear()
+        session.provider = "deepseek-v4-flash"
+        self.write_host_record(pid=202, started="2026-11-10T01:00:00Z")
+        self.hub._sync_dsh_model(session)
+        self.assertEqual([call[0] for call in self.host.calls], [
+            "host.describe", "session.create", "session.selectModel", "session.cancel",
+            "workspace.archiveSession", "session.selectModel",
+        ])
+        self.assertEqual(self.host.calls[-1], ("session.selectModel", "desktop:demo:1", *self.NATIVE))
+
+    def test_post_moves_the_route_before_the_turn_and_reports_the_host_effort(self) -> None:
+        session = self.session()
+        self.hub._bind_dsh_session(session)
+        self.host.calls.clear()
+        self.hub.get = lambda session_id: session
+        self.hub._turn_prompt = lambda state, goal: goal
+
+        def post(state, goal, *, prompt):
+            self.host.calls.append(("session.prompt", state.dsh_session_id))
+            return {"session_id": state.session_id, "status": "running"}
+
+        self.hub._post_dsh_message = post
+        reply = self.hub.post_message(session.session_id, {"text": "x", "provider": "qwen38-max"})
+        self.assertEqual(self.host.calls, [
+            ("session.selectModel", "desktop:demo:1", *self.QWEN),
+            ("session.prompt", "desktop:demo:1"),
+        ])
+        self.assertEqual((reply["provider"], reply["reasoning_effort"]), ("qwen38-max", None))
+
+        self.host.calls.clear()
+        self.write_host_record(pid=303, started="2026-11-10T02:00:00Z")
+        reply = self.hub.post_message(session.session_id, {"text": "y", "provider": "deepseek-v4-flash"})
+        self.assertEqual(self.host.calls[-2:], [
+            ("session.selectModel", "desktop:demo:1", *self.NATIVE),
+            ("session.prompt", "desktop:demo:1"),
+        ])
+        self.assertEqual(self.host.calls[0], ("host.describe",))
+        self.assertEqual((reply["provider"], reply["reasoning_effort"]), ("deepseek-v4-flash", "max"))
+
+    def test_restored_session_is_moved_off_the_logged_pi_ai_route(self) -> None:
+        session = self.session(dsh_session_id="desktop:demo:1")
+        self.host.default = ("deepseek-v4-flash", "deepseek-flash")
+        self.hub._sync_dsh_model(session)
+        self.assertEqual(self.host.calls[0], ("host.describe",))
+        self.assertEqual(self.host.calls[-1], ("session.selectModel", "desktop:demo:1", *self.NATIVE))
+        self.assertEqual(self.host.default, self.NATIVE)
+
+    def test_scripted_sessions_never_touch_the_route(self) -> None:
+        session = self.session(provider="scripted")
+        self.hub._bind_dsh_session(session)
+        self.hub._sync_dsh_model(session)
+        self.assertEqual([call[0] for call in self.host.calls], ["session.create"])
+
+    def test_concurrent_creates_each_stamp_their_own_route(self) -> None:
+        host = RacingDshHost(self.root, ("deepseek-v4-flash", "deepseek-flash"))
+        self.hub._dsh_host = host
+        sessions = {
+            "a": self.session(session_id="desktop:demo:a"),
+            "b": self.session("qwen38-max", session_id="desktop:demo:b"),
+        }
+        errors: list[BaseException] = []
+
+        def bind(name: str) -> None:
+            try:
+                self.hub._bind_dsh_session(sessions[name])
+            except BaseException as error:
+                errors.append(error)
+
+        first = threading.Thread(target=bind, args=("a",))
+        first.start()
+        self.assertTrue(host.a_moved.wait(5))
+        second = threading.Thread(target=bind, args=("b",))
+        second.start()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(errors, [])
+        stamped = {
+            call[1]: call[2] for call in host.calls
+            if call[0] == "session.create" and not call[1].startswith("carrier-")
+        }
+        self.assertEqual(stamped, {
+            "desktop:demo:a": "default=deepseek-official/deepseek-flash",
+            "desktop:demo:b": "default=qwen38-max/qwen3.8-max",
+        })
+
+
+class RacingDshHost(FakeDshHost):
+    """Holds A's carrier just after it moved the default, until B's carrier has moved it too."""
+
+    def __init__(self, runtime_dir: Path, default: tuple[str, str]) -> None:
+        super().__init__(runtime_dir, default)
+        self.a_moved = threading.Event()
+        self.b_moved = threading.Event()
+
+    def session_select_model(self, session_id, provider, model, *, reasoning_effort=None) -> dict:
+        value = super().session_select_model(session_id, provider, model, reasoning_effort=reasoning_effort)
+        if session_id.startswith("carrier-"):
+            if provider == "deepseek-official":
+                self.a_moved.set()
+                # Serialised creates never get here while A is inside; 0.3 s is the give-up.
+                self.b_moved.wait(0.3)
+            else:
+                self.b_moved.set()
+        return value
+
+
+class TurnNumberingTests(unittest.TestCase):
+    def test_turns_after_a_bridge_restart_continue_the_saved_count(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import SessionHub
+
+        rows = [{"session_id": "desktop:demo:1", "project_id": "demo", "title": "柱子截面", "turn_count": 3}]
+        with tempfile.TemporaryDirectory(prefix="cdm-ir-turns-") as tmp:
+            root = Path(tmp)
+            (root / "demo" / "sessions").mkdir(parents=True)
+            hub = SimpleNamespace(
+                projects_root=root,
+                _read_index_rows=lambda project_id: rows,
+                _default_region=lambda project_id, drawing_id: None,
+                runtime=lambda project_id: SimpleNamespace(
+                    layout=SimpleNamespace(root=root), project_ref="project:demo",
+                ),
+                _turns_from_events=SessionHub._turns_from_events,
+                dsh_host=lambda: SimpleNamespace(session_prompt=lambda session_id, text, mode: None),
+                _arm_timeout=lambda session: None,
+                _disarm_timeout=lambda session: None,
+            )
+            hub._upsert_index = lambda session: rows[0].update(
+                turn_count=SessionHub._summary(hub, session)["turn_count"],
+            )
+            for question, turn_id in (("第四问", "turn-4"), ("第五问", "turn-5")):
+                with self.subTest(turn_id=turn_id):
+                    restarted = SessionHub._hydrate(hub, "desktop:demo:1")
+                    self.assertEqual(SessionHub._post_dsh_message(hub, restarted, question)["turn_id"], turn_id)
+        self.assertEqual(rows[0]["turn_count"], 5)
 
 
 class PlanReparseTests(unittest.TestCase):

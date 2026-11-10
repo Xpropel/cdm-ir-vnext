@@ -24,16 +24,15 @@ from cdm_ir.vnext.credentials import (
 from cdm_ir.vnext.http_provider import (
     BUILTIN_DEEPSEEK_IDS,
     BUILTIN_QWEN_IDS,
-    BUILTIN_QWEN_ORDER,
     DASHSCOPE_BASE_URL,
     DEEPSEEK_BASE_URL,
     QWEN_WIRE_MODELS,
     is_dashscope_qwen,
     is_insufficient_balance,
 )
+from cdm_ir.vnext.provider_registry import DEEPSEEK_DISPLAY_NAMES
 
 
-PREFERRED_PROVIDER_ID = "qwen38-max"
 PROBE_TIMEOUT_SECONDS = 4.0
 PROBE_WORKERS = 8
 # A probe that found nothing usable (or never finished) is retried at most this often.
@@ -46,29 +45,6 @@ KNOWN_HTTP: dict[str, tuple[str, str]] = {
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def _qwen_fallback_ids(available_ids: list[str]) -> list[str]:
-    order = {item: index for index, item in enumerate(BUILTIN_QWEN_ORDER)}
-    ranked = [item for item in available_ids if item in order]
-    ranked.sort(key=lambda item: order[item])
-    extras = [
-        item for item in available_ids
-        if item not in order and str(item).casefold().startswith("qwen")
-    ]
-    return ranked + extras
-
-
-def pick_preferred_id(available_ids: list[str], preferred: str = PREFERRED_PROVIDER_ID) -> str | None:
-    """Keep preferred when it passed; else another qwen; else the first available id."""
-
-    ids = [str(item) for item in available_ids if item]
-    if preferred in ids:
-        return preferred
-    qwen = _qwen_fallback_ids(ids)
-    if qwen:
-        return qwen[0]
-    return ids[0] if ids else None
 
 
 def filter_available(rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -425,13 +401,19 @@ def overlay_health(
     catalog_rows: list[Mapping[str, Any]],
     health_by_id: Mapping[str, Mapping[str, Any]] | None,
 ) -> list[dict[str, Any]]:
-    """Replace available with probe results. HTTP rows stay hidden until a live pass."""
+    """Replace available with probe results. HTTP rows stay hidden until a live pass.
+
+    DeepSeek ids keep the bridge's names: sessions run them on the native
+    route, while the host row is named after the legacy pi-ai profile.
+    """
 
     health = {str(key): dict(value) for key, value in (health_by_id or {}).items()}
     rows: list[dict[str, Any]] = []
     for raw in catalog_rows:
         row = dict(raw)
         provider_id = str(row.get("id") or "")
+        if provider_id in DEEPSEEK_DISPLAY_NAMES:
+            row["display_name"] = DEEPSEEK_DISPLAY_NAMES[provider_id]
         kind = _kind_of(row)
         hit = health.get(provider_id)
         if hit is not None:
@@ -622,7 +604,6 @@ _install_isolated_dsh_probe()
 __all__ = [
     "DASHSCOPE_BASE_URL",
     "NEGATIVE_TTL_SECONDS",
-    "PREFERRED_PROVIDER_ID",
     "PROBE_TIMEOUT_SECONDS",
     "ProviderHealthCache",
     "catalog_signature",
@@ -630,7 +611,6 @@ __all__ = [
     "filter_available",
     "has_live_provider",
     "overlay_health",
-    "pick_preferred_id",
     "probe_all",
     "probe_dsh_isolated",
     "probe_http",

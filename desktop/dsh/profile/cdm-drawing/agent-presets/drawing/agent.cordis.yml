@@ -76,8 +76,21 @@
     compaction: true
     toolResultPruner: true
   config:
+    # 触发阈值按上下文窗口比例（默认 0.8 × 1048576 ≈ 838860 token，保留尾部 0.16）。
+    # 摘要请求沿用路由默认思考强度 max，且 max_tokens 会被执行：默认 8192 会被推理吃光。
+    # DeepSeek 在 输入 + max_tokens > 1048576 时直接 400（上下文超窗）：agent 请求（131072）在输入
+    # 超过 917504 时溢出；溢出恢复的摘要请求给 65536，输入到 983040 仍放得下。摘要也给 131072 的话
+    # 界限与 agent 请求相同，溢出后摘要必然同样超窗。
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
+      config:
+        modelPolicies:
+          - provider: deepseek-official
+            model: deepseek-flash
+            maxTokens: 65536
+          - provider: deepseek-official
+            model: deepseek-v4-pro
+            maxTokens: 65536
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'
@@ -101,12 +114,18 @@
     - id: tool-subagent-list-agents
       name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
 
+    # 子智能体继承的是父 agent 的 agent.options（会话创建那一刻的全局默认路由），不是父会话后来
+    # 选定的路由，所以在这里固定 V4.1 Flash 原生路由和输出上限；强度落到路由默认 max。
     - id: tool-subagent
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: spawn
         toolName: subagent
         backgroundMode: continuable
+        agentOptions:
+          provider: deepseek-official
+          model: deepseek-flash
+          maxTokens: 131072
 
     - id: tool-subagent-fork
       name: '@deepseek-ai/dsh-tool-subagent'
@@ -114,6 +133,10 @@
         provider: fork
         toolName: subagent_fork
         backgroundMode: continuable
+        agentOptions:
+          provider: deepseek-official
+          model: deepseek-flash
+          maxTokens: 131072
 
     - id: tool-subagent-codex
       name: '@deepseek-ai/dsh-tool-subagent'

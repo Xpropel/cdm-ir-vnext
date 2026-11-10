@@ -113,12 +113,16 @@ import {
   applySettingsToDocument,
   DEFAULT_SETTINGS,
   loadSettings,
+  pickPreferredProvider,
+  PREFERRED_PROVIDER,
   saveSettings,
   SETTINGS_VERSION,
   type CdmSettings,
   type FontFamilyId,
   type FontSizeBase,
 } from "../settings/storage";
+
+export { pickPreferredProvider, PREFERRED_PROVIDER };
 
 export type DisplayPane = {
   id: string;
@@ -359,6 +363,8 @@ export type AppState = {
   sessionId: string | null;
   sessionStatus: SessionStatus;
   provider: SessionProvider;
+  /** Thinking effort the agent host reported when it last applied `provider`. */
+  reasoningEffort: { provider: SessionProvider; effort: string } | null;
   defaultProvider: SessionProvider;
   timeoutSeconds: number;
   fontFamily: FontFamilyId;
@@ -475,8 +481,9 @@ let state: AppState = {
   sceneBoxSelect: false,
   sessionId: null,
   sessionStatus: "idle",
-  provider: "qwen38-max",
-  defaultProvider: "qwen38-max",
+  provider: DEFAULT_SETTINGS.defaultProvider,
+  reasoningEffort: null,
+  defaultProvider: DEFAULT_SETTINGS.defaultProvider,
   timeoutSeconds: DEFAULT_SETTINGS.timeoutSeconds,
   fontFamily: "system",
   fontSizeBase: 13,
@@ -767,32 +774,7 @@ export function finishSplash(): void {
   set({ splashDone: true });
 }
 
-export const PREFERRED_PROVIDER = "qwen38-max";
 export const EMPTY_PROVIDERS_HINT = "无可用模型，请在设置中配置 API Key";
-const QWEN_FALLBACK_ORDER = ["qwen38-max", "qwen-flash", "qwen-plus", "qwen-turbo"];
-
-function isQwenFamily(id: string): boolean {
-  const folded = String(id || "").toLowerCase();
-  return QWEN_FALLBACK_ORDER.includes(folded) || folded.startsWith("qwen");
-}
-
-export function pickPreferredProvider(
-  items: Array<{ id: string; available?: boolean }>,
-  current?: string,
-  fallbackDefault?: string,
-): string {
-  const available = items.filter((item) => item.available !== false);
-  const ids = new Set(available.map((item) => item.id));
-  if (current && ids.has(current)) return current;
-  if (fallbackDefault && ids.has(fallbackDefault)) return fallbackDefault;
-  if (ids.has(PREFERRED_PROVIDER)) return PREFERRED_PROVIDER;
-  for (const id of QWEN_FALLBACK_ORDER) {
-    if (ids.has(id)) return id;
-  }
-  const otherQwen = available.find((item) => isQwenFamily(item.id));
-  if (otherQwen) return otherQwen.id;
-  return available[0]?.id ?? current ?? PREFERRED_PROVIDER;
-}
 
 export function applyAvailableProviders(items: ProviderCatalogItem[]): void {
   const available = items.filter((item) => item.available !== false);
@@ -2098,6 +2080,12 @@ function learnSheetNumbers(found: Readonly<Record<string, string>>): void {
   if (fresh.length) set({ sheetNumbers: { ...state.sheetNumbers, ...Object.fromEntries(fresh) } });
 }
 
+/** `reasoning_effort` on a create / post reply: what the agent host resolved for that route. */
+function reportedEffort(reply: unknown, provider: SessionProvider): AppState["reasoningEffort"] {
+  const effort = (reply as { reasoning_effort?: unknown } | null)?.reasoning_effort;
+  return typeof effort === "string" && effort ? { provider, effort } : null;
+}
+
 async function ensureSession(): Promise<string> {
   if (state.sessionId) return state.sessionId;
   const preset = SKILL_PRESETS[state.skillPreset];
@@ -2111,9 +2099,11 @@ async function ensureSession(): Promise<string> {
     timeout_seconds: state.timeoutSeconds,
     import_ground: false,
   });
+  const provider = normalizeProvider(created.provider);
   set({
     sessionId: created.session_id,
-    provider: normalizeProvider(created.provider),
+    provider,
+    reasoningEffort: reportedEffort(created, provider),
     sessionStatus: created.status,
   });
   return created.session_id;
@@ -2167,9 +2157,10 @@ export async function sendMessage(): Promise<void> {
   try {
     const sessionId = await ensureSession();
     if (generation !== sendGeneration) return;
-    await postMessage(sessionId, {
+    const provider = normalizeProvider(state.provider);
+    const posted = await postMessage(sessionId, {
       text,
-      provider: normalizeProvider(state.provider),
+      provider,
       timeout_seconds: state.timeoutSeconds,
     });
     if (generation !== sendGeneration) {
@@ -2178,7 +2169,11 @@ export async function sendMessage(): Promise<void> {
       return;
     }
     pendingSendItem = null;
-    set({ sending: false, sessionStatus: "running" });
+    set({
+      sending: false,
+      sessionStatus: "running",
+      reasoningEffort: reportedEffort(posted, provider) ?? state.reasoningEffort,
+    });
     startPolling(sessionId);
     void loadSessions();
   } catch (error) {
@@ -2339,9 +2334,11 @@ export async function startNewChat(): Promise<void> {
     timeout_seconds: state.timeoutSeconds,
     import_ground: false,
   });
+  const provider = normalizeProvider(created.provider);
   set({
     sessionId: created.session_id,
-    provider: normalizeProvider(created.provider),
+    provider,
+    reasoningEffort: reportedEffort(created, provider),
     sessionStatus: created.status,
     chatItems: [],
     dshEvents: [],

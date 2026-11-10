@@ -28,6 +28,8 @@ import {
   exportSettingsJson,
   loadSettings,
   parseSettings,
+  TIMEOUT_MAX_SECONDS,
+  TIMEOUT_MIN_SECONDS,
   type FontFamilyId,
   type FontSizeBase,
 } from "./storage";
@@ -104,6 +106,7 @@ export function SettingsModal() {
     fontSizeBase,
     timeoutSeconds,
     provider,
+    reasoningEffort,
     defaultProvider,
     providers,
     health,
@@ -353,19 +356,25 @@ export function SettingsModal() {
                   <span>超时（秒）</span>
                   <input
                     type="number"
-                    min={15}
-                    max={600}
+                    min={TIMEOUT_MIN_SECONDS}
+                    max={TIMEOUT_MAX_SECONDS}
                     step={1}
                     value={timeoutSeconds}
                     onChange={(event) => {
                       const value = Number(event.target.value);
                       if (!Number.isInteger(value)) return;
-                      if (value < 15 || value > 600) return;
+                      if (value < TIMEOUT_MIN_SECONDS || value > TIMEOUT_MAX_SECONDS) return;
                       updateSettings({ timeoutSeconds: value });
                     }}
                   />
                 </label>
                 <p className="cdm-note">下拉只列出探活通过的模型。当前会话模型：{provider}</p>
+                <p className="cdm-note">
+                  思考强度：
+                  {reasoningEffort && reasoningEffort.provider === provider
+                    ? reasoningEffort.effort
+                    : "（发送消息后由对话内核报告）"}
+                </p>
 
                 <section className="cdm-provider-block" aria-label="模型接口">
                   <h3>模型接口</h3>

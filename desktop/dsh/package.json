@@ -10,6 +10,6 @@
     "smoke": "node scripts/smoke.mjs",
     "smoke:p2": "node scripts/smoke-p2.mjs",
     "measure-tokens": "node scripts/measure-tokens.mjs",
-    "test": "node --experimental-strip-types --test plugins/cad-tools/src/catalog.test.ts plugins/cad-tools/src/invoke.test.ts plugins/cad-persona/src/sections.test.ts plugins/cad-uistate/src/snapshot.test.ts"
+    "test": "node --experimental-strip-types --test plugins/cad-tools/src/catalog.test.ts plugins/cad-tools/src/invoke.test.ts plugins/cad-persona/src/sections.test.ts plugins/cad-uistate/src/snapshot.test.ts scripts/start-host.test.mjs"
   }
 }

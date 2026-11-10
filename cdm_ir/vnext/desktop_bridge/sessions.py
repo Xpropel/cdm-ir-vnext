@@ -28,7 +28,7 @@ from cdm_ir.kernel import RecordScope
 from cdm_ir.vnext.logging_setup import emit_trace, trace_enabled
 from cdm_ir.vnext.runtime import ProjectRuntime
 
-from cdm_ir.vnext.dsh_host import DshHostClient, DshHostError
+from cdm_ir.vnext.dsh_host import DshHostClient, DshHostError, load_dsh_host_record
 
 from .catalog import check_token, get_sheet, load_workspace, project_root
 from .display import DisplayHub
@@ -71,7 +71,9 @@ DESKTOP_INDEX = "desktop-index.jsonl"
 CHAT_KIND = "chat"
 TITLE_NEW = "新对话"
 TITLE_CHARS = 40
-DEFAULT_SESSION_TIMEOUT = 600
+# Whole-turn wall clock. Thinking max ran the same realistic turn ~1.5x slower than the
+# previous server-default effort (98 s vs 64 s), so the old 600 s headroom scales to 900 s.
+DEFAULT_SESSION_TIMEOUT = 900
 KERNEL_LEGACY = "legacy"
 KERNEL_DSH = "dsh"
 AGENT_PRESET_DRAWING = "drawing"
@@ -84,7 +86,7 @@ DSH_UNAVAILABLE_MESSAGE = (
 AGENT_PRESET_AXIS = "drawing-axis"
 KNOWN_AGENT_PRESETS = frozenset({AGENT_PRESET_DRAWING, AGENT_PRESET_AXIS})
 TIMEOUT_MIN = 15
-TIMEOUT_MAX = 600
+TIMEOUT_MAX = 900
 HISTORY_PAGE_SIZE = 200
 HISTORY_MAX_PAGES = 20
 LIVE_DSH_KINDS = frozenset({
@@ -175,19 +177,20 @@ def parse_timeout_seconds(value: Any, *, required: bool = False) -> int | None:
         if required:
             raise BridgeError("bad_request", "timeout_seconds is required")
         return None
+    not_integer = f"timeout_seconds must be an integer {TIMEOUT_MIN}-{TIMEOUT_MAX}"
     if isinstance(value, bool):
-        raise BridgeError("bad_request", "timeout_seconds must be an integer 15-600")
+        raise BridgeError("bad_request", not_integer)
     number: int
     if isinstance(value, int):
         number = value
     elif isinstance(value, float):
         if not value.is_integer():
-            raise BridgeError("bad_request", "timeout_seconds must be an integer 15-600")
+            raise BridgeError("bad_request", not_integer)
         number = int(value)
     elif isinstance(value, str) and value.strip().lstrip("-").isdigit():
         number = int(value.strip())
     else:
-        raise BridgeError("bad_request", "timeout_seconds must be an integer 15-600")
+        raise BridgeError("bad_request", not_integer)
     if number < TIMEOUT_MIN or number > TIMEOUT_MAX:
         raise BridgeError("bad_request", f"timeout_seconds must be {TIMEOUT_MIN}-{TIMEOUT_MAX}")
     return number
@@ -214,8 +217,9 @@ def env_flag(name: str) -> bool:
 def dsh_model_selection(provider: str) -> tuple[str, str]:
     folded = str(provider or "").strip() or "scripted"
     if folded == "deepseek-v4-flash":
-        # 自定义 DeepSeek 路由：DeepSeek-V4.1-Flash 的 wire 模型 id 是 deepseek-flash
-        return "deepseek-v4-flash", "deepseek-flash"
+        # DeepSeek-V4.1-Flash（wire 模型 id deepseek-flash）走原生 llm-deepseek 路由：
+        # 它执行 max_tokens，默认思考强度由 cordis.patch.yml 定为 max。
+        return "deepseek-official", "deepseek-flash"
     if folded == "deepseek-chat":
         return "deepseek-official", "deepseek-chat"
     if folded == "deepseek-reasoner":
@@ -435,10 +439,16 @@ class SessionState:
     created_at: str = ""
     updated_at: str = ""
     turns: list[TurnRecord] = field(default_factory=list)
+    # Turns posted before this bridge process: dsh keeps them, the index keeps their count.
+    turn_base: int = 0
     busy: bool = False
     kernel: str = KERNEL_DSH
     dsh_session_id: str | None = None
     agent_preset: str = AGENT_PRESET_DRAWING
+    # Route last applied with selectModel, and the host process it was applied in.
+    dsh_model: tuple[str, str] | None = None
+    dsh_host_identity: str | None = None
+    reasoning_effort: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     cancel_pending: bool = False
     awaiting_turn_end: bool = False
@@ -1154,6 +1164,9 @@ class SessionHub:
         self._sessions: dict[str, SessionState] = {}
         self._runtimes: dict[str, ProjectRuntime] = {}
         self._lock = threading.Lock()
+        # Held from aligning the host's default route through session.create /
+        # selectModel, so concurrent creates cannot stamp each other's route.
+        self._dsh_model_lock = threading.Lock()
         self._intake_locks: dict[str, threading.Lock] = {}
         self._warmup_keys: set[str] = set()
         self._building_model_import_threads: dict[str, threading.Thread] = {}
@@ -1704,6 +1717,7 @@ class SessionHub:
             "runtime_root": str(runtime.layout.root),
             "project_ref": runtime.project_ref,
             "provider": provider_name,
+            "reasoning_effort": session.reasoning_effort,
             "timeout_seconds": timeout_seconds,
             "skill_ids": list(stack.skill_ids),
             "status": "idle",
@@ -1736,7 +1750,9 @@ class SessionHub:
                 "internal",
                 "session has no dsh binding; legacy chat sessions cannot continue — create a new session",
             )
-        return self._post_dsh_message(session, goal, prompt=self._turn_prompt(session, goal))
+        self._sync_dsh_model(session)
+        posted = self._post_dsh_message(session, goal, prompt=self._turn_prompt(session, goal))
+        return {**posted, "provider": session.provider, "reasoning_effort": session.reasoning_effort}
 
     def _turn_prompt(self, session: SessionState, goal: str) -> str:
         """Restate the live selection for the model without touching the turn text.
@@ -1814,42 +1830,122 @@ class SessionHub:
     def _bind_dsh_session(self, session: SessionState) -> None:
         host = self.dsh_host()
         cwd = str(session.runtime_root)
-        try:
-            value = host.session_create(
-                session_id=session.session_id,
-                cwd=cwd,
-                agent_preset=session.agent_preset,
-            )
-            dsh_id = str(value.get("sessionId") or session.session_id)
-        except DshHostError as error:
-            if error.code != "session-conflict":
-                raise BridgeError("internal", f"Cadh session.create 失败: {error.message}") from error
-            try:
-                value = host.session_create(cwd=cwd, agent_preset=session.agent_preset)
-            except DshHostError as retry_error:
-                raise BridgeError(
-                    "internal", f"Cadh session.create 失败: {retry_error.message}",
-                ) from retry_error
-            dsh_id = str(value.get("sessionId") or "")
-            if not dsh_id:
-                raise BridgeError("internal", "Cadh session.create 未返回 sessionId")
-        session.dsh_session_id = dsh_id
-        if trace_enabled("session"):
-            emit_trace(
-                "session", "bind",
-                session_id=session.session_id, dsh_session_id=dsh_id,
-                provider=session.provider,
-            )
         # scripted is a Python test/QA stub; DSH has no scripted adapter.
-        if session.provider == "scripted":
-            return
+        scripted = session.provider == "scripted"
+        with self._dsh_model_lock:
+            if not scripted:
+                self._align_dsh_default(host, session)
+            try:
+                value = host.session_create(
+                    session_id=session.session_id,
+                    cwd=cwd,
+                    agent_preset=session.agent_preset,
+                )
+                dsh_id = str(value.get("sessionId") or session.session_id)
+            except DshHostError as error:
+                if error.code != "session-conflict":
+                    raise BridgeError("internal", f"Cadh session.create 失败: {error.message}") from error
+                try:
+                    value = host.session_create(cwd=cwd, agent_preset=session.agent_preset)
+                except DshHostError as retry_error:
+                    raise BridgeError(
+                        "internal", f"Cadh session.create 失败: {retry_error.message}",
+                    ) from retry_error
+                dsh_id = str(value.get("sessionId") or "")
+                if not dsh_id:
+                    raise BridgeError("internal", "Cadh session.create 未返回 sessionId")
+            session.dsh_session_id = dsh_id
+            if trace_enabled("session"):
+                emit_trace(
+                    "session", "bind",
+                    session_id=session.session_id, dsh_session_id=dsh_id,
+                    provider=session.provider,
+                )
+            if scripted:
+                return
+            try:
+                self._select_dsh_model(host, session)
+            except DshHostError as error:
+                self._discard_dsh_session(host, dsh_id)
+                session.dsh_session_id = None
+                raise BridgeError("internal", f"dsh selectModel failed: {error.message}") from error
+
+    def _dsh_host_identity(self) -> str | None:
+        """The host process selections were applied in; a restarted host forgets them."""
+
+        host = self.dsh_host()
+        record = load_dsh_host_record(host.runtime_dir or self.runtime_dir)
+        if record is None or (record.get("pid") is None and record.get("startedAt") is None):
+            return None
+        return f"{record.get('pid')}@{record.get('startedAt')}"
+
+    def _align_dsh_default(self, host: DshHostClient, session: SessionState) -> None:
+        """Point the host's global default at this session's route before dsh stamps it.
+
+        dsh copies the global default into agent.options when it creates or
+        resumes an agent, and sub-agents / workflow children inherit
+        agent.options -- not the route a later selectModel picks. The host has no
+        session-free way to set that default: selectModel on a blank carrier
+        session saves it, then the carrier is discarded.
+        """
+
         provider, model = dsh_model_selection(session.provider)
         try:
-            host.session_select_model(dsh_id, provider, model)
+            described = host.host_describe()
+        except DshHostError:
+            described = {}
+        if described.get("provider") == provider and described.get("model") == model:
+            return
+        carrier_id = ""
+        try:
+            created = host.session_create(cwd=str(session.runtime_root), agent_preset=session.agent_preset)
+            carrier_id = str(created.get("sessionId") or "")
+            if carrier_id:
+                host.session_select_model(carrier_id, provider, model)
         except DshHostError as error:
-            self._discard_dsh_session(host, dsh_id)
-            session.dsh_session_id = None
-            raise BridgeError("internal", f"dsh selectModel failed: {error.message}") from error
+            # The session's own selectModel below reports an unusable route.
+            logger.warning("dsh default route not moved to %s/%s: %s", provider, model, error.message)
+        finally:
+            self._discard_dsh_session(host, carrier_id)
+        if trace_enabled("session"):
+            emit_trace(
+                "session", "default_align",
+                session_id=session.session_id, provider=provider, model=model,
+                previous_provider=described.get("provider"), previous_model=described.get("model"),
+            )
+
+    def _select_dsh_model(self, host: DshHostClient, session: SessionState) -> None:
+        provider, model = dsh_model_selection(session.provider)
+        value = host.session_select_model(session.dsh_session_id or session.session_id, provider, model)
+        selected = value.get("selected")
+        effort = selected.get("reasoningEffort") if isinstance(selected, Mapping) else None
+        session.reasoning_effort = str(effort) if effort else None
+        session.dsh_model = (provider, model)
+        session.dsh_host_identity = self._dsh_host_identity()
+
+    def _sync_dsh_model(self, session: SessionState) -> None:
+        """Re-apply the session's route when the host may be serving another one.
+
+        A host that resumes a session from its log runs the route recorded
+        there (sessions from before the native route: the pi-ai route) until
+        selectModel, a restarted host forgot every selection, and a provider
+        sent with the message has to reach the host as well.
+        """
+
+        if session.provider == "scripted" or not session.dsh_session_id:
+            return
+        identity = self._dsh_host_identity()
+        same_host = identity is not None and session.dsh_host_identity == identity
+        if same_host and session.dsh_model == dsh_model_selection(session.provider):
+            return
+        host = self.dsh_host()
+        with self._dsh_model_lock:
+            if not same_host:
+                self._align_dsh_default(host, session)
+            try:
+                self._select_dsh_model(host, session)
+            except DshHostError as error:
+                raise BridgeError("internal", f"dsh selectModel failed: {error.message}") from error
 
     def _discard_dsh_session(self, host: DshHostClient, dsh_id: str) -> None:
         """Best-effort sidecar cleanup. Host RPC has no session.delete."""
@@ -1965,7 +2061,7 @@ class SessionHub:
         self, session: SessionState, goal: str, *, prompt: str | None = None,
     ) -> dict[str, Any]:
         with session.lock:
-            turn_id = f"turn-{len(session.turns) + 1}"
+            turn_id = f"turn-{session.turn_base + len(session.turns) + 1}"
             turn = TurnRecord(turn_id=turn_id, text=goal)
             session.turns.append(turn)
             session.busy = True
@@ -2247,7 +2343,7 @@ class SessionHub:
             "provider": session.provider,
             "kind": CHAT_KIND if session.kind == CHAT_KIND else session.kind,
             "status": session.status,
-            "turn_count": len(session.turns),
+            "turn_count": session.turn_base + len(session.turns),
         })
 
     def _index_record(self, session: SessionState) -> dict[str, Any]:
@@ -2488,6 +2584,9 @@ class SessionHub:
             agent_preset=agent_preset,
         )
         session.turns = self._turns_from_events(events)
+        saved_count = (index_row or {}).get("turn_count")
+        if isinstance(saved_count, int) and saved_count > len(session.turns):
+            session.turn_base = saved_count - len(session.turns)
         if session.turns:
             last = session.turns[-1]
             session.status = last.status if last.status != "running" else session.status
