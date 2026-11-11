@@ -141,6 +141,8 @@ def add_notes(rows: Rows, lines, x=200.0, y=222.0) -> list[str]:
 XS, YS = (200.0, 260.0, 320.0, 380.0), (300.0, 360.0)
 PLAN_NOTES = ("1.结构标高:7.750;平面图中未特殊注明的现浇板厚均为140", "2.3-4轴楼面结构标高7.700")
 PLAN_TITLE = "标高7.750m处现浇板配筋图"
+ROOF_TITLE = "主屋面现浇板配筋图"  # 24781: no level in the title
+CORE_TITLE = "楼梯、电梯机房屋面现浇板配筋图"  # 25A49
 
 
 def slab_plan_rows(
@@ -152,6 +154,7 @@ def slab_plan_rows(
     extra=None,
     axes: tuple[str, str] = ("1234", "AB"),
     cell: float = 212.0,
+    title: str = PLAN_TITLE,
 ) -> tuple[list[dict], dict]:
     """Axes 1–4 / A–B (6 m bays), 500 mm columns, 300 mm beams drawn as double lines.
 
@@ -160,7 +163,7 @@ def slab_plan_rows(
     ``cell`` and ``cell + 2``); bay 2–3 is a drawn
     opening (HOLE outline and fold lines); bay 3–4 has ``h=150``. Bars and rebar texts as in
     the rebar tests unless ``rebar`` is false. ``extra(rows)`` may draw more and return
-    handles to add to ``made``.
+    handles to add to ``made``; ``title`` is the view title (the 7.750 m floor by default).
     """
 
     rows = Rows()
@@ -192,7 +195,7 @@ def slab_plan_rows(
         _plan_rebar(rows, made)
     if extra is not None:
         made.update(extra(rows) or {})
-    made["title"] = rows.text(PLAN_TITLE, 200, 240, 8)
+    made["title"] = rows.text(title, 200, 240, 8)
     rows.polyline([(198, 236), (335, 236)], "图名底线")
     rows.text("1:100", 318, 240, 8)
     made["notes"] = add_notes(rows, notes)
@@ -217,7 +220,7 @@ def _plan_rebar(rows: Rows, made: dict) -> None:
 
 
 def slab_view(notes=PLAN_NOTES, *, drawing_id: str = "SLAB1", **options):
-    """``options``: ``oblique``, ``secondary``, ``rebar``, ``extra``, ``axes``, ``cell`` of ``slab_plan_rows``."""
+    """``options``: ``oblique``, ``secondary``, ``rebar``, ``extra``, ``axes``, ``cell``, ``title`` of ``slab_plan_rows``."""
 
     rows, made = slab_plan_rows(notes, **options)
     sheet = build_sheet(drawing_id, rows, index=FRAME_INDEX, formal_number="01/03", title="现浇板配筋图")
@@ -421,8 +424,8 @@ def units_for(*sheets) -> dict:
 
 
 class SlabNoteTests(unittest.TestCase):
-    def field(self, *lines):
-        _, view, made = slab_view(lines, drawing_id="NOTES")
+    def field(self, *lines, title=PLAN_TITLE):
+        _, view, made = slab_view(lines, drawing_id="NOTES", title=title)
         return read_slab_notes(view), made["notes"]
 
     def test_room_colon_rest_and_unmarked_default(self) -> None:
@@ -438,7 +441,8 @@ class SlabNoteTests(unittest.TestCase):
         self.assertEqual((field.unparsed_clauses, field.missing, field.conflicts), ((), (), ()))
 
     def test_sloped_roof_range_and_room_list(self) -> None:
-        field, notes = self.field("1.屋面采用结构找坡,屋面标高见22.500-23.000,图中未注明的现浇板厚均为120,配筋见平面图所示", "2.电梯机房,排烟机房板面标高22.450")
+        field, notes = self.field("1.屋面采用结构找坡,屋面标高见22.500-23.000,图中未注明的现浇板厚均为120,配筋见平面图所示", "2.电梯机房,排烟机房板面标高22.450",
+                                  title=ROOF_TITLE)
         top = field.default_top_elevation
         self.assertEqual((top.value, top.low, top.high, top.elevation_kind, top.rule), (None, 22.5, 23.0, "structural_slope", "default_top_elevation_range"))
         self.assertEqual(field.default_thickness.value, 120.0)
@@ -448,7 +452,7 @@ class SlabNoteTests(unittest.TestCase):
         self.assertEqual([(item.kind, item.value) for item in field.statements], [("slope_method", "结构找坡")])
 
     def test_axis_scoped_elevations_without_default(self) -> None:
-        field, notes = self.field("1.1-2轴楼梯电梯屋面为建筑找坡标高26.200;3-4轴楼梯电梯楼面结构标高28.250;", "2.现浇板厚均为120")
+        field, notes = self.field("1.1-2轴楼梯电梯屋面为建筑找坡标高26.200;3-4轴楼梯电梯楼面结构标高28.250;", "2.现浇板厚均为120", title=CORE_TITLE)
         self.assertEqual(field.status, "partial")
         self.assertEqual((field.default_thickness.value, field.default_thickness.rule), (120.0, "blanket_default_thickness"))
         self.assertIsNone(field.default_top_elevation)
@@ -552,6 +556,198 @@ class SlabNoteTests(unittest.TestCase):
         slabs = [panel for panel in slab_faces(view, unit=UNIT).panels if panel.classification.value == "slab"]
         self.assertEqual({(panel.top_elevation.value, panel.top_elevation.basis) for panel in slabs}, {(None, "missing")})
         self.assertEqual({(panel.thickness.value, panel.thickness.basis) for panel in slabs}, {(120.0, "sheet_note_default"), (150.0, "local_text")})
+
+
+TOP, THICK = "top_elevation_m", "thickness_mm"
+RANGE_TITLE = "标高7.750~15.250m处现浇板配筋图"  # several floors: no single level of its own
+
+
+class NoteMisuseTests(unittest.TestCase):
+    """Rewrites of the project's own clauses that the reader must not misread. A value made
+    relative ("即降板50"), confined to members ("悬挑板") or to a condition ("跨度大于4.5m") is
+    withdrawn into an unparsed clause naming the pieces that were not understood."""
+
+    def read(self, lines, title=PLAN_TITLE):
+        _, view, made = slab_view(lines, drawing_id="MISUSE", title=title)
+        return read_slab_notes(view), made["notes"]
+
+    def check(self, reason, cases) -> None:
+        """``cases``: (note lines, clause text, pieces not understood, values still read[, title])."""
+
+        for lines, text, pieces, kept, *title in cases:
+            with self.subTest(lines=lines):
+                field, _ = self.read(lines, *title)
+                self.assertEqual([(clause.text, clause.reason, clause.pieces) for clause in field.unparsed_clauses], [(text, reason, pieces)])
+                self.assertEqual(field.exceptions, ())
+                self.assertEqual([(value.quantity, value.low) for value in field.values], kept)
+
+    def test_relative_elevations_are_not_read_as_levels(self) -> None:
+        self.check("not_fully_explained", (
+            (("1.结构标高:7.750;卫生间板面标高-0.050,即降板50",), "卫生间板面标高-0.050,即降板50", ("即降板50",), [(TOP, 7.75)]),
+            (("1.卫生间板面标高－0.050，即降板50",), "卫生间板面标高-0.050,即降板50", ("即降板50",), []),
+            (("1.卫生间板面标高-0.050;即降板50", "2.现浇板厚均为120"), "卫生间板面标高-0.050;即降板50", ("即降板50",), [(THICK, 120.0)]),
+            (("1.卫生间板面标高-0.050。即降板50",), "卫生间板面标高-0.050。即降板50", ("即降板50",), []),
+            (("1.卫生间板面标高-0.050；即降板50",), "卫生间板面标高-0.050;即降板50", ("即降板50",), []),
+            (("1.卫生间降板50,板面标高7.700",), "卫生间降板50,板面标高7.700", ("卫生间降板50",), []),
+            (("1.卫生间板面标高7.700,相对本层楼面",), "卫生间板面标高7.700,相对本层楼面", ("相对本层楼面",), []),
+            (("1.卫生间板面标高7.700,以建筑图为准",), "卫生间板面标高7.700,以建筑图为准", ("以建筑图为准",), []),
+            (("1.卫生间处,板面标高7.700",), "卫生间处,板面标高7.700", ("卫生间处",), []),
+            (("1.卫生间板面标高7.700;除注明外",), "卫生间板面标高7.700;除注明外", ("除注明外",), []),
+        ))
+        self.check("no_rule_matched", (
+            (("1.降板区域板面标高7.700",), "降板区域板面标高7.700", ("降板区域板面标高7.700",), []),
+            (("1.降板区板面标高7.700",), "降板区板面标高7.700", ("降板区板面标高7.700",), []),
+            (("1.降板卫生间板面标高7.700",), "降板卫生间板面标高7.700", ("降板卫生间板面标高7.700",), []),
+            (("1.下沉卫生间板面标高7.700",), "下沉卫生间板面标高7.700", ("下沉卫生间板面标高7.700",), []),
+            (("1.下降式卫生间板面标高7.700",), "下降式卫生间板面标高7.700", ("下降式卫生间板面标高7.700",), []),
+            (("1.比楼面低的卫生间板面标高7.700",), "比楼面低的卫生间板面标高7.700", ("比楼面低的卫生间板面标高7.700",), []),
+            (("1.卫生间降板处板面标高7.700",), "卫生间降板处板面标高7.700", ("卫生间降板处板面标高7.700",), []),
+            (("1.卫生间板面标高比楼面低0.050",), "卫生间板面标高比楼面低0.050", ("卫生间板面标高比楼面低0.050",), []),
+            (("1.卫生间板面标高为H-0.050",), "卫生间板面标高为H-0.050", ("卫生间板面标高为H-0.050",), []),
+        ))
+        self.check("far_from_view_level", (
+            (("1.卫生间板面标高-0.050",), "卫生间板面标高-0.050", ("卫生间板面标高-0.050",), []),
+            (("1.卫生间板面标高6.240",), "卫生间板面标高6.240", ("卫生间板面标高6.240",), []),
+            (("1.结构标高：卫生间：-0.050；其余现浇板面结构标高7.750",), "结构标高:卫生间:-0.050", ("结构标高:卫生间:-0.050",), [(TOP, 7.75)]),
+            (("1.其余现浇板面结构标高-0.050",), "其余现浇板面结构标高-0.050", ("其余现浇板面结构标高-0.050",), []),
+            (("1.屋面采用结构找坡,屋面标高见22.500-23.000;卫生间板面标高-0.050",), "卫生间板面标高-0.050", ("卫生间板面标高-0.050",), [(TOP, 22.5)],
+             ROOF_TITLE),
+            (("1.屋面采用结构找坡,屋面标高见22.500-23.000;电梯机房板面标高24.510",), "电梯机房板面标高24.510", ("电梯机房板面标高24.510",), [(TOP, 22.5)],
+             ROOF_TITLE),
+            (("1.结构标高:15.250;卫生间板面标高-0.050",), "卫生间板面标高-0.050", ("卫生间板面标高-0.050",), [(TOP, 15.25)], RANGE_TITLE),
+        ))
+
+    def test_member_slabs_are_not_read_as_the_range_or_the_view(self) -> None:
+        self.check("not_fully_explained", (
+            (("1.1-2轴悬挑板厚150",), "1-2轴悬挑板厚150", ("1-2轴悬挑板厚150",), []),
+            (("1.1-2轴间悬挑板厚为150",), "1-2轴间悬挑板厚为150", ("1-2轴间悬挑板厚为150",), []),
+            (("1.1-2轴悬挑板板厚150",), "1-2轴悬挑板板厚150", ("1-2轴悬挑板板厚150",), []),
+            (("1.1-2轴楼梯板厚150",), "1-2轴楼梯板厚150", ("1-2轴楼梯板厚150",), []),
+            (("1.1-2轴屋面板厚120",), "1-2轴屋面板厚120", ("1-2轴屋面板厚120",), []),
+            (("1.1-2轴楼梯间板厚均为150.",), "1-2轴楼梯间板厚均为150", ("1-2轴楼梯间板厚均为150",), []),
+            (("1.1-2轴卫生间板面标高7.700",), "1-2轴卫生间板面标高7.700", ("1-2轴卫生间板面标高7.700",), []),
+            (("1.1-2轴楼梯电梯屋面结构标高7.700",), "1-2轴楼梯电梯屋面结构标高7.700", ("1-2轴楼梯电梯屋面结构标高7.700",), []),
+            (("1.1-2轴范围内悬挑板,板厚150",), "1-2轴范围内悬挑板,板厚150", ("1-2轴范围内悬挑板",), []),
+            (("1.1-2轴悬挑板厚150，其余板厚120",), "1-2轴悬挑板厚150,其余板厚120", ("1-2轴悬挑板厚150",), []),
+            (("1.悬挑板,板厚均为150",), "悬挑板,板厚均为150", ("悬挑板",), []),
+            (("1.除悬挑板外,现浇板厚均为120",), "除悬挑板外,现浇板厚均为120", ("除悬挑板外",), []),
+            (("1.楼面结构标高见22.500-23.000",), "楼面结构标高见22.500-23.000", ("楼面结构标高见22.500-23.000",), [], ROOF_TITLE),
+            (("1.屋面结构标高见7.700-7.800",), "屋面结构标高见7.700-7.800", ("屋面结构标高见7.700-7.800",), [], "二层现浇板配筋图"),
+            (("1.楼面结构标高见22.500-23.000",), "楼面结构标高见22.500-23.000", ("楼面结构标高见22.500-23.000",), [], "屋顶现浇板配筋图"),
+            # 楼梯 and 屋面 repeat this title, but 楼梯板 / 屋面板 / 梯板 before 板厚 are member slabs
+            (("1.1-2轴楼梯板厚150",), "1-2轴楼梯板厚150", ("1-2轴楼梯板厚150",), [], CORE_TITLE),
+            (("1.1-2轴屋面板厚120",), "1-2轴屋面板厚120", ("1-2轴屋面板厚120",), [], CORE_TITLE),
+            (("1.1-2轴梯板厚150",), "1-2轴梯板厚150", ("1-2轴梯板厚150",), [], CORE_TITLE),
+            # 高处 (the raised part) is no word of "标高7.750m处…", though both characters are in it
+            (("1.1-2轴高处板面标高8.350",), "1-2轴高处板面标高8.350", ("1-2轴高处板面标高8.350",), []),
+            (("1.1-2轴悬挑板厚150;即降板50",), "1-2轴悬挑板厚150;即降板50", ("1-2轴悬挑板厚150", "即降板50"), []),
+        ))
+        self.check("no_rule_matched", (
+            (("1.悬挑板厚150",), "悬挑板厚150", ("悬挑板厚150",), []),
+            (("1.悬挑阳台板厚100",), "悬挑阳台板厚100", ("悬挑阳台板厚100",), []),
+            (("1.屋面板厚120",), "屋面板厚120", ("屋面板厚120",), []),
+            (("1.空调板厚100",), "空调板厚100", ("空调板厚100",), []),
+            (("1.卫生间悬挑板厚100",), "卫生间悬挑板厚100", ("卫生间悬挑板厚100",), []),
+            (("1.叠合板阳台板厚130",), "叠合板阳台板厚130", ("叠合板阳台板厚130",), []),
+        ))
+
+    def test_conditional_values_are_not_read_as_defaults(self) -> None:
+        self.check("not_fully_explained", (
+            (("1.跨度大于4.5m的板,板厚150",), "跨度大于4.5m的板,板厚150", ("跨度大于4.5m的板",), []),
+            (("1.跨度大于4.5m的板，板厚150",), "跨度大于4.5m的板,板厚150", ("跨度大于4.5m的板",), []),
+            (("1.跨度大于4.5m的板；板厚150",), "跨度大于4.5m的板;板厚150", ("跨度大于4.5m的板",), []),
+            (("1.跨度≥4.5m时,板厚均为150",), "跨度≥4.5m时,板厚均为150", ("跨度≥4.5m时",), []),
+            (("1.大跨度板,板厚150",), "大跨度板,板厚150", ("大跨度板",), []),
+            (("1.现浇板厚均为120;跨度大于4.5m时",), "现浇板厚均为120;跨度大于4.5m时", ("跨度大于4.5m时",), []),
+            (("1.未注明处板厚120,跨度大于4.5m者150",), "未注明处板厚120,跨度大于4.5m者150", ("跨度大于4.5m者150",), []),
+            (("1.现浇板厚均为120,跨度大于4.5m的板厚150",), "现浇板厚均为120,跨度大于4.5m的板厚150", ("跨度大于4.5m的板厚150",), []),
+            (("1.除卫生间外,板面结构标高均为7.750",), "除卫生间外,板面结构标高均为7.750", ("除卫生间外",), []),
+            (("1.除特别注明外,卫生间板面标高7.700",), "除特别注明外,卫生间板面标高7.700", ("除特别注明外",), []),
+        ))
+        self.check("no_rule_matched", (
+            (("1.跨度大于4.5m的板板厚150",), "跨度大于4.5m的板板厚150", ("跨度大于4.5m的板板厚150",), []),
+            (("1.板厚150(跨度大于4.5m)",), "板厚150(跨度大于4.5m)", ("板厚150(跨度大于4.5m)",), []),
+            (("1.图示阴影处板厚150",), "图示阴影处板厚150", ("图示阴影处板厚150",), []),
+            (("1.洞口处板厚150",), "洞口处板厚150", ("洞口处板厚150",), []),
+            (("1.大跨度房间板厚150",), "大跨度房间板厚150", ("大跨度房间板厚150",), []),
+            (("1.局部卫生间板面标高7.700",), "局部卫生间板面标高7.700", ("局部卫生间板面标高7.700",), []),
+            (("1.部分卫生间板面标高7.700",), "部分卫生间板面标高7.700", ("部分卫生间板面标高7.700",), []),
+            (("1.加厚区板厚150",), "加厚区板厚150", ("加厚区板厚150",), []),
+            (("1.荷载较大房间板厚150",), "荷载较大房间板厚150", ("荷载较大房间板厚150",), []),
+            (("1.荷载大的房间板厚150",), "荷载大的房间板厚150", ("荷载大的房间板厚150",), []),
+        ))
+
+    def test_explained_wordings_are_still_read(self) -> None:
+        for lines, values, exceptions, *title in (
+            (("1.图中未注明者,板厚均为120",), [(THICK, 120.0, "unmarked_default_thickness")], []),
+            (("1.未注明者板厚均为120",), [(THICK, 120.0, "unmarked_default_thickness")], []),
+            (("1.板厚均为120,除注明外",), [(THICK, 120.0, "blanket_default_thickness")], []),
+            (("1.未注明的现浇板厚均为120mm,详见施工总说明.",), [(THICK, 120.0, "unmarked_default_thickness")], []),
+            (("1.现浇板厚均为120,钢筋双层双向φ8@200,板混凝土C30",), [(THICK, 120.0, "blanket_default_thickness")], []),
+            (("1.现浇板厚均为120。配筋见平面图所示",), [(THICK, 120.0, "blanket_default_thickness")], []),
+            (("1.卫生间处板面标高7.700",), [], [(TOP, 7.7, ("卫生间处",))]),
+            (("1.卫生间板面标高6.250",), [], [(TOP, 6.25, ("卫生间",))]),
+            (("1.楼梯间板厚150",), [], [(THICK, 150.0, ("楼梯间",))]),
+            (("1.3-4轴楼面结构标高7.700",), [], [(TOP, 7.7, ("3-4轴",))]),
+            (("1.3-4轴板面结构标高7.700",), [], [(TOP, 7.7, ("3-4轴",))]),
+            (("1.3-4轴为建筑找坡标高26.200",), [], [(TOP, 26.2, ("3-4轴",))]),
+            (("1.楼面结构标高见7.700-7.800",), [(TOP, 7.7, "default_top_elevation_range")], [], "二层现浇板配筋图"),
+            (("1.屋面采用结构找坡,屋面标高见22.500-23.000;电梯机房板面标高24.400",), [(TOP, 22.5, "default_top_elevation_range")],
+             [(TOP, 24.4, ("电梯机房",))], ROOF_TITLE),
+            (("1.屋面结构找坡,屋面标高见22.500-23.000",), [(TOP, 22.5, "default_top_elevation_range")], [], ROOF_TITLE),
+            (("1.3-4轴楼梯电梯现浇板厚150",), [], [(THICK, 150.0, ("3-4轴",))], CORE_TITLE),
+            (("1.结构标高:15.250;卫生间板面标高15.200",), [(TOP, 15.25, "header_top_elevation")], [(TOP, 15.2, ("卫生间",))], RANGE_TITLE),
+            (("1.结构标高：卫生间：7.700；其余现浇板面结构标高7.750；平面图中未特殊注明的现浇板厚均为140",),
+             [(TOP, 7.75, "default_top_elevation"), (THICK, 140.0, "unmarked_default_thickness")], [(TOP, 7.7, ("卫生间",))]),
+        ):
+            with self.subTest(lines=lines):
+                field, _ = self.read(lines, *title)
+                self.assertEqual(field.unparsed_clauses, ())
+                self.assertEqual([(value.quantity, value.low, value.rule) for value in field.values], values)
+                self.assertEqual([(item.quantity, item.value, item.scope_texts) for item in field.exceptions], exceptions)
+
+    def test_roof_clauses_under_a_floor_title_are_not_read(self) -> None:
+        """The main-roof and stair-core fixtures of ``SlabNoteTests`` under the 7.750 m floor
+        title: 22.5 m is no slab top of that floor, and 楼梯电梯 does not repeat its title."""
+
+        field, _ = self.read(("1.屋面采用结构找坡,屋面标高见22.500-23.000,图中未注明的现浇板厚均为120,配筋见平面图所示", "2.电梯机房,排烟机房板面标高22.450"))
+        self.assertEqual([(clause.reason, clause.pieces) for clause in field.unparsed_clauses],
+                         [("far_from_view_level", ("屋面标高见22.500-23.000",)), ("far_from_view_level", ("电梯机房,排烟机房板面标高22.450",))])
+        self.assertEqual((field.values, field.exceptions, field.statements), ((), (), ()))
+        field, _ = self.read(("1.1-2轴楼梯电梯屋面为建筑找坡标高26.200;3-4轴楼梯电梯楼面结构标高28.250;", "2.现浇板厚均为120"))
+        self.assertEqual([(clause.text, clause.reason) for clause in field.unparsed_clauses],
+                         [("1-2轴楼梯电梯屋面为建筑找坡标高26.200", "not_fully_explained"), ("3-4轴楼梯电梯楼面结构标高28.250", "not_fully_explained")])
+        self.assertEqual((field.default_thickness.value, field.exceptions), (120.0, ()))
+
+    def test_a_qualifying_sentence_takes_its_item_along(self) -> None:
+        field, notes = self.read(("1.结构标高:7.750;卫生间板面标高7.700;", "即降板50", "2.现浇板厚均为120"))
+        (clause,) = field.unparsed_clauses
+        self.assertEqual((clause.text, clause.reason, clause.pieces, clause.item), ("结构标高:7.750;卫生间板面标高7.700;即降板50", "not_fully_explained", ("即降板50",), "1"))
+        self.assertEqual(clause.handles, (notes[1], notes[2]))
+        self.assertEqual(clause.triggers, ("标高",))
+        self.assertEqual(([(value.quantity, value.low) for value in field.values], field.exceptions), ([(THICK, 120.0)], ()))
+        self.assertEqual([(item.quantity, item.reason) for item in field.missing], [(TOP, "clause_unparsed")])
+
+    def test_a_separate_sentence_with_its_own_number_stays_separate(self) -> None:
+        """Like an unlocated room exception, a sentence of its own whose number no rule reads
+        leaves the item's other values in place (pending on every panel)."""
+
+        field, _ = self.read(("1.现浇板厚均为120;卫生间降板,标高比楼面低50",))
+        self.assertEqual([(clause.text, clause.reason, clause.pieces) for clause in field.unparsed_clauses],
+                         [("卫生间降板,标高比楼面低50", "no_rule_matched", ("标高比楼面低50",))])
+        self.assertEqual([(value.quantity, value.low) for value in field.values], [(THICK, 120.0)])
+
+    def test_a_withdrawn_drop_leaves_the_room_panel_pending(self) -> None:
+        def room(rows: Rows) -> dict:
+            return {"wc": rows.text("卫生间", 350.0, 345.0, 3.0, centred=True)}
+
+        notes = ("1.结构标高:7.750;卫生间板面标高-0.050,即降板50;平面图中未特殊注明的现浇板厚均为140",)
+        _, view, made = slab_view(notes, drawing_id="DROP", extra=room)
+        field = read_slab_notes(view)
+        self.assertEqual((field.default_top_elevation.value, field.exceptions), (7.75, ()))
+        panel = slab_faces(view, unit=UNIT).panel_at((350.0, 345.0))
+        self.assertEqual((panel.top_elevation.value, panel.top_elevation.basis), (7.75, "sheet_note_default"))
+        self.assertEqual([(item.reason, item.handles) for item in panel.top_elevation.pending], [("unparsed_clauses_present", (made["notes"][1],))])
 
 
 # --------------------------------------------------------------------------- panels

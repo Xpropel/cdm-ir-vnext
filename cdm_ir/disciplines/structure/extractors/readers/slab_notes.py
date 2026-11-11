@@ -12,9 +12,20 @@ for every unmarked panel of that view (板区格的图纸级规定):
   "电梯机房,排烟机房板面标高22.450") or an axis range ("9-10轴…结构标高28.250"),
   each with how far its scope could be located on this view (``binding``);
 - ``unparsed_clauses`` — sentences that mention 标高 / 板厚 / ``h=`` together with a number
-  but that no rule consumed, verbatim with handles (input of the clause assist; never
-  guessed here);
+  but that no rule consumed, and the sentences (or note items) whose values were withdrawn
+  because the reader cannot explain all of them, verbatim with handles (input of the clause
+  assist; never guessed here);
 - ``missing`` — why a default is absent. Nothing is filled from the title or elsewhere.
+
+A value is kept only when the reader explains all of its sentence, and every sentence of its
+note item that holds no value of its own: rules' matches, slope / no-slab statements, and
+remarks that cannot change a slab value ("配筋见平面图所示"). Any other word may make the value
+relative ("卫生间板面标高-0.050,即降板50"), confine it to some members ("1-2轴悬挑板厚150") or
+to a condition ("跨度大于4.5m的板,板厚150"), so the reader abstains rather than state a wrong
+fact. Room names must read as rooms (卫生间, 电梯机房 — not 悬挑板, 降板区); the words between
+an axis range and 板 / 标高 must repeat the view title (楼梯电梯 on the stair-core roof plan);
+a top elevation farther than ``VIEW_LEVEL_TOLERANCE_M`` from the view's own level (its title,
+else its default top elevation) is not read as a slab top of that view.
 
 Every value carries the CAD handles of the note lines it came from. ``raw`` is the matched
 clause in normalised form (NFKC: full-width punctuation folded); ``source_raw`` is the CAD
@@ -288,6 +299,10 @@ STATUS_NO_SLAB_DEFINITION = "no_slab_definition"
 
 PROVENANCE_DETERMINISTIC = "deterministic"
 
+UNPARSED_NO_RULE = "no_rule_matched"
+UNPARSED_NOT_EXPLAINED = "not_fully_explained"
+UNPARSED_FAR_FROM_LEVEL = "far_from_view_level"
+
 # --------------------------------------------------------------------------- records
 
 
@@ -354,7 +369,9 @@ class SlabNoteException:
     ``partial_label_handles`` and do not locate the scope.
     ``applies`` is False when the stated elevation is not a structural slab elevation
     (``elevation_kind`` architectural or unspecified); such clauses are kept but never
-    applied to panels. ``flags`` as on ``SlabNoteValue``.
+    applied to panels. ``subject`` is an axis clause's wording between the range and 板 /
+    标高; it only repeats the view title (other wording leaves the clause unparsed).
+    ``flags`` as on ``SlabNoteValue``.
     """
 
     quantity: str
@@ -385,11 +402,14 @@ class SlabNoteException:
 
 @dataclass(frozen=True, slots=True)
 class UnparsedClause:
-    """A sentence mentioning 标高 / 板厚 / ``h=`` with a number that no rule consumed.
+    """A sentence mentioning 标高 / 板厚 / ``h=`` with a number that the reader does not state.
 
-    ``text`` is the sentence (normalised), ``source_raw`` the CAD lines verbatim,
-    ``pieces`` the comma pieces that were not understood. ``reason``: ``no_rule_matched``
-    or ``partially_parsed`` (another piece of the same sentence was parsed).
+    ``text`` is the sentence (normalised; the whole note item when a sentence of its own
+    qualifies the item's values), ``source_raw`` the CAD lines verbatim, ``pieces`` the comma
+    pieces that were not understood. ``reason``: ``no_rule_matched``; ``not_fully_explained``
+    (a rule read a value but other words of the sentence or item, or the scope's own wording,
+    may change it); ``far_from_view_level`` (a slab top elevation farther than
+    ``VIEW_LEVEL_TOLERANCE_M`` from the view's level, e.g. a drop written as a bare number).
     """
 
     text: str
@@ -491,7 +511,7 @@ _TOP_WORD = r"[面顶](?P<struct>结构)?标高\s*(?:均为|为|:)?\s*"
 # "未(特殊)注明(处/的)" and "除(图中)(特别)注明(者/处)外" both mean "every panel not marked otherwise".
 _MARKED = r"(?:注明|标注|说明|标明)"
 _UNMARKED = (
-    r"(?:未(?:特殊|特别)?" + _MARKED + r"(?:处的?|的)?"
+    r"(?:未(?:特殊|特别)?" + _MARKED + r"(?:处的?|的|者)?"
     r"|除(?:(?:平面)?图中)?(?:另行|特殊|特别)?" + _MARKED + r"(?:者|处)?(?:以)?外(?:的)?)"
 )
 
@@ -529,9 +549,42 @@ _GENERIC_SCOPE_WORDS = frozenset({
 _NOT_ROOM_RE = re.compile(r"^(?:除|未)|" + _MARKED)
 _UNMARKED_ONLY_RE = re.compile(r"^(?:(?:平面)?图中)?" + _UNMARKED + r"$")
 _ROOM_SUFFIXES = ("处",)
+# A room name ends like one (卫生间, 电梯机房, 设备平台; not a zone such as 加厚区, which is
+# hatched rather than bounded by beams) and holds no word that makes it a member, a part, a drop
+# or a condition ("悬挑阳台", "降板卫生间", "图示阴影", "跨度大于", "荷载较大房间", "荷载大的房间").
+_ROOM_END_RE = re.compile(r"[间室房厅廊台井道库池]$")
+_NOT_ROOM_WORD_RE = re.compile(
+    r"板|梁|柱|墙|挑|跨|降|沉|升高|抬高|低于|高于|相对|局部|部分|范围|之间"
+    r"|图示|阴影|填充|以上|以下|大于|小于|超过|仅|用于|适用|较|的"
+)
+# Before 标高 an axis clause may name the surface (楼面, 板面); before 板 a member word makes a
+# member slab ("1-2轴楼梯板", "1-2轴屋面板"), not the floor slab of the range.
+_SUBJECT_SURFACE_RE = re.compile(r"(?:现浇板面|现浇板顶|楼面|板面|板顶)$")
+_MEMBER_STEM_RE = re.compile(r"(?:楼梯|梯段|悬挑|挑|雨篷|空调|阳台|平台|降|预制|叠合|空心|屋面|楼面|檐)$")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ROOF_TITLE_RE = re.compile(r"屋面|屋顶")
+_FLOOR_TITLE_RE = re.compile(r"楼面|[一二三四五六七八九十\d]+层")
+# Words a piece no rule read may hold without changing a slab value: remarks and citations,
+# bar specs and atlas numbers; next to view-wide values only, also the unmarked qualifier and
+# the slope method (which ``_sentence_kind`` applies to them).
+_LOOSE_DEFAULT_RE = re.compile(
+    r"(?:(?:平面)?图中)?" + _UNMARKED + r"|(?:屋面|楼面|板面)?(?:采用|为)?(?:结构|建筑)找坡"
+)
+_LOOSE_REMARK_RE = re.compile(
+    r"(?:详见|参见|另见|见|详)(?:本图|各层平面图|平面图|平面|图集|图纸|图示|附图|详图"
+    r"|大样图|大样|节点详图|节点|剖面图|剖面|结施|建施|(?:结构|建筑|施工)?(?:设计)?总说明|说明|图)?"
+    r"|所示|如图|做法|配筋|钢筋|分布筋|受力筋|附加筋|附加|双层双向|双向|锚入梁内|锚入支座|锚入"
+    r"|梁顶与板顶平齐|板顶与梁顶平齐|预埋件|预留洞口|预留洞|预留|施工时|施工|注意|要求"
+    r"|(?:[φΦ]|%%13[0-2])\s*\d{1,2}\s*@\s*\d{2,3}|\d{2}[A-Z]{1,3}\d{3}(?:-\d)?"
+    r"|混凝土(?:强度等级)?(?:为|采用)?C\d{2}|抗渗等级(?:为)?P\d{1,2}|保护层(?:厚度)?(?:为)?\s*\d{1,2}\s*(?:mm)?"
+)
+_LOOSE_FILLER_RE = re.compile(r"[\s,、:()\"'“”‘’]+|现浇|楼板|板底|板顶|板面|板|的|及|和|与|并|均")
 # Floor-slab thickness plausibility (mm); a value outside is kept but flagged.
 SLAB_THICKNESS_RANGE_MM = (60.0, 400.0)
 FLAG_IMPLAUSIBLE_THICKNESS = "implausible_thickness"
+# A slab top elevation this far (m) from the view's own level is a drop or a level of another
+# view written as a number ("卫生间板面标高-0.050" on the 7.750 plan), not a slab top of it.
+VIEW_LEVEL_TOLERANCE_M = 1.5
 
 
 # --------------------------------------------------------------------------- note items
@@ -654,6 +707,7 @@ def _rule_ok(rule: str, match: re.Match[str]) -> bool:
 
 
 def _is_room(name: str) -> bool:
+    room = _room_name(name)
     return (
         name not in _GENERIC_SCOPE_WORDS
         and not name.startswith(("其余", "其他", "现浇", "平面", "图中", "本层"))
@@ -661,6 +715,8 @@ def _is_room(name: str) -> bool:
         and "标高" not in name
         and "板厚" not in name
         and not name.endswith(("标高", "结构"))
+        and _ROOM_END_RE.search(room) is not None
+        and _NOT_ROOM_WORD_RE.search(room) is None
     )
 
 
@@ -713,30 +769,206 @@ def read_slab_notes(view: SubView) -> SlabField:
     """The slab field of ``view``: defaults, exceptions and unparsed clauses from its notes."""
 
     items, note_handles, shared_read = _view_items(view)
+    title = view.title.text if view.title is not None else ""
+    outcomes = [outcome for item in items for outcome in _read_item(view, item, title)]
     values: list[SlabNoteValue] = []
     exceptions: list[SlabNoteException] = []
     unparsed: list[UnparsedClause] = []
     statements: list[NoteStatement] = []
-    for item in items:
-        for s_start, s_end in _spans(item.text, _SENTENCE_SPLIT_RE):
-            sentence = item.text[s_start:s_end]
-            pieces = _spans(item.text, _PIECE_SPLIT_RE, s_start, s_end)
-            parsed, failed = _parse_sentence(item.text, pieces)
-            kind, kind_raw = _sentence_kind(sentence)
-            for entry in parsed:
-                _record(view, item, entry, kind, kind_raw, values, exceptions, statements)
-            if failed:
-                unparsed.append(UnparsedClause(
-                    text=sentence,
-                    source_raw=item.source_raw(s_start, s_end),
-                    handles=item.handles(s_start, s_end),
-                    pieces=tuple(item.text[a:b] for a, b in failed),
-                    reason="partially_parsed" if parsed else "no_rule_matched",
-                    triggers=tuple(dict.fromkeys(m.group(0).rstrip("0123456789 ") for m in _TRIGGER_RE.finditer(sentence))),
-                    note_scope=item.note_scope,
-                    item=item.number,
-                ))
+    for outcome in _drop_far_levels(view, outcomes):
+        if isinstance(outcome, UnparsedClause):
+            unparsed.append(outcome)
+            continue
+        for _, found_values, found_exceptions, found_statements in outcome.entries:
+            values.extend(found_values)
+            exceptions.extend(found_exceptions)
+            statements.extend(found_statements)
     return _assemble(view, items, note_handles, shared_read, values, exceptions, unparsed, statements)
+
+
+_Entry = tuple[_Parsed, tuple[SlabNoteValue, ...], tuple[SlabNoteException, ...], tuple[NoteStatement, ...]]
+
+
+@dataclass(slots=True)
+class _Sentence:
+    """A sentence of a note item as read: each parsed piece with what it records; ``failed``
+    pieces mention 标高 / 板厚 / ``h=`` with a number but no rule read them; ``doubtful`` pieces
+    matched a rule but their scope's wording confines the value further; ``loose`` the rest."""
+
+    item: _Item
+    start: int
+    end: int
+    entries: list[_Entry]
+    failed: list[tuple[int, int]]
+    doubtful: list[tuple[int, int]]
+    loose: list[tuple[int, int]]
+
+    @property
+    def defaults_only(self) -> bool:
+        return not any(found_exceptions for _, _, found_exceptions, _ in self.entries)
+
+    def unexplained(self, defaults_only: bool) -> list[tuple[int, int]]:
+        return [(a, b) for a, b in self.loose if _loose_left(self.item.text[a:b], defaults_only)]
+
+
+def _read_item(view: SubView, item: _Item, title: str) -> list[_Sentence | UnparsedClause]:
+    """The item's sentences that are fully explained, the others as unparsed clauses."""
+
+    sentences = [_read_sentence(view, item, start, end, title) for start, end in _spans(item.text, _SENTENCE_SPLIT_RE)]
+    defaults_only = all(sentence.defaults_only for sentence in sentences)
+    context = [
+        piece
+        for sentence in sentences
+        if not (sentence.entries or sentence.failed or sentence.doubtful)
+        for piece in sentence.unexplained(defaults_only)
+    ]
+    if context and any(sentence.entries or sentence.doubtful for sentence in sentences):
+        # "卫生间板面标高-0.050;即降板50": a sentence of its own may qualify the item's values.
+        unclear = [
+            piece
+            for sentence in sentences
+            for piece in (*sentence.failed, *sentence.doubtful, *sentence.unexplained(sentence.defaults_only))
+        ]
+        return [_unparsed(item, sentences[0].start, sentences[-1].end, [*unclear, *context], UNPARSED_NOT_EXPLAINED)]
+    found: list[_Sentence | UnparsedClause] = []
+    for sentence in sentences:
+        unclear = [*sentence.failed, *sentence.doubtful, *sentence.unexplained(sentence.defaults_only)]
+        if sentence.entries and not unclear:
+            found.append(sentence)
+        elif sentence.entries or sentence.doubtful:
+            found.append(_unparsed(item, sentence.start, sentence.end, unclear, UNPARSED_NOT_EXPLAINED))
+        elif sentence.failed:
+            found.append(_unparsed(item, sentence.start, sentence.end, sentence.failed, UNPARSED_NO_RULE))
+    return found
+
+
+def _read_sentence(view: SubView, item: _Item, start: int, end: int, title: str) -> _Sentence:
+    pieces = _spans(item.text, _PIECE_SPLIT_RE, start, end)
+    parsed, failed = _parse_sentence(item.text, pieces)
+    kind, kind_raw = _sentence_kind(item.text[start:end])
+    sentence = _Sentence(item, start, end, [], failed, [], [])
+    for entry in parsed:
+        if not _scope_wording_ok(entry, title):
+            sentence.doubtful.append((entry.start, entry.end))
+            continue
+        values: list[SlabNoteValue] = []
+        exceptions: list[SlabNoteException] = []
+        statements: list[NoteStatement] = []
+        _record(view, item, entry, kind, kind_raw, values, exceptions, statements)
+        sentence.entries.append((entry, tuple(values), tuple(exceptions), tuple(statements)))
+    sentence.loose = [
+        (a, b) for a, b in pieces
+        if (a, b) not in failed and not any(entry.start <= a and b <= entry.end for entry in parsed)
+    ]
+    return sentence
+
+
+def _loose_left(text: str, defaults_only: bool) -> str:
+    """What a piece no rule read says beyond remarks ("" when nothing)."""
+
+    if defaults_only:
+        text = _LOOSE_DEFAULT_RE.sub(" ", text)
+    text = _LOOSE_REMARK_RE.sub(" ", text)
+    return _LOOSE_FILLER_RE.sub("", text)
+
+
+def _scope_wording_ok(entry: _Parsed, title: str) -> bool:
+    if entry.rule.startswith("axis_"):
+        return _axis_subject_ok(entry.rule, entry.match.group("subject"), title)
+    if entry.rule == "default_top_elevation_range":
+        return _surface_word_ok(entry.match.group("subject"), title)
+    return True
+
+
+def _axis_subject_ok(rule: str, subject: str | None, title: str) -> bool:
+    """The words between the axes and 板 / 标高 may only repeat the view title ("9-10轴楼梯电梯
+    屋面…" on 楼梯、电梯机房屋面现浇板配筋图): "1-2轴悬挑板厚150" is the cantilever slab only."""
+
+    words = (subject or "").replace("、", "")
+    if rule == "axis_top_elevation":
+        words = _SUBJECT_SURFACE_RE.sub("", words)
+    elif _MEMBER_STEM_RE.search(words):
+        return False
+    runs = _CJK_RUN_RE.findall(title)
+    index = 0
+    while index < len(words):
+        size = next((n for n in range(len(words) - index, 1, -1) if any(words[index:index + n] in run for run in runs)), 0)
+        if not size:
+            return False
+        index += size
+    return True
+
+
+def _surface_word_ok(word: str | None, title: str) -> bool:
+    """屋面 / 楼面 before a view-wide value names the whole view unless the title names the other."""
+
+    if word == "屋面":
+        return _FLOOR_TITLE_RE.search(title) is None
+    if word == "楼面":
+        return _ROOF_TITLE_RE.search(title) is None
+    return True
+
+
+def _drop_far_levels(view: SubView, outcomes: list[_Sentence | UnparsedClause]) -> list[_Sentence | UnparsedClause]:
+    """Sentences stating a slab top elevation far from the view's level become unparsed.
+
+    The level is the title's; without one, the view's default top elevations stand in for
+    it (and only scoped clauses are checked against them)."""
+
+    level = _title_level(view)
+    if level is not None:
+        references = [(level, level)]
+    else:
+        references = [
+            (value.low, value.high)
+            for outcome in outcomes if isinstance(outcome, _Sentence)
+            for _, found_values, _, _ in outcome.entries
+            for value in found_values
+            if value.quantity == QUANTITY_TOP_ELEVATION and value.elevation_kind in APPLICABLE_ELEVATION_KINDS
+        ]
+    if not references:
+        return outcomes
+    kept: list[_Sentence | UnparsedClause] = []
+    for outcome in outcomes:
+        if isinstance(outcome, _Sentence):
+            far = [
+                (entry.start, entry.end)
+                for entry, found_values, found_exceptions, _ in outcome.entries
+                if any(_far(value.low, value.high, references) for value in found_values
+                       if level is not None and value.quantity == QUANTITY_TOP_ELEVATION
+                       and value.elevation_kind in APPLICABLE_ELEVATION_KINDS)
+                or any(_far(exception.low, exception.high, references) for exception in found_exceptions
+                       if exception.quantity == QUANTITY_TOP_ELEVATION and exception.applies)
+            ]
+            if far:
+                outcome = _unparsed(outcome.item, outcome.start, outcome.end, far, UNPARSED_FAR_FROM_LEVEL)
+        kept.append(outcome)
+    return kept
+
+
+def _title_level(view: SubView) -> float | None:
+    level = view.title.level_range if view.title is not None else None
+    if level is None or level.kind != "at":
+        return None
+    return level.lower.value_m
+
+
+def _far(low: float, high: float, references: Sequence[tuple[float, float]]) -> bool:
+    return all(max(ref_low - high, low - ref_high, 0.0) > VIEW_LEVEL_TOLERANCE_M + 1e-9 for ref_low, ref_high in references)
+
+
+def _unparsed(item: _Item, start: int, end: int, pieces: Iterable[tuple[int, int]], reason: str) -> UnparsedClause:
+    text = item.text[start:end]
+    return UnparsedClause(
+        text=text,
+        source_raw=item.source_raw(start, end),
+        handles=item.handles(start, end),
+        pieces=tuple(item.text[a:b] for a, b in sorted(set(pieces))),
+        reason=reason,
+        triggers=tuple(dict.fromkeys(m.group(0).rstrip("0123456789 ") for m in _TRIGGER_RE.finditer(text))),
+        note_scope=item.note_scope,
+        item=item.number,
+    )
 
 
 def _parse_sentence(text: str, pieces: Sequence[tuple[int, int]]) -> tuple[list[_Parsed], list[tuple[int, int]]]:
@@ -1097,6 +1329,10 @@ __all__ = [
     "STATUS_DEFAULTS_FOUND",
     "STATUS_NO_SLAB_DEFINITION",
     "STATUS_PARTIAL",
+    "UNPARSED_FAR_FROM_LEVEL",
+    "UNPARSED_NO_RULE",
+    "UNPARSED_NOT_EXPLAINED",
+    "VIEW_LEVEL_TOLERANCE_M",
     "AxisRange",
     "FrozenMap",
     "HandleRef",
