@@ -48,6 +48,9 @@ requests from then on, so two processes can together send more than
 
 Units of a task's next run reuse the LLM cache, so a job interrupted by a restart costs
 again only the requests that had not come back.
+
+``JobStates`` (``AssistServices.overlay``) tells the overlay of deterministic tools whether
+a unit's job is queued or running, here or in another process, and changes nothing.
 """
 
 from __future__ import annotations
@@ -61,6 +64,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash
@@ -79,7 +83,16 @@ from cdm_ir.llm.assist import (
     task_thinking,
 )
 from cdm_ir.llm.assist.budget import DEFAULT_TOOL_CONCURRENCY
-from cdm_ir.llm.assist.jobs import COMPLETED, FAILED, INTERRUPTED, PARTIAL, RUNNING_ELSEWHERE
+from cdm_ir.llm.assist.jobs import (
+    COMPLETED,
+    FAILED,
+    INTERRUPTED,
+    PARTIAL,
+    RUNNING,
+    RUNNING_ELSEWHERE,
+    open_jobs,
+    release_jobs,
+)
 
 from .assist_support import (
     AssistBuild,
@@ -154,6 +167,37 @@ class AssistUnit:
 class UnitStatus:
     kind: str  # active | elsewhere | answered | cooling | new
     job: JobView | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JobStates:
+    """Read-only states of a project's background jobs, for the overlay of deterministic
+    tools. It holds the journal path and the table options, never a table (a deterministic
+    tool reaches no model, docs/llm-assisted-tools-architecture.md §4.1): each read joins
+    the process's table for the journal (``open_jobs``, the services' while they hold it,
+    else one that only reads the journal) and lets go. Nothing is submitted or changed."""
+
+    journal: Path | None
+    options: Mapping[str, Any] = field(default_factory=dict)
+
+    def running(self, entry: RegisteredTask, kind: str, drawing_id: str | None = None) -> dict[str, Any] | None:
+        """The ``job`` block of the unit's job on ``kind`` / ``drawing_id`` while it is queued or
+        running here, ``{"state": "running", "reason": "running_elsewhere"}`` while another
+        process holds its key, else None (also without a journal: no job ever ran)."""
+
+        if self.journal is None or not self.journal.is_file():
+            return None
+        key = AssistUnit(entry, kind, None, "", drawing_id).key
+        jobs = open_jobs(self.journal, **self.options)
+        try:
+            last = jobs.latest(key)
+            if last is not None and last.active:
+                return last.block()
+            if jobs.held_elsewhere(key):
+                return {"state": RUNNING, "reason": RUNNING_ELSEWHERE}
+            return None
+        finally:
+            release_jobs(jobs)
 
 
 @dataclass
@@ -716,6 +760,7 @@ __all__ = [
     "AssistUnit",
     "DRAWINGS_CHANGED",
     "FAILURE_COOLDOWN_S",
+    "JobStates",
     "ORIGIN_PREWARM",
     "ORIGIN_TOOL",
     "PROJECT_BUDGET",

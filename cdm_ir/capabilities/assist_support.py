@@ -823,11 +823,14 @@ class AssistServices:
         return self.reads.build(entry, build)
 
     def overlay(self, *, index: Any = None) -> Any:
-        """The read-only overlay deterministic tools get (``assist_overlay.AssistOverlay``)."""
+        """The read-only overlay deterministic tools get (``assist_overlay.AssistOverlay``);
+        it sees the states of the background jobs through ``JobStates``, never the table."""
 
+        from .assist_background import JobStates
         from .assist_overlay import AssistOverlay
 
-        return AssistOverlay(self.reads, index=index)
+        journal = self.jobs_path if self._background_on else None
+        return AssistOverlay(self.reads, index=index, jobs=JobStates(journal, self._job_options()))
 
     # -- the model side -------------------------------------------------------
 
@@ -894,16 +897,20 @@ class AssistServices:
             if self._closed:  # closed while this waited for the lock
                 return None
             if self._jobs is None:
-                from cdm_ir.vnext.credentials import redact
-
-                options = {"workers": self._job_workers, "clock": self.clock, "wall_clock": self.wall_clock,
-                           "redactor": redact}
+                options = self._job_options()
                 self._jobs = (
                     open_jobs(self.jobs_path, **options) if self.jobs_path is not None
                     else AssistJobs(None, **options)
                 )
             jobs = self._jobs
         return None if jobs.closed else jobs
+
+    def _job_options(self) -> dict[str, Any]:
+        """The options of the project's job table (``open_jobs``: whoever opens it first sets them)."""
+
+        from cdm_ir.vnext.credentials import redact
+
+        return {"workers": self._job_workers, "clock": self.clock, "wall_clock": self.wall_clock, "redactor": redact}
 
     @property
     def background(self) -> Any:

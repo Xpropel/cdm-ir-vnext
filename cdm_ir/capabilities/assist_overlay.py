@@ -6,7 +6,9 @@ column and slab tools) and ``read(subject_refs=…)`` return the verified items 
 live proposals, one mapping per item: the item's payload plus ``assist_ref`` (the
 proposal record id), ``task_id``, ``subject_ref``, ``provenance="llm_assisted"``,
 ``dedup_key`` and ``evidence_refs`` (and ``drawing_id`` for drawing runs). It never
-calls a model and never writes.
+calls a model and never writes. ``job(task_id, scope)`` tells whether the task's
+background job on that scope is queued or running (``assist_background.JobStates``; its
+probe of another process's key lock may leave the key's empty lock file behind).
 
 An item is shown only when
 
@@ -46,9 +48,10 @@ from .assist_support import (
 
 
 class AssistOverlay:
-    def __init__(self, reads: AssistReads, *, index: Any = None) -> None:
+    def __init__(self, reads: AssistReads, *, index: Any = None, jobs: Any = None) -> None:
         self._reads = reads
         self._index = index
+        self._jobs = jobs  # assist_background.JobStates: job states, never the table
         self.errors: list[str] = []
 
     @property
@@ -99,6 +102,32 @@ class AssistOverlay:
                     seen.add(key)
                     rows.append(_row(stored, item, texts))
         return tuple(rows)
+
+    def job(self, task_id: str, scope: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """The ``job`` block of the task's background job on ``scope`` (the project, or the
+        drawing ``drawing_id`` names) while it is queued or running, in ``assist.resolve``'s
+        shape (``{"state": "running", "reason": "running_elsewhere"}`` while another process
+        runs it); None otherwise, for a task that is off and without job states."""
+
+        if self._jobs is None:
+            return None
+        scope = dict(scope or {})
+        project = scope.get("project_ref")
+        if (project and project != self._reads.project_ref) or not self.enabled:
+            return None
+        entry = self._reads.registry().find(task_id)
+        if entry is None or entry.scope not in ("project", "drawing") or self._reads.config().disabled_reason(
+            entry.task_id, enabled_by_default=entry.enabled_by_default, offline_provider=True, needs_vision=entry.vision,
+        ) is not None:
+            return None
+        drawing = self._drawing(scope.get("drawing_id")) if entry.scope == "drawing" else None
+        if entry.scope == "drawing" and drawing is None:
+            return None
+        try:
+            return self._jobs.running(entry, entry.scope, drawing)
+        except Exception as error:  # noqa: BLE001 - an overlay never fails the deterministic result
+            self.errors.append(f"{entry.task_id} job: {type(error).__name__}: {error}"[:200])
+            return None
 
     def _drawing(self, token: Any) -> str | None:
         if not isinstance(token, str) or not token.strip():

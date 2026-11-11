@@ -806,7 +806,7 @@ def build_project_evidence(port: SheetSource) -> ProjectEvidence: ...
 | 冲突 | `value: null`，`status: "conflict"`，`statements[]` 全部说法 | `conflict` | `contains_conflicts` | 建议记录审查问题 |
 | 模型提案已存在 | `value` 有值，`provenance: "llm_assisted"`，`status: "proposed"`，`source_drawing_id`，`proposal_ref`，`checks[]` | `proposal_available` | `contains_llm_assisted_items` | 无 |
 | 有候选，辅助已开启，尚无结果 | `value: null`，`status: "candidates_found"` | `candidates_found`，`candidates[]` 带图号、句柄、原文 | 无 | `assist.resolve {gap_ids: […]}` |
-| 有候选，后台任务进行中 | 同上 | 同上 | `assist_running` | 无（不要重复调用） |
+| 有候选，后台任务进行中 | 同上 | 同上 | "模型判读正在后台进行（…）"（2026-11-11 起不带代码前缀，原为 `assist_running`） | 无（不要重复调用） |
 | 冲突，且有模型读法 | 同"冲突"一行，另带 `model_reading: {statement_id, formal_number, text, proposal_ref}` | `conflict` | `contains_conflicts`、`contains_llm_assisted_items` | 建议记录审查问题 |
 | 模型提出的缺口 | 不改条目 | `origin: "llm"`，`unresolved`，带触发句和 `proposal_ref` | `contains_llm_proposed_gaps` | 无 |
 | 有候选，辅助关闭 | 同上 | 同上 | `assist_unavailable` | 无 |
@@ -826,6 +826,13 @@ def build_project_evidence(port: SheetSource) -> ProjectEvidence: ...
 - `running`：后台任务还没跑完；已完成的部分已经叠加。`job` 只在这时出现，`eta_s` 按各任务的实测中位耗时估。
 - `not_run`：辅助开启，但这个项目版本还没有任务结果（预算用完，或上次失败）。
 - `disabled`：辅助关闭。
+
+**2026-11-11 实现说明**：
+- `status` 另有 `not_applicable`：有已存提案，但没有一条落在本页的内容上，不指向 `assist.resolve`。
+- 取值按先后为 `running`、`applied`、`not_run`、`not_applicable`、`disabled`，取第一个成立的。
+- `running` 也包括本项目另一进程在跑的任务，这时 `job` 只有 `{"state": "running", "reason": "running_elsewhere"}`。
+- 运行中的警告是不带代码前缀的中文句"模型判读正在后台进行（…）"，不给预计秒数。
+- 实际的 `used_for` 取值、`job` 的各种形状，以及名称标高辅助条目怎么显示（同一柱卡上各来源合并判歧义、按轴范围分列），见架构文档 3.9 的 2026-11-11 更新。
 
 **`data.gaps`** 分页规则：默认只返回 `counts_by_status` 和前 20 条；`gap_ids` 入参可指定展开。`result_kind` 不变。
 

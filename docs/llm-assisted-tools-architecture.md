@@ -605,6 +605,44 @@ class AssistOutcome:
 `warnings` 新增代码：`contains_llm_assisted_items`、`contains_image_transcripts`、`assist_unavailable`、`assist_partial`。
 2026-11-10 再增：`contains_cross_sheet_items`、`contains_conflicts`、`contains_llm_proposed_gaps`、`assist_running`。
 
+**2026-11-11 更新**（已实现，`cdm_ir/capabilities/column_slab_tools.py`）：读取类工具的 `data.assist` 现为：
+
+```json
+"assist": {
+  "status": "running | applied | not_run | not_applicable | disabled",
+  "used_for": ["schedule_row_level", "column_type_level", "column_instance_level", "slab_note_exception"],
+  "proposal_refs": ["assist:structure.level_alias:sha256:…@1"],
+  "job": {"job_id": "assist-job:…", "state": "running", "done": 1, "total": 3, "eta_s": 95}
+}
+```
+
+- `status` 取下列第一个成立的：
+  - `running`：本次读到的任务有后台任务在排队或运行，不论在本进程还是本项目的另一进程。`job` 与 `assist.resolve` 的同形：
+    - 本进程的任务：`job_id`、`state`、`done`/`total`，有时还有 `eta_s`、`run_s`；
+    - 另一进程在跑：只有 `{"state": "running", "reason": "running_elsewhere"}`；
+    - 多个任务：合为 `jobs`、`state`、`done`/`total`（本进程各任务之和）、`running_elsewhere`（另一进程在跑的个数）和最大的 `eta_s`。
+
+    已存的提案照常叠加，所以 `used_for`、`proposal_refs` 可以不空。
+  - `applied`：本页至少一处显示了提案。
+  - `not_run`：本次读到的任务没有已存提案，或读取失败。只有这种情况、且读取没有失败时，`next_hints` 才指向 `assist.resolve`。多图的板页面按图提示；只要页面是 `running`（哪怕只是其中一张图在跑），其余 `not_run` 的图也不提示。
+  - `not_applicable`：有已存提案，但没有一条落在本页的内容上，`next_hints` 不指向 `assist.resolve`。原因可能是别的图、轴范围外、别的柱表行，也可能是提案之间数值或建筑/结构性质不一致、被标为歧义。提案只在它自己说的位置成立（柱表行、视图标题及其轴范围），不按名称全局套用。
+  - `disabled`：辅助关闭，或没有接叠加读取器。
+- `used_for` 只列本页真正用上的用途，`proposal_refs` 只列这些用途用到的提案。柱子原来的单一用途 `named_level` 拆成了柱表行、柱类型、柱实例三项。柱实例卡上经所属柱表行列出的端点记为 `schedule_row_level`：那是柱表行的标高，不是这张卡自己的。
+- 名称标高的辅助条目（`assisted_levels` / `assist_ambiguous`）：
+  - 同一张柱实例卡上，本图图名的提案和所属柱表行的提案按端点与名称合在一起判断。数值或建筑/结构性质不一致时，只记一条 `assist_ambiguous`，逐条注明来源（"本图图名 …""03/07 柱表行 …"），哪条都不套用；一致时各自列出。
+  - 经柱表行列出的条目带 `via: "schedule_row"`、`schedule_row`、`row_elevation`（该行标高段原文），以及本卡该端有数值时的 `card_end_m`。前端写成"所属柱表行（…）上端「…」"，并与本卡该端对照，一致或不同都写明。
+  - 柱表行卡、柱类型卡上，同一端点的提案若只是在互不相交的轴范围上数值不同，按范围分别列出（每条带 `axes`，前端写"按轴范围分别为 …"），不算不一致。范围相接或相交、有的没写范围、或带分区时，仍是歧义。
+  - 条目没说建筑还是结构标高时，前端写"性质未说明"。
+- `running` 时工具不等待，也不提示调用 `assist.resolve`。`warnings` 里是一句不带代码前缀的中文，与 `assist.resolve` 的说法一致，例如："模型判读正在后台进行（1 个任务，模型请求 1/3）；本页只叠加了已存的结果，不必等待，也不必为此再调模型辅助判读，之后再查本工具即可看到新结果。"
+  - 另一进程在跑时，括号里是"1 个由本项目的另一进程在判读"。
+  - 不给预计秒数；卡片只显示"模型辅助判读进行中"，不倒计时。
+  - 上面 2026-11-10 列的 `assist_running` 代码不再出现。
+- 任务状态由 `assist_background.JobStates` 读取，经 `AssistServices.overlay()` 交给叠加读取器：
+  - 它只持任务日志的路径和表选项，不持任务表；
+  - 每次读取时加入本进程那张表：服务已打开就共用，否则开一张只读日志的表。然后读该任务键最近的任务；不在跑，就探测另一进程是否持有该键的锁。读完即释放；
+  - 它不提交任务，不改调度，也不写日志。探锁时，若该键的锁文件不存在，会留下一个空的；
+  - 后台关闭时没有任务状态。
+
 ### 3.10 缓存
 
 - 复用 `LLMCache`，目录为项目内的 `cache/llm/`（`LLMProvider(cache_dir=…)`）。

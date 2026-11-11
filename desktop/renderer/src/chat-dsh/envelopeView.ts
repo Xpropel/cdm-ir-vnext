@@ -460,11 +460,65 @@ const EXTRACT_LINES: Readonly<Record<string, (data: Record<string, unknown>) => 
   "extract.column_extractor": (data) => asObjectList(data, ["items"]).flatMap((item) => {
     const ref = String(item.fact_ref ?? "");
     if (ref.startsWith("ground.column-instance:")) return columnItemLines(item);
-    if (ref.startsWith("ground.schedule-row:")) return [scheduleItemLine(item, "柱表")];
-    if (!ref && data.result_kind === "types") return [scheduleItemLine(item, "柱")];
+    if (ref.startsWith("ground.schedule-row:")) return [scheduleItemLine(item, "柱表"), ...assistedLevelLines(item)];
+    if (!ref && data.result_kind === "types") return [scheduleItemLine(item, "柱"), ...assistedLevelLines(item)];
     return [];
   }),
 };
+
+/** An extractor whose assist job still runs shows what is stored; the next call shows the rest, so no countdown. */
+const EXTRACT_ASSIST_RUNNING = "模型辅助判读进行中";
+/** The running line says it; the warning's words are for the agent. */
+const EXTRACT_COVERED_WARNING = /^模型判读正在后台进行（/;
+const ASSISTED_LEVEL_NOTE = "模型辅助提案，不是图纸事实";
+const LEVEL_END_LABELS: Readonly<Record<string, string>> = { lower: "下端", upper: "上端" };
+const ELEVATION_KIND_LABELS: Readonly<Record<string, string>> = { architectural: "建筑标高", structural: "结构标高" };
+/** Metres within which two elevations are one (the extractor's tolerance). */
+const SAME_LEVEL_M = 0.001;
+
+/**
+ * A named level end the model proposed a value for: never without the caveat, its kind always said. One a column
+ * card lists through its schedule row says so and is set beside the card's own end; values a row or a type gives
+ * by axis range are said by range, not as a disagreement.
+ */
+function assistedLevelLines(item: Record<string, unknown>): string[] {
+  const endLabel = (level: Record<string, unknown>) => ownLabel(LEVEL_END_LABELS, level.end);
+  const end = (level: Record<string, unknown>) => `${endLabel(level)}「${String(level.name ?? "").trim()}」`;
+  const kind = (level: Record<string, unknown>) => ownLabel(ELEVATION_KIND_LABELS, level.elevation_kind) || "性质未说明";
+  const against = (level: Record<string, unknown>) => {
+    if (!present(level.card_end_m) || !present(level.value_m)) return "";
+    return Math.abs(Number(level.card_end_m) - Number(level.value_m)) <= SAME_LEVEL_M
+      ? `与本卡标高段${endLabel(level)}一致`
+      : `本卡标高段${endLabel(level)}为 ${levelText(level.card_end_m)}，与柱表行这一段的${endLabel(level)}不同`;
+  };
+  const line = (level: Record<string, unknown>) => joined(
+    present(level.schedule_row)
+      ? `所属柱表行（${[String(level.schedule_row).split(":")[0], level.row_elevation].filter(present).join(" ")}）${end(level)} ${levelText(level.value_m)}`
+      : `${end(level)} ${levelText(level.value_m)}`,
+    kind(level),
+    ASSISTED_LEVEL_NOTE,
+    present(level.axes) && `${String(level.axes)} 轴`,
+    present(level.zone) && `范围 ${String(level.zone)}`,
+    against(level),
+  );
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const level of asObjectList(item, ["assisted_levels"])) {
+    const key = JSON.stringify([level.end, level.name, level.schedule_row ?? null]);
+    groups.set(key, [...(groups.get(key) ?? []), level]);
+  }
+  const shown = [...groups.values()].flatMap((levels) => (
+    levels.length > 1 && levels.every((level) => present(level.axes) && !present(level.schedule_row))
+      ? [joined(
+        `${end(levels[0])}按轴范围分别为 ${levels.map((level) => `${String(level.axes)} 轴 ${levelText(level.value_m)} ${kind(level)}`).join("、")}`,
+        ASSISTED_LEVEL_NOTE,
+      )]
+      : levels.map(line)
+  )).map(detailLine);
+  const ambiguous = asObjectList(item, ["assist_ambiguous"]).map((level) => detailLine(
+    `${end(level)}：模型辅助提案不一致（${textList(level.proposals).join("／")}），未采用`,
+  ));
+  return [...shown, ...ambiguous];
+}
 
 const DETAIL_CHECK_LABELS: Readonly<Record<string, string>> = {
   conflict: "截面与大样不一致",
@@ -574,6 +628,7 @@ function columnItemLines(item: Record<string, unknown>): string[] {
       item.mark_state === "ambiguous" && "柱号归属有歧义",
       lowConfidence(item.confidence),
     ),
+    ...assistedLevelLines(item),
     detailLine(notes.length ? `附注：${notes.join("；")}` : ""),
     detailLine(aliases.length ? `柱号写法不同：${aliases.join("；")}` : ""),
   ].filter(Boolean);
@@ -1687,8 +1742,8 @@ const ASSIST_SCOPE_LABELS: Readonly<Record<string, string>> = {
   default: "默认",
 };
 
-/** Said in the card's own lines, so not repeated from the warnings. */
-const ASSIST_COVERED_WARNING = /^(assist_running|assist_stopped|result_size_truncated)：/;
+/** Said in the card's own lines, so not repeated from the warnings (running, drawings left, truncated). */
+const ASSIST_COVERED_WARNING = /^(模型判读(正在|仍在)后台进行（|还有 \d+ 张图本次未处理：|本次 \d+ 条提案只返回前 \d+ 条)/;
 
 function assistTaskLabel(value: unknown): string {
   const tasks = Array.isArray(value) ? value : [value];
@@ -1842,8 +1897,14 @@ export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
   // An ok envelope carries its caveat here, not in error.recovery_hint. Without
   // this the resolve branch below prints hits and nothing says they are stand-ins.
   // A warning the body already says in words (reveal's undelivered reason) is not repeated.
-  lines.push(...parsed.warnings.map(warningText).filter((text) => !body.includes(text)));
+  const assistRunning = Object.hasOwn(EXTRACT_LINES, parsed.capabilityId)
+    && asRecord(parsed.data?.assist).status === "running";
+  lines.push(...parsed.warnings
+    .filter((warning) => !(assistRunning && EXTRACT_COVERED_WARNING.test(warning)))
+    .map(warningText)
+    .filter((text) => !body.includes(text)));
   if (parsed.countsLine) lines.push(parsed.countsLine);
+  if (assistRunning) lines.push(EXTRACT_ASSIST_RUNNING);
   const reviewEmpty = REVIEW_CAPABILITIES.has(parsed.capabilityId) && parsed.status !== "error"
     ? REVIEW_EMPTY_COPY[parsed.capabilityId]
     : "";

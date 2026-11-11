@@ -418,12 +418,15 @@ def synthetic_project() -> tuple[FakeSheetPort, dict]:
 
 
 class StaticOverlay:
-    """A read-only assist overlay returning stored items per task; records what it was asked."""
+    """A read-only assist overlay returning stored items per task; records what it was asked.
+    ``jobs`` maps a task to the ``job`` block of its running background job (or to
+    ``{drawing_id: block}`` for a drawing task)."""
 
-    def __init__(self, items: dict | None = None, *, fail: bool = False, enabled: bool = True) -> None:
+    def __init__(self, items: dict | None = None, *, fail: bool = False, enabled: bool = True, jobs: dict | None = None) -> None:
         self.items = items or {}
         self.fail = fail
         self.enabled = enabled
+        self.jobs = jobs or {}
         self.reads: list[tuple[str, dict]] = []
 
     def read(self, task_id, scope):
@@ -431,6 +434,14 @@ class StaticOverlay:
         if self.fail:
             raise RuntimeError("overlay store unavailable")
         return [dict(item) for item in self.items.get(task_id, ()) if _in_scope(item, scope)]
+
+    def job(self, task_id, scope):
+        block = self.jobs.get(task_id)
+        if isinstance(block, Exception):
+            raise block
+        if block and "drawing_id" in scope and "state" not in block:
+            block = block.get(scope["drawing_id"])
+        return dict(block) if block else None
 
 
 def _in_scope(item: dict, scope: dict) -> bool:
@@ -2038,11 +2049,43 @@ class EvidenceFieldTests(SyntheticCase):
 # --------------------------------------------------------------------------- assist overlay
 
 
-LEVEL_PROPOSAL = {"assist_ref": "assist-proposal:level-1@1", "name": "基础顶面", "value_m": -1.5, "elevation_kind": "structural"}
+ROW_REF, TITLE_REF = "assist-proposal:level-row@1", "assist-proposal:level-title@1"
 CLAUSE_PROPOSAL = {
     "assist_ref": "assist-proposal:clause-1@1", "drawing_id": "SP1", "quantity": "top_elevation_m", "value": 7.7,
     "scope_kind": "room", "scope_texts": ["卫生间"], "clause_text": "卫生间降板标高比楼面低0.050",
 }
+RUNNING_JOB = {"job_id": "assist-job:1", "state": "running", "done": 1, "total": 3, "eta_s": 95, "run_s": 20}
+
+
+def row_level(made: dict, row: str = "a1", **changes) -> dict:
+    """An A1 item as the overlay gives it: the lower end 基础顶面 of 03/07's row ``row``
+    (subject: the row's elevation text)."""
+
+    handle = made["schedule"][f"{row}_range"]
+    return {
+        "assist_ref": ROW_REF, "task_id": LEVEL_ALIAS_TASK, "subject_ref": f"cad:CS1:{handle}", "provenance": "llm_assisted",
+        "unit": "schedule_row", "drawing_id": "CS1", "formal_number": "03/07", "view_key": "框架柱配筋表1",
+        "handles": [handle], "name": "基础顶面", "name_key": "基础顶面", "end": "lower",
+        "value_m": -1.5, "value_text": "-1.500", "elevation_kind": "structural", "kind_statements": [],
+        "axis_from": None, "axis_to": None, **changes,
+    }
+
+
+def title_level(made: dict, **changes) -> dict:
+    """An A1 item binding the 基础顶面 of 01/07's view title (subject: the title text)."""
+
+    handle = made["plan"]["title"]
+    return {
+        "assist_ref": TITLE_REF, "task_id": LEVEL_ALIAS_TASK, "subject_ref": f"cad:CP1:{handle}", "provenance": "llm_assisted",
+        "unit": "title_block", "drawing_id": "CP1", "formal_number": "01/07", "view_key": "primary",
+        "handles": [handle], "name": "基础顶面", "name_key": "基础顶面", "end": "lower",
+        "value_m": -1.5, "value_text": "-1.500", "elevation_kind": "structural", "kind_statements": [],
+        "axis_from": None, "axis_to": None, **changes,
+    }
+
+
+def assisted(card: dict) -> list[tuple]:
+    return [(item["name"], item["end"], item["value_m"], item.get("schedule_row")) for item in card.get("assisted_levels") or ()]
 
 
 class AssistOverlayTests(unittest.TestCase):
@@ -2058,10 +2101,19 @@ class AssistOverlayTests(unittest.TestCase):
         slab = harness.slabs(drawing_id="04/07")
         return harness, column, slab
 
+    def harness(self, *level_items, **options) -> Harness:
+        harness = Harness(self.port, overlay=StaticOverlay({LEVEL_ALIAS_TASK: list(level_items)}, **options))
+        self.addCleanup(harness.close)
+        return harness
+
+    def by_grid(self, envelope: dict) -> dict:
+        return {f"{card['mark']}@{card['grid']}": card for card in items(envelope)}
+
     def test_facts_are_identical_with_and_without_assist(self) -> None:
+        levels = [row_level(self.made), title_level(self.made)]
         runs = [self.run_with(overlay) for overlay in (
-            None, StaticOverlay(), StaticOverlay({LEVEL_ALIAS_TASK: [LEVEL_PROPOSAL], SLAB_NOTE_CLAUSE_TASK: [CLAUSE_PROPOSAL]}),
-            StaticOverlay(fail=True),
+            None, StaticOverlay(), StaticOverlay({LEVEL_ALIAS_TASK: levels, SLAB_NOTE_CLAUSE_TASK: [CLAUSE_PROPOSAL]}),
+            StaticOverlay(fail=True), StaticOverlay({LEVEL_ALIAS_TASK: levels}, jobs={LEVEL_ALIAS_TASK: RUNNING_JOB}),
         )]
         reference = runs[0][0].lines()
         self.assertTrue(reference)
@@ -2095,34 +2147,346 @@ class AssistOverlayTests(unittest.TestCase):
         self.assertIn((LEVEL_ALIAS_TASK, {"project_ref": PROJECT}), overlay.reads)
         self.assertIn(SLAB_NOTE_CLAUSE_TASK, [task for task, _ in overlay.reads])
 
-    def test_stored_proposals_are_shown_as_assisted(self) -> None:
-        overlay = StaticOverlay({LEVEL_ALIAS_TASK: [LEVEL_PROPOSAL], SLAB_NOTE_CLAUSE_TASK: [CLAUSE_PROPOSAL]})
-        _, column, slab = self.run_with(overlay)
-        self.assertEqual(column["data"]["assist"],
-                         {"status": "applied", "used_for": ["named_level"], "proposal_refs": [LEVEL_PROPOSAL["assist_ref"]]})
-        for card in items(column):
-            self.assertEqual(card["unresolved_levels"], "基础顶面")
-            self.assertEqual(card["assisted_levels"], [{
-                "name": "基础顶面", "value_m": -1.5, "elevation_kind": "structural",
-                "provenance": "llm_assisted", "assist_ref": LEVEL_PROPOSAL["assist_ref"],
+    def test_a_schedule_row_proposal_reaches_its_row_its_type_and_the_columns_it_bounds(self) -> None:
+        statement = {"formal_number": "07/07", "text": "1-2轴基础顶面为建筑完成面标高-1.500", "handles": ["9A"]}
+        harness = self.harness(row_level(
+            self.made, elevation_kind="architectural", kind_statements=[statement], axis_from="1", axis_to="2",
+        ))
+        expected = {
+            "name": "基础顶面", "end": "lower", "value_m": -1.5, "elevation_kind": "architectural",
+            "kind_statement": "07/07：1-2轴基础顶面为建筑完成面标高-1.500", "axes": "1-2",
+            "provenance": "llm_assisted", "assist_ref": ROW_REF, "note": "模型辅助提案，不是图纸事实",
+        }
+        rows = harness.columns(result_kind="schedule_rows", drawing_id="03/07")
+        by_handle = {card["detail_handle"]: card for card in items(rows)}
+        self.assertEqual(by_handle[self.made["schedule"]["a1_detail"]]["assisted_levels"], [expected])
+        self.assertEqual(by_handle[self.made["schedule"]["a1_detail"]]["unresolved_levels"], "基础顶面")
+        # 03/07's KZ-10 row leaves 基础顶面 open too; the proposal is about another row's text
+        self.assertEqual(by_handle[self.made["schedule"]["b1_detail"]]["unresolved_levels"], "基础顶面")
+        self.assertNotIn("assisted_levels", by_handle[self.made["schedule"]["b1_detail"]])
+        self.assertEqual(rows["data"]["assist"], {"status": "applied", "used_for": ["schedule_row_level"], "proposal_refs": [ROW_REF]})
+        self.assertTrue(warned(rows, "contains_llm_assisted_items"))
+        self.assertEqual(hint_args(rows, ASSIST_TOOL), [])
+
+        types = {card["elevation"]: card for card in items(harness.columns(result_kind="types", mark="KZ-1"))}
+        self.assertEqual(types["基础顶面 - (-0.050)"]["assisted_levels"], [expected])
+        self.assertNotIn("assisted_levels", types["(-0.050)-7.750"])
+        kz10 = harness.columns(result_kind="types", mark="KZ-10")
+        self.assertNotIn("assisted_levels", items(kz10)[0])
+        self.assertEqual(kz10["data"]["assist"], {"status": "not_applicable", "used_for": [], "proposal_refs": []})
+
+        instances = harness.columns(drawing_id="01/07")
+        cards = self.by_grid(instances)
+        row = f"03/07:{self.made['schedule']['a1_detail']}"
+        for key in ("KZ-1@1/A", "KZ-1@1/B"):
+            # the row's end, said as the row's: the card's own 基础顶面 has no value to set beside it
+            self.assertEqual(cards[key]["assisted_levels"], [{
+                **expected, "via": "schedule_row", "schedule_row": row, "row_elevation": "基础顶面 - (-0.050)",
             }])
-        self.assertTrue(warned(column, "contains_llm_assisted_items"))
-        self.assertEqual(hint_args(column, ASSIST_TOOL), [])
-        self.assertNotIn("辅助判读", warned(column, "named_level_unresolved：")[0])
+            self.assertEqual(cards[key]["unresolved_levels"], "基础顶面")
+        for key in ("KZ-10@2/A", "KZ-2@3/A", "LZ-9@2/B"):
+            self.assertNotIn("assisted_levels", cards[key])
+        self.assertEqual(instances["data"]["assist"],
+                         {"status": "applied", "used_for": ["schedule_row_level"], "proposal_refs": [ROW_REF]})
+        (unresolved,) = warned(instances, "named_level_unresolved：")
+        self.assertIn("其中 2 条有模型辅助提案给出数值（模型辅助提案，不是图纸事实，见相应卡片）；", unresolved)
+        self.assertEqual(hint_args(instances, ASSIST_TOOL), [])
+
+    def test_a_view_title_proposal_holds_on_its_view_within_its_zone(self) -> None:
+        harness = self.harness(title_level(self.made, end="at", zone="1-2/A-A"))
+        instances = harness.columns(drawing_id="01/07")
+        cards = self.by_grid(instances)
+        self.assertEqual(assisted(cards["KZ-1@1/A"]), [("基础顶面", "lower", -1.5, None)])
+        self.assertEqual(cards["KZ-1@1/A"]["assisted_levels"][0]["zone"], "1-2/A-A")
+        self.assertEqual(assisted(cards["KZ-10@2/A"]), [("基础顶面", "lower", -1.5, None)])
+        for key in ("KZ-2@3/A", "KZ-1@1/B", "LZ-9@2/B"):
+            self.assertNotIn("assisted_levels", cards[key], key)
+        self.assertEqual(instances["data"]["assist"],
+                         {"status": "applied", "used_for": ["column_instance_level"], "proposal_refs": [TITLE_REF]})
+        rows = harness.columns(result_kind="schedule_rows", drawing_id="03/07")
+        self.assertTrue(all("assisted_levels" not in card for card in items(rows)))
+        self.assertEqual(rows["data"]["assist"]["status"], "not_applicable")
+        everywhere = self.harness(title_level(self.made)).columns(drawing_id="01/07")
+        self.assertTrue(all(assisted(card) == [("基础顶面", "lower", -1.5, None)] for card in items(everywhere)))
+
+    def test_proposals_outside_their_scope_are_not_applied(self) -> None:
+        bare_title = self.made["bare"]["title"]
+        cases = {
+            "other axes": [row_level(self.made, axis_from="3", axis_to="3")],
+            "other drawing": [row_level(self.made, drawing_id="CP2")],
+            "other mark": [row_level(self.made, mark_key="KZ10")],
+            "other end": [row_level(self.made, end="upper")],
+            "other title": [title_level(self.made, drawing_id="CP2", handles=[bare_title], subject_ref=f"cad:CP2:{bare_title}")],
+            # the title's own handle or view, but named on another drawing
+            "title text of another drawing": [title_level(self.made, drawing_id="CP2", subject_ref=f"cad:CP2:{self.made['plan']['title']}")],
+            "view of another drawing": [title_level(self.made, drawing_id="CP2", handles=[], subject_ref="cad:CP2")],
+            "zone elsewhere": [title_level(self.made, zone="5-6/A-B")],
+            "name only": [{"assist_ref": ROW_REF, "name": "基础顶面", "value_m": -1.5, "elevation_kind": "structural"}],
+            "no unit": [{**row_level(self.made), "unit": None}],
+        }
+        for case, level_items in cases.items():
+            with self.subTest(case):
+                clear_column_slab_memo()
+                harness = self.harness(*level_items)
+                instances = harness.columns(drawing_id="01/07")
+                self.assertTrue(all("assisted_levels" not in card for card in items(instances)))
+                self.assertEqual(instances["data"]["assist"], {"status": "not_applicable", "used_for": [], "proposal_refs": []})
+                self.assertFalse(warned(instances, "contains_llm_assisted_items"))
+                self.assertEqual(hint_args(instances, ASSIST_TOOL), [])
+                self.assertNotIn("其中", warned(instances, "named_level_unresolved：")[0])
+        # a row outside the axis range still shows its own proposal; only the columns do not take it
+        rows = self.harness(*cases["other axes"]).columns(result_kind="schedule_rows", drawing_id="03/07")
+        (shown,) = [card for card in items(rows) if card.get("assisted_levels")]
+        self.assertEqual((shown["detail_handle"], shown["assisted_levels"][0]["axes"]), (self.made["schedule"]["a1_detail"], "3-3"))
+
+    def test_proposals_that_disagree_in_value_or_kind_are_ambiguous_and_not_applied(self) -> None:
+        second = "assist-proposal:level-row-2@1"
+        for case, other in (
+            ("kind", {"elevation_kind": "architectural"}),
+            ("value", {"value_m": -1.45, "value_text": "-1.450"}),
+        ):
+            with self.subTest(case):
+                clear_column_slab_memo()
+                harness = self.harness(row_level(self.made), row_level(self.made, assist_ref=second, **other))
+                proposals = sorted({"-1.500 结构标高", "-1.500 建筑标高"} if case == "kind" else {"-1.500 结构标高", "-1.450 结构标高"})
+                rows = harness.columns(result_kind="schedule_rows", drawing_id="03/07")
+                (card,) = [card for card in items(rows) if card.get("assist_ambiguous")]
+                self.assertEqual(card["detail_handle"], self.made["schedule"]["a1_detail"])
+                self.assertEqual(card["assist_ambiguous"], [{
+                    "name": "基础顶面", "end": "lower", "proposals": proposals, "assist_refs": [ROW_REF, second],
+                }])
+                self.assertTrue(all("assisted_levels" not in card for card in items(rows)))
+                self.assertEqual(rows["data"]["assist"], {"status": "not_applicable", "used_for": [], "proposal_refs": []})
+                (ambiguous,) = warned(rows, "有名称标高的模型辅助提案在数值或性质")
+                self.assertNotRegex(ambiguous, "[A-Za-z]")
+                self.assertFalse(warned(rows, "contains_llm_assisted_items"))
+                cards = self.by_grid(harness.columns(drawing_id="01/07"))
+                for key in ("KZ-1@1/A", "KZ-1@1/B"):
+                    self.assertNotIn("assisted_levels", cards[key])
+                    self.assertEqual(cards[key]["assist_ambiguous"][0]["schedule_row"], f"03/07:{self.made['schedule']['a1_detail']}")
+                types = items(harness.columns(result_kind="types", mark="KZ-1"))
+                self.assertTrue(all("assisted_levels" not in card for card in types))
+                self.assertEqual(sum(bool(card.get("assist_ambiguous")) for card in types), 1)
+
+    def test_agreeing_proposals_are_applied_together(self) -> None:
+        second = "assist-proposal:level-title-2@1"
+        harness = self.harness(row_level(self.made), title_level(self.made, assist_ref=second))
+        cards = self.by_grid(harness.columns(drawing_id="01/07"))
+        self.assertEqual(assisted(cards["KZ-1@1/A"]), [
+            ("基础顶面", "lower", -1.5, None), ("基础顶面", "lower", -1.5, f"03/07:{self.made['schedule']['a1_detail']}"),
+        ])
+        self.assertEqual(assisted(cards["KZ-10@2/A"]), [("基础顶面", "lower", -1.5, None)])
+
+    def title_and_row(self, **title_changes) -> dict:
+        """01/07's page with a title proposal (``title_changes``) and 03/07's row a1 proposal for
+        基础顶面: KZ-1@1/A and KZ-1@1/B take both (the row binds them, the title holds everywhere)."""
+
+        return self.harness(row_level(self.made), title_level(self.made, **title_changes)).columns(drawing_id="01/07")
+
+    def assert_title_and_row_ambiguous(self, instances: dict, proposals: list[str], title_value: float) -> None:
+        cards = self.by_grid(instances)
+        for key in ("KZ-1@1/A", "KZ-1@1/B"):
+            self.assertNotIn("assisted_levels", cards[key], key)
+            self.assertEqual(cards[key]["assist_ambiguous"], [{
+                "name": "基础顶面", "end": "lower", "schedule_row": f"03/07:{self.made['schedule']['a1_detail']}",
+                "proposals": proposals, "assist_refs": [TITLE_REF, ROW_REF],
+            }])
+        for key in ("KZ-10@2/A", "KZ-2@3/A", "LZ-9@2/B"):
+            self.assertEqual(assisted(cards[key]), [("基础顶面", "lower", title_value, None)], key)
+            self.assertNotIn("assist_ambiguous", cards[key])
+        self.assertEqual(instances["data"]["assist"],
+                         {"status": "applied", "used_for": ["column_instance_level"], "proposal_refs": [TITLE_REF]})
+        self.assertTrue(warned(instances, "有名称标高的模型辅助提案在数值或性质"))
+        (unresolved,) = warned(instances, "named_level_unresolved：")
+        self.assertIn("其中 3 条有模型辅助提案给出数值", unresolved)
+
+    def test_a_title_and_a_row_that_disagree_in_value_on_one_column_are_ambiguous(self) -> None:
+        self.assert_title_and_row_ambiguous(
+            self.title_and_row(value_m=-1.45, value_text="-1.450"), ["03/07 柱表行 -1.500 结构标高", "本图图名 -1.450 结构标高"], -1.45,
+        )
+
+    def test_a_title_and_a_row_that_disagree_in_kind_on_one_column_are_ambiguous(self) -> None:
+        self.assert_title_and_row_ambiguous(
+            self.title_and_row(elevation_kind="architectural"), ["03/07 柱表行 -1.500 结构标高", "本图图名 -1.500 建筑标高"], -1.5,
+        )
+
+    def test_a_title_and_a_row_that_agree_on_one_column_are_each_shown_as_their_own(self) -> None:
+        instances = self.title_and_row()
+        cards = self.by_grid(instances)
+        for key in ("KZ-1@1/A", "KZ-1@1/B"):
+            title, row = cards[key]["assisted_levels"]
+            self.assertEqual((title["assist_ref"], title.get("via"), title.get("schedule_row")), (TITLE_REF, None, None))
+            self.assertEqual((row["assist_ref"], row["via"], row["schedule_row"]),
+                             (ROW_REF, "schedule_row", f"03/07:{self.made['schedule']['a1_detail']}"))
+            self.assertNotIn("assist_ambiguous", cards[key])
+        self.assertEqual(instances["data"]["assist"], {
+            "status": "applied", "used_for": ["column_instance_level", "schedule_row_level"], "proposal_refs": [TITLE_REF, ROW_REF],
+        })
+        self.assertFalse(warned(instances, "有名称标高的模型辅助提案在数值或性质"))
+        (unresolved,) = warned(instances, "named_level_unresolved：")
+        self.assertIn("其中 5 条有模型辅助提案给出数值", unresolved)
+
+    def test_proposals_a_row_gives_by_axis_range_are_listed_by_range(self) -> None:
+        second = "assist-proposal:level-row-2@1"
+
+        def by_range(first: tuple, other: tuple) -> Harness:
+            return self.harness(
+                row_level(self.made, axis_from=first[0], axis_to=first[1]),
+                row_level(self.made, assist_ref=second, value_m=-1.45, value_text="-1.450", axis_from=other[0], axis_to=other[1]),
+            )
+
+        harness = by_range(("1", "1"), ("2", "3"))
+        rows = harness.columns(result_kind="schedule_rows", drawing_id="03/07")
+        (card,) = [card for card in items(rows) if card.get("assisted_levels")]
+        self.assertEqual(card["detail_handle"], self.made["schedule"]["a1_detail"])
+        self.assertEqual([(level["axes"], level["value_m"], level["assist_ref"]) for level in card["assisted_levels"]],
+                         [("1-1", -1.5, ROW_REF), ("2-3", -1.45, second)])
+        self.assertNotIn("assist_ambiguous", card)
+        self.assertEqual(rows["data"]["assist"],
+                         {"status": "applied", "used_for": ["schedule_row_level"], "proposal_refs": [ROW_REF, second]})
+        self.assertFalse(warned(rows, "有名称标高的模型辅助提案在数值或性质"))
+        self.assertIn("其中 1 条有模型辅助提案给出数值", warned(rows, "named_level_unresolved：")[0])
+        types = harness.columns(result_kind="types", mark="KZ-1")
+        (typed,) = [card for card in items(types) if card.get("assisted_levels")]
+        self.assertEqual([(level["axes"], level["value_m"]) for level in typed["assisted_levels"]], [("1-1", -1.5), ("2-3", -1.45)])
+        self.assertEqual(types["data"]["assist"]["used_for"], ["column_type_level"])
+        cards = self.by_grid(harness.columns(drawing_id="01/07"))
+        for key in ("KZ-1@1/A", "KZ-1@1/B"):
+            self.assertEqual(assisted(cards[key]), [("基础顶面", "lower", -1.5, f"03/07:{self.made['schedule']['a1_detail']}")])
+        for case, first, other in (("ranges that meet", ("1", "2"), ("2", "3")), ("a range and none", ("1", "1"), (None, None))):
+            with self.subTest(case):
+                clear_column_slab_memo()
+                rows = by_range(first, other).columns(result_kind="schedule_rows", drawing_id="03/07")
+                (card,) = [card for card in items(rows) if card.get("assist_ambiguous")]
+                self.assertEqual(card["assist_ambiguous"][0]["proposals"], ["-1.450 结构标高", "-1.500 结构标高"])
+                self.assertTrue(all("assisted_levels" not in card for card in items(rows)))
+
+    def test_a_columns_own_end_is_written_or_numbered_on_its_drawing(self) -> None:
+        level = {"lower": {"name": "基础顶面"}, "upper": {"name": "屋面", "value_m": 22.45}}
+        self.assertEqual(tools._end_value(level, "upper", {}), 22.45)
+        self.assertIsNone(tools._end_value(level, "lower", {}))
+        self.assertEqual(tools._end_value(level, "lower", {"基础顶面": {"value_m": -1.5}}), -1.5)
+        self.assertIsNone(tools._end_value(None, "lower", {"基础顶面": {"value_m": -1.5}}))
+
+    def test_a_type_takes_a_proposal_only_where_every_row_leaving_the_end_open_has_one(self) -> None:
+        def row(key: str, handle: str):
+            return tools._Fact(tools.SCHEDULE_ROW_KIND, key, "CS1", {
+                "drawing_id": "CS1", "mark_key": "KZ1", "handles": [handle],
+                "elevation": {"lower": {"name": "基础顶面"}, "upper": {"value_m": -0.05}, "handles": [handle]},
+            })
+
+        build = SimpleNamespace(by_key={fact.key: fact for fact in (row("r1", "h1"), row("r2", "h2"))},
+                                scope=lambda drawing: {}, scope_of=lambda drawings: {})
+        entry = {"elevation": {"lower": {"name": "基础顶面"}, "upper": {"value_m": -0.05}}, "drawings": ["CS1"], "row_keys": ["r1", "r2"]}
+        second = "assist-proposal:level-row-2@1"
+        one = tools._LevelAssist([row_level(self.made, handles=["h1"])], build)
+        self.assertEqual([end for end, _, _ in one.row_ends("r1", build.by_key["r1"].value)], ["lower"])
+        self.assertEqual(one.type_ends(entry), [])
+        both = tools._LevelAssist([row_level(self.made, handles=["h1"]), row_level(self.made, handles=["h2"], assist_ref=second)], build)
+        ((end, name, pick),) = both.type_ends(entry)
+        self.assertEqual((end, name, pick.ambiguous, pick.refs), ("lower", "基础顶面", False, [ROW_REF, second]))
+
+    def test_a_running_slab_page_points_no_other_drawing_at_assist_resolve(self) -> None:
+        first, _ = slab_plan()
+        other, _ = slab_plan()
+        port = FakeSheetPort({"SP1": (first.rows, "01/02", SLAB_TITLE), "SP2": (other.rows, "02/02", SLAB_TITLE)})
+        for jobs, hints in (
+            ({}, [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "01/02"}]),
+            ({SLAB_NOTE_CLAUSE_TASK: {"SP1": RUNNING_JOB}}, []),
+        ):
+            with self.subTest(jobs=jobs):
+                clear_column_slab_memo()
+                clear_sheet_cache()
+                harness = Harness(port, overlay=StaticOverlay(jobs=jobs))
+                self.addCleanup(harness.close)
+                slab = harness.slabs()
+                self.assertEqual({card["drawing"] for card in items(slab)}, {"01/02", "02/02"})
+                self.assertEqual(hint_args(slab, ASSIST_TOOL), hints)
+                self.assertEqual(slab["data"]["assist"]["status"], "running" if jobs else "not_run")
+
+    def test_level_bindings_hold_where_their_unit_says(self) -> None:
+        made = self.made
+        self.assertEqual(tools._level_bindings([{"assist_ref": "r", "name": "基础顶面", "value_m": -1.5}]), {})
+        self.assertEqual(tools._level_bindings([{**row_level(made), "handles": []}]), {})
+        self.assertEqual(tools._level_bindings([{**row_level(made), "drawing_id": None}]), {})
+        (binding,) = tools._level_bindings([{**title_level(made), "handles": []}])["基础顶面"]
+        self.assertEqual((binding.unit, binding.view_key, binding.handles), ("title_block", "primary", frozenset()))
+        found = tools._level_bindings([{**row_level(made), "bindings": [{"value_m": 26.2}, {"value_m": "31.600", "axis_from": "9", "axis_to": "10"}]}])
+        self.assertEqual([(b.value_m, b.axis_from, b.assist_ref) for b in found["基础顶面"]], [(26.2, None, ROW_REF), (31.6, "9", ROW_REF)])
+        pick = tools._pick_binding(found["基础顶面"])
+        self.assertTrue(pick.ambiguous)
+        self.assertIsNone(tools._pick_binding([]))
+
+    def test_a_running_job_reads_running_without_pointing_at_assist_resolve(self) -> None:
+        elsewhere = {"state": "running", "reason": "running_elsewhere"}
+        for case, job, progress in (
+            ("here", RUNNING_JOB, "1 个任务，模型请求 1/3"), ("elsewhere", elsewhere, "1 个由本项目的另一进程在判读"),
+        ):
+            with self.subTest(case):
+                clear_column_slab_memo()
+                overlay = StaticOverlay(jobs={LEVEL_ALIAS_TASK: job, SLAB_NOTE_CLAUSE_TASK: {"SP1": job}})
+                _, column, slab = self.run_with(overlay)
+                for envelope in (column, slab):
+                    self.assertEqual(envelope["data"]["assist"], {"status": "running", "used_for": [], "proposal_refs": [], "job": job})
+                    self.assertEqual(hint_args(envelope, ASSIST_TOOL), [])
+                    self.assertFalse(any(ASSIST_TOOL in str(hint) for hint in envelope.get("next_hints") or ()))
+                    (running,) = warned(envelope, "模型判读正在后台进行")
+                    self.assertEqual(running, tools._running_text(job))
+                    self.assertTrue(running.startswith(f"模型判读正在后台进行（{progress}）；本页只叠加了已存的结果，不必等待，"))
+                    self.assertNotRegex(running, "[A-Za-z]|秒")
+                (unresolved,) = warned(column, "named_level_unresolved：")
+                self.assertTrue(unresolved.endswith("不能据此说图纸没有给出数值。"))
+                self.assertIn((LEVEL_ALIAS_TASK, {"project_ref": PROJECT}), overlay.reads)
+        clear_column_slab_memo()
+        harness = self.harness(row_level(self.made), jobs={LEVEL_ALIAS_TASK: RUNNING_JOB})
+        instances = harness.columns(drawing_id="01/07")
+        self.assertEqual(instances["data"]["assist"], {
+            "status": "running", "used_for": ["schedule_row_level"], "proposal_refs": [ROW_REF], "job": RUNNING_JOB,
+        })
+        self.assertEqual(assisted(self.by_grid(instances)["KZ-1@1/A"]),
+                         [("基础顶面", "lower", -1.5, f"03/07:{self.made['schedule']['a1_detail']}")])
+        self.assertTrue(warned(instances, "contains_llm_assisted_items"))
+        self.assertEqual(hint_args(instances, ASSIST_TOOL), [])
+
+    def test_a_job_reader_that_fails_or_finds_nothing_reads_as_without_jobs(self) -> None:
+        for jobs in ({LEVEL_ALIAS_TASK: RuntimeError("journal unreadable")}, {LEVEL_ALIAS_TASK: {}}):
+            with self.subTest(jobs=jobs):
+                clear_column_slab_memo()
+                _, column, _ = self.run_with(StaticOverlay(jobs=jobs))
+                self.assertEqual(column["data"]["assist"], {"status": "not_run", "used_for": [], "proposal_refs": []})
+                self.assertEqual(hint_args(column, ASSIST_TOOL), [{"task": LEVEL_ALIAS_TASK}])
+                self.assertFalse(warned(column, "模型判读"))
+
+    def test_job_blocks_of_several_jobs(self) -> None:
+        self.assertEqual(tools._job_block([RUNNING_JOB]), RUNNING_JOB)
+        queued = {"job_id": "assist-job:2", "state": "queued", "done": 0, "total": 2, "eta_s": 210}
+        self.assertEqual(tools._job_block([RUNNING_JOB, queued, {"state": "running", "reason": "running_elsewhere"}]), {
+            "jobs": 3, "state": "running", "done": 1, "total": 5, "running_elsewhere": 1, "eta_s": 210,
+        })
+        self.assertEqual(tools._job_block([queued, queued])["state"], "queued")
+        self.assertTrue(tools._running_text(tools._job_block([RUNNING_JOB, queued, {"state": "running", "reason": "running_elsewhere"}]))
+                        .startswith("模型判读正在后台进行（2 个任务，模型请求 1/5；1 个由本项目的另一进程在判读）；"))
+        self.assertTrue(tools._running_text({"job_id": "assist-job:3", "state": "queued", "done": 0, "total": 0})
+                        .startswith("模型判读正在后台进行（1 个任务）；"))
+
+    def test_stored_slab_clauses_are_shown_as_assisted(self) -> None:
+        overlay = StaticOverlay({SLAB_NOTE_CLAUSE_TASK: [CLAUSE_PROPOSAL]})
+        _, column, slab = self.run_with(overlay)
+        self.assertEqual(column["data"]["assist"]["status"], "not_run")
         (field,) = items(slab)
-        (assisted,) = field["assisted_exceptions"]
-        self.assertEqual((assisted["provenance"], assisted["assist_ref"], assisted["scope"]), ("llm_assisted", CLAUSE_PROPOSAL["assist_ref"], "卫生间"))
+        (exception,) = field["assisted_exceptions"]
+        self.assertEqual((exception["provenance"], exception["assist_ref"], exception["scope"]), ("llm_assisted", CLAUSE_PROPOSAL["assist_ref"], "卫生间"))
         self.assertEqual(field["unparsed_clauses"], ["卫生间降板标高比楼面低0.050"])
-        self.assertEqual(slab["data"]["assist"]["used_for"], ["slab_note_exception"])
+        self.assertEqual(slab["data"]["assist"], {
+            "status": "applied", "used_for": ["slab_note_exception"], "proposal_refs": [CLAUSE_PROPOSAL["assist_ref"]],
+        })
         self.assertTrue(warned(slab, "contains_llm_assisted_items"))
         panels = Harness(self.port, overlay=overlay)
         self.addCleanup(panels.close)
         self.assertEqual(items(panels.slabs(result_kind="panels")), items(self.run_with(None)[0].slabs(result_kind="panels")))
 
     def test_assisted_values_do_not_change_filtering(self) -> None:
-        overlay = StaticOverlay({LEVEL_ALIAS_TASK: [LEVEL_PROPOSAL]})
-        harness = Harness(self.port, overlay=overlay)
-        self.addCleanup(harness.close)
+        harness = self.harness(row_level(self.made), title_level(self.made))
         envelope = harness.columns(elevation_m=3.0)
         self.assertEqual(items(envelope), [])
         block = envelope["data"]["elevation_undetermined"]
@@ -2135,8 +2499,10 @@ class AssistOverlayTests(unittest.TestCase):
             self.assertEqual(envelope["data"]["assist"]["status"], "not_run")
             self.assertTrue(warned(envelope, "assist_unavailable"))
             self.assertEqual(hint_args(envelope, ASSIST_TOOL), [])
-        _, column, _ = self.run_with(StaticOverlay({LEVEL_ALIAS_TASK: [LEVEL_PROPOSAL]}, enabled=False))
-        self.assertEqual(column["data"]["assist"]["status"], "disabled")
+        _, column, _ = self.run_with(StaticOverlay(
+            {LEVEL_ALIAS_TASK: [title_level(self.made)]}, enabled=False, jobs={LEVEL_ALIAS_TASK: RUNNING_JOB},
+        ))
+        self.assertEqual(column["data"]["assist"], {"status": "disabled", "used_for": [], "proposal_refs": []})
         self.assertTrue(all("assisted_levels" not in card for card in items(column)))
 
     def test_overlay_reader_protocol(self) -> None:
@@ -2147,9 +2513,9 @@ class AssistOverlayTests(unittest.TestCase):
             self.assertEqual(tools._number(given), metres, given)
         for given in ("50", "-7700", "-50mm", "50 mm", "±1.000", "1e3", "约3.0", "3.0m以上", "", None, True, float("nan"), float("inf")):
             self.assertIsNone(tools._number(given), given)
-        _, column, _ = self.run_with(StaticOverlay({LEVEL_ALIAS_TASK: [{**LEVEL_PROPOSAL, "value_m": "-50mm"}]}))
+        _, column, _ = self.run_with(StaticOverlay({LEVEL_ALIAS_TASK: [title_level(self.made, value_m="-50mm", value_text="-50mm")]}))
         self.assertTrue(all("assisted_levels" not in card for card in items(column)))
-        self.assertEqual(column["data"]["assist"]["used_for"], [])
+        self.assertEqual(column["data"]["assist"], {"status": "not_applicable", "used_for": [], "proposal_refs": []})
 
 
 # --------------------------------------------------------------------------- through ToolRuntime

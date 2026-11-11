@@ -22,7 +22,9 @@ one Ground does not have yet is not written and not listed, only counted (``not_
 
 The executors never call a model. An optional read-only assist overlay contributes
 stored, verified proposals; they decorate the returned cards only
-(``provenance: "llm_assisted"`` with ``assist_ref``) and never reach Ground.
+(``provenance: "llm_assisted"`` with ``assist_ref``) and never reach Ground. While a
+background job of a task the call reads runs, ``data.assist`` says ``running`` with that
+job's block; the call neither waits for it nor points at it.
 """
 
 from __future__ import annotations
@@ -110,6 +112,12 @@ MEMBER_SOURCE_REVISION = "sheet-revision-on-coverage-fact"
 LEVEL_ALIAS_TASK = "structure.level_alias"
 SLAB_NOTE_CLAUSE_TASK = "structure.slab_note_clause"
 ASSIST_TOOL = "assist.resolve"
+ASSISTED_NOTE = "模型辅助提案，不是图纸事实"
+RUNNING_ELSEWHERE = "running_elsewhere"  # a job another process of the project runs (assist jobs)
+# A1 units (assist_tasks UNIT_SCHEDULE_ROW / UNIT_TITLE_BLOCK): a schedule row's end, a view title's end
+LEVEL_UNIT_ROW = "schedule_row"
+LEVEL_UNIT_TITLE = "title_block"
+ELEVATION_KIND_TEXT = {"architectural": "建筑标高", "structural": "结构标高"}
 RETIRED_REASON = "not_read_by_the_current_extraction"
 WORLD_FRAME = "wcs"
 
@@ -304,15 +312,19 @@ class AssistOverlayReader(Protocol):
     ``task_id`` for ``scope`` (``{"project_ref": …}``, plus ``"drawing_id"`` for
     ``structure.slab_note_clause``); it never calls a model. Every item carries
     ``assist_ref`` (the proposal record id). An optional ``enabled`` attribute set to
-    False reports the overlay as switched off.
+    False reports the overlay as switched off. An optional ``job(task_id, scope)`` gives
+    the ``job`` block of the task's background run on ``scope`` while it is queued or
+    running, in ``assist.resolve``'s shape (``{"state": "running", "reason":
+    "running_elsewhere"}`` while another process of the project runs it), else None: the
+    call then reads ``running`` and points nowhere, the results come with a later call.
 
     Items understood here:
 
-    * ``structure.level_alias`` — ``{"assist_ref", "name" | "names", "value_m" | "value_text",
-      "axis_from"?, "axis_to"?, "elevation_kind"?, "handles"?}``, or one item with
-      ``"bindings": [{value_m | value_text, axis_from?, axis_to?, elevation_kind?, handles?}]``.
-      A named level end takes a binding only when it is the single binding without an axis
-      range, or the one range containing the column's axis. ``value_m`` as a number is metres;
+    * ``structure.level_alias`` — an A1 payload ``{"assist_ref", "unit", "drawing_id",
+      "view_key"?, "handles", "end"?, "name", "value_m" | "value_text", "elevation_kind"?,
+      "axis_from"?, "axis_to"?, "zone"?, "mark_key"?, "kind_statements"?}``, or one item
+      with ``"bindings": [...]`` of such fields. It holds where it says, never by its name
+      alone (``_level_bindings``). ``value_m`` as a number is metres;
       ``value_text`` (or a ``value_m`` given as text) must say metres: a decimal point
       (``22.500``, ``-0.050``, ``±0.000``) or the unit (``22.5m``, ``50米``). A bare integer
       text such as ``50`` could be millimetres and is dropped, as is ``-50mm`` (``_number``).
@@ -326,12 +338,15 @@ class AssistOverlayReader(Protocol):
 
 @dataclass
 class _Assist:
-    """What the overlay gave for one task in one call."""
+    """What the overlay gave for one task in one call: ``disabled``; ``not_run`` (nothing
+    stored, or the read failed); ``stored`` (items, whether this page uses them or not);
+    ``running`` (its background job is queued or running: ``job`` is that job's block)."""
 
     status: str
     items: tuple[Mapping[str, Any], ...] = ()
     warning: str | None = None
     failed: bool = False
+    job: Mapping[str, Any] | None = None
 
 
 def _read_assist(reader: AssistOverlayReader | None, task_id: str, scope: Mapping[str, Any]) -> _Assist:
@@ -347,14 +362,74 @@ def _read_assist(reader: AssistOverlayReader | None, task_id: str, scope: Mappin
         item for item in (raw or ())
         if isinstance(item, Mapping) and str(item.get("assist_ref") or "").strip()
     )
-    return _Assist("applied" if items else "not_run", items)
+    job = _running_job(reader, task_id, scope)
+    if job is not None:
+        return _Assist("running", items, job=job)
+    return _Assist("stored" if items else "not_run", items)
+
+
+def _running_job(reader: Any, task_id: str, scope: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The ``job`` block of the task's background run on ``scope`` while it runs; None when
+    it does not, or when the reader cannot tell (the call then reads as it would without)."""
+
+    job = getattr(reader, "job", None)
+    if not callable(job):
+        return None
+    try:
+        block = job(task_id, dict(scope))
+    except Exception:  # an overlay failure must never fail the deterministic result
+        return None
+    return dict(block) if isinstance(block, Mapping) and block else None
+
+
+def _job_block(blocks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """One ``job`` block in ``assist.resolve``'s shape: a single job's as it is; several
+    counted, with their summed progress, ``running_elsewhere`` (how many another process
+    runs) and the longest ``eta_s``."""
+
+    if len(blocks) == 1:
+        return dict(blocks[0])
+    own = [block for block in blocks if block.get("reason") != RUNNING_ELSEWHERE]
+    elsewhere = len(blocks) - len(own)
+    found: dict[str, Any] = {
+        "jobs": len(blocks),
+        "state": "running" if elsewhere or any(block.get("state") == "running" for block in own) else "queued",
+        "done": sum(int(block.get("done") or 0) for block in own),
+        "total": sum(int(block.get("total") or 0) for block in own),
+    }
+    if elsewhere:
+        found[RUNNING_ELSEWHERE] = elsewhere
+    etas = [block["eta_s"] for block in own if isinstance(block.get("eta_s"), (int, float))]
+    if etas:
+        found["eta_s"] = int(round(max(etas)))
+    return found
+
+
+def _running_text(job: Mapping[str, Any]) -> str:
+    """The warning while ``job`` (a ``_job_block``) runs, its progress in ``assist.resolve``'s
+    words but without a countdown: nothing is worth waiting for here. The codes stay in
+    ``data.assist``."""
+
+    elsewhere = int(job.get(RUNNING_ELSEWHERE) or (job.get("reason") == RUNNING_ELSEWHERE))
+    own = int(job.get("jobs") or 1) - elsewhere
+    total = int(job.get("total") or 0)
+    parts = [f"{own} 个任务" + (f"，模型请求 {int(job.get('done') or 0)}/{total}" if total else "")] if own > 0 else []
+    if elsewhere:
+        parts.append(f"{elsewhere} 个由本项目的另一进程在判读")
+    return (
+        f"模型判读正在后台进行（{'；'.join(parts)}）；本页只叠加了已存的结果，"
+        "不必等待，也不必为此再调模型辅助判读，之后再查本工具即可看到新结果。"
+    )
 
 
 class _AssistLedger:
     """Collects what the overlay contributed to the returned page.
 
     ``default`` is the status when no task was read in this call: ``not_run`` when an
-    overlay reader is wired, ``disabled`` when none is.
+    overlay reader is wired, ``disabled`` when none is. The status is ``running`` while
+    a background job of a task read here runs (with its ``job`` block), else ``applied``
+    when the page shows a proposal, ``not_run`` when a task read here has nothing stored,
+    ``not_applicable`` when what is stored concerns nothing on the page.
     """
 
     def __init__(self, *reads: _Assist, default: str = "disabled") -> None:
@@ -375,23 +450,35 @@ class _AssistLedger:
 
     def block(self) -> dict[str, Any]:
         statuses = {read.status for read in self.reads}
-        if self.refs or "applied" in statuses:
+        jobs = [read.job for read in self.reads if read.job]
+        if jobs:
+            status = "running"
+        elif self.refs:
             status = "applied"
         elif "not_run" in statuses:
             status = "not_run"
+        elif "stored" in statuses:
+            status = "not_applicable"
         elif statuses:
             status = "disabled"
         else:
             status = self.default
-        return {"status": status, "used_for": list(self.used_for), "proposal_refs": list(self.refs)}
+        block = {"status": status, "used_for": list(self.used_for), "proposal_refs": list(self.refs)}
+        if jobs:
+            block["job"] = _job_block(jobs)
+        return block
 
     def can_suggest(self) -> bool:
-        """An assist.resolve hint helps only when the overlay is wired, has nothing yet and did not fail."""
+        """An assist.resolve hint helps only when the overlay is wired, has nothing yet, did
+        not fail and no job of it is running."""
 
         return self.block()["status"] == "not_run" and not any(read.failed for read in self.reads)
 
     def warnings(self) -> list[str]:
         found = [read.warning for read in self.reads if read.warning]
+        jobs = [read.job for read in self.reads if read.job]
+        if jobs:
+            found.append(_running_text(_job_block(jobs)))
         if self.refs:
             found.append(
                 "contains_llm_assisted_items：本页部分字段来自已校验的辅助提案"
@@ -418,33 +505,106 @@ def _number(value: Any) -> float | None:
     return parsed
 
 
-def _level_bindings(items: Iterable[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Name key → bindings ``{value_m, axis_from, axis_to, elevation_kind, handles, assist_ref}``."""
+@dataclass(frozen=True)
+class _LevelBinding:
+    """The value one A1 proposal gives a level name, and where it holds (``_level_bindings``)."""
 
-    found: dict[str, list[dict[str, Any]]] = {}
+    name: str
+    value_m: float
+    assist_ref: str
+    unit: str
+    drawing_id: str
+    handles: frozenset[str]
+    view_key: str | None = None
+    end: str | None = None
+    axis_from: str | None = None
+    axis_to: str | None = None
+    zone: str | None = None
+    mark_key: str | None = None
+    elevation_kind: str | None = None
+    kind_statement: str | None = None
+
+
+def _level_bindings(items: Iterable[Mapping[str, Any]]) -> dict[str, list[_LevelBinding]]:
+    """Name key → the bindings the A1 items give that name, each holding where its unit says:
+    a ``schedule_row`` binding on the row of ``drawing_id`` whose elevation text is one of
+    ``handles`` (``_LevelAssist.row_ends``), and through that row on the columns it binds
+    inside its axis range; a ``title_block`` binding on the columns drawn under that title of
+    ``drawing_id`` (``handles``, else ``view_key``) inside its zone and axis range. An item
+    that names neither a row nor a title of a drawing holds nowhere: a name is never bound
+    by its wording alone (28/33's 屋面 22.500 is not every drawing's 屋面)."""
+
+    found: dict[str, list[_LevelBinding]] = {}
     for item in items:
-        ref = str(item.get("assist_ref") or "").strip()
         names = item.get("names") if isinstance(item.get("names"), (list, tuple)) else [item.get("name")]
-        bindings = item.get("bindings") if isinstance(item.get("bindings"), (list, tuple)) else [item]
-        for binding in bindings:
-            if not isinstance(binding, Mapping):
+        bindings = item.get("bindings") if isinstance(item.get("bindings"), (list, tuple)) else [{}]
+        for extra in bindings:
+            if not isinstance(extra, Mapping):
                 continue
+            binding = {**item, **extra}
             value = _number(binding.get("value_m", binding.get("value_text")))
-            if value is None:
+            unit, drawing = binding.get("unit"), _text(binding.get("drawing_id"))
+            handles = frozenset(str(handle).strip() for handle in binding.get("handles") or () if str(handle).strip())
+            if value is None or unit not in (LEVEL_UNIT_ROW, LEVEL_UNIT_TITLE) or not drawing:
                 continue
-            entry = {
-                "value_m": value,
-                "axis_from": str(binding.get("axis_from") or "").strip() or None,
-                "axis_to": str(binding.get("axis_to") or "").strip() or None,
-                "elevation_kind": binding.get("elevation_kind"),
-                "handles": [str(h) for h in (binding.get("handles") or item.get("handles") or ()) if str(h).strip()],
-                "assist_ref": str(binding.get("assist_ref") or ref),
-            }
+            if not handles and (unit == LEVEL_UNIT_ROW or not _text(binding.get("view_key"))):
+                continue
+            statements = [s for s in binding.get("kind_statements") or () if isinstance(s, Mapping) and s.get("text")]
             for name in names:
                 key = level_name_key(str(name or ""))
-                if key:
-                    found.setdefault(key, []).append(entry)
+                if not key:
+                    continue
+                found.setdefault(key, []).append(_LevelBinding(
+                    name=str(name),
+                    value_m=value,
+                    assist_ref=str(binding.get("assist_ref") or "").strip(),
+                    unit=str(unit),
+                    drawing_id=drawing,
+                    handles=handles,
+                    view_key=_text(binding.get("view_key")),
+                    end=_text(binding.get("end")),
+                    axis_from=_text(binding.get("axis_from")),
+                    axis_to=_text(binding.get("axis_to")),
+                    zone=_text(binding.get("zone")),
+                    mark_key=_text(binding.get("mark_key")),
+                    elevation_kind=_text(binding.get("elevation_kind")),
+                    kind_statement="；".join(
+                        f"{s.get('formal_number')}：{s['text']}" if s.get("formal_number") else str(s["text"])
+                        for s in statements
+                    ) or None,
+                ))
     return found
+
+
+def _text(value: Any) -> str | None:
+    return str(value).strip() or None if value is not None else None
+
+
+@dataclass(frozen=True)
+class _Pick:
+    """What the bindings holding for one level end say: one value, or ``ambiguous`` when
+    they differ in the value or in its kind (建筑 / 结构标高)."""
+
+    bindings: tuple[_LevelBinding, ...]
+    ambiguous: bool
+
+    @property
+    def refs(self) -> list[str]:
+        return list(dict.fromkeys(binding.assist_ref for binding in self.bindings if binding.assist_ref))
+
+
+def _pick_binding(bindings: Sequence[_LevelBinding]) -> _Pick | None:
+    """None without bindings. Bindings that disagree on the value or on its kind are
+    ambiguous and none of them is applied: an architectural number is never taken for a
+    structural one (cross-sheet decision 4), nor the first of several for the rest."""
+
+    if not bindings:
+        return None
+    return _Pick(tuple(bindings), ambiguous=_disagree(bindings))
+
+
+def _disagree(bindings: Iterable[_LevelBinding]) -> bool:
+    return len({(round(binding.value_m, 3), binding.elevation_kind) for binding in bindings}) > 1
 
 
 def _axis_order(label: str | None) -> float | None:
@@ -458,27 +618,271 @@ def _axis_order(label: str | None) -> float | None:
     return None
 
 
-def _pick_binding(bindings: Sequence[Mapping[str, Any]], axes: Sequence[str | None]) -> Mapping[str, Any] | None:
-    unqualified = [b for b in bindings if not b.get("axis_from") and not b.get("axis_to")]
-    if len(bindings) == 1 and unqualified:
-        return bindings[0]
-    hits = []
-    for binding in bindings:
-        low, high = _axis_order(binding.get("axis_from")), _axis_order(binding.get("axis_to"))
-        if low is None or high is None:
-            continue
-        low, high = min(low, high), max(low, high)
-        for axis in axes:
-            position = _axis_order(axis)
-            if position is not None and low <= position <= high and _same_axis_family(axis, binding.get("axis_from")):
-                hits.append(binding)
-                break
-    values = {round(float(b["value_m"]), 3) for b in hits}
-    return hits[0] if len(values) == 1 else None
-
-
 def _same_axis_family(axis: str | None, reference: str | None) -> bool:
     return str(axis or "").strip().isdigit() == str(reference or "").strip().isdigit()
+
+
+def _zone_ranges(zone: str | None) -> list[tuple[str | None, str | None]]:
+    """``9-10/A-G`` → ``[("9", "10"), ("A", "G")]``; a part that is not a plain range gives
+    ``(None, None)``, which holds for no column."""
+
+    ranges: list[tuple[str | None, str | None]] = []
+    for part in str(zone or "").split("/"):
+        labels = [label.strip() for label in re.split(r"[-–~～]", part.strip())]
+        if len(labels) == 1 and labels[0]:
+            labels = labels * 2
+        ranges.append((labels[0], labels[1]) if len(labels) == 2 and all(labels) else (None, None))
+    return ranges if zone else []
+
+
+def _holds_at(binding: _LevelBinding, grid: Mapping[str, Any] | None) -> bool:
+    """Whether a column on ``grid`` stands inside the binding's axis range and zone (a binding
+    with neither holds wherever its unit is); a column without plain axis labels does not."""
+
+    ranges = _zone_ranges(binding.zone)
+    if binding.axis_from or binding.axis_to:
+        ranges.append((binding.axis_from, binding.axis_to))
+    axes = ((grid or {}).get("x_axis"), (grid or {}).get("y_axis"))
+    for first, last in ranges:
+        low, high = _axis_order(first), _axis_order(last)
+        if low is None or high is None or not _same_axis_family(first, last):
+            return False
+        low, high = min(low, high), max(low, high)
+        if not any(
+            axis is not None and _same_axis_family(axis, first)
+            and (position := _axis_order(axis)) is not None and low <= position <= high
+            for axis in axes
+        ):
+            return False
+    return True
+
+
+def _by_axes(pick: _Pick) -> list[_Pick] | None:
+    """A disagreeing ``pick`` whose bindings each hold on an axis range of one axis family,
+    no two ranges sharing an axis, as one agreeing pick per range in axis order: what a card
+    without a place (a row, a type) lists by range. None when a binding holds without such a
+    range or in a zone, or when two ranges meet or a range disagrees within."""
+
+    ranges: dict[tuple[float, float], list[_LevelBinding]] = {}
+    families: set[bool] = set()
+    for binding in pick.bindings:
+        low, high = _axis_order(binding.axis_from), _axis_order(binding.axis_to)
+        if binding.zone or low is None or high is None or not _same_axis_family(binding.axis_from, binding.axis_to):
+            return None
+        families.add(str(binding.axis_from).strip().isdigit())
+        ranges.setdefault((min(low, high), max(low, high)), []).append(binding)
+    spans = sorted(ranges)
+    if len(families) != 1 or len(spans) < 2 or any(later[0] <= earlier[1] for earlier, later in zip(spans, spans[1:])):
+        return None
+    if any(_disagree(ranges[span]) for span in spans):
+        return None
+    return [_Pick(tuple(ranges[span]), ambiguous=False) for span in spans]
+
+
+class _LevelAssist:
+    """The A1 (``structure.level_alias``) proposals of one call, placed where they hold: a
+    schedule row's end by the row's elevation text, the columns that row binds inside the
+    binding's axis range, a column's own end by its view title. Never by a name alone, and
+    only on ends the rules left unresolved. Pure: a card records what it shows
+    (``_assisted_entries``)."""
+
+    def __init__(self, items: Iterable[Mapping[str, Any]], build: Any) -> None:
+        self.bindings = _level_bindings(items)
+        self.build = build
+        self._rows: dict[str, list[tuple[str, str, _Pick]]] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self.bindings)
+
+    def row_ends(self, key: str, value: Mapping[str, Any]) -> list[tuple[str, str, _Pick]]:
+        """``(end, name, pick)`` of a schedule row's unresolved ends a row binding names."""
+
+        if key in self._rows:
+            return self._rows[key]
+        found: list[tuple[str, str, _Pick]] = []
+        drawing = value.get("drawing_id")
+        level = value.get("elevation") or {}
+        texts = set(level.get("handles") or ()) or set(value.get("handles") or ())
+        for end, name in _open_ends(level, self.build.scope(drawing)):
+            pick = _pick_binding([
+                binding for binding in self.bindings.get(level_name_key(name), ())
+                if binding.unit == LEVEL_UNIT_ROW and binding.drawing_id == drawing and binding.handles & texts
+                and binding.end in (None, end) and binding.mark_key in (None, value.get("mark_key"))
+            ])
+            if pick is not None:
+                found.append((end, name, pick))
+        self._rows[key] = found
+        return found
+
+    def own_ends(self, value: Mapping[str, Any]) -> list[tuple[str, str, _Pick]]:
+        """``(end, name, pick)`` of a column's unresolved ends (its view title's) that a title
+        binding of its drawing names for where the column stands."""
+
+        found: list[tuple[str, str, _Pick]] = []
+        drawing = value.get("drawing_id")
+        level = value.get("elevation_range") or {}
+        titles = set(level.get("handles") or ())
+        for end, name in _open_ends(level, self.build.scope(drawing)):
+            pick = _pick_binding([
+                binding for binding in self.bindings.get(level_name_key(name), ())
+                if binding.unit == LEVEL_UNIT_TITLE and binding.drawing_id == drawing
+                and (binding.handles & titles if binding.handles else binding.view_key == value.get("view_key"))
+                and binding.end in (None, "at", end) and _holds_at(binding, value.get("grid"))
+            ])
+            if pick is not None:
+                found.append((end, name, pick))
+        return found
+
+    def row_links(self, value: Mapping[str, Any]) -> list[tuple[Any, str, str, _Pick]]:
+        """``(row fact, end, name, pick)`` for the schedule rows bound to a column (they give its
+        segment's vertical range) whose ends a row binding names, kept to the bindings whose
+        axis range holds the column."""
+
+        found: list[tuple[Any, str, str, _Pick]] = []
+        for link in (value.get("schedule") or {}).get("rows") or ():
+            fact = self.build.by_key.get(link.get("row_key") or "")
+            if fact is None or fact.kind != SCHEDULE_ROW_KIND:
+                continue
+            for end, name, pick in self.row_ends(fact.key, fact.value):
+                held = _pick_binding([binding for binding in pick.bindings if _holds_at(binding, value.get("grid"))])
+                if held is not None:
+                    found.append((fact, end, name, held))
+        return found
+
+    def column_ends(self, value: Mapping[str, Any]) -> list[tuple[str, str, _Pick, list[Any]]]:
+        """``(end, name, pick, rows)`` a column card shows: its own ends' title picks (no rows)
+        and its rows' ends' picks (that row), judged together per end and name. Sources that
+        disagree give one ambiguous pick of all their bindings, with all their rows: a card
+        never shows two values for one level (``_pick_binding``)."""
+
+        groups: dict[tuple[str, str], list[tuple[str, str, _Pick, list[Any]]]] = {}
+        for end, name, pick in self.own_ends(value):
+            groups.setdefault((end, level_name_key(name)), []).append((end, name, pick, []))
+        for row, end, name, pick in self.row_links(value):
+            groups.setdefault((end, level_name_key(name)), []).append((end, name, pick, [row]))
+        found: list[tuple[str, str, _Pick, list[Any]]] = []
+        for group in groups.values():
+            merged = _pick_binding([binding for _, _, pick, _ in group for binding in pick.bindings])
+            if len(group) > 1 and merged is not None and merged.ambiguous:
+                found.append((group[0][0], group[0][1], merged, [row for *_, rows in group for row in rows]))
+            else:
+                found.extend(group)
+        return found
+
+    def type_ends(self, entry: Mapping[str, Any]) -> list[tuple[str, str, _Pick]]:
+        """``(end, name, pick)`` of a column type's unresolved segment ends that every schedule
+        row of the type leaving that end unresolved has a row binding for (their bindings
+        together)."""
+
+        shown = set(_open_ends(entry.get("elevation"), self.build.scope_of(entry.get("drawings") or ())))
+        ends: dict[tuple[str, str], list[_Pick | None]] = {}
+        for key in entry.get("row_keys") or ():
+            fact = self.build.by_key.get(key)
+            if fact is None or fact.kind != SCHEDULE_ROW_KIND:
+                continue
+            picks = {(end, name): pick for end, name, pick in self.row_ends(fact.key, fact.value)}
+            level = fact.value.get("elevation") or {}
+            for end, name in _open_ends(level, self.build.scope(fact.value.get("drawing_id"))):
+                if (end, name) in shown:
+                    ends.setdefault((end, name), []).append(picks.get((end, name)))
+        found: list[tuple[str, str, _Pick]] = []
+        for (end, name), picks in ends.items():
+            if all(pick is not None for pick in picks):
+                merged = _pick_binding([binding for pick in picks if pick is not None for binding in pick.bindings])
+                if merged is not None:
+                    found.append((end, name, merged))
+        return found
+
+
+def _assisted_entries(
+    run: _Run, found: Iterable[tuple[str, str, _Pick, Mapping[str, Any] | None]], purpose: str, *, located: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """A card's ``assisted_levels`` and ``assist_ambiguous`` from ``(end, name, pick, fields)``,
+    ``fields`` added to the entry. Each shown entry is recorded as used for ``purpose``, or for
+    ``schedule_row_level`` when a column card lists it through a schedule row (``via``). A card
+    with a place (``located``: a column) names each ambiguous proposal's source; one without (a
+    row, a type) lists proposals that differ only by axis range one per range (``_by_axes``)."""
+
+    shown: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+    for end, name, whole, fields in found:
+        fields = fields or {}
+        purpose_here = "schedule_row_level" if fields.get("via") == LEVEL_UNIT_ROW else purpose
+        for pick in (None if located or not whole.ambiguous else _by_axes(whole)) or [whole]:
+            refs = pick.refs
+            if pick.ambiguous:
+                ambiguous.append(_slim({
+                    "name": name,
+                    "end": end,
+                    "schedule_row": fields.get("schedule_row"),
+                    "proposals": sorted({_proposal_text(run, binding, located) for binding in pick.bindings}),
+                    "assist_refs": refs,
+                }))
+                continue
+            binding = pick.bindings[0]
+            shown.append(_slim({
+                "name": name,
+                "end": end,
+                "value_m": _round(binding.value_m, 4),
+                "elevation_kind": binding.elevation_kind,
+                "kind_statement": "；".join(dict.fromkeys(b.kind_statement for b in pick.bindings if b.kind_statement)) or None,
+                "axes": "、".join(dict.fromkeys(
+                    f"{b.axis_from}-{b.axis_to}" for b in pick.bindings if b.axis_from and b.axis_to
+                )) or None,
+                "zone": "、".join(dict.fromkeys(b.zone for b in pick.bindings if b.zone)) or None,
+                **fields,
+                "provenance": "llm_assisted",
+                "assist_ref": refs[0] if refs else None,
+                "assist_refs": refs if len(refs) > 1 else None,
+                "note": ASSISTED_NOTE,
+            }))
+            for ref in refs:
+                run.ledger.use(purpose_here, ref)
+    if ambiguous:
+        run.warn(
+            "有名称标高的模型辅助提案在数值或性质（建筑标高 / 结构标高）上不一致，已标为歧义、未套用；"
+            "相应卡片列出了各条提案。"
+        )
+    return shown, ambiguous
+
+
+def _proposal_text(run: _Run, binding: _LevelBinding, located: bool) -> str:
+    said = f"{binding.value_m:.3f} {ELEVATION_KIND_TEXT.get(binding.elevation_kind or '', '性质未说明')}"
+    if not located:
+        return said
+    source = "本图图名" if binding.unit == LEVEL_UNIT_TITLE else f"{run.number(binding.drawing_id)} 柱表行"
+    return f"{source} {said}"
+
+
+def _row_fields(
+    run: _Run, rows: Sequence[_Fact], level: Mapping[str, Any] | None, end: str, scope: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """What a column card says with an end it lists through its schedule rows: the row, its
+    vertical range as written, and the card's own value at that end, to set beside the row's
+    (several rows when their proposals disagree)."""
+
+    if not rows:
+        return None
+    if len(rows) > 1:
+        return {"schedule_row": "、".join(_schedule_row_text(run, row.value) for row in rows)}
+    own = _end_value(level, end, scope)
+    return {
+        "via": LEVEL_UNIT_ROW,
+        "schedule_row": _schedule_row_text(run, rows[0].value),
+        "row_elevation": rows[0].value.get("elevation_range"),
+        "card_end_m": None if own is None else _round(own, 4),
+    }
+
+
+def _end_value(level: Mapping[str, Any] | None, end: str, scope: Mapping[str, Any]) -> float | None:
+    """The value ``level`` gives its ``end``: as written, else the one the reader found for the
+    end's name on the same drawing (``scope``); None without either."""
+
+    item = (level or {}).get(end) or {}
+    if item.get("value_m") is not None:
+        return float(item["value_m"])
+    known = scope.get(level_name_key(str(item["name"]))) if item.get("name") else None
+    return float(known["value_m"]) if known and known.get("value_m") is not None else None
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -611,12 +1015,18 @@ def _unresolved_names(level: Mapping[str, Any] | None, scope: Mapping[str, Any])
     same drawing either (its level scope). Whether the drawing set gives the name a value
     elsewhere, or in another wording, is not known here."""
 
-    found: list[str] = []
+    return list(dict.fromkeys(name for _, name in _open_ends(level, scope)))
+
+
+def _open_ends(level: Mapping[str, Any] | None, scope: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """``(end, name)`` of the ends ``_unresolved_names`` lists."""
+
+    found: list[tuple[str, str]] = []
     for side in ("lower", "upper"):
         item = (level or {}).get(side) or {}
         name = item.get("name")
-        if name and item.get("value_m") is None and level_name_key(name) not in scope and name not in found:
-            found.append(str(name))
+        if name and item.get("value_m") is None and level_name_key(name) not in scope:
+            found.append((side, str(name)))
     return found
 
 
@@ -3334,32 +3744,22 @@ def _outline_text(outline: Mapping[str, Any]) -> str | None:
     return _points_text([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
 
 
-def _assisted_levels(
-    run: _Run, names: Sequence[str], bindings: Mapping[str, Sequence[Mapping[str, Any]]], axes: Sequence[str | None],
-) -> list[dict[str, Any]]:
-    found = []
-    for name in names:
-        binding = _pick_binding(bindings.get(level_name_key(name), ()), axes)
-        if binding is None:
-            continue
-        found.append(_slim({
-            "name": name,
-            "value_m": _round(float(binding["value_m"]), 4),
-            "elevation_kind": binding.get("elevation_kind"),
-            "provenance": "llm_assisted",
-            "assist_ref": binding["assist_ref"],
-        }))
-        run.ledger.use("named_level", binding["assist_ref"])
-    return found
+def _schedule_row_text(run: _Run, row: Mapping[str, Any]) -> str:
+    number = run.number(row.get("drawing_id")) or str(row.get("drawing_id") or "")
+    return f"{number}:{row['detail_handle']}" if row.get("detail_handle") else number
 
 
-def _column_card(run: _Run, fact: _Fact, ref: str, bindings: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
+def _column_card(run: _Run, fact: _Fact, ref: str, levels: _LevelAssist | None = None) -> dict[str, Any]:
     value = fact.value
     mark, grid, section, schedule = value["mark"], value["grid"] or {}, value["section_mm"], value["schedule"]
     level, outline = value["elevation_range"], value["outline"]
-    unresolved = _unresolved_names(level, run.build.scope(fact.drawing_id))
+    scope = run.build.scope(fact.drawing_id)
+    unresolved = _unresolved_names(level, scope)
     decided = [str(reason).removeprefix("range_decided_by_") for reason in schedule.get("reasons") or ()
                if str(reason).startswith("range_decided_by_")]
+    assisted, ambiguous = _assisted_entries(run, [
+        (end, name, pick, _row_fields(run, rows, level, end, scope)) for end, name, pick, rows in levels.column_ends(value)
+    ] if levels else [], "column_instance_level", located=True)
     card: dict[str, Any] = {
         "fact_ref": ref,
         "drawing": value["formal_number"] or value["drawing_id"],
@@ -3373,7 +3773,8 @@ def _column_card(run: _Run, fact: _Fact, ref: str, bindings: Mapping[str, Sequen
         "section_status": None if section["status"] == "measured" else section["status"],
         "elevation": level.get("raw") if level else None,
         "unresolved_levels": "、".join(unresolved) or None,
-        "assisted_levels": _assisted_levels(run, unresolved, bindings, (grid.get("x_axis"), grid.get("y_axis"))) if bindings else None,
+        "assisted_levels": assisted,
+        "assist_ambiguous": ambiguous,
         "schedule": schedule["agreement"],
         "schedule_rows": "、".join(
             f"{run.number(row['drawing_id'])}:{row['detail_handle']}" if row["detail_handle"] else str(run.number(row["drawing_id"]))
@@ -3395,9 +3796,14 @@ def _column_card(run: _Run, fact: _Fact, ref: str, bindings: Mapping[str, Sequen
     return _slim(card)
 
 
-def _row_card(run: _Run, fact: _Fact, ref: str, instances: Mapping[str, int]) -> dict[str, Any]:
+def _row_card(
+    run: _Run, fact: _Fact, ref: str, instances: Mapping[str, int], levels: _LevelAssist | None = None,
+) -> dict[str, Any]:
     value = fact.value
     header = value["header_mark"] if value["header_mark_key"] and value["header_mark_key"] != value["mark_key"] else None
+    assisted, ambiguous = _assisted_entries(run, [
+        (end, name, pick, None) for end, name, pick in levels.row_ends(fact.key, value)
+    ] if levels else [], "schedule_row_level")
     return _slim({
         "fact_ref": ref,
         "drawing": value["formal_number"] or value["drawing_id"],
@@ -3405,6 +3811,8 @@ def _row_card(run: _Run, fact: _Fact, ref: str, instances: Mapping[str, int]) ->
         "header_mark": header,
         "elevation": value["elevation_range"],
         "unresolved_levels": "、".join(_unresolved_names(value["elevation"], run.build.scope(value["drawing_id"]))) or None,
+        "assisted_levels": assisted,
+        "assist_ambiguous": ambiguous,
         "section_mm": "x".join(_num(item) for item in value["section_mm"]) if value["section_mm"] else None,
         "section": None if value["section_mm"] else value["section"],
         "longitudinal": _bar_text(value["longitudinal"]),
@@ -3423,18 +3831,23 @@ def _row_card(run: _Run, fact: _Fact, ref: str, instances: Mapping[str, int]) ->
     })
 
 
-def _type_card(run: _Run, entry: Mapping[str, Any]) -> dict[str, Any]:
+def _type_card(run: _Run, entry: Mapping[str, Any], levels: _LevelAssist | None = None) -> dict[str, Any]:
     sections = list(dict.fromkeys(
         "x".join(_num(item) for item in row["section_mm"]) if row["section_mm"] else (row["section"] or "?")
         for row in entry["rows"]
     ))
     bars = list(dict.fromkeys(row["longitudinal"] for row in entry["rows"] if row["longitudinal"]))
     stirrups = list(dict.fromkeys(row["stirrup"] for row in entry["rows"] if row["stirrup"]))
+    assisted, ambiguous = _assisted_entries(run, [
+        (end, name, pick, None) for end, name, pick in levels.type_ends(entry)
+    ] if levels else [], "column_type_level")
     return _slim({
         "mark": entry["mark"],
         "source": entry["source"],
         "elevation": entry["elevation_range"],
         "unresolved_levels": "、".join(_unresolved_names(entry["elevation"], run.build.scope_of(entry["drawings"]))) or None,
+        "assisted_levels": assisted,
+        "assist_ambiguous": ambiguous,
         "section_mm": sections[0] if len(sections) == 1 else None,
         "sections": sections if len(sections) > 1 else None,
         "longitudinal": "；".join(bars) or None,
@@ -3753,14 +4166,15 @@ def _column_quality(run: _Run, facts: Sequence[_Fact]) -> None:
         run.warn(texts[issue].format("、".join(dict.fromkeys(numbers)), len(numbers)))
 
 
-def _level_hint(run: _Run, unresolved: int, names: Sequence[str]) -> None:
+def _level_hint(run: _Run, unresolved: int, names: Sequence[str], assisted: int = 0) -> None:
     if not unresolved:
         return
     shown = "、".join(names[:3]) + ("等" if len(names) > 3 else "")
     suggest = run.ledger.can_suggest()
+    helped = f"其中 {assisted} 条有模型辅助提案给出数值（{ASSISTED_NOTE}，见相应卡片）；" if assisted else ""
     run.warn(
         f"named_level_unresolved：{unresolved} 条的标高端点只写了名称（{shown}），规则未能确定这些名称对应的标高，保持未解；"
-        f"不能据此说图纸没有给出数值{'，可由辅助判读补充（见 next_hints）' if suggest else ''}。"
+        f"{helped}不能据此说图纸没有给出数值{'，可由辅助判读补充（见 next_hints）' if suggest else ''}。"
     )
     if suggest:
         run.hint(ASSIST_TOOL, "规则未能确定名称标高的数值；可让辅助按图纸说明归并名称标高，之后再查本工具", {"task": LEVEL_ALIAS_TASK})
@@ -3770,7 +4184,7 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
     build: _ColumnBuild = run.build
     args = run.args
     alias = run.ledger.add(_read_assist(overlay, LEVEL_ALIAS_TASK, {"project_ref": run.project_ref}))
-    bindings = _level_bindings(alias.items) if alias.status == "applied" else {}
+    levels = _LevelAssist(alias.items, build)
     row_instances: dict[str, int] = {}
     for fact in build.instances:
         for key in fact.value["schedule"]["row_keys"]:
@@ -3778,9 +4192,9 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
 
     def card_of(fact: _Fact, ref: str) -> dict[str, Any]:
         if fact.kind == COLUMN_INSTANCE_KIND:
-            return _column_card(run, fact, ref, bindings)
+            return _column_card(run, fact, ref, levels)
         if fact.kind == SCHEDULE_ROW_KIND:
-            return _row_card(run, fact, ref, row_instances)
+            return _row_card(run, fact, ref, row_instances, levels)
         return _coverage_card(run, fact, ref)
 
     if args.fact_refs:
@@ -3828,7 +4242,7 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
     chunk, total, more = _page_items(selected, args)
     cards = []
     for item, notes in chunk:
-        card = _type_card(run, item) if kind == "types" else _card(run, card_of, item)
+        card = _type_card(run, item, levels) if kind == "types" else _card(run, card_of, item)
         cards.append({**card, **notes})
     _paging_notes(run, total, len(cards), more)
     _match_warnings(run, found, "条" if kind != "instances" else "根")
@@ -3863,12 +4277,23 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
             "not_refreshed": _numbers(run, item.stale) if item.stale else None,
         })
 
+    def assisted(item: Any, listed: Sequence[str]) -> bool:
+        """Whether a proposal gives one of the item's own unresolved names a value (as its card
+        shows them: a column's sources judged together, a row's or a type's by axis range)."""
+
+        if kind == "instances":
+            return any(not pick.ambiguous and name in listed for _, name, pick, _ in levels.column_ends(item.value))
+        ends = levels.type_ends(item) if kind == "types" else levels.row_ends(item.key, item.value)
+        return any(name in listed and (not pick.ambiguous or _by_axes(pick) is not None) for _, name, pick in ends)
+
     unresolved, names = len(found.undetermined), {name: None for _, listed in found.undetermined for name in listed}
+    helped = 0
     for item, _ in selected:
         listed = _unresolved_names(*level_and_scope(item))
         unresolved += bool(listed)
         names.update(dict.fromkeys(listed))
-    _level_hint(run, unresolved, list(names))
+        helped += bool(listed and levels and assisted(item, listed))
+    _level_hint(run, unresolved, list(names), helped)
     if args.level_key and args.level_key not in found.names:
         pools = {
             "instances": ("柱实例", build.instances, lambda fact: fact.value["elevation_range"], lambda fact: fact.drawing_id),
@@ -4135,7 +4560,7 @@ def _field_card(run: _Run, fact: _Fact, ref: str, clauses: Mapping[str, _Assist]
         "confidence": value["confidence_class"],
     }
     assisted = clauses.get(fact.drawing_id)
-    if assisted is not None and assisted.status == "applied":
+    if assisted is not None and assisted.items:
         found = []
         for item in assisted.items:
             if item.get("view_key") and item["view_key"] != value["view_key"]:
@@ -4524,9 +4949,11 @@ def _respond_slabs(run: _Run, overlay: AssistOverlayReader | None) -> dict[str, 
     undetermined = _undetermined_block(run, found, brief, "没有读到板面标高")
     scope_fields = [fact for fact in build.fields if not drawing or fact.drawing_id == drawing]
     _slab_quality(run, scope_fields if kind != "instances" else [], [fact for fact, _ in chunk])
+    running = run.ledger.block()["status"] == "running"  # the page then asks not to call assist.resolve again
     for fact, _ in chunk:
         read = clauses.get(fact.drawing_id, _Assist(run.ledger.default))
-        if fact.kind == SLAB_FIELD_KIND and fact.value["unparsed_clauses"] and read.status == "not_run" and not read.failed:
+        if (fact.kind == SLAB_FIELD_KIND and fact.value["unparsed_clauses"] and read.status == "not_run"
+                and not read.failed and not running):
             number = run.number(fact.drawing_id)
             run.hint(ASSIST_TOOL, f"{number} 有板说明未能解析，可让辅助解析条款后再查本工具",
                      {"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": number})

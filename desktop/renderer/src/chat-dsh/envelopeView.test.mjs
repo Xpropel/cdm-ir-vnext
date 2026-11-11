@@ -1056,6 +1056,106 @@ assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "
   mark: "KZ-1", source: "table", elevation: "7.750 - 22.450", section_mm: "700x700",
   longitudinal: "16%%13920", stirrup: "%%13210@100", drawings: ["12/33"], instances: 2,
 }] }), ["柱 KZ-1 · 标高 7.750 - 22.450 · 截面 700×700 · 纵筋 16Φ20 · 箍筋 Φ10@100 · 柱表在 12/33"]);
+// A value the model proposed for a named level never shows without the caveat; an architectural elevation says so.
+const ASSISTED_STAIR_ROOF = {
+  name: "楼梯屋面", end: "upper", value_m: 31.6, elevation_kind: "architectural",
+  kind_statement: "30/33：9-10轴楼梯电梯屋面为建筑找坡标高31.600", axes: "9-10", provenance: "llm_assisted",
+  assist_ref: "assist:structure.level_alias:sha256:a43a@1", note: "模型辅助提案，不是图纸事实",
+};
+assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "schedule_rows", items: [{
+  fact_ref: "ground.schedule-row:6aaf@1", drawing: "13/33", mark: "KZ-28", elevation: "28.250-楼梯屋面",
+  unresolved_levels: "楼梯屋面", assisted_levels: [ASSISTED_STAIR_ROOF], section_mm: "500x500",
+}, {
+  fact_ref: "ground.schedule-row:5988@1", drawing: "12/33", mark: "KZ-15", elevation: "18.850-楼梯屋面", unresolved_levels: "楼梯屋面",
+  assist_ambiguous: [{ name: "楼梯屋面", end: "upper", proposals: ["26.200 建筑标高", "26.200 结构标高"], assist_refs: ["a@1", "b@1"] }],
+}] }), [
+  "13/33 柱表 KZ-28 · 标高 28.250-楼梯屋面 · 截面 500×500",
+  "  上端「楼梯屋面」 31.600 · 建筑标高 · 模型辅助提案，不是图纸事实 · 9-10 轴",
+  "12/33 柱表 KZ-15 · 标高 18.850-楼梯屋面",
+  "  上端「楼梯屋面」：模型辅助提案不一致（26.200 建筑标高／26.200 结构标高），未采用",
+]);
+// Values a row or a type gives by axis range are said by range, not as a disagreement.
+assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "types", items: [{
+  mark: "KZ-1", source: "table", elevation: "22.450-楼梯屋面", unresolved_levels: "楼梯屋面", drawings: ["12/33"],
+  assisted_levels: [{ ...ASSISTED_STAIR_ROOF, value_m: 26.2, axes: "1-2" }],
+}, {
+  mark: "KZ-2", source: "table", elevation: "22.450-楼梯屋面", unresolved_levels: "楼梯屋面", drawings: ["12/33"],
+  assisted_levels: [{ ...ASSISTED_STAIR_ROOF, value_m: 26.2, axes: "1-2" }, { ...ASSISTED_STAIR_ROOF, axes: "9-10" }],
+}] }), [
+  "柱 KZ-1 · 标高 22.450-楼梯屋面 · 柱表在 12/33",
+  "  上端「楼梯屋面」 26.200 · 建筑标高 · 模型辅助提案，不是图纸事实 · 1-2 轴",
+  "柱 KZ-2 · 标高 22.450-楼梯屋面 · 柱表在 12/33",
+  "  上端「楼梯屋面」按轴范围分别为 1-2 轴 26.200 建筑标高、9-10 轴 31.600 建筑标高 · 模型辅助提案，不是图纸事实",
+]);
+// On a column card an end its schedule row gives is the row's, set beside the card's own end; a kind the
+// proposal did not state is said to be unstated; disagreeing sources are named.
+assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "instances", items: [{
+  fact_ref: "ground.column-instance:77@1", drawing: "11/33", mark: "KZ-28", grid: "9/B", section_mm: "500x500",
+  elevation: "楼电梯屋面(标高26.20m)至楼电梯屋面(标高31.60m)", schedule: "agree", schedule_rows: "13/33:50C93",
+  assisted_levels: [{
+    ...ASSISTED_STAIR_ROOF, via: "schedule_row", schedule_row: "13/33:50C93", row_elevation: "28.250-楼梯屋面", card_end_m: 31.6,
+  }],
+}, {
+  fact_ref: "ground.column-instance:79@1", drawing: "11/33", mark: "KZ-23", grid: "9/C", elevation: "22.450至楼电梯屋面(26.20)",
+  assisted_levels: [{
+    ...ASSISTED_STAIR_ROOF, via: "schedule_row", schedule_row: "13/33:50CA1", row_elevation: "22.450-楼梯屋面", card_end_m: 26.2,
+  }],
+}, {
+  fact_ref: "ground.column-instance:78@1", drawing: "08/33", mark: "KZ-10", grid: "2/A", unresolved_levels: "基础顶面",
+  assisted_levels: [
+    { name: "基础顶面", end: "lower", value_m: -1.5, elevation_kind: "structural", zone: "1-2/A-A" },
+    { name: "屋面", end: "upper", value_m: 22.45 },
+  ],
+}, {
+  fact_ref: "ground.column-instance:80@1", drawing: "01/07", mark: "KZ-1", grid: "1/A", unresolved_levels: "基础顶面",
+  assist_ambiguous: [{
+    name: "基础顶面", end: "lower", schedule_row: "03/07:a1",
+    proposals: ["03/07 柱表行 -1.500 结构标高", "本图图名 -1.450 结构标高"], assist_refs: ["a@1", "b@1"],
+  }],
+}] }), [
+  "11/33 柱 KZ-28 · 截面 500×500 · 轴网 9/B · 标高段 楼电梯屋面(标高26.20m)至楼电梯屋面(标高31.60m) · 柱表一致",
+  "  所属柱表行（13/33 28.250-楼梯屋面）上端「楼梯屋面」 31.600 · 建筑标高 · 模型辅助提案，不是图纸事实 · 9-10 轴 · 与本卡标高段上端一致",
+  "11/33 柱 KZ-23 · 轴网 9/C · 标高段 22.450至楼电梯屋面(26.20)",
+  "  所属柱表行（13/33 22.450-楼梯屋面）上端「楼梯屋面」 31.600 · 建筑标高 · 模型辅助提案，不是图纸事实 · 9-10 轴"
+    + " · 本卡标高段上端为 26.200，与柱表行这一段的上端不同",
+  "08/33 柱 KZ-10 · 轴网 2/A",
+  "  下端「基础顶面」 -1.500 · 结构标高 · 模型辅助提案，不是图纸事实 · 范围 1-2/A-A",
+  "  上端「屋面」 22.450 · 性质未说明 · 模型辅助提案，不是图纸事实",
+  "01/07 柱 KZ-1 · 轴网 1/A",
+  "  下端「基础顶面」：模型辅助提案不一致（03/07 柱表行 -1.500 结构标高／本图图名 -1.450 结构标高），未采用",
+]);
+// While an assist job of the extractor's task runs the card says so once, without a countdown or the agent's warning.
+const ASSIST_RUNNING_WARNING = "模型判读正在后台进行（1 个由本项目的另一进程在判读）；本页只叠加了已存的结果，"
+  + "不必等待，也不必为此再调模型辅助判读，之后再查本工具即可看到新结果。";
+const runningRows = wireEnvelope("extract_column_extractor", {
+  result_kind: "schedule_rows",
+  items: [{ fact_ref: "ground.schedule-row:6aaf@1", drawing: "13/33", mark: "KZ-28", elevation: "28.250-楼梯屋面" }],
+  assist: { status: "running", used_for: [], proposal_refs: [], job: { state: "running", reason: "running_elsewhere" } },
+}, { warnings: [ASSIST_RUNNING_WARNING, "mark_alias_conflict：平面柱号 LZ-36 与柱表 11/33 大样 5A9F0 的 KZ-36 不一致。"] });
+const runningRowsOut = formatEnvelopeOut(runningRows);
+assert.deepEqual(runningRowsOut.split("\n").filter((line) => line.startsWith("模型")), ["模型辅助判读进行中"]);
+assert.match(runningRowsOut, /13\/33 柱表 KZ-28/);
+assert.match(runningRowsOut, /平面柱号 LZ-36/);
+assert.doesNotMatch(runningRowsOut, /后台进行|assist\.resolve|data\.assist|秒|running/);
+const RUNNING_JOB = { job_id: "job-1", state: "running", done: 1, total: 3, eta_s: 60 };
+const runningSlabOut = formatEnvelopeOut(wireEnvelope("extract_slab_extractor", {
+  result_kind: "fields", items: [], recovery_hint: "这张图没有板说明。", assist: { status: "running", job: RUNNING_JOB },
+}, { status: "empty" }));
+assert.deepEqual(runningSlabOut.split("\n").slice(-2), ["模型辅助判读进行中", "这张图没有板说明。"]);
+assert.doesNotMatch(runningSlabOut, /60|1\/3/);
+// An item shape the card does not know still shows its JSON beside the running line.
+const runningOddOut = formatEnvelopeOut(wireEnvelope("extract_column_extractor", {
+  result_kind: "odd", items: [{ fact_ref: "ground.column-odd:1@1" }], assist: { status: "running", job: RUNNING_JOB },
+}));
+assert.match(runningOddOut, /^模型辅助判读进行中$/m);
+assert.match(runningOddOut, /ground\.column-odd:1@1/);
+for (const status of ["applied", "not_run", "not_applicable", "disabled"]) {
+  const out = formatEnvelopeOut(wireEnvelope("extract_column_extractor", {
+    result_kind: "schedule_rows", items: [], recovery_hint: "没有柱表行。", assist: { status },
+  }, { warnings: [ASSIST_RUNNING_WARNING] }));
+  assert.doesNotMatch(out, /模型辅助判读进行中/, status);
+  assert.match(out, /模型判读正在后台进行/, status);
+}
 // An empty extractor result says what to try instead; an unknown item shape keeps the JSON preview.
 const emptySlab = wireEnvelope("extract_slab_extractor", {
   result_kind: "panels", items: [], recovery_hint: "这张图没有板区格；换 result_kind=fields 看板说明。",
@@ -1066,7 +1166,7 @@ assert.match(formatEnvelopeOut(refsOnly), /"result_kind": "fact_refs"/);
 
 // assist.resolve: the card says the job's state in Chinese, never a task id, a ref or an English status word.
 const NO_ASSIST_INTERNALS = /structure\.|proposal|subject|cad:|workspace|ground\.|job-|running|completed|accepted|abstained|elsewhere|[a-z]+_[a-z]+/;
-const ASSIST_SUMMARY = "structure.level_alias：模型判读正在后台进行。";
+const ASSIST_SUMMARY = "标高名称归并：模型判读正在后台进行。";
 function assistEnvelope(assist, extra = {}, data = {}) {
   return wireEnvelope("assist_resolve", { assist, ...data }, {
     status: "empty", summary: ASSIST_SUMMARY, counts: { total: 0, returned: 0, truncated: false }, ...extra,
@@ -1148,9 +1248,9 @@ const completed = wireEnvelope("assist_resolve", {
   runs: [{ task: "structure.level_alias", status: "completed", counts: { accepted: 2 }, model_calls: 1, proposals: 2 }],
   proposals,
 }, {
-  summary: "structure.level_alias、structure.slab_note_clause：3 条模型提案已逐字核对并存入工作区（不是图纸事实）。",
+  summary: "标高名称归并、板说明条款拆解：3 条模型提案已逐字核对并存入工作区（不是图纸事实）。",
   counts: { total: 3, returned: 3, truncated: false },
-  warnings: ["assist_subject_side：1 条提案的主体不属于本任务这一侧（方案/图纸），未存储。"],
+  warnings: ["1 条提案的主体不属于本任务这一侧（方案/图纸），未存储。"],
 });
 const completedOut = formatEnvelopeOut(completed);
 assert.deepEqual(completedOut.split("\n"), [
@@ -1175,8 +1275,8 @@ const stored = wireEnvelope("assist_resolve", {
   status: "truncated",
   counts: { total: 4, returned: 1, truncated: true },
   warnings: [
-    "result_size_truncated：本次 4 条提案只返回前 1 条，全部已存入工作区；提取器会经叠加层读到全部已存提案，不必为此再调本工具。",
-    "assist_stopped：max_calls，其余 2 张图本次未处理；继续使用确定性结果，不要重试。",
+    "本次 4 条提案只返回前 1 条，全部已存入工作区；提取器会经叠加层读到全部已存提案，不必为此再调本工具。",
+    "还有 2 张图本次未处理：本次调用可发的模型请求已用完；继续使用确定性结果，不要重试。",
   ],
 });
 assert.deepEqual(formatEnvelopeOut(stored).split("\n"), [
@@ -1186,6 +1286,31 @@ assert.deepEqual(formatEnvelopeOut(stored).split("\n"), [
   "还有 2 张图待处理",
   "共 4 条提案，只列出前 1 条，其余已存入工作区",
 ]);
+// The warnings say without a code what the card's own lines say (running, drawings left, truncated): shown once.
+const RUNNING_HINTS = [
+  "模型判读正在后台进行（1 个任务，模型请求 0/1，预计还需约 115 秒，建议约 115 秒后再取）；稍后用同样的参数再调取回结果，期间可以先做别的。",
+  "模型判读仍在后台进行（1 个由本项目的另一进程在判读），本会话的等待额度已用完：结果会出现在下一次提取器调用的叠加里，"
+    + "不要再调本工具；先按确定性结果继续，并说明模型辅助尚未完成。",
+];
+const coveredOut = formatEnvelopeOut(wireEnvelope("assist_resolve", {
+  assist: { status: "running", task: "structure.level_alias", job: { state: "running", reason: "running_elsewhere" }, model_calls: 0 },
+  proposals: proposals.slice(0, 1),
+  pending: { count: 2, drawing_ids: ["84195", "84196"], reason: "max_calls" },
+}, {
+  status: "truncated",
+  counts: { total: 4, returned: 1, truncated: true },
+  warnings: [...RUNNING_HINTS, ...stored.warnings, "部分辅助任务模块未能加载。"],
+}));
+assert.deepEqual(coveredOut.split("\n"), [
+  "标高名称归并 · 另一进程正在判读 · 结果会出现在下一次提取器调用里",
+  "已核对的提案 1 条（不是图纸事实）",
+  "读取已存结果，未再请求模型",
+  "08/33 · KZ-1「顶层」 · 标高 22.450 · 范围 C-D轴 · 建筑标高",
+  "还有 2 张图待处理",
+  "共 4 条提案，只列出前 1 条，其余已存入工作区",
+  "部分辅助任务模块未能加载。",
+]);
+assert.doesNotMatch(coveredOut, /后台进行|本次未处理|只返回前|秒/);
 assert.equal(statusChipLabel(stored.rawStatus, stored), "还有更多");
 // A scope given as bare axis labels reads as axes; one already worded stays as written.
 const bareScope = wireEnvelope("assist_resolve", {
