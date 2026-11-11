@@ -16,6 +16,15 @@ Every candidate carries the plan's own words and where they are; none is a verdi
   Values inside 当…时 / …时 conditions, values a clause quotes from a code
   (规范规定…, 按《…》规定…), relative values (…倍, 10d), table rows and
   paragraphs naming no object are left alone.
+  A bound written without a unit (小于30) is read in the unit the paragraph
+  states (允许偏差(mm), 单位:mm), else in its dimension's only unit (°, °C, %);
+  with neither (a length) it differs only when no unit of its dimension makes
+  it equal, and the candidate says 需复核. Such a bound is also paired with one
+  whose clause names the same objects and whose headings alone add a member
+  (钢筋 under 柱筋…): whether the objects are one is again 需复核.
+  A table cell holding one value (≥10°C, 30) under a header or beside a row label
+  naming the parameter is compared with the body, never with another table, and
+  not when the body already disagrees with itself on that value.
 * 表格合计与分项不符: a 合计/小计/总计 row the rows above do not add up to. With
   ranges (8～14人) a written range has to hold the summed range, and a single
   written total has to lie within it. A first row of numbered labels (2024年,
@@ -33,6 +42,14 @@ Every candidate carries the plan's own words and where they are; none is a verdi
   about this building.
 * 数值或单位存疑: a bar's exposed, anchorage or lap length over 100 diameters;
   tie and through bars (拉结筋, 通长筋) take their length from the wall or span.
+  Also a torque, force, stress, current, voltage or power written in a unit of
+  another dimension (拧紧力矩(N/m), 弯矩为1.2kN); MPa and N/mm2 are one.
+* 正文材料与材料表不符: a bar grade (HPB300, or an old name: Ⅰ级钢筋), an
+  electrode (E43) or an admixture the body uses (掺入膨胀剂) that the plan's
+  own list of that category leaves out, or a bar use (箍筋) the body gives
+  another grade than the list does. The list is a table or line in the overview
+  or a 材料 section; without one nothing is judged. The 编制依据 chapter, code
+  quotes and substitutions (…代换) are left alone.
 
 A candidate always has a place in the plan. Long lists inside one candidate are
 cut (values, places per value, table rows) and the statement says how many are
@@ -48,25 +65,36 @@ from typing import Any
 
 from .chapter_tree import ParsedPlan, PlanParagraph, PlanTable, section_trails
 from .consistency_terms import (
+    ADMIXTURES,
+    BAR_GRADE_PATTERN,
     CODE_COMPLIANCE_PATTERN,
     CODE_QUOTE_PATTERN,
     COMPANY_TAIL,
     CONDITIONS,
+    DIMENSION_NAMES,
+    ELECTRODE_PATTERN,
     GENERAL_REMARK_PATTERN,
     GRADE_OBJECT_PATTERN,
     HIGH_RISE_HEIGHT_M,
     HIGH_RISE_PATTERN,
     HIGH_RISE_STOREYS,
+    MATERIAL_CATEGORIES,
     MATERIAL_ORIGIN,
     MATERIALS,
     MEMBER_FAMILIES,
     MEMBERS,
+    OLD_BAR_GRADES,
+    OLD_BAR_PATTERN,
+    PHYSICAL_QUANTITIES,
     PLACE_PROVINCE,
     QUALIFIER_PATTERN,
     QUALIFIERS,
     QUANTITIES,
+    SOLE_UNITS,
     SPACING_PATTERN,
     SURROUNDINGS_PATTERN,
+    UNIT_CONVENTIONS,
+    UNIT_DIMENSIONS,
     UNIT_PATTERN,
     UNITS,
     USE_CATEGORIES,
@@ -82,7 +110,8 @@ KIND_TOTAL = "表格合计与分项不符"
 KIND_PLACEHOLDER = "占位名称"
 KIND_OVERVIEW = "与工程概况不符的用语"
 KIND_MAGNITUDE = "数值或单位存疑"
-KINDS = (KIND_VALUES, KIND_TOTAL, KIND_PLACEHOLDER, KIND_OVERVIEW, KIND_MAGNITUDE)
+KIND_MATERIAL = "正文材料与材料表不符"
+KINDS = (KIND_VALUES, KIND_TOTAL, KIND_PLACEHOLDER, KIND_OVERVIEW, KIND_MAGNITUDE, KIND_MATERIAL)
 QUOTE_LIMIT = 120
 PLACES_PER_CANDIDATE = 6
 VALUES_PER_CANDIDATE = 8
@@ -156,6 +185,24 @@ _EMPTY_CELL = re.compile(r"^[/\-—无]*$")
 _STOREYS = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*层")
 _STOREYS_ALONE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*层(?=框架|砖混|剪力墙|框剪|钢结构|混凝土)")
 _HEIGHT = re.compile(r"建筑(?:总)?高度\s*[:为]?\s*(\d+(?:\.\d+)?)\s*(?:m|米)")
+# What may follow a bound written without a unit (小于30(每米…), ≤100,); a letter or a
+# measure word (35d, 3遍, 2P) means a unit the scan does not read.
+_BARE_END = re.compile(r"\s*(?:$|[,;。:、!?()\[\]]|且|并|或|及|和|与)")
+_STATED_UNIT = re.compile(rf"\(\s*(?P<a>{UNIT_PATTERN})\s*\)|单位\s*[:为]?\s*(?P<b>{UNIT_PATTERN})(?![A-Za-z0-9])")
+_UNIT_AFTER = re.compile(r"\s*值?\s*\(\s*(?P<unit>[A-Za-z][A-Za-z0-9·.*×•⋅/\-]{0,11})\s*\)")
+_VALUE_AFTER = re.compile(
+    r"(?P<connector>[^\d,;。]{0,10}?)(?P<number>\d+(?:\.\d+)?(?:\s*(?:~|-|—|–|至)\s*\d+(?:\.\d+)?)?)\s*"
+    r"(?P<unit>[A-Za-z][A-Za-z0-9·.*×•⋅/\-]{0,11})"
+)
+_UNIT_TOKEN = re.compile(r"(?P<prefix>[kKMGm]?)(?P<base>kgf|[Pp][Aa]|min|N|J|W|V|A|g|t|m|s|h)(?P<power>[23]?)")
+_UNIT_OPERATOR = re.compile(r"([/·.*×•⋅\-])")
+_MATERIAL_TITLE = re.compile(r"材料")
+_LIST_LINE = re.compile(
+    r"(?P<category>钢筋|钢材|焊条|焊丝|外加剂)(?:种类|级别|牌号|等级|规格|品种)?\s*(?::|采用|选用|使用|为)"
+)
+_ADMIXTURE_USE = r"(?:掺(?:入|加|用)?|采用|使用|选用|添加|加入)[^,;。]{{0,6}}?(?:{0})|(?:{0})的?掺量"
+_SUBSTITUTE = re.compile(r"代换|代替|替代|替换")
+_USE_VERB = re.compile(r"[^,;。]{0,8}?(?:采用|选用|使用|均用|用|为)\s*")
 
 _QUANTITY_RES = tuple(
     (canonical, dimension, re.compile(pattern)) for canonical, dimension, pattern in QUANTITIES
@@ -185,6 +232,22 @@ _OBJECT_ORDER = {
 }
 _CONDITION_ORDER = {canonical: index for index, (canonical, _pattern) in enumerate(CONDITIONS)}
 _BOUND_WORD = {"lower": "下限", "upper": "上限", "exact": "取值", "range": "范围"}
+_PHYSICAL_RES = tuple(
+    (name, dimension, example, re.compile(pattern)) for name, dimension, example, pattern in PHYSICAL_QUANTITIES
+)
+_BAR_GRADE_RE = re.compile(BAR_GRADE_PATTERN)
+_OLD_BAR_RE = re.compile(OLD_BAR_PATTERN)
+_ELECTRODE_RE = re.compile(ELECTRODE_PATTERN)
+_ADMIXTURE_RES = tuple((canonical, re.compile(pattern)) for canonical, pattern in ADMIXTURES)
+_ADMIXTURE_USE_RES = tuple(
+    (canonical, re.compile(_ADMIXTURE_USE.format(pattern))) for canonical, pattern in ADMIXTURES
+)
+_CATEGORY_RES = tuple((category, re.compile(pattern)) for category, pattern in MATERIAL_CATEGORIES)
+_BAR_KIND_RES = tuple(
+    (canonical, re.compile(pattern)) for canonical, pattern in MATERIALS
+    if canonical in {"受压钢筋", "受拉钢筋", "箍筋", "拉筋", "分布筋", "插筋", "马凳", "梯子筋", "主筋"}
+)
+_MATERIAL_NOUN = {"钢筋": "牌号", "焊条": "型号", "外加剂": "品种"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +299,32 @@ class _Mention:
     paragraph: PlanParagraph
     quote: str
     quoted: bool
+    dimension: str = ""
+    # The unit a bound written without one is read in; "?" when nothing tells it.
+    unit: str = ""
+    own_objects: tuple[str, ...] = ()
+    context_members: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class _MaterialList:
+    keys: dict[str, str]
+    places: list[dict[str, Any]]
+    where: str
+    usage: dict[str, set[str]]
+    # 材料表 for a table row, 材料清单 for a line of the overview.
+    noun: str
+
+
+@dataclass(frozen=True, slots=True)
+class _MaterialUse:
+    category: str
+    keys: tuple[str, ...]
+    written: str
+    usage: str
+    paragraph: PlanParagraph
+    start: int
+    end: int
 
 
 @dataclass(slots=True)
@@ -268,13 +357,19 @@ def scan_plan_consistency(
     labels = _section_labels(plan)
     order = {paragraph.paragraph_id: index for index, paragraph in enumerate(plan.paragraphs)}
     overview = _overview(plan, labels)
-    mentions = _parameter_mentions(plan)
+    contexts = _paragraph_contexts(plan)
+    mentions = _parameter_mentions(plan, contexts)
+    in_tables = _table_mentions(plan, contexts)
     candidates = [
         *_value_candidates(mentions, labels),
+        *_near_candidates(mentions, labels),
+        *_table_candidates(mentions, in_tables, labels),
         *_total_candidates(plan, labels),
         *_placeholder_candidates(plan, labels, overview),
         *_overview_candidates(plan, labels, overview),
         *_magnitude_candidates(plan, labels),
+        *_unit_candidates(plan, labels),
+        *_material_candidates(plan, labels, overview),
     ]
     candidates = [item for item in candidates if _all_places(item)]
     if scope is not None:
@@ -285,6 +380,7 @@ def scan_plan_consistency(
         "tables": len(plan.tables),
         "parameter_values": len(mentions),
         "parameters": len({item.parameter for item in mentions}),
+        "table_values": len(in_tables),
         "overview": _overview_card(overview),
     }
     return ConsistencyScan(candidates=candidates, coverage=coverage)
@@ -293,8 +389,7 @@ def scan_plan_consistency(
 # ---------------------------------------------------------------- parameters
 
 
-def _parameter_mentions(plan: ParsedPlan) -> list[_Mention]:
-    contexts = _paragraph_contexts(plan)
+def _parameter_mentions(plan: ParsedPlan, contexts: dict[str, _Context]) -> list[_Mention]:
     mentions: list[_Mention] = []
     for index, paragraph in enumerate(plan.paragraphs):
         if paragraph.source == "body":
@@ -440,17 +535,22 @@ def _mention(
     quantity, quantity_clause, quantity_sentence, label_start = bound_to
     if _conditional(text, sentence, value):
         return None
+    connector = text[label_start:value.start]
+    groups = value.match.groupdict()
+    bound = "range" if groups.get("b") else _bound(connector, (groups.get("post") or "").strip())
+    unit = ""
     numbers = _numbers(value, quantity.dimension)
     if numbers is None:
-        return None
-    object_set = _specific(set(_objects_before(text, quantity_sentence, quantity_clause, quantity)) | context.members)
+        bare = _bare(text, value, quantity.dimension, bound)
+        if bare is None:
+            return None
+        numbers, unit = bare
+    own = _specific(set(_objects_before(text, quantity_sentence, quantity_clause, quantity)))
+    object_set = _specific(own | context.members)
     if not object_set:
         return None
     conditions = set(_terms(text[quantity_sentence.start:reach], _CONDITION_RES)) | context.conditions
     setting = _setting(text, quantity_sentence, quantity_clause, quantity, reach)
-    connector = text[label_start:value.start]
-    groups = value.match.groupdict()
-    bound = "range" if groups.get("b") else _bound(connector, (groups.get("post") or "").strip())
     label = text[label_start:value.end].strip()
     label = _CONTINUATION.sub("", label, count=1) if _CONTINUATION.match(label) else label
     label = label.lstrip(":,(的为 ").strip() or text[value.start:value.end].strip()
@@ -468,6 +568,10 @@ def _mention(
         paragraph=paragraph,
         quote=quote,
         quoted=_quotes_code(_lead_in(text, quantity_sentence, quantity_clause, reach)),
+        dimension=quantity.dimension,
+        unit=unit,
+        own_objects=_ordered_objects(own),
+        context_members=_ordered_objects(context.members),
     )
 
 
@@ -677,6 +781,58 @@ def _signed(sign: str | None, number: str) -> float:
     return -value if sign in {"-", "−", "—"} else value
 
 
+def _bare(text: str, value: _Value, dimension: str, bound: str) -> tuple[tuple[Any, ...], str] | None:
+    """A bound written without a unit (小于30) and the unit it is read in: one the paragraph
+    states (≤100(mm), 单位:mm), else the dimension's only unit (°, °C, %, 人); ("?", n) and "?"
+    when neither tells. A fraction below 1 may be a ratio, not a percentage. A numbered line
+    that is only a title (2.2箍筋弯钩小于135) names an item or a defect, not a requirement."""
+
+    groups = value.match.groupdict()
+    if value.grade or groups.get("b") or groups.get("ua") or bound not in {"lower", "upper"}:
+        return None
+    if dimension in {"grade", "ratio"} or not _BARE_END.match(text, value.end):
+        return None
+    number = parse_heading_number(text)
+    if number is not None and _is_title(number.rest.strip().rstrip("。.; "), SUBHEADING_MAX):
+        return None
+    number = _signed(groups.get("sign"), groups["a"])
+    table = UNITS.get(dimension, {})
+    unit = _stated_unit(text, value.start, value.end, table)
+    if unit:
+        return (round(number * table[unit], 6),), unit
+    sole = SOLE_UNITS.get(dimension, "")
+    if sole and not (dimension == "percent" and number < 1):
+        return (number,), sole
+    return ("?", number), "?"
+
+
+def _stated_unit(text: str, start: int, end: int, table: dict[str, float]) -> str:
+    """A unit written right after a value ((mm)) or as a label before it (允许偏差(mm), 单位:mm)."""
+
+    after = _STATED_UNIT.match(text, end)
+    found = [after] if after else [match for match in _STATED_UNIT.finditer(text, 0, start)][-1:]
+    for match in found:
+        unit = match.group("a") or match.group("b")
+        if unit in table:
+            return unit
+    return ""
+
+
+def _same(left: _Mention, right: _Mention) -> bool:
+    """Equal bounds; a bound with no unit to tell equals one it matches in some unit of its dimension
+    (a percentage below 1 also as a fraction: 0.4 = 40%)."""
+
+    if left.numbers == right.numbers:
+        return True
+    if (left.unit == "?") == (right.unit == "?"):
+        return False
+    bare, other = (left, right) if left.unit == "?" else (right, left)
+    if len(other.numbers) != 1:
+        return False
+    scales = {*UNITS.get(bare.dimension, {}).values(), *((100.0,) if bare.dimension == "percent" else ())}
+    return any(round(bare.numbers[1] * scale, 6) == other.numbers[0] for scale in scales)
+
+
 def _sentences(text: str) -> list[_Span]:
     spans: list[_Span] = []
     start = 0
@@ -773,57 +929,134 @@ def _quote(text: str, start: int, end: int, focus_start: int, focus_end: int) ->
     return text[start:end].strip(" ,")
 
 
+_Key = tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+_BOUNDS = ("lower", "upper", "exact", "range")
+
+
+def _key(mention: _Mention) -> _Key:
+    return mention.parameter, mention.objects, mention.conditions, mention.cases, mention.qualifiers
+
+
 def _value_candidates(mentions: list[_Mention], labels: dict[str, str]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]], list[_Mention]] = {}
+    groups: dict[_Key, list[_Mention]] = {}
     for mention in mentions:
         if mention.quoted:
             continue
-        key = (mention.parameter, mention.objects, mention.conditions, mention.cases, mention.qualifiers)
-        groups.setdefault(key, []).append(mention)
+        groups.setdefault(_key(mention), []).append(mention)
     candidates: list[dict[str, Any]] = []
-    for (parameter, objects, conditions, cases, qualifiers), rows in groups.items():
-        for bound in ("lower", "upper", "exact", "range"):
+    for key, rows in groups.items():
+        for bound in _BOUNDS:
             same = [item for item in rows if item.bound == bound]
             if not any(
-                left.numbers != right.numbers
-                and left.paragraph.paragraph_id != right.paragraph.paragraph_id
+                not _same(left, right) and left.paragraph.paragraph_id != right.paragraph.paragraph_id
                 for left in same for right in same
             ):
                 continue
-            values: dict[tuple[Any, ...], list[_Mention]] = {}
-            for item in sorted(same, key=lambda row: row.order):
-                values.setdefault(item.numbers, []).append(item)
-            when = _clip("、".join(cases), LABEL_MAX)
-            qualifier = _clip("、".join(qualifiers), LABEL_MAX)
-            scope = f"对象：{'、'.join(objects)}"
-            if conditions:
-                scope += f"；工况：{'、'.join(conditions)}"
-            if qualifier:
-                scope += f"；限定：{qualifier}"
-            if when:
-                scope += f"；条件：{when}"
-            shown = [_value_entry(group, labels) for group in list(values.values())[:VALUES_PER_CANDIDATE]]
-            listed = "；".join(f"{item['value']}（{_where(item['places'])}）" for item in shown)
-            hidden = len(values) - len(shown)
-            if hidden:
-                listed += f"；另有 {hidden} 个取值未列出"
-            candidate: dict[str, Any] = {
-                "kind": KIND_VALUES,
-                "statement": f"“{parameter}”（{scope}）的{_BOUND_WORD[bound]}在不同段落写法不一：{listed}。",
-                "parameter": parameter,
-                "object": "、".join(objects),
-            }
-            if conditions:
-                candidate["condition"] = "、".join(conditions)
-            if qualifier:
-                candidate["qualifier"] = qualifier
-            if when:
-                candidate["when"] = when
-            candidate["values"] = shown
-            if hidden:
-                candidate["values_not_listed"] = hidden
-            candidates.append(candidate)
+            candidates.append(_values_candidate(key, bound, same, labels))
     return candidates
+
+
+def _near_candidates(mentions: list[_Mention], labels: dict[str, str]) -> list[dict[str, Any]]:
+    """A bound written without a unit next to the same parameter's bound where the text names the
+    same objects and only one of the two sits under a heading naming a member (小于30 in 质量要求,
+    不大于3度 under 柱筋电渣压力焊接头…). Whether the objects are one is left to the reader: 需复核."""
+
+    loose: dict[_Key, dict[tuple[str, ...], list[_Mention]]] = {}
+    for mention in mentions:
+        if mention.quoted or not mention.own_objects:
+            continue
+        key = (mention.parameter, mention.own_objects, mention.conditions, mention.cases, mention.qualifiers)
+        loose.setdefault(key, {}).setdefault(mention.context_members, []).append(mention)
+    candidates: list[dict[str, Any]] = []
+    for key, parts in loose.items():
+        general = parts.get(())
+        if not general:
+            continue
+        for members, headed in parts.items():
+            if not members:
+                continue
+            for bound in _BOUNDS:
+                rows = [item for item in (*general, *headed) if item.bound == bound]
+                if not any(
+                    (left.unit or right.unit) and not _same(left, right)
+                    and left.paragraph.paragraph_id != right.paragraph.paragraph_id
+                    for left in general if left.bound == bound
+                    for right in headed if right.bound == bound
+                ):
+                    continue
+                named = "、".join(members)
+                candidates.append(_values_candidate(
+                    key, bound, rows, labels,
+                    scope_note=f"，其中一处在写“{named}”的标题下",
+                    note=f"两处正文写的对象相同，只有一处在写“{named}”的标题下，是否同一对象要读原文。",
+                ))
+    return candidates
+
+
+def _values_candidate(
+    key: _Key,
+    bound: str,
+    rows: list[_Mention],
+    labels: dict[str, str],
+    *,
+    where: str = "在不同段落",
+    scope_note: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """One 同一参数多个取值 candidate; a bound written without a unit says how it was read, and one
+    whose unit or object cannot be told is marked 需复核."""
+
+    parameter, objects, conditions, cases, qualifiers = key
+    values: dict[tuple[Any, ...], list[_Mention]] = {}
+    for item in sorted(rows, key=lambda row: row.order):
+        values.setdefault(item.numbers, []).append(item)
+    when = _clip("、".join(cases), LABEL_MAX)
+    qualifier = _clip("、".join(qualifiers), LABEL_MAX)
+    scope = f"对象：{'、'.join(objects)}{scope_note}"
+    if conditions:
+        scope += f"；工况：{'、'.join(conditions)}"
+    if qualifier:
+        scope += f"；限定：{qualifier}"
+    if when:
+        scope += f"；条件：{when}"
+    shown = [_value_entry(group, labels) for group in list(values.values())[:VALUES_PER_CANDIDATE]]
+    listed = "；".join(f"{item['value']}（{_where(item['places'])}）" for item in shown)
+    hidden = len(values) - len(shown)
+    if hidden:
+        listed += f"；另有 {hidden} 个取值未列出"
+    statement = f"“{parameter}”（{scope}）的{_BOUND_WORD[bound]}{where}写法不一：{listed}。"
+    bare = [group[0] for group in values.values() if group[0].unit]
+    notes = [
+        f"“{_clip(item.label, LABEL_MAX)}”没写单位，"
+        + ("推断不了量纲" if item.unit == "?" else f"按“{item.unit}”读")
+        for item in bare
+    ]
+    review = bool(note) or any(item.unit == "?" for item in bare)
+    if notes:
+        statement += f"{'；'.join(notes)}。"
+    statement += note
+    if review:
+        statement += "需复核。"
+    candidate: dict[str, Any] = {
+        "kind": KIND_VALUES,
+        "statement": statement,
+        "parameter": parameter,
+        "object": "、".join(objects),
+    }
+    if conditions:
+        candidate["condition"] = "、".join(conditions)
+    if qualifier:
+        candidate["qualifier"] = qualifier
+    if when:
+        candidate["when"] = when
+    candidate["values"] = shown
+    if hidden:
+        candidate["values_not_listed"] = hidden
+    if notes:
+        candidate["unit_note"] = "；".join(notes)
+    if review:
+        candidate["needs_review"] = True
+    return candidate
 
 
 def _value_entry(group: list[_Mention], labels: dict[str, str]) -> dict[str, Any]:
@@ -845,6 +1078,200 @@ def _distinct(mentions: list[_Mention]) -> list[_Mention]:
             seen.add(item.paragraph.paragraph_id)
             rows.append(item)
     return rows
+
+
+# ---------------------------------------------------------------- table values against the body
+
+
+def _table_mentions(plan: ParsedPlan, contexts: dict[str, _Context]) -> list[_Mention]:
+    """Parameter values in the plan's own tables, keyed like the body's.
+
+    A column whose header names one parameter (坍落度(mm)) gives a value per row, the row's
+    label cells naming the objects. A row whose label names one (混凝土入模温度 | ≥10°C) gives
+    the value beside it; with several values, each column's header has to name what tells
+    them apart (基础 | 柱, 冬期 | 常温). A cell is a value only when nothing but a bound word
+    stands beside the number. A bare number takes the unit its header or label states, else
+    the dimension's only unit (°C, %); the caption line above the table names objects too.
+    """
+
+    order = {paragraph.paragraph_id: index for index, paragraph in enumerate(plan.paragraphs)}
+    row_paragraphs = [paragraph for paragraph in plan.paragraphs if paragraph.source == "table"]
+    mentions: list[_Mention] = []
+    for table in plan.tables:
+        shown = [[_cell(cell) for cell in row] for row in table.rows]
+        if not shown:
+            continue
+        header = _header([[_plain(cell) for cell in row] for row in shown])
+        heads = [_named_parameter(cell) for cell in shown[0]] if header == 0 else []
+        caption = _table_caption(plan, table, row_paragraphs, order)
+        for at in range(header + 1, len(shown)):
+            row = shown[at]
+            labels_ = [
+                cell for cell in dict.fromkeys(row)
+                if cell and not _INDEX_CELL.match(cell) and _table_value(cell) is None and _named_parameter(cell) is None
+            ]
+            found: list[tuple[_Hit, str, str, str, str]] = []
+            for column, hit in enumerate(heads):
+                if hit is not None and column < len(row) and _table_value(row[column]) is not None:
+                    head = shown[0][column]
+                    found.append((hit, row[column], head, " ".join([*labels_, head[:hit.start]]), head))
+            for column, cell in enumerate(row):
+                hit = _named_parameter(cell)
+                if hit is None or (column < len(heads) and heads[column] is not None):
+                    continue
+                beside = [(index, row[index]) for index in range(column + 1, len(row)) if _table_value(row[index])]
+                written = list(dict.fromkeys(text for _index, text in beside))
+                rest = " ".join(item for item in labels_ if item != cell)
+                if len(written) == 1:
+                    found.append((hit, written[0], cell, f"{cell[:hit.start]} {rest}", cell))
+                elif written and header == 0:
+                    for index, text in beside:
+                        head = shown[0][index] if index < len(shown[0]) else ""
+                        if _terms(head, _OBJECT_RES, grades=True) or _terms(head, _CONDITION_RES) or _qualifiers(head):
+                            found.append((hit, text, f"{cell} {head}", f"{cell[:hit.start]} {rest} {head}", cell))
+            if not found:
+                continue
+            paragraph = _row_paragraph(row_paragraphs, table.section_path, row)
+            if paragraph is None:
+                continue
+            for hit, cell, label, named, unit_from in found:
+                mention = _table_mention(
+                    hit, cell, f"表中“{_clip(' '.join(dict.fromkeys([*labels_, label, cell])), LABEL_MAX)}”",
+                    f"{named} {caption}", unit_from, contexts[paragraph.paragraph_id],
+                    paragraph, order[paragraph.paragraph_id],
+                )
+                if mention is not None:
+                    mentions.append(mention)
+    return mentions
+
+
+def _named_parameter(cell: str) -> _Hit | None:
+    """The one parameter a short label cell names (坍落度(mm), 混凝土入模温度)."""
+
+    if len(cell) > 20 or re.search(r"[。;,!?]", cell):
+        return None
+    hits = _quantities(cell, _Span(0, len(cell)))
+    return hits[0] if len(hits) == 1 else None
+
+
+def _table_value(cell: str) -> tuple[str, re.Match[str]] | None:
+    """A cell that is one value with at most a bound word before it (≥10°C, 不大于200mm, 160~200)."""
+
+    text = _plain(cell.strip())
+    matches = list(_VALUE_RE.finditer(text))
+    if len(matches) != 1 or text[matches[0].end():].strip():
+        return None
+    prefix = text[:matches[0].start()]
+    return (prefix, matches[0]) if _is_connector(prefix) else None
+
+
+def _table_mention(
+    hit: _Hit,
+    cell: str,
+    label: str,
+    named: str,
+    unit_from: str,
+    context: _Context,
+    paragraph: PlanParagraph,
+    order: int,
+) -> _Mention | None:
+    prefix, match = _table_value(cell) or ("", None)
+    if match is None:
+        return None
+    groups = match.groupdict()
+    bound = "range" if groups.get("b") else _bound(prefix, (groups.get("post") or "").strip())
+    numbers = _numbers(_Value(match.start(), match.end(), False, match), hit.dimension)
+    inferred = ""
+    if numbers is None:
+        if groups.get("ua") or groups.get("ub") or hit.dimension in {"grade", "ratio"}:
+            return None
+        table = UNITS.get(hit.dimension, {})
+        stated = _stated_unit(unit_from, len(unit_from), len(unit_from), table)
+        inferred = "" if stated else SOLE_UNITS.get(hit.dimension, "")
+        unit = stated or inferred
+        first = _signed(groups.get("sign"), groups["a"])
+        if unit not in table or (hit.dimension == "percent" and first < 1):
+            return None
+        second = _signed(groups.get("sign_b"), groups["b"]) if groups.get("b") else None
+        numbers = tuple(round(number * table[unit], 6) for number in (first, second) if number is not None)
+    own = _specific(set(_terms(named, _OBJECT_RES, grades=True)))
+    objects = _specific(own | context.members)
+    if not objects:
+        return None
+    conditions = set(_terms(named, _CONDITION_RES)) | context.conditions
+    at = max(paragraph.text.find(cell), 0)
+    return _Mention(
+        parameter=hit.name,
+        objects=_ordered_objects(objects),
+        conditions=tuple(sorted(conditions, key=lambda item: _CONDITION_ORDER.get(item, 99))),
+        cases=(),
+        qualifiers=tuple(sorted(set(_qualifiers(named)) | context.qualifiers)),
+        bound=bound,
+        numbers=numbers,
+        label=label,
+        order=order,
+        paragraph=paragraph,
+        quote=_quote(paragraph.text, 0, len(paragraph.text), at, at + len(cell)),
+        quoted=False,
+        dimension=hit.dimension,
+        unit=inferred,
+        own_objects=_ordered_objects(own),
+        context_members=_ordered_objects(context.members),
+    )
+
+
+def _row_paragraph(row_paragraphs: list[PlanParagraph], section_path: str, row: list[str]) -> PlanParagraph | None:
+    cells = _compact_cells(row)
+    for paragraph in row_paragraphs:
+        if paragraph.section_path == section_path and _holds(_plain(compact_text(paragraph.text)), cells):
+            return paragraph
+    return None
+
+
+def _table_caption(
+    plan: ParsedPlan, table: PlanTable, row_paragraphs: list[PlanParagraph], order: dict[str, int],
+) -> str:
+    """The short line right above a table (表1 柱混凝土技术要求), or ""."""
+
+    first = _row_paragraph(row_paragraphs, table.section_path, [_cell(cell) for cell in table.rows[0]])
+    if first is None or order[first.paragraph_id] == 0:
+        return ""
+    above = plan.paragraphs[order[first.paragraph_id] - 1]
+    text = above.text.strip()
+    if above.source != "body" or len(text) > 2 * SUBHEADING_MAX or re.search(r"[。;!?]", text):
+        return ""
+    return text
+
+
+def _table_candidates(body: list[_Mention], cells: list[_Mention], labels: dict[str, str]) -> list[dict[str, Any]]:
+    """A parameter the body and the plan's own table give for the same objects and case, differently.
+
+    Values within the body are compared by _value_candidates and values within tables are not;
+    when the body already disagrees with itself and the table only repeats one of its values,
+    nothing more is said."""
+
+    keyed: dict[_Key, tuple[list[_Mention], list[_Mention]]] = {}
+    for mention in body:
+        if not mention.quoted:
+            keyed.setdefault(_key(mention), ([], []))[0].append(mention)
+    for mention in cells:
+        if _key(mention) in keyed:
+            keyed[_key(mention)][1].append(mention)
+    candidates: list[dict[str, Any]] = []
+    for key, (texts, rows) in keyed.items():
+        for bound in _BOUNDS:
+            left = [item for item in texts if item.bound == bound]
+            right = [item for item in rows if item.bound == bound]
+            if not any(not _same(text, row) for text in left for row in right):
+                continue
+            itself = any(
+                not _same(one, other) and one.paragraph.paragraph_id != other.paragraph.paragraph_id
+                for one in left for other in left
+            )
+            if itself and all(any(_same(text, row) for text in left) for row in right):
+                continue
+            candidates.append(_values_candidate(key, bound, [*left, *right], labels, where="正文与表格"))
+    return candidates
 
 
 # ---------------------------------------------------------------- table totals
@@ -1488,6 +1915,327 @@ def _magnitude_candidates(plan: ParsedPlan, labels: dict[str, str]) -> list[dict
     return candidates
 
 
+def _unit_candidates(plan: ParsedPlan, labels: dict[str, str]) -> list[dict[str, Any]]:
+    """A quantity written in a unit of another dimension (拧紧力矩值(N/m) for a torque), listed
+    with the plan's other units for it; units of one dimension (MPa, N/mm2) agree."""
+
+    found: dict[str, list[tuple[PlanParagraph, int, int, str, tuple[int, ...]]]] = {}
+    for paragraph in plan.paragraphs:
+        if paragraph.source not in {"body", "table"}:
+            continue
+        text = _mask_titles(paragraph.text)
+        for name, _dimension, _example, pattern in _PHYSICAL_RES:
+            for match in pattern.finditer(text):
+                written = _written_unit(text, match.end())
+                if written is None:
+                    continue
+                unit, end = written
+                vector = _unit_dimension(unit)
+                if vector is not None:
+                    found.setdefault(name, []).append((paragraph, match.start(), end, unit, vector))
+    candidates: list[dict[str, Any]] = []
+    for name, expected, example, _pattern in _PHYSICAL_RES:
+        hits = found.get(name, [])
+        if all(hit[4] == expected for hit in hits):
+            continue
+        groups: dict[tuple[tuple[int, ...], str], list[tuple[PlanParagraph, int, int, str, tuple[int, ...]]]] = {}
+        for hit in hits:
+            groups.setdefault((hit[4], hit[3]), []).append(hit)
+        # Wrong units are listed first when there are too many to list, then shown in the plan's order.
+        ordered = list(enumerate(groups.items()))
+        kept = sorted(ordered, key=lambda item: item[1][0][0] == expected)[:VALUES_PER_CANDIDATE]
+        shown = [entry for _index, entry in sorted(kept, key=lambda item: item[0])]
+        values = []
+        for (_vector, _unit), group in shown:
+            paragraph, start, end = group[0][0], group[0][1], group[0][2]
+            places = _places([(item[0], item[1], item[2]) for item in group], labels)
+            value: dict[str, Any] = {
+                "value": _clip(paragraph.text[start:end].strip(), LABEL_MAX),
+                "places": places[:PLACES_PER_VALUE],
+            }
+            if len(places) > PLACES_PER_VALUE:
+                value["more_places"] = f"另有 {len(places) - PLACES_PER_VALUE} 处未列出"
+            values.append(value)
+        listed = "；".join(
+            f"“{unit}”（{DIMENSION_NAMES.get(vector, '其他量纲')}，{_where(value['places'])}）"
+            for ((vector, unit), _group), value in zip(shown, values)
+        )
+        wrong = "、".join(f"“{unit}”" for (vector, unit), _group in shown if vector != expected)
+        hidden = len(groups) - len(shown)
+        statement = (
+            f"{name}的单位应是{DIMENSION_NAMES[expected]}（如 {example}）；方案里写了：{listed}"
+            + (f"；另有 {hidden} 种写法未列出" if hidden else "")
+            + f"。其中{wrong}不是{name}的单位。"
+        )
+        candidate: dict[str, Any] = {"kind": KIND_MAGNITUDE, "statement": statement, "quantity": name, "values": values}
+        if hidden:
+            candidate["values_not_listed"] = hidden
+        candidates.append(candidate)
+    return candidates
+
+
+def _written_unit(text: str, at: int) -> tuple[str, int] | None:
+    """The unit written right after a quantity's name: in brackets (拧紧扭矩(N·m)) or after its value (为100N·m)."""
+
+    match = _UNIT_AFTER.match(text, at)
+    if match is None:
+        match = _VALUE_AFTER.match(text, at)
+        if match is None or not _is_connector(match.group("connector")):
+            return None
+    unit = match.group("unit").rstrip("/·.*×•⋅-")
+    return (unit, match.end()) if unit else None
+
+
+def _unit_dimension(unit: str) -> tuple[int, ...] | None:
+    """Exponents of kg, m, s and A for a written unit (N·m, kN/m2, MPa); None when a piece is unknown."""
+
+    if unit in UNIT_CONVENTIONS:
+        return UNIT_CONVENTIONS[unit]
+    vector = [0, 0, 0, 0]
+    sign = 1
+    for piece in _UNIT_OPERATOR.split(unit):
+        if piece == "/":
+            sign = -1
+        elif piece and not _UNIT_OPERATOR.fullmatch(piece):
+            token = _UNIT_TOKEN.fullmatch(piece)
+            if token is None:
+                return None
+            base = "Pa" if token.group("base").lower() == "pa" else token.group("base")
+            power = int(token.group("power") or 1)
+            vector = [total + sign * power * part for total, part in zip(vector, UNIT_DIMENSIONS[base])]
+    return tuple(vector)
+
+
+# ---------------------------------------------------------------- material lists
+
+
+def _material_candidates(
+    plan: ParsedPlan, labels: dict[str, str], overview: _Overview | None,
+) -> list[dict[str, Any]]:
+    """Bar grades, electrodes and admixtures the body uses that the plan's own material list
+    leaves out (I级钢筋 is HPB300), and a use the list gives another grade for (箍筋 HPB300 in
+    the list, 箍筋采用HRB400 in the body). Without a list nothing is judged."""
+
+    lists, listed_at = _material_lists(plan, labels, overview)
+    if not lists:
+        return []
+    basis = _basis_paths(plan)
+    uses = [
+        use for use in _material_uses(plan)
+        if use.paragraph.paragraph_id not in listed_at and use.paragraph.section_path not in basis
+    ]
+    candidates: list[dict[str, Any]] = []
+    for category, listing in lists.items():
+        missing: dict[str, list[_MaterialUse]] = {}
+        clashes: dict[tuple[str, str], list[_MaterialUse]] = {}
+        for use in uses:
+            if use.category != category:
+                continue
+            if not set(use.keys) & set(listing.keys):
+                missing.setdefault(use.keys[0], []).append(use)
+            elif use.usage and listing.usage.get(use.usage) and not set(use.keys) & listing.usage[use.usage]:
+                clashes.setdefault((use.usage, use.keys[0]), []).append(use)
+        listed = "、".join(dict.fromkeys(listing.keys.values()))
+        for key, hits in missing.items():
+            old = [hit.written for hit in hits if key not in hit.written]
+            alias = f"；“{old[0]}”是 {key} 的旧称" if old else ""
+            candidates.append(_material_candidate(
+                hits, listing, labels, key,
+                f"正文写到{_written_list(hits)}（{len(_distinct_uses(hits))} 处{alias}），方案自己的{listing.noun}"
+                f"（{listing.where}）只列 {listed}，没有这一{_MATERIAL_NOUN[category]}。",
+            ))
+        for (usage, key), hits in clashes.items():
+            allowed = "、".join(sorted(listing.usage[usage]))
+            candidates.append(_material_candidate(
+                hits, listing, labels, key,
+                f"方案自己的{listing.noun}（{listing.where}）写{usage}用 {allowed}，"
+                f"正文写{usage}用{_written_list(hits)}（{len(_distinct_uses(hits))} 处）。",
+            ))
+    return candidates
+
+
+def _material_candidate(
+    hits: list[_MaterialUse], listing: _MaterialList, labels: dict[str, str], key: str, statement: str,
+) -> dict[str, Any]:
+    written: dict[str, list[_MaterialUse]] = {}
+    for hit in hits:
+        written.setdefault(hit.written, []).append(hit)
+    values = []
+    for text, group in list(written.items())[:VALUES_PER_CANDIDATE]:
+        places = _places([(hit.paragraph, hit.start, hit.end) for hit in group], labels)
+        value: dict[str, Any] = {"value": _clip(text, LABEL_MAX), "places": places[:PLACES_PER_VALUE]}
+        if len(places) > PLACES_PER_VALUE:
+            value["more_places"] = f"另有 {len(places) - PLACES_PER_VALUE} 处未列出"
+        values.append(value)
+    candidate: dict[str, Any] = {
+        "kind": KIND_MATERIAL,
+        "statement": statement,
+        "material": key,
+        "listed": "、".join(dict.fromkeys(listing.keys.values())),
+        "values": values,
+        "places": listing.places[:PLACES_PER_CANDIDATE],
+    }
+    if len(written) > VALUES_PER_CANDIDATE:
+        candidate["values_not_listed"] = len(written) - VALUES_PER_CANDIDATE
+    if len(listing.places) > PLACES_PER_CANDIDATE:
+        candidate["more_places"] = f"另有 {len(listing.places) - PLACES_PER_CANDIDATE} 处未列出"
+    return candidate
+
+
+def _written_list(hits: list[_MaterialUse]) -> str:
+    forms = list(dict.fromkeys(hit.written for hit in hits))
+    shown = "".join(f"“{_clip(text, LABEL_MAX)}”" for text in forms[:VALUES_PER_CANDIDATE])
+    return shown + ("等" if len(forms) > VALUES_PER_CANDIDATE else "")
+
+
+def _distinct_uses(hits: list[_MaterialUse]) -> set[tuple[str, int]]:
+    return {(hit.paragraph.paragraph_id, hit.start) for hit in hits}
+
+
+def _material_lists(
+    plan: ParsedPlan, labels: dict[str, str], overview: _Overview | None,
+) -> tuple[dict[str, _MaterialList], set[str]]:
+    """The plan's own material lists by category, and the paragraphs holding them.
+
+    A list is a table in the overview chapter or a 材料 section (or one whose header says
+    材料) with rows labelled by a short cell naming the category (钢筋与焊条 | HRB400、HRB500),
+    or an overview line like 钢筋采用HRB400、HPB300. A category counts as listed only when
+    the list names at least one grade or kind of it. A row label naming a bar use (箍筋)
+    ties its grades to that use.
+    """
+
+    paths = set(overview.paths) if overview is not None else set()
+    paths |= {section.path for section in plan.sections if _MATERIAL_TITLE.search(section.title or "")}
+    row_paragraphs = [paragraph for paragraph in plan.paragraphs if paragraph.source == "table"]
+    lists: dict[str, _MaterialList] = {}
+    listed_at: set[str] = set()
+
+    def add(
+        category: str, keys: dict[str, str], paragraph: PlanParagraph, quote: str, where: str, usage: list[str], noun: str,
+    ) -> None:
+        if not keys:
+            return
+        listing = lists.setdefault(category, _MaterialList({}, [], where, {}, noun))
+        listing.keys.update({key: text for key, text in keys.items() if key not in listing.keys})
+        if paragraph.paragraph_id not in {place["paragraph_id"] for place in listing.places}:
+            listing.places.append(_place(paragraph, labels, quote))
+        for kind in usage:
+            listing.usage.setdefault(kind, set()).update(keys)
+        listed_at.add(paragraph.paragraph_id)
+
+    for table in plan.tables:
+        shown = [[_cell(cell) for cell in row] for row in table.rows]
+        if not shown or (table.section_path not in paths and not _MATERIAL_TITLE.search(" ".join(shown[0]))):
+            continue
+        for row in shown:
+            cells = [cell for cell in dict.fromkeys(row) if cell and not _INDEX_CELL.match(cell)]
+            short = [cell for cell in cells if len(cell) <= 12 and not re.search(r"[。;,!?]", cell)]
+            named = [category for category, pattern in _CATEGORY_RES if any(pattern.search(cell) for cell in short)]
+            admixtures = [cell for cell in short if _material_keys("外加剂", cell)]
+            if admixtures:
+                named.append("外加剂")
+            if not named:
+                continue
+            paragraph = _row_paragraph(row_paragraphs, table.section_path, row)
+            if paragraph is None:
+                continue
+            label = next((cell for cell in short if any(pattern.search(cell) for _c, pattern in _CATEGORY_RES)), short[0])
+            where = f"{labels.get(table.section_path, table.section_path)}“{_clip(label, FIELD_MAX)}”一行"
+            usage = [kind for cell in short for kind in _terms(cell, _BAR_KIND_RES)]
+            text = " ".join(cells)
+            at = max(paragraph.text.find(label), 0)
+            quote = _quote(paragraph.text, 0, len(paragraph.text), at, at + len(label))
+            for category in dict.fromkeys(named):
+                add(category, _material_keys(category, text), paragraph, quote, where,
+                    usage if category == "钢筋" else [], "材料表")
+    for paragraph in plan.paragraphs:
+        if paragraph.source != "body" or paragraph.section_path not in paths:
+            continue
+        text = _mask_titles(paragraph.text)
+        for sentence in _sentences(text):
+            for clause in _clauses(text, sentence):
+                line = _LIST_LINE.search(text, clause.start, clause.end)
+                if line is None:
+                    continue
+                category = {"钢材": "钢筋", "焊丝": "焊条"}.get(line.group("category"), line.group("category"))
+                keys = _material_keys(category, text[line.end():clause.end])
+                where = labels.get(paragraph.section_path, paragraph.section_path)
+                add(category, keys, paragraph, _window(paragraph.text, line.start(), clause.end - line.start()), where, [],
+                    "材料清单")
+    return lists, listed_at
+
+
+def _material_keys(category: str, text: str) -> dict[str, str]:
+    """Grades or kinds of one category named in ``text``, by key (HRB400E → HRB400, I级钢 → HPB300)."""
+
+    keys: dict[str, str] = {}
+    if category == "钢筋":
+        for match in _BAR_GRADE_RE.finditer(text):
+            keys.setdefault(f"{match.group('series')}{match.group('strength')}", match.group(0))
+        for match in _OLD_BAR_RE.finditer(text):
+            for key in OLD_BAR_GRADES[match.group("old")]:
+                keys.setdefault(key, match.group(0))
+    elif category == "焊条":
+        for match in _ELECTRODE_RE.finditer(text):
+            keys.setdefault(f"E{match.group('grade')}", match.group(0))
+    else:
+        for canonical, pattern in _ADMIXTURE_RES:
+            match = pattern.search(text)
+            if match is not None:
+                keys.setdefault(canonical, match.group(0))
+    return keys
+
+
+def _material_uses(plan: ParsedPlan) -> list[_MaterialUse]:
+    """Grades and kinds the body names: any bar grade or electrode, an admixture only where it
+    is added (掺入膨胀剂, 减水剂掺量). Sentences quoting a code or about substituting bars are skipped."""
+
+    uses: list[_MaterialUse] = []
+    for paragraph in plan.paragraphs:
+        if paragraph.source != "body":
+            continue
+        text = _mask_titles(paragraph.text)
+        for sentence in _sentences(text):
+            piece = text[sentence.start:sentence.end]
+            if _quotes_code(piece):
+                continue
+            for clause in _clauses(text, sentence):
+                found: list[tuple[str, tuple[str, ...], re.Match[str], str]] = []
+                if not _SUBSTITUTE.search(piece):
+                    found += [
+                        ("钢筋", (f"{match.group('series')}{match.group('strength')}",), match, match.group(0))
+                        for match in _BAR_GRADE_RE.finditer(text, clause.start, clause.end)
+                    ]
+                    found += [
+                        ("钢筋", OLD_BAR_GRADES[match.group("old")], match, match.group(0))
+                        for match in _OLD_BAR_RE.finditer(text, clause.start, clause.end)
+                    ]
+                found += [
+                    ("焊条", (f"E{match.group('grade')}",), match, match.group(0))
+                    for match in _ELECTRODE_RE.finditer(text, clause.start, clause.end)
+                ]
+                for (canonical, use), (_canonical, name) in zip(_ADMIXTURE_USE_RES, _ADMIXTURE_RES):
+                    for match in use.finditer(text, clause.start, clause.end):
+                        written = name.search(match.group(0))
+                        found.append(("外加剂", (canonical,), match, written.group(0) if written else canonical))
+                for category, keys, match, written in found:
+                    usage = _bar_use(text[clause.start:match.start()]) if category == "钢筋" else ""
+                    uses.append(_MaterialUse(category, keys, written, usage, paragraph, match.start(), match.end()))
+    return uses
+
+
+def _bar_use(before: str) -> str:
+    """The bar use a grade is given for (箍筋采用 | HPB300), when the clause names one right before a use verb."""
+
+    hits = [match for _canonical, pattern in _BAR_KIND_RES for match in pattern.finditer(before)]
+    if not hits:
+        return ""
+    last = max(hits, key=lambda match: (match.end(), match.end() - match.start()))
+    if not _USE_VERB.fullmatch(before, last.end()):
+        return ""
+    return next(canonical for canonical, pattern in _BAR_KIND_RES if pattern.fullmatch(last.group(0)))
+
+
 # ---------------------------------------------------------------- places
 
 
@@ -1580,6 +2328,7 @@ def _first_order(candidate: dict[str, Any], order: dict[str, int]) -> int:
 __all__ = [
     "KINDS",
     "KIND_MAGNITUDE",
+    "KIND_MATERIAL",
     "KIND_OVERVIEW",
     "KIND_PLACEHOLDER",
     "KIND_TOTAL",

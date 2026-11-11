@@ -5,6 +5,8 @@
 钢筋长度量级，执行器（错误、section、topic、截断与字节预算、图片提示、引文可回查），
 审查反例里不该报的常见写法（条件、段内标题与引导语、表头、千分位、周边环境、多栋楼层数、
 地名子串、地址栏空、拉结筋）与仍须报的写法，单条候选的取值与分项行封顶，
+没写单位的限值（按所写单位或唯一单位读，读不出与标题对象之差标需复核）、单位量纲错写、
+正文与表格取值、正文材料与材料表（每类应报与不应报各至少 3 例，均为合成句），
 注册（目录、宪章、DSH 清单、L2 提示），以及能找到原文时两份真实方案的金样
 （混凝土方案对应审查批注 22、25～30；原文按内容哈希在运行时项目收件箱与仓库所在目录里找）。
 
@@ -30,6 +32,7 @@ from cdm_ir.capabilities.plan_consistency_tools import CONSISTENCY_ID, make_plan
 from cdm_ir.capabilities.review_findings_tools import find_quote, plan_text_rows
 from cdm_ir.plan.consistency import (
     KIND_MAGNITUDE,
+    KIND_MATERIAL,
     KIND_OVERVIEW,
     KIND_PLACEHOLDER,
     KIND_TOTAL,
@@ -194,6 +197,9 @@ def signature(candidate: dict) -> tuple:
         return kind, candidate["text"]
     if kind == KIND_OVERVIEW:
         return kind, candidate["word"]
+    if kind == KIND_MATERIAL or "quantity" in candidate:
+        named = candidate.get("material") or candidate["quantity"]
+        return kind, named, tuple(item["value"] for item in candidate["values"])
     return kind, re.search(r"中 (\S+) 合", candidate["statement"]).group(1)
 
 
@@ -756,6 +762,231 @@ class FollowUpWordingTests(unittest.TestCase):
         self.assertEqual([signature(item) for item in named], [(KIND_PLACEHOLDER, "某单位")])
 
 
+class UnitlessBoundTests(unittest.TestCase):
+    """Bounds written without a unit (小于40): read in the unit the paragraph states or the
+    dimension's only unit, else 需复核; a pair whose objects differ only by a heading is 需复核."""
+
+    def test_bounds_without_a_unit_that_differ(self) -> None:
+        for blocks, values, note, review in (
+            (
+                [("h", 1, "一、钢筋加工"), ("p", "箍筋弯折角度不大于4°。"), ("p", "1、质量要求"), ("p", "箍筋弯折角度不大于40。")],
+                ("不大于4°", "不大于40"), "“不大于40”没写单位，按“°”读。", False,
+            ),
+            (
+                [("h", 1, "一、冬期施工"), ("p", "砂浆入模温度不低于5°C。"), ("p", "砂浆入模温度不低于12。")],
+                ("不低于5°C", "不低于12"), "“不低于12”没写单位，按“°C”读。", False,
+            ),
+            (
+                [("h", 1, "一、钢筋连接"), ("p", "受拉钢筋接头面积百分率不大于25%。"), ("p", "受拉钢筋接头面积百分率不大于50。")],
+                ("不大于25%", "不大于50"), "“不大于50”没写单位，按“%”读。", False,
+            ),
+            (
+                [("h", 1, "一、混凝土"), ("p", "底板混凝土保护层厚度不小于40mm。"),
+                 ("p", "尺寸单位为mm。底板混凝土保护层厚度不小于35。")],
+                ("不小于40mm", "不小于35"), "“不小于35”没写单位，按“mm”读。", False,
+            ),
+            (
+                [("h", 1, "一、钢筋绑扎"), ("p", "墙分布筋间距不大于200mm。"), ("p", "墙分布筋间距不大于250。")],
+                ("不大于200mm", "不大于250"), "“不大于250”没写单位，推断不了量纲。需复核。", True,
+            ),
+        ):
+            with self.subTest(values=values):
+                (candidate,) = scan(blocks).candidates
+                self.assertEqual(tuple(item["value"] for item in candidate["values"]), values)
+                self.assertTrue(candidate["statement"].endswith(note), candidate["statement"])
+                self.assertEqual(candidate.get("needs_review", False), review)
+
+    def test_a_pair_across_a_member_heading_needs_review(self) -> None:
+        (candidate,) = scan([
+            ("h", 1, "一、钢筋焊接"),
+            ("p", "电渣压力焊钢筋接头弯折角度小于40。"),
+            ("h", 1, "二、质量通病防治"),
+            ("h", 2, "2.1 梁筋闪光对焊接头弯折"),
+            ("p", "钢筋弯折不大于4度。"),
+        ]).candidates
+        self.assertEqual(signature(candidate), (KIND_VALUES, "弯折角度", "钢筋", "", ("小于40", "不大于4度")))
+        self.assertIn("（对象：钢筋，其中一处在写“梁”的标题下）", candidate["statement"])
+        self.assertTrue(candidate["statement"].endswith("是否同一对象要读原文。需复核。"))
+        self.assertTrue(candidate["needs_review"])
+
+    def test_bounds_without_a_unit_that_agree_or_are_not_bounds(self) -> None:
+        for blocks in (
+            [("h", 1, "一、钢筋加工"), ("p", "箍筋弯折角度不大于4°。"), ("p", "箍筋弯折角度不大于4。")],
+            [("h", 1, "一、钢筋绑扎"), ("p", "墙分布筋间距不大于200mm。"), ("p", "墙分布筋间距不大于20。")],
+            [("h", 1, "一、混凝土"), ("p", "混凝土砂率不大于40%。"), ("p", "混凝土砂率不大于0.4。")],
+            [("h", 1, "一、混凝土"), ("p", "混凝土振捣时间不少于20s。"), ("p", "混凝土振捣时间不少于3遍。"),
+             ("p", "梁钢筋搭接长度不小于300mm。"), ("p", "梁钢筋搭接长度不小于35d。")],
+            [("h", 1, "一、冬期施工"), ("p", "砂浆入模温度宜为15°C。"), ("p", "砂浆入模温度宜为20。")],
+            [("h", 1, "一、冬期施工"), ("p", "砂浆入模温度不低于5°C。"), ("p", "当砂浆入模温度低于3时，应采取加热措施。")],
+            [("h", 1, "一、质量通病防治"), ("p", "泵送混凝土坍落度不大于180mm。"), ("p", "3.2 泵送混凝土坍落度小于120。"),
+             ("p", "原因分析：外加剂掺量不足。")],
+            [("h", 1, "一、钢筋焊接"), ("p", "箍筋弯折角度不小于135。"), ("h", 1, "二、质量通病防治"),
+             ("h", 2, "2.1 柱钢筋"), ("p", "钢筋弯折角度不小于90°。")],
+            [("h", 1, "一、钢筋焊接"), ("p", "钢筋接头弯折角度不大于4°。"), ("h", 1, "二、质量通病防治"),
+             ("h", 2, "2.1 柱钢筋"), ("p", "钢筋接头弯折角度不大于2°。")],
+        ):
+            with self.subTest(text=blocks[-1][-1]):
+                self.assertEqual(statements(blocks), [])
+
+
+class UnitDimensionTests(unittest.TestCase):
+    """A torque, force, stress, current, voltage or power written in a unit of another dimension."""
+
+    def test_units_of_another_dimension(self) -> None:
+        for blocks, signed, wrong in (
+            (
+                [("h", 1, "一、钢筋连接"), ("p", "直螺纹接头用扭力扳手校核，拧紧扭矩不小于180N/m。"),
+                 ("p", "锥螺纹接头拧紧力矩不小于200N·m。")],
+                ("力矩", ("拧紧扭矩不小于180N/m", "拧紧力矩不小于200N·m")), "其中“N/m”不是力矩的单位。",
+            ),
+            (
+                [("h", 1, "一、模板计算"), ("p", "经计算，次楞最大弯矩为1.2kN，满足要求。")],
+                ("力矩", ("弯矩为1.2kN",)), "其中“kN”不是力矩的单位。",
+            ),
+            (
+                [("h", 1, "一、混凝土"), ("p", "同条件试块抗压强度达到12kN后方可拆模。")],
+                ("强度", ("强度达到12kN",)), "其中“kN”不是强度的单位。",
+            ),
+            (
+                [("h", 1, "一、钢筋焊接"), ("t", [["钢筋直径(mm)", "焊接电流(V)", "焊接电压(V)"], ["20", "300", "40"]])],
+                ("电流", ("电流(V)",)), "其中“V”不是电流的单位。",
+            ),
+        ):
+            with self.subTest(quantity=signed[0], wrong=wrong):
+                (candidate,) = scan(blocks).candidates
+                self.assertEqual(signature(candidate), (KIND_MAGNITUDE, *signed))
+                self.assertTrue(candidate["statement"].endswith(wrong), candidate["statement"])
+
+    def test_units_of_one_dimension_and_quantities_not_checked(self) -> None:
+        for blocks in (
+            [("h", 1, "一、混凝土"), ("p", "混凝土抗压强度达到1.2N/mm2前不得上人。"), ("p", "受冻前混凝土强度不低于4MPa。")],
+            [("h", 1, "一、钢筋连接"), ("t", [["钢筋直径(mm)", "拧紧扭矩(N·m)"], ["20", "200"]]),
+             ("p", "地脚螺栓紧固力矩为0.5kN·m。")],
+            [("h", 1, "一、施工机具"), ("p", "力矩扳手(N·m)每半年校验一次，拉力扳手示值误差不大于5%。")],
+            [("h", 1, "一、模板计算"), ("p", "施工荷载为2.5kN/m2，集中荷载2kN，地基承载力不小于120kPa。")],
+            [("h", 1, "一、施工机具"), ("p", "振动棒功率为1.1kw，混凝土强度等级C30，强度达到设计强度的75%后拆模。")],
+        ):
+            with self.subTest(text=blocks[-1][-1]):
+                self.assertEqual(statements(blocks), [])
+
+
+class TableValueTests(unittest.TestCase):
+    """A parameter the body gives differently from the plan's own table for the same objects;
+    tables are not compared with each other."""
+
+    COVER = [("p", "表1 钢筋保护层厚度"), ("t", [["构件", "保护层厚度(mm)"], ["柱", "30"], ["梁", "25"]])]
+
+    def test_body_values_against_the_plans_tables(self) -> None:
+        for blocks, signed in (
+            (
+                [("h", 1, "一、钢筋绑扎"), *self.COVER, ("p", "柱钢筋保护层厚度为25mm。")],
+                ("保护层厚度", "柱、钢筋", "", ("表中“柱 保护层厚度(mm) 30”", "25mm")),
+            ),
+            (
+                [("h", 1, "一、冬期施工"), ("t", [["项目", "要求"], ["混凝土入模温度", "≥10°C"], ["混凝土出机温度", "≥15°C"]]),
+                 ("p", "混凝土入模温度不低于5°C。")],
+                ("入模温度", "混凝土", "冬期", ("表中“混凝土入模温度 ≥10°C”", "不低于5°C")),
+            ),
+            (
+                [("h", 1, "一、混凝土"), ("t", [["部位", "基础", "柱"], ["混凝土坍落度(mm)", "140", "180"]]),
+                 ("p", "柱混凝土坍落度宜为160mm。")],
+                ("坍落度", "柱、混凝土", "", ("表中“混凝土坍落度(mm) 柱 180”", "宜为160mm")),
+            ),
+        ):
+            with self.subTest(parameter=signed[0]):
+                plan = parse_docx_bytes(build_docx(blocks), entry_id=ENTRY_ID)
+                (candidate,) = scan_plan_consistency(plan).candidates
+                self.assertEqual(signature(candidate), (KIND_VALUES, *signed))
+                self.assertIn("正文与表格写法不一", candidate["statement"])
+                texts = {item.paragraph_id: item.text for item in plan.paragraphs}
+                for place in places(candidate):
+                    self.assertIn(place["quote"], texts[place["paragraph_id"]])
+                self.assertEqual(len({place["paragraph_id"] for place in places(candidate)}), 2)
+
+    def test_tables_that_agree_or_speak_of_other_things(self) -> None:
+        for blocks in (
+            [("h", 1, "一、钢筋绑扎"), *self.COVER, ("p", "柱钢筋保护层厚度为30mm。")],
+            [("h", 1, "一、钢筋绑扎"), *self.COVER, ("p", "板钢筋保护层厚度为15mm。")],
+            [("h", 1, "一、冬期施工"), ("t", [["项目", "要求"], ["混凝土入模温度", "≥10°C"]]),
+             ("t", [["项目", "要求"], ["混凝土入模温度", "≥5°C"]])],
+            [("h", 1, "一、冬期施工"), ("t", [["项目", "要求"], ["混凝土入模温度", "≥10°C"]]),
+             ("p", "混凝土入模温度宜为12°C。")],
+            [("h", 1, "一、钢筋绑扎"), ("t", [["项目", "要求"], ["钢筋保护层厚度", "25"]]), ("p", "钢筋保护层厚度为30mm。")],
+        ):
+            with self.subTest(text=blocks[-1][-1]):
+                self.assertEqual(statements(blocks), [])
+        (body,) = scan([
+            ("h", 1, "一、钢筋绑扎"), *self.COVER, ("p", "柱钢筋保护层厚度为25mm。"), ("p", "柱钢筋保护层厚度为30mm。"),
+        ]).candidates
+        self.assertIn("在不同段落写法不一", body["statement"])
+        self.assertEqual([item["value"] for item in body["values"]], ["25mm", "30mm"])
+
+
+class MaterialListTests(unittest.TestCase):
+    """Bar grades, electrodes and admixtures the body uses against the plan's own material list."""
+
+    LISTED = [*FACTORY, ("p", "钢筋采用HRB400。")]
+    BASIS = [
+        *FACTORY,
+        ("p", "外加剂采用聚羧酸减水剂。"),
+        ("h", 1, "二、编制依据"),
+        ("p", "《钢筋混凝土用钢 第1部分：热轧光圆钢筋》GB1499.1-2017（HPB300）"),
+        ("h", 1, "三、混凝土"),
+    ]
+
+    def test_materials_the_list_leaves_out_or_gives_otherwise(self) -> None:
+        for blocks, signed, phrase in (
+            (
+                [*FACTORY, ("t", [["材料", "规格"], ["钢筋", "HRB400"], ["混凝土", "C30"]]),
+                 ("h", 1, "二、钢筋加工"), ("p", "箍筋采用HPB300级钢筋，弯钩平直段长度不小于10d。")],
+                ("HPB300", ("HPB300",)), "方案自己的材料表（一、工程概况“钢筋”一行）只列 HRB400，没有这一牌号。",
+            ),
+            (
+                [*FACTORY, ("p", "钢筋采用HRB400、HRB500。"), ("h", 1, "二、钢筋加工"), ("p", "构造柱纵筋采用二级钢筋。")],
+                ("HRB335", ("二级钢筋",)), "“二级钢筋”是 HRB335 的旧称），方案自己的材料清单（一、工程概况）只列 HRB400、HRB500",
+            ),
+            (
+                [("h", 1, "一、工程概况"), ("t", [["项目", "内容"], ["使用功能", "车间"], ["焊条", "E5015"]]),
+                 ("h", 1, "二、钢筋焊接"), ("p", "帮条焊采用E4303焊条。")],
+                ("E43", ("E4303",)), "只列 E5015，没有这一型号。",
+            ),
+            (
+                [("h", 1, "一、材料要求"), ("p", "外加剂采用聚羧酸高性能减水剂。"),
+                 ("h", 1, "二、混凝土浇筑"), ("p", "后浇带混凝土掺入膨胀剂，强度等级提高一级。")],
+                ("膨胀剂", ("膨胀剂",)), "只列 减水剂，没有这一品种。",
+            ),
+            (
+                [("h", 1, "一、材料"), ("t", [["类别", "部位", "牌号"], ["钢筋", "箍筋", "HPB300"], ["钢筋", "主筋", "HRB400"]]),
+                 ("h", 1, "二、钢筋加工"), ("p", "框架梁箍筋采用HRB400钢筋。")],
+                ("HRB400", ("HRB400",)), "写箍筋用 HPB300，正文写箍筋用“HRB400”（1 处）。",
+            ),
+        ):
+            with self.subTest(material=signed[0]):
+                (candidate,) = scan(blocks).candidates
+                self.assertEqual(signature(candidate), (KIND_MATERIAL, *signed))
+                self.assertIn(phrase, candidate["statement"])
+                self.assertTrue(candidate["places"])
+
+    def test_materials_the_list_covers_or_the_body_does_not_use(self) -> None:
+        for blocks in (
+            [*FACTORY, ("h", 1, "二、钢筋加工"), ("p", "箍筋采用HPB300级钢筋。")],
+            [*self.LISTED, ("h", 1, "二、钢筋加工"), ("p", "梁纵筋均为三级钢，抗震构件采用HRB400E钢筋。")],
+            [*self.LISTED, ("h", 1, "二、钢筋连接"), ("p", "直螺纹接头应满足I级接头性能要求，A级接头不得用于其他部位，焊工持一级证上岗。")],
+            [*self.LISTED, ("h", 1, "二、钢筋加工"), ("p", "规范规定HPB300钢筋末端应作180°弯钩。"),
+             ("p", "如需以HRB400钢筋代换HPB300钢筋，应办理设计变更。")],
+            [*self.BASIS, ("p", "缓凝剂、膨胀剂的选择应经试验确定并符合规范要求。")],
+            [("h", 1, "一、钢筋加工"), ("t", [["钢筋级别", "弯弧内径"], ["HRB400", "4d"]]), ("p", "箍筋采用HPB300钢筋。")],
+        ):
+            with self.subTest(text=blocks[-1][-1]):
+                self.assertEqual(statements(blocks), [])
+        for blocks, signed in (
+            ([*self.LISTED, ("h", 1, "二、钢筋加工"), ("p", "箍筋采用HPB300级钢筋。")], (KIND_MATERIAL, "HPB300", ("HPB300",))),
+            ([*self.BASIS, ("p", "底板混凝土掺入膨胀剂。")], (KIND_MATERIAL, "膨胀剂", ("膨胀剂",))),
+        ):
+            with self.subTest(control=signed[1]):
+                self.assertEqual([signature(item) for item in scan(blocks).candidates], [signed])
+
+
 class CandidateVolumeTests(unittest.TestCase):
     FILLER = "，浇筑前应对模板、钢筋、预埋件进行检查，清除模板内杂物并浇水湿润，确保混凝土浇筑质量符合设计及规范要求"
 
@@ -797,6 +1028,22 @@ class CandidateVolumeTests(unittest.TestCase):
             self.assertIn(f"分项只列出前 {ROWS_PER_CANDIDATE} 行，另有 {hidden} 行未列出。", candidate["statement"])
             self.assertLessEqual(max(len(row) for row in candidate["rows"]), ROW_TEXT_MAX)
         self.assertEqual(len(output["data"]["candidates"]), 2)
+
+    def test_unit_and_material_candidates_list_a_few_places_and_count_the_rest(self) -> None:
+        blocks = [*FACTORY, ("p", "钢筋采用HRB400。"), ("h", 1, "二、钢筋工程")]
+        blocks += [
+            ("p", f"第{index}段箍筋采用HPB300级钢筋，直螺纹接头拧紧扭矩为{index}0N/m{self.FILLER}。")
+            for index in range(1, 61)
+        ]
+        output = self.run_tool(blocks)
+        self.assertEqual(output["status"], "ok")
+        self.assertLessEqual(host_rendered_bytes(output), tools.RESPONSE_BUDGET)
+        self.assertIn("（数值存疑 1、材料表不符 1）", output["summary"])
+        for candidate in output["data"]["candidates"]:
+            (value,) = candidate["values"]
+            self.assertEqual(len(value["places"]), PLACES_PER_VALUE)
+            self.assertEqual(value["more_places"], f"另有 {60 - PLACES_PER_VALUE} 处未列出")
+        self.assertIn("有 2 条候选的取值、位置或表格分项较多，只列出一部分", " ".join(output["warnings"]))
 
     def test_short_lists_carry_no_abridgement(self) -> None:
         output = self.run_tool(PLAN)
@@ -873,14 +1120,20 @@ class RealRebarPlanGoldTests(unittest.TestCase):
         if cls.source is None:
             raise unittest.SkipTest("real rebar plan is not in the runtime inboxes or next to the repository")
 
-    def test_lap_length_placeholder_and_foreign_city(self) -> None:
+    def test_lap_length_placeholder_foreign_city_bend_torque_unit_and_plain_bars(self) -> None:
         result = scan_plan_consistency(parse_docx_bytes(self.source.read_bytes(), entry_id="inbox:reference:rebarannotated01"))
         self.assertEqual({signature(item) for item in result.candidates}, {
             (KIND_VALUES, "搭接长度", "受压钢筋", "", ("不小于300mm", "在任何情况下不得小于200mm")),
+            (KIND_VALUES, "弯折角度", "钢筋", "", ("小于30", "不大于3度")),
             (KIND_PLACEHOLDER, "某工程"),
             (KIND_OVERVIEW, "洛阳"),
+            (KIND_MAGNITUDE, "力矩", ("拧紧扭矩(N·m)", "拧紧力矩值(N/m)")),
+            (KIND_MATERIAL, "HPB300", ("I级钢筋", "HPB300")),
         })
-        self.assertEqual(len(result.candidates), 3)
+        self.assertEqual(len(result.candidates), 6)
+        bend = next(item for item in result.candidates if item.get("parameter") == "弯折角度")
+        self.assertTrue(bend["needs_review"])
+        self.assertIn("“小于30”没写单位，按“°”读", bend["statement"])
 
 
 if __name__ == "__main__":

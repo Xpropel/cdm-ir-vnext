@@ -28,6 +28,7 @@ from cdm_ir.capabilities.plan_tools import _section_path_of, _section_scope
 from cdm_ir.capabilities.review_findings_tools import schema_error
 from cdm_ir.plan.consistency import (
     KIND_MAGNITUDE,
+    KIND_MATERIAL,
     KIND_OVERVIEW,
     KIND_PLACEHOLDER,
     KIND_TOTAL,
@@ -79,14 +80,20 @@ _SHORT_KIND = {
     KIND_PLACEHOLDER: "占位名称",
     KIND_OVERVIEW: "与概况不符",
     KIND_MAGNITUDE: "数值存疑",
+    KIND_MATERIAL: "材料表不符",
 }
 NOT_COMPARED = (
     "只比较同一对象、同一工况、同一条件下同类限值（下限对下限）的数值；"
     "条件里有数值门槛或做法的（如“当气温高于25°C时”“采用综合蓄热法时”）各算一种情况，"
     "限定不同的（泵送与非泵送、加密区与非加密区、楼层或±0.000以上以下、掺外加剂、钢筋直径）也各算一种情况；"
-    "“当…时”等条件里的数值、引述规范的句子（规范规定…、按《…》规定…）里的数值、…倍和 10d 等相对值、"
-    "表格里的参数值不比较。表格合计不计“其中”行，单机功率、单价等单项列不复算。"
-    "编制依据一章和书名号内的文字不查用语与地名，“周边”“已建”等描述周边环境的用语、"
+    "“当…时”等条件里的数值、引述规范的句子（规范规定…、按《…》规定…）里的数值、…倍和 10d 等相对值不比较。"
+    "没写单位的限值只在有比较词时读：温度、角度、百分率按其唯一单位读，长度、时间、压力要原文写明单位，"
+    "否则标“需复核”。表格里的参数值只与正文比较，表格之间不比较，句子式的表格单元格不读。"
+    "表格合计不计“其中”行，单机功率、单价等单项列不复算。"
+    "单位量纲只查力矩、力、强度/应力、电流、电压、功率，压力、荷载、承载力可用多种单位，不查。"
+    "材料表只认工程概况或材料章节里的表和行，只查钢筋牌号（含Ⅰ级钢筋等旧称）、焊条型号和掺用的外加剂；"
+    "方案没有材料表时不查，混凝土强度等级不查。"
+    "编制依据一章和书名号内的文字不查用语、地名与材料，“周边”“已建”等描述周边环境的用语、"
     "“适用于…”等泛泛的说法和材料产地也不查。"
 )
 NEXT_HINTS = [
@@ -102,9 +109,9 @@ def plan_consistency_scan_spec() -> CapabilitySpec:
         category="deterministic_compute",
         discipline="common",
         purpose=(
-            "扫描一份方案的内部一致性，只给候选不下结论：同一参数（同一对象、同一工况）在不同段落写了不同数值，"
+            "扫描一份方案的内部一致性，只给候选不下结论：同一参数（同一对象、同一工况）在不同段落或正文与表格里写了不同数值，"
             "表格合计与分项相加不符，“某工程”“XX”等占位名称，与方案自身工程概况不符的用语（用途、层数、地名），"
-            "钢筋露出或锚固长度超过直径 100 倍；每条带原文、paragraph_id 与章节；"
+            "钢筋露出或锚固长度超过直径 100 倍、物理量单位的量纲写错（如扭矩写 N/m）、正文用到的钢筋牌号、焊条、外加剂不在方案自己的材料表里；每条带原文、paragraph_id 与章节；"
             f"section 只看一章，topic 只看相关候选；最多返回 {CANDIDATE_LIMIT} 条"
         ),
         input_schema=PLAN_CONSISTENCY_INPUT,
@@ -224,7 +231,9 @@ def _mentions(candidate: Mapping[str, Any], topic: str) -> bool:
 
     parts = [
         str(candidate.get(key) or "")
-        for key in ("kind", "statement", "parameter", "object", "condition", "when", "column", "word", "text")
+        for key in (
+            "kind", "statement", "parameter", "object", "condition", "when", "column", "word", "text", "quantity", "material",
+        )
     ]
     parts.extend(str(value.get("value") or "") for value in candidate.get("values") or ())
     return compact_text(topic) in compact_text("\n".join(parts))

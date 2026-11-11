@@ -15,6 +15,10 @@ carry such a fact.
   GB 50007-2011 (建筑地基基础设计规范) ch. 8 treats 条形基础, 筏形基础 and
   桩基承台 as kinds of 基础; 框架柱, 圈梁, 剪力墙 … are kinds of 柱, 梁, 墙 by
   name. The specific member wins when both are named.
+* Units of physical quantities: GB 3100-1993 dimensions (torque N·m, stress MPa =
+  N/mm²); only quantities whose unit has a single dimension are listed.
+* Material lists: bar grades of GB 1499.1/1499.2 with the old class names (Ⅰ级 …),
+  electrodes of GB/T 5117, admixture kinds of GB 8076.
 * Use words: only words a plan uses for the building it builds. The dwelling
   unit 户 belongs to residential buildings (GB 50096 住宅设计规范 counts 套/户:
   每户, 分户, 户型), 校内/校园 to schools, 病房 to hospitals. People words
@@ -79,6 +83,13 @@ QUANTITIES: tuple[tuple[str, str, str], ...] = (
     ("最大粒径", "length", r"最大粒径"),
     ("粒径", "length", r"(?<!最大)粒径"),
     ("焊包高度", "length", r"焊包高度"),
+    # GB 50204-2015 5.3 bends and hooks (90°, 135°), JGJ 18-2012 the bend at a welded joint.
+    # A bare 弯折 / 弯钩 is the angle only right before its bound (弯折不大于3度).
+    (
+        "弯折角度", "angle",
+        r"弯折的?角度?|弯曲角度|弯钩的?角度"
+        r"|(?:弯折|弯钩)(?=\s*(?:不[应宜得能]?)?(?:大于|小于|超过|≤|<|≥|>|(?:应|宜)?为)\s*\d)",
+    ),
     ("砂率", "percent", r"砂率"),
     ("含泥量", "percent", r"含泥量"),
     ("泥块含量", "percent", r"泥块含量"),
@@ -111,7 +122,11 @@ UNITS: dict[str, dict[str, float]] = {
     "percent": {"%": 1.0},
     "pressure": {"MPa": 1.0, "Mpa": 1.0, "mpa": 1.0, "N/mm2": 1.0, "kPa": 0.001},
     "count": {"人": 1.0},
+    "angle": {"°": 1.0, "度": 1.0},
 }
+# Dimensions with one unit: a bound written without one (小于30) is read in it. Length,
+# time and pressure have several (mm or m, min or h), so a bare number there is not.
+SOLE_UNITS: dict[str, str] = {"temperature": "°C", "angle": "°", "percent": "%", "count": "人"}
 # Longest first so mm / min win over m and °C over °.
 UNIT_PATTERN = "|".join((
     "°C", "°", "度", "mm", "毫米", "cm", "厘米", "min", "mpa", "m", "米", "%", "MPa", "Mpa",
@@ -234,6 +249,56 @@ CODE_QUOTE_PATTERN = (
 )
 CODE_COMPLIANCE_PATTERN = r"符合|满足|达到|执行|遵守|遵照|不违反"
 
+# Quantities whose units have one dimension, as exponents of kg, m, s and A (GB 3100-1993):
+# torque and bending moment are force × length (N·m), force is N, stress and strength are
+# force over area (MPa = N/mm²). 压力 (a gauge reading or a force), 荷载 (kN, kN/m, kN/m²)
+# and 承载力 (kN or kPa) rightly take several and are not listed; neither is a tool (力矩扳手).
+PHYSICAL_QUANTITIES: tuple[tuple[str, tuple[int, int, int, int], str, str], ...] = (
+    ("力矩", (1, 2, -2, 0), "N·m、kN·m", r"(?:拧紧|紧固|扭紧)?(?:扭矩|扭力矩|力矩)(?!扳手)值?|弯矩值?"),
+    ("力", (1, 1, -2, 0), "N、kN", r"(?:张)?拉力(?!扳手)|拉拔力|抗拔力|轴[向心]?力|剪力|锚固力|顶推力"),
+    ("强度", (1, -1, -2, 0), "MPa、N/mm²", r"应力|强度(?!等级)"),
+    ("电流", (0, 0, 0, 1), "A", r"电流"),
+    ("电压", (1, 2, -3, -1), "V", r"电压"),
+    ("功率", (1, 2, -3, 0), "W、kW", r"功率"),
+)
+UNIT_DIMENSIONS: dict[str, tuple[int, int, int, int]] = {
+    "N": (1, 1, -2, 0), "kgf": (1, 1, -2, 0), "Pa": (1, -1, -2, 0), "J": (1, 2, -2, 0),
+    "W": (1, 2, -3, 0), "V": (1, 2, -3, -1), "A": (0, 0, 0, 1), "g": (1, 0, 0, 0), "t": (1, 0, 0, 0),
+    "m": (0, 1, 0, 0), "s": (0, 0, 1, 0), "min": (0, 0, 1, 0), "h": (0, 0, 1, 0),
+}
+# kg/cm² has long stood for kgf/cm² on site.
+UNIT_CONVENTIONS: dict[str, tuple[int, int, int, int]] = {"kg/cm2": (1, -1, -2, 0)}
+DIMENSION_NAMES: dict[tuple[int, int, int, int], str] = {
+    (1, 2, -2, 0): "力×长度", (1, 1, -2, 0): "力", (1, 0, -2, 0): "力/长度", (1, -1, -2, 0): "力/面积",
+    (1, 3, -2, 0): "力×面积", (0, 0, 0, 1): "电流", (1, 2, -3, -1): "电压", (1, 2, -3, 0): "功率",
+    (1, 0, 0, 0): "质量", (1, -3, 0, 0): "质量/体积", (0, 1, 0, 0): "长度", (0, 2, 0, 0): "面积",
+    (0, 3, 0, 0): "体积", (0, 0, 1, 0): "时间", (0, 1, -1, 0): "速度",
+}
+
+# Materials a plan lists and then uses. Bar grades follow GB 1499.1-2017 (HPB300) and
+# GB 1499.2-2018 (HRB400, HRBF400, the E of seismic bars is the same grade); plans still use
+# the old class names: Ⅰ级 is HPB300 (HPB235 before 2008), Ⅱ级 HRB335, Ⅲ级 HRB400 (RRB400
+# its quenched kind). Text runs through NFKC first, so Ⅲ arrives as III. A joint's class
+# (Ⅰ级接头, A级接头) is not a bar grade: the old names count only before 钢.
+BAR_GRADE_PATTERN = r"(?<![A-Za-z])(?P<series>HPB|HRBF|HRB|RRB|CRB)\s*(?P<strength>\d{3})E?(?!\d)"
+OLD_BAR_PATTERN = r"(?<![A-Za-z0-9])(?P<old>III|II|I|三|二|一|3|2|1)\s*级\s*钢(?!丝|绞|管|板|材|结构|模)筋?"
+OLD_BAR_GRADES: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(("I", "一", "1"), ("HPB300", "HPB235")),
+    **dict.fromkeys(("II", "二", "2"), ("HRB335", "HRBF335")),
+    **dict.fromkeys(("III", "三", "3"), ("HRB400", "HRBF400", "RRB400")),
+}
+# Electrodes by GB/T 5117-2012: E43xx, E50xx … or E43 written before 焊条.
+ELECTRODE_PATTERN = r"(?<![A-Za-z0-9])E(?P<grade>43|50|55|60)(?:\d{2}(?!\d)|(?=\s*(?:型|系列)?焊条))"
+ADMIXTURES: tuple[tuple[str, str], ...] = (
+    ("减水剂", r"减水剂"), ("缓凝剂", r"缓凝剂"), ("早强剂", r"早强剂"), ("防冻剂", r"防冻剂|抗冻剂"),
+    ("膨胀剂", r"膨胀剂"), ("引气剂", r"引气剂"), ("泵送剂", r"泵送剂"), ("速凝剂", r"速凝剂"),
+    ("防水剂", r"防水剂"), ("阻锈剂", r"阻锈剂"),
+)
+# A row or line of a material list names its category in a short label cell (钢筋与焊条 | HRB400).
+MATERIAL_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("钢筋", r"钢筋|钢材"), ("焊条", r"焊条|焊丝|焊材"), ("外加剂", r"外加剂"),
+)
+
 # Use categories read from the overview, and the words that belong to only one of them.
 USE_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("住宅", ("住宅", "公寓", "宿舍", "商品房", "安置房", "居住")),
@@ -337,27 +402,38 @@ def is_place_mention(text: str, start: int, name: str) -> bool:
 
 
 __all__ = [
+    "ADMIXTURES",
+    "BAR_GRADE_PATTERN",
     "CODE_COMPLIANCE_PATTERN",
     "CODE_QUOTE_PATTERN",
     "COMPANY_TAIL",
     "CONDITIONS",
+    "DIMENSION_NAMES",
+    "ELECTRODE_PATTERN",
     "GENERAL_REMARK_PATTERN",
     "GRADE_OBJECT_PATTERN",
     "HIGH_RISE_HEIGHT_M",
     "HIGH_RISE_PATTERN",
     "HIGH_RISE_STOREYS",
     "MATERIALS",
+    "MATERIAL_CATEGORIES",
     "MATERIAL_ORIGIN",
     "MEMBERS",
     "MEMBER_FAMILIES",
+    "OLD_BAR_GRADES",
+    "OLD_BAR_PATTERN",
+    "PHYSICAL_QUANTITIES",
     "PLACE_PROVINCE",
     "QUALIFIERS",
     "QUALIFIER_PATTERN",
     "QUANTITIES",
+    "SOLE_UNITS",
     "SPACING_PATTERN",
     "SPACING_SUBJECTS",
     "SURROUNDINGS_PATTERN",
     "UNITS",
+    "UNIT_CONVENTIONS",
+    "UNIT_DIMENSIONS",
     "UNIT_PATTERN",
     "USE_CATEGORIES",
     "USE_WORDS",
