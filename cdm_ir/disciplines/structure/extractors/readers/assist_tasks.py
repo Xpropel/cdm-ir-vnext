@@ -82,7 +82,8 @@ A1 — level alias
   items.
 
 A2 — slab note clause
-- Input: a drawing's ``SlabField.unparsed_clauses`` (production) or explicit clauses
+- Input: a drawing's ``SlabField.unparsed_clauses`` (production, with the pieces the reader
+  did not understand and why; neither is shown to the model) or explicit clauses
   (``trigger_note_clauses``: every 标高 / 板厚 / ``h=`` sentence, for evaluation).
 - One call per drawing. Per part of a clause: ``quantity`` (``top_elevation`` |
   ``slab_thickness`` | ``other``), ``value_text``, ``scope_kind`` (``default`` | ``room``
@@ -111,18 +112,23 @@ A2 — slab note clause
   女儿墙顶, 基础, 面层 —, a member's mark (``KL3``, ``KZ1``; not ``C30`` nor a slab's ``LB1``)
   or a top that is not the slab's (反坎顶); what a thickness measures is not the slab
   (…板), the floor's words or a place: 回填层厚, 保温层厚, 墙厚, 垫层厚),
-  ``scope_not_default`` / ``scope_not_paired`` — the whitelist: once the answer's place
-  (a default's 其余 / 未注明 …, 除…外 / 楼梯间以外 and 本图范围 / 本层范围; a room part's
-  scope texts; an axis part's axis expressions within its range, not its scope texts),
-  图示 / 之间 / 范围 for a room or axis part, ``(含…)`` / ``(不含…)`` brackets, the value's
-  unit, the floor's own words (板, 现浇板, 板面, 板厚度, 楼板面, 结构, 建筑, 找坡, 标高, 厚,
-  ``h=``, mm, 混凝土, ``C30``, 均为 …; a default's 楼面 not on a roof's plan, its 屋面 not on
-  a storey's), 降板 for a relative value, the view title's words (room or axis parts) and
-  punctuation are taken out of what is written for the value, nothing may remain —
-  悬挑板, 人防区, 主楼, 局部, 个别, 跨度大于4.5m, 图示范围, ▲, ``(+)``, a mark, another room
-  or axis; a condition in the pieces after the value is never explained either. A room or axis
-  scope must also be written in the text since the previous number (``卫生间7.700,其余7.750``
-  gives 卫生间 to 7.700 only). Then ``scope_missing``, ``scope_not_verbatim``,
+  ``scope_not_place`` (a room scope holding an axis, a mark, a member, a condition, a
+  qualifier — 仅, 局部, 跨度, 图示 … — or a default or exception phrase, or neither a plan
+  label nor, once the floor's words are out, ending like a place: 结构标高, 1-2轴卫生间,
+  卫生间悬挑板, 屋顶), ``scope_not_default`` / ``scope_not_paired`` — the whitelist: once
+  the answer's place (a default's 其余 / 未注明 …, 除…外 / 楼梯间以外 and 本图范围 /
+  本层范围; a room part's scope texts; an axis part's axis expressions within its range, not
+  its scope texts), 图示 / 之间 / 范围 for a room or axis part, ``(含…)`` / ``(不含…)``
+  brackets, the value's unit, the floor's own words (板, 现浇板, 板面, 板厚度, 楼板面, 结构,
+  建筑, 找坡, 标高, 厚, ``h=``, mm, 混凝土, ``C30``, 均为 …; a default's 楼面 not on a roof's
+  plan, its 屋面 only on one; 顶板 only on a roof's plan or one naming 顶板), 降板 for a
+  relative value, the view title's words of two characters or more (room or axis parts; a
+  thickness's member word before 板 — 雨篷板, 楼梯板 — never) and punctuation are taken out
+  of what is written for the value, nothing may remain — 悬挑板, 人防区, 主楼, 局部, 个别,
+  跨度大于4.5m, 图示范围, ▲, ``(+)``, a mark, another room or axis; a condition in the
+  pieces after the value is never explained either. A room or axis scope must also be
+  written in the text since the previous number (``卫生间7.700,其余7.750`` gives 卫生间 to
+  7.700 only). Then ``scope_missing``, ``scope_not_verbatim``,
   ``axis_range_incomplete``, ``axis_not_in_evidence`` (the clause does not write that
   axis range), ``axis_not_on_drawing``, ``axis_orientation_mixed``, ``duplicate_id``,
   ``unknown_id``. Abstained: ``not_a_slab_value`` (quantity other), ``scope_other``,
@@ -131,9 +137,15 @@ A2 — slab note clause
   or a mark: ``7.700(KL3顶)``), ``several_defaults`` (another number of the kind with a
   different value names no place either: ``现浇板h=120,屋面板h=150``),
   ``words_after_value`` (the pieces without a number after the value's say more than
-  remarks — 详见结施, 配筋见平面图, 梁顶与板顶平齐 — and the whitelist: ``板厚150,用于卫生间``),
-  ``far_from_view_elevation`` (an absolute elevation more than ``VIEW_ELEVATION_TOL_M`` =
-  1.5 m from every elevation of its view title, whatever the words).
+  remarks — 详见结施, 配筋见平面图, 梁顶与板顶平齐; not 如图所示, 详见图示, 附加板 — and the
+  whitelist: ``板厚150,用于卫生间``), ``far_from_view_elevation`` (an absolute elevation
+  more than ``VIEW_ELEVATION_TOL_M`` = 1.5 m from every elevation of its view title,
+  whatever the words, or held in a piece the reader found far from the view's level).
+- The whole clause, once its parts are judged: the accepted parts abstain
+  ``number_unanswered`` when a number of the clause that is a value is not where one of them
+  holds (``结构标高:7.750,卫生间降板50`` answered with 7.750 alone), and
+  ``reader_piece_unanswered`` when a piece the reader did not understand holds none's value,
+  room or axis range and is not only remarks.
 - ``elevation_kind`` comes from the words of the sentence piece holding the value
   (``9-10轴…结构标高28.250,屋面建筑找坡`` is structural); without any, from the slope
   method of the clause when it names only one.
@@ -188,6 +200,7 @@ from .slab_notes import (
     BINDING_LABELS_FOUND,
     BINDING_UNLOCATED,
     FLAG_IMPLAUSIBLE_THICKNESS,
+    MEMBER_SLAB_STEMS,
     KIND_ARCHITECTURAL,
     KIND_ARCHITECTURAL_SLOPE,
     KIND_SLAB_TOP,
@@ -199,6 +212,7 @@ from .slab_notes import (
     SCOPE_AXIS_RANGE,
     SCOPE_ROOM,
     SLAB_THICKNESS_RANGE_MM,
+    UNPARSED_FAR_FROM_LEVEL,
     SlabField,
     note_clauses,
     owner_handle,
@@ -211,7 +225,7 @@ LEVEL_ALIAS_PROMPT_VERSION = "la-4"
 LEVEL_ALIAS_RULES_VERSION = "la-rules-4"
 NOTE_CLAUSE_TASK_ID = "structure.slab_note_clause"
 NOTE_CLAUSE_PROMPT_VERSION = "nc-1"
-NOTE_CLAUSE_RULES_VERSION = "nc-rules-5"
+NOTE_CLAUSE_RULES_VERSION = "nc-rules-6"
 OVERLAY_VERSION = "column-slab-assist/2"
 THINKING = "max"
 
@@ -286,6 +300,9 @@ MEMBER_IN_BRACKET = "member_in_bracket"
 SEVERAL_DEFAULTS = "several_defaults"
 WORDS_AFTER_VALUE = "words_after_value"
 FAR_FROM_VIEW_ELEVATION = "far_from_view_elevation"
+SCOPE_NOT_PLACE = "scope_not_place"
+NUMBER_UNANSWERED = "number_unanswered"
+READER_PIECE_UNANSWERED = "reader_piece_unanswered"
 
 # Gap statuses of the overlay (cross-sheet design §8 vocabulary).
 GAP_PROPOSAL = "proposal_available"
@@ -338,7 +355,7 @@ _EXCEPT_RE = re.compile(f"除[^,，;；。]{{0,60}}?外|[\u4e00-\u9fff]{{0,4}}[{
 _FLOOR_WORD_RE = re.compile(
     "|".join(sorted((
         "平面图中", "平面图", "图中", "本图", "本层", "现浇", "钢筋混凝土", "混凝土", "强度等级", "楼板面", "楼板",
-        "板顶面", "板面", "板顶", "顶面", "顶板", "板厚度", "板厚", "厚度", "楼面", "屋面", "结构", "建筑", "找坡", "标高", "均为",
+        "板顶面", "板面", "板顶", "顶面", "板厚度", "板厚", "厚度", "楼面", "屋面", "结构", "建筑", "找坡", "标高", "均为",
         "全部", "所有", "一律", "统一", "采用", "板", "厚", "均", "为", "是", "取", "按", "见", "的",
     ), key=len, reverse=True))
     + r"|(?<![A-Za-z])(?:[hH]\s*=|mm(?![A-Za-z])|C\d{2}(?!\d))"
@@ -347,9 +364,18 @@ _FLOOR_WORD_RE = re.compile(
 # default only as the whole drawing (本图范围, 全图范围, 本层范围).
 _RANGE_WORD_RE = re.compile("图示|之间|范围内|范围")
 _WHOLE_RANGE_RE = re.compile("(?:本图|全图|本层)范围内?")
-# 楼面 on a roof's plan and 屋面 on a storey's are another level than the view's.
+# 楼面 on a roof's plan and 屋面 on any other (标高7.750m处…, 二层…) are another level than
+# the view's; 顶板 is the view's own only on a roof's plan or one naming 顶板 (地下室顶板…).
 _ROOF_TITLE_RE = re.compile("屋面|屋顶")
-_STOREY_TITLE_RE = re.compile("层|楼面")
+_TOP_SLAB_TITLE_RE = re.compile("顶板|屋面|屋顶")
+# Words that, right before 板, make a member slab (1-2轴雨篷板): never the range's or the
+# room's floor slab, whatever the title repeats.
+_MEMBER_SLAB_RE = re.compile(f"(?:{'|'.join(MEMBER_SLAB_STEMS)})(?=板)")
+# What makes a room scope no place: a qualifier or condition (仅卫生间, 跨度大的卫生间,
+# 局部卫生间), as the slab reader's room names exclude them.
+_NOT_PLACE_RE = re.compile(
+    "挑|跨|升高|抬高|低于|高于|相对|局部|部分|个别|范围|之间|图示|阴影|填充|以上|以下|大于|小于|超过|仅|用于|适用|较|的"
+)
 # A symbol marking an area, kept or lost in extraction: a bracket holding only punctuation
 # (图中(+), 图中[ ]) and, for a default, a lone + or / (图中/板厚).
 _EMPTY_BRACKET_RE = re.compile(r"[(\[【][^)\]】\w]*[)\]】]")
@@ -357,13 +383,16 @@ _LONE_MARK_RE = re.compile(r"(?<![A-Za-z0-9])[+/](?![0-9])")
 # 1轴至3轴: the 至 / 到 between two axis expressions of the range (marked \0 once taken out).
 _AXIS_JOIN_RE = re.compile(r"(?<=\x00)\s*[至到]\s*(?=\x00)")
 # Remarks a note adds after a value, saying nothing about where it holds: 详见结施, 做法见图集,
-# 配筋见平面图所示, 钢筋双层双向, 梁顶与板顶平齐 (见 takes the document it points to with it).
+# 楼面做法见建施, 配筋见平面图所示, 钢筋双层双向, 板底钢筋见图, 梁顶与板顶平齐. 见 / 详见 count
+# only with the document they point to, and 见图 / 如图 only for the bars: 如图所示, 详见图示,
+# 图中所示 may point at an area; 板底 and 附加 are remarks only with the bars (屋面板底, 附加板).
 _REMARK_RE = re.compile(
-    "(?:详见|参见|另见|见|详)(?:结构总说明|平面图|总说明|说明|图集|图纸|图示|附图|详图|大样|结施|建施|图)?|"
+    "(?:详见|参见|另见|见|详)(?:结构总说明|施工总说明|设计总说明|总说明|说明|图集|附图|节点详图|详图|大样图|大样|结施|建施|平面图|图纸)(?:所示)?"
+    "|(?:板底|板面|板顶)?(?:附加)?(?:钢筋|配筋|分布筋|(?<=附加)筋)(?:(?:详见|见)图|如图所示|如图)?|"
     + "|".join(sorted((
-        "梁顶与板顶平齐", "板顶与梁顶平齐", "结构总说明", "总说明", "说明", "如图", "所示", "配筋", "钢筋", "分布筋", "双层双向",
-        "附加", "锚入梁内", "锚入", "预埋件", "预留洞口", "做法", "大样", "详图", "图集", "图纸", "平面图", "结施", "建施",
-        "施工时注意", "施工", "注意", "要求", "平齐", "板底",
+        "梁顶与板顶平齐", "板顶与梁顶平齐", "结构总说明", "总说明", "说明", "双层双向", "锚入梁内", "锚入", "预埋件", "预留洞口",
+        "楼面做法", "地面做法", "屋面做法", "建筑做法", "做法", "大样", "详图", "图集", "图纸", "平面图", "结施", "建施",
+        "施工时注意", "施工", "注意", "要求", "平齐",
     ), key=len, reverse=True))
 )
 _FILLER_RE = re.compile(r"[\s:,;。、|()\[\]【】=~\-±+./]")
@@ -2011,7 +2040,9 @@ def _gap_status(state: str, reason: str | None, payload: Mapping[str, Any]) -> s
 @dataclass(frozen=True)
 class NoteClauseInput:
     """A sentence of a slab note to split. ``origin``: ``unparsed`` (the reader left it) or
-    ``evaluation`` (any trigger sentence, given explicitly)."""
+    ``evaluation`` (any trigger sentence, given explicitly). ``pieces``: the parts of it the
+    reader did not understand (``UnparsedClause.pieces``), which the answer must explain;
+    not shown to the model."""
 
     text: str
     handles: tuple[str, ...]
@@ -2020,6 +2051,7 @@ class NoteClauseInput:
     reader_reason: str | None = None
     note_scope: str | None = None
     item: str | None = None
+    pieces: tuple[str, ...] = ()
 
 
 _TRIGGER_RE = re.compile(r"标高|板厚|(?<![A-Za-z])[hH]\s*=")
@@ -2038,6 +2070,7 @@ def unparsed_note_clauses(field: SlabField) -> tuple[NoteClauseInput, ...]:
             reader_reason=clause.reason,
             note_scope=clause.note_scope,
             item=clause.item,
+            pieces=tuple(clause.pieces),
         )
         for clause in field.unparsed_clauses
     )
@@ -2328,39 +2361,46 @@ def verify_note_clause(answer: Mapping[str, Any], candidates: Any) -> list[Assis
             ))
             continue
         seen: set[tuple[Any, ...]] = set()
+        judged: list[tuple[AssistItemResult, tuple[tuple[int, int], ...]]] = []
         for index, part in enumerate(parts):
             item_id = alias if index == 0 else f"{alias}#{index + 1}"
             key = (part.get("quantity"), part.get("value_text"), part.get("scope_kind"), tuple(part.get("scope_texts") or ()), part.get("axis_from"), part.get("axis_to"))
             if key in seen:
-                results.append(AssistItemResult.dropped(
+                judged.append((AssistItemResult.dropped(
                     item_id, ReasonCode.DUPLICATE_ID, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint
-                ))
+                ), ()))
                 continue
             seen.add(key)
-            results.append(_judge_part(context, clause, item_id, part))
+            judged.append(_judge_part(context, clause, item_id, part))
+        results.extend(_whole_clause(clause, judged))
     return results
 
 
-def _judge_part(context: _NoteContext, clause: _ClauseContext, item_id: str, part: Mapping[str, Any]) -> AssistItemResult:
+def _judge_part(
+    context: _NoteContext, clause: _ClauseContext, item_id: str, part: Mapping[str, Any]
+) -> tuple[AssistItemResult, tuple[tuple[int, int], ...]]:
+    """The part's result and, when accepted, the places where its value holds (start, end)."""
+
     text = clause.clause.text
     quantity = _QUANTITY.get(str(part.get("quantity")))
     if quantity is None:
-        return AssistItemResult.abstained(item_id, NOT_A_SLAB_VALUE, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint)
+        return AssistItemResult.abstained(item_id, NOT_A_SLAB_VALUE, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint), ()
     scope_kind = str(part.get("scope_kind"))
     if scope_kind == "other":
-        return AssistItemResult.abstained(item_id, SCOPE_OTHER, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint)
+        return AssistItemResult.abstained(item_id, SCOPE_OTHER, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint), ()
     if scope_kind in ("room", "axis_range") and "分别" in unicodedata.normalize("NFKC", text):
-        return AssistItemResult.abstained(item_id, RESPECTIVE_SCOPES, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint)
+        return AssistItemResult.abstained(item_id, RESPECTIVE_SCOPES, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint), ()
     checks = Checks(item_id)
     value_text = part.get("value_text")
     value: dict[str, Any] = {}
     if checks.run("value_present", None if isinstance(value_text, str) and value_text.strip() else ReasonCode.VALUE_MISSING):
         value = _check_value(checks, quantity, value_text.strip(), text)
     if not checks.ok:
-        return checks.result(subject_ref=clause.subject_ref, fingerprint=clause.fingerprint)
+        return checks.result(subject_ref=clause.subject_ref, fingerprint=clause.fingerprint), ()
     scope_texts = [str(item) for item in part.get("scope_texts") or ()]
     # A number written twice holds when one of its places passes every check; a place that
-    # passes them but cannot be told (_ABSTAIN) abstains when no other place holds.
+    # passes them but cannot be told (_ABSTAIN) abstains when no other place holds. Every
+    # place is tried: those passing are where the value holds (``_whole_clause``).
     tried: list[tuple[Checks, dict[str, Any], _Place]] = []
     for place in _places(value_text.strip(), text, quantity):
         attempt = Checks(item_id)
@@ -2369,15 +2409,14 @@ def _judge_part(context: _NoteContext, clause: _ClauseContext, item_id: str, par
             attempt, clause, quantity, value, place, scope_kind, scope_texts, part.get("axis_from"), part.get("axis_to")
         )
         tried.append((attempt, scope, place))
-        if attempt.ok and _ABSTAIN not in scope:
-            break
     if not tried:
         checks.run(CheckName.VERBATIM, ReasonCode.VALUE_NOT_VERBATIM)
-        return checks.result(subject_ref=clause.subject_ref, fingerprint=clause.fingerprint)
+        return checks.result(subject_ref=clause.subject_ref, fingerprint=clause.fingerprint), ()
     passed = [found for found in tried if found[0].ok]
     checks, scope, place = next((found for found in passed if _ABSTAIN not in found[1]), passed[0] if passed else tried[0])
     if _ABSTAIN in scope:
-        return AssistItemResult.abstained(item_id, scope[_ABSTAIN], subject_ref=clause.subject_ref, fingerprint=clause.fingerprint)
+        return AssistItemResult.abstained(item_id, scope[_ABSTAIN], subject_ref=clause.subject_ref, fingerprint=clause.fingerprint), ()
+    held = tuple((found[2].start, found[2].end) for found in passed)
     evidence = [_cad(clause.drawing_id, handle) for handle in clause.clause.handles]
     evidence += scope.pop("label_refs", [])
     kind = _part_kind(text, place) if quantity == QUANTITY_TOP_ELEVATION else None
@@ -2409,7 +2448,72 @@ def _judge_part(context: _NoteContext, clause: _ClauseContext, item_id: str, par
         subject_ref=clause.subject_ref,
         fingerprint=clause.fingerprint,
         flags=flags,
-    )
+    ), held
+
+
+def _whole_clause(
+    clause: _ClauseContext, judged: Sequence[tuple[AssistItemResult, tuple[tuple[int, int], ...]]]
+) -> list[AssistItemResult]:
+    """The accepted parts together answer the whole clause, or none is told. Every number of
+    it that is a value (``_number_spans``) is where one of them holds (``number_unanswered``:
+    ``结构标高:7.750,卫生间降板50`` answered with 7.750 alone would give the toilets 7.750);
+    every piece the reader did not understand holds one's value, room or axis range, or is
+    only remarks (``reader_piece_unanswered``). A part held in a piece the reader found far
+    from the view's level abstains ``far_from_view_elevation`` (the reader also knows the
+    level of a title naming none)."""
+
+    text = clause.clause.text
+    results = [result for result, _ in judged]
+    held = {index: spans for index, (result, spans) in enumerate(judged) if result.state is ItemState.ACCEPTED}
+    pieces = {piece: [(found.start(), found.end()) for found in re.finditer(re.escape(piece), text)] for piece in clause.clause.pieces}
+    if clause.clause.reader_reason == UNPARSED_FAR_FROM_LEVEL:
+        far = [span for spans in pieces.values() for span in spans]
+        lost = any(not spans for spans in pieces.values())
+        for index, spans in list(held.items()):
+            if lost or any(_inside(span, far) for span in spans):
+                results[index] = AssistItemResult.abstained(
+                    results[index].item_id, FAR_FROM_VIEW_ELEVATION, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint
+                )
+                del held[index]
+    covered = [span for spans in held.values() for span in spans]
+    accepted = [results[index] for index in held]
+    reason = None
+    if not all(_inside(span, covered) for span in _number_spans(text)):
+        reason = NUMBER_UNANSWERED
+    elif not all(_piece_answered(piece, spans, covered, accepted) for piece, spans in pieces.items()):
+        reason = READER_PIECE_UNANSWERED
+    if reason is not None:
+        for index in held:
+            results[index] = AssistItemResult.abstained(
+                results[index].item_id, reason, subject_ref=clause.subject_ref, fingerprint=clause.fingerprint
+            )
+    return results
+
+
+def _inside(span: tuple[int, int], spans: Iterable[tuple[int, int]]) -> bool:
+    return any(start <= span[0] and span[1] <= end for start, end in spans)
+
+
+def _piece_answered(
+    piece: str, spans: Sequence[tuple[int, int]], covered: Sequence[tuple[int, int]], accepted: Sequence[AssistItemResult]
+) -> bool:
+    """A piece the reader did not understand holds an accepted part's value, room (卫生间处 for
+    卫生间) or axis range, or says nothing but remarks (详见建施)."""
+
+    if any(_inside(value, spans) for value in covered):
+        return True
+    folded = normalise_value(piece)
+    if not _FILLER_RE.sub("", _REMARK_RE.sub(" ", folded)):
+        return True
+    for result in accepted:
+        payload = result.payload
+        names = [normalise_value(name) for name in payload.get("scope_texts") or ()] if payload.get("scope_kind") == SCOPE_ROOM else []
+        if any(name and name in folded for name in names):
+            return True
+        axis = payload.get("axis_range")
+        if axis is not None and check_axis_range(*axis["labels"], [piece]) is None:
+            return True
+    return False
 
 
 def _check_value(checks: Checks, quantity: str, value_text: str, text: str) -> dict[str, Any]:
@@ -2458,8 +2562,9 @@ class _Place:
     next number or the piece's end, ``trail`` to the piece's end, and ``bracket`` holds the
     value's own bracket (``7.700(KL3)``, ``150(跨度大于4.5m)``). ``trail`` takes in the next
     piece when it glosses the value (``-0.050,即降板50``) or holds no number but ±0.000
-    (``-0.050,以本层楼面为准``). ``follow`` is the pieces without a number after the
-    value's (``板厚150,跨度大于4.5m时``, ``板厚150,用于卫生间``)."""
+    (``-0.050,以本层楼面为准``), unless it is only remarks (``7.750,楼面做法见建施``).
+    ``follow`` is the pieces without a number after the value's (``板厚150,跨度大于4.5m时``,
+    ``板厚150,用于卫生间``)."""
 
     start: int
     end: int
@@ -2496,8 +2601,10 @@ def _place(text: str, start: int, end: int, quantity: str, numbers: Sequence[tup
         found = _SEGMENT_RE.search(text, separator.end())
         next_end = found.start() if found is not None else len(text)
         glossed = _GLOSS_RE.match(unicodedata.normalize("NFKC", text[separator.end():separator.end() + 4])) is not None
-        bare = _DIGIT_RE.search(_ZERO_LEVEL_RE.sub("", unicodedata.normalize("NFKC", text[separator.end():next_end]))) is None
-        if glossed or bare:
+        next_piece = text[separator.end():next_end]
+        bare = _DIGIT_RE.search(_ZERO_LEVEL_RE.sub("", unicodedata.normalize("NFKC", next_piece))) is None
+        remark = not _FILLER_RE.sub("", _REMARK_RE.sub(" ", normalise_value(next_piece)))
+        if glossed or (bare and not remark):
             trail_end = next_end
     own_after, trail, bracket = text[end:min(following, piece_end)], text[end:trail_end], ""
     opened = _bracket_after(text, end, piece_end, quantity)
@@ -2628,7 +2735,7 @@ def _check_place(
     if scope_kind == "default" and _another_default(clause, quantity, place):
         return {_ABSTAIN: SEVERAL_DEFAULTS}
     axes = None if scope_kind in ("default", "room") else (str(axis_from), str(axis_to))
-    if _remarks_left(clause, place, scope_kind, scope_texts, axes, relative):
+    if _remarks_left(clause, quantity, place, scope_kind, scope_texts, axes, relative):
         return {_ABSTAIN: WORDS_AFTER_VALUE}
     absolute = quantity == QUANTITY_TOP_ELEVATION and value.get("low") is not None
     if absolute and _far_from_view(clause, value["low"], value["high"]):
@@ -2770,6 +2877,9 @@ def _check_scope(
         return {}
     scope: dict[str, Any] = {"scope_kind": scope_kind, "scope_texts": list(scope_texts)}
     if scope_kind == "room":
+        places = all(_is_place(name) for name in scope_texts)
+        if not checks.run("scope_place", None if places else SCOPE_NOT_PLACE):
+            return {}
         if not _paired(checks, clause, quantity, relative, scope_kind, scope_texts, place):
             return {}
         wanted = {_room_key(name) for name in scope_texts}
@@ -2796,6 +2906,22 @@ def _check_scope(
     scope["binding"] = BINDING_AXIS_LOCATED
     scope["axis_range"] = {"labels": [first, last], "orientation": clause.axes[first]}
     return scope
+
+
+def _is_place(name: str) -> bool:
+    """A room scope names a place: no axis, mark, member, condition, qualifier (仅, 局部, 跨度,
+    图示 …), default or exception phrase in it, and, once the floor's words are out, it ends
+    like a place (卫生间, 电梯机房, 降板区, 主楼). 结构标高, 其余现浇板面, 1-2轴卫生间,
+    跨度大于4.5m的卫生间, 卫生间悬挑板, 屋顶 are not; nor is a text of the plan that ends
+    otherwise (板面通长筋, 余同, 吊环 are labels of the plan as much as 卫生间 is)."""
+
+    folded = _room_key(normalise_value(name))
+    if not folded or "轴" in folded or _has_mark(folded) or _MEMBER_RE.search(folded) is not None:
+        return False
+    if any(pattern.search(folded) is not None for pattern in (_NOT_PLACE_RE, _CONDITION_RE, _DEFAULT_PHRASE_RE, _EXCEPT_RE)):
+        return False
+    rest = _FILLER_RE.sub("", _FLOOR_WORD_RE.sub(" ", folded))
+    return bool(rest) and _PLACE_END_RE.search(rest) is not None
 
 
 def _paired(
@@ -2839,11 +2965,13 @@ def _unexplained(
     if marker:
         return marker
     unit = _UNIT_RE[quantity].match(after)
-    return _left(clause, f"{place.lead} {after[unit.end():] if unit is not None else after}", scope_kind, scope_texts, axes, relative)
+    words = f"{place.lead} {after[unit.end():] if unit is not None else after}"
+    return _left(clause, words, scope_kind, scope_texts, axes, relative, quantity == QUANTITY_THICKNESS)
 
 
 def _remarks_left(
     clause: _ClauseContext,
+    quantity: str,
     place: _Place,
     scope_kind: str,
     scope_texts: Sequence[str] = (),
@@ -2853,10 +2981,11 @@ def _remarks_left(
     """What the pieces without a number after the value's (``follow``) say besides a note's
     remarks (``_REMARK_RE``: 详见结施, 配筋见平面图, 钢筋双层双向, 梁顶与板顶平齐) and what
     the answer explains (``_marker``, ``_left``; for a default 除注明外, 未注明者): 用于卫生间,
-    局部建筑找坡, 见卫生间详图."""
+    局部建筑找坡, 见卫生间详图, 如图所示."""
 
     return _marker(place.follow, scope_kind) or _left(
-        clause, _REMARK_RE.sub(" ", normalise_value(place.follow)), scope_kind, scope_texts, axes, relative
+        clause, _REMARK_RE.sub(" ", normalise_value(place.follow)), scope_kind, scope_texts, axes, relative,
+        quantity == QUANTITY_THICKNESS,
     )
 
 
@@ -2876,6 +3005,7 @@ def _left(
     scope_texts: Sequence[str] = (),
     axes: tuple[str, str] | None = None,
     relative: bool = False,
+    member_slabs: bool = False,
 ) -> str:
     """What of ``words`` the answer does not explain. Out go the answered place — for a
     default 其余 / 未注明 (with 部分 / 房间 / 处 / 者 after them), 除…外 / 楼梯间以外 and the
@@ -2885,20 +3015,24 @@ def _left(
     only include places (``(含前室)``, ``(不含前室)``), the floor's own words
     (``_FLOOR_WORD_RE``: 板, 现浇板, 板面, 结构, 建筑, 找坡, 标高, 厚, ``h=``, mm, 混凝土, C30,
     均为 …), 降板 / 沉箱 for a relative value, for a room or axis part the words of the view
-    title (楼梯电梯 on 楼梯、电梯机房屋面现浇板配筋图), and punctuation and spaces. A
-    default's 楼面 stays on a roof's plan (屋面, 屋顶 in the view title), its 屋面 on a
-    storey's (层, 楼面). Anything left is a place the answer does not name: 悬挑板, 人防区,
-    主楼, 卫生间, 局部, 跨度大于4.5m, 图示范围, an axis, a mark, ▲."""
+    title — words of two characters or more, each written in one run of it, as the slab
+    reader reads an axis clause (楼梯电梯 on 楼梯、电梯机房屋面现浇板配筋图; not 高处 on
+    标高7.750m处…) —, and punctuation and spaces. A default's 楼面 stays on a roof's plan
+    (屋面, 屋顶 in the view title), its 屋面 on any other (标高7.750m处…, 二层…); 顶板 is the
+    floor's own only on a roof's plan or one naming 顶板. A thickness's member word right
+    before 板 stays for a room or axis part (1-2轴雨篷板 under …现浇板及雨篷板配筋图:
+    ``MEMBER_SLAB_STEMS``, the reader's). Anything left is a place the answer does not name:
+    悬挑板, 人防区, 主楼, 卫生间, 局部, 跨度大于4.5m, 图示范围, an axis, a mark, ▲."""
 
     rest = normalise_value(words)
     if relative:
         rest = _SUNKEN_SLAB_RE.sub(" ", rest)
+    title = normalise_value(clause.view_title or "")
     level = ""
     if scope_kind == "default":
         rest = _WHOLE_RANGE_RE.sub(" ", _DEFAULT_PHRASE_RE.sub(" ", _EXCEPT_RE.sub(" ", rest)))
-        title = normalise_value(clause.view_title or "")
-        other = "楼面" if _ROOF_TITLE_RE.search(title) else "屋面" if _STOREY_TITLE_RE.search(title) else ""
-        level = other if other and other in rest else ""
+        other = "楼面" if _ROOF_TITLE_RE.search(title) else "屋面"
+        level = other if other in rest else ""
     elif axes is None:
         for item in sorted({normalise_value(item) for item in scope_texts}, key=len, reverse=True):
             rest = rest.replace(item, " ") if item else rest
@@ -2912,13 +3046,28 @@ def _left(
             if set(expression.labels) <= wanted:
                 rest = f"{rest[:expression.start]}\0{rest[expression.end:]}"
         rest = _AXIS_JOIN_RE.sub("", rest).replace("\0", " ")
+    members = ""
     if scope_kind != "default":
+        if member_slabs:
+            members = "".join(found.group() for found in _MEMBER_SLAB_RE.finditer(rest))
         rest = _RANGE_WORD_RE.sub(" ", rest)
+    if _TOP_SLAB_TITLE_RE.search(title):
+        rest = rest.replace("顶板", " ")
     rest = _FLOOR_WORD_RE.sub(" ", _drop_inclusions(rest))
     if scope_kind != "default":
-        title = "".join(_CJK_RUN_RE.findall(normalise_value(clause.view_title or "")))
-        rest = _CJK_RUN_RE.sub(lambda run: " " if run.group() in title else run.group(), rest)
-    return level + _FILLER_RE.sub("", rest)
+        runs = _CJK_RUN_RE.findall(title)
+        rest = _CJK_RUN_RE.sub(lambda run: " " if _repeats_title(run.group(), runs) else run.group(), rest)
+    return level + members + _FILLER_RE.sub("", rest)
+
+
+def _repeats_title(words: str, runs: Sequence[str]) -> bool:
+    index = 0
+    while index < len(words):
+        size = next((n for n in range(len(words) - index, 1, -1) if any(words[index:index + n] in run for run in runs)), 0)
+        if not size:
+            return False
+        index += size
+    return True
 
 
 def _drop_inclusions(text: str) -> str:

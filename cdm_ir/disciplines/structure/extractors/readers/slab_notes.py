@@ -12,9 +12,10 @@ for every unmarked panel of that view (板区格的图纸级规定):
   "电梯机房,排烟机房板面标高22.450") or an axis range ("9-10轴…结构标高28.250"),
   each with how far its scope could be located on this view (``binding``);
 - ``unparsed_clauses`` — sentences that mention 标高 / 板厚 / ``h=`` together with a number
-  but that no rule consumed, and the sentences (or note items) whose values were withdrawn
-  because the reader cannot explain all of them, verbatim with handles (input of the clause
-  assist; never guessed here);
+  but that no rule consumed, the sentences (or note items) whose values were withdrawn
+  because the reader cannot explain all of them, and the note items no rule read anything
+  of that still drop, raise or thicken a slab or give an elevation ("2.卫生间降板50"),
+  verbatim with handles (input of the clause assist; never guessed here);
 - ``missing`` — why a default is absent. Nothing is filled from the title or elsewhere.
 
 A value is kept only when the reader explains all of its sentence, and every sentence of its
@@ -303,6 +304,10 @@ UNPARSED_NO_RULE = "no_rule_matched"
 UNPARSED_NOT_EXPLAINED = "not_fully_explained"
 UNPARSED_FAR_FROM_LEVEL = "far_from_view_level"
 
+# Words that, right before 板, make it a member slab rather than the floor slab of a range
+# ("1-2轴楼梯板", "1-2轴悬挑板", "1-2轴屋面板"); the clause assist checks the same words.
+MEMBER_SLAB_STEMS = ("楼梯", "梯段", "悬挑", "挑", "雨篷", "空调", "阳台", "平台", "降", "预制", "叠合", "空心", "屋面", "楼面", "檐")
+
 # --------------------------------------------------------------------------- records
 
 
@@ -406,10 +411,13 @@ class UnparsedClause:
 
     ``text`` is the sentence (normalised; the whole note item when a sentence of its own
     qualifies the item's values), ``source_raw`` the CAD lines verbatim, ``pieces`` the comma
-    pieces that were not understood. ``reason``: ``no_rule_matched``; ``not_fully_explained``
-    (a rule read a value but other words of the sentence or item, or the scope's own wording,
-    may change it); ``far_from_view_level`` (a slab top elevation farther than
-    ``VIEW_LEVEL_TOLERANCE_M`` from the view's level, e.g. a drop written as a bare number).
+    pieces that were not understood. ``reason``: ``no_rule_matched`` (also a note item no rule
+    read anything of that drops, raises or thickens a slab or gives an elevation without
+    those words — "卫生间降板50"; its ``triggers`` are then the words found: 降板, 加厚,
+    7.700); ``not_fully_explained`` (a rule read a value but other words of the sentence or
+    item, or the scope's own wording, may change it); ``far_from_view_level`` (a slab top
+    elevation farther than ``VIEW_LEVEL_TOLERANCE_M`` from the view's level, e.g. a drop
+    written as a bare number).
     """
 
     text: str
@@ -539,6 +547,12 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _HEADER_VALUE_RE = re.compile(r"^" + _ELEV + r"$")
 _BARE_NAME_RE = re.compile(r"^[\u4e00-\u9fff]{2,12}$")
 _TRIGGER_RE = re.compile(r"标高|板厚|(?<![A-Za-z])[hH]\s*=\s*\d")
+# A note item of its own may change slabs without 标高 / 板厚 / h=: dropped, raised or
+# thickened, or given an elevation ("2.卫生间降板50", "3.跨度大于4.5m的板加厚至150").
+# Only on slab plans: general notes, foundation plans and details use the same words for
+# other members (保护层厚度, 梁顶面, 垫层100厚).
+_QUALIFIER_RE = re.compile(r"降板|降低|下沉|沉箱|升高|抬高|加厚|厚度|结构面|顶面|(?<=\d)厚|\d\.\d{3}")
+_QUALIFIED_VIEW_TYPES = frozenset({"slab_plan", "beam_slab_plan"})
 _DIGIT_RE = re.compile(r"\d")
 _SENTENCE_SPLIT_RE = re.compile(r"[;。]|\.(?!\d)")
 _PIECE_SPLIT_RE = re.compile(r",")
@@ -560,7 +574,7 @@ _NOT_ROOM_WORD_RE = re.compile(
 # Before 标高 an axis clause may name the surface (楼面, 板面); before 板 a member word makes a
 # member slab ("1-2轴楼梯板", "1-2轴屋面板"), not the floor slab of the range.
 _SUBJECT_SURFACE_RE = re.compile(r"(?:现浇板面|现浇板顶|楼面|板面|板顶)$")
-_MEMBER_STEM_RE = re.compile(r"(?:楼梯|梯段|悬挑|挑|雨篷|空调|阳台|平台|降|预制|叠合|空心|屋面|楼面|檐)$")
+_MEMBER_STEM_RE = re.compile(f"(?:{'|'.join(MEMBER_SLAB_STEMS)})$")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ROOF_TITLE_RE = re.compile(r"屋面|屋顶")
 _FLOOR_TITLE_RE = re.compile(r"楼面|[一二三四五六七八九十\d]+层")
@@ -642,9 +656,10 @@ def _view_items(view: SubView) -> tuple[list[_Item], list[str], bool]:
         items.extend(_block_items(block, "view"))
         handles.extend(block.handles)
     shared = False
+    qualified = view.view_type in _QUALIFIED_VIEW_TYPES
     for block in view.shared_notes:
         found = _block_items(block, "shared")
-        if any(_TRIGGER_RE.search(item.text) for item in found):
+        if any(_TRIGGER_RE.search(item.text) or (qualified and _QUALIFIER_RE.search(item.text)) for item in found):
             items.extend(found)
             handles.extend(block.handles)
             shared = True
@@ -839,6 +854,18 @@ def _read_item(view: SubView, item: _Item, title: str) -> list[_Sentence | Unpar
             found.append(_unparsed(item, sentence.start, sentence.end, unclear, UNPARSED_NOT_EXPLAINED))
         elif sentence.failed:
             found.append(_unparsed(item, sentence.start, sentence.end, sentence.failed, UNPARSED_NO_RULE))
+    if not found and view.view_type in _QUALIFIED_VIEW_TYPES:
+        # "2.卫生间降板50": an item of its own may qualify the slabs the other items set.
+        qualifying = [
+            (a, b)
+            for sentence in sentences
+            for a, b in _spans(item.text, _PIECE_SPLIT_RE, sentence.start, sentence.end)
+            if _QUALIFIER_RE.search(item.text[a:b])
+        ]
+        if qualifying:
+            text = item.text[sentences[0].start:sentences[-1].end]
+            triggers = tuple(dict.fromkeys(match.group(0) for match in _QUALIFIER_RE.finditer(text)))
+            found.append(_unparsed(item, sentences[0].start, sentences[-1].end, qualifying, UNPARSED_NO_RULE, triggers))
     return found
 
 
@@ -957,15 +984,19 @@ def _far(low: float, high: float, references: Sequence[tuple[float, float]]) -> 
     return all(max(ref_low - high, low - ref_high, 0.0) > VIEW_LEVEL_TOLERANCE_M + 1e-9 for ref_low, ref_high in references)
 
 
-def _unparsed(item: _Item, start: int, end: int, pieces: Iterable[tuple[int, int]], reason: str) -> UnparsedClause:
+def _unparsed(
+    item: _Item, start: int, end: int, pieces: Iterable[tuple[int, int]], reason: str, triggers: tuple[str, ...] | None = None
+) -> UnparsedClause:
     text = item.text[start:end]
+    if triggers is None:
+        triggers = tuple(dict.fromkeys(m.group(0).rstrip("0123456789 ") for m in _TRIGGER_RE.finditer(text)))
     return UnparsedClause(
         text=text,
         source_raw=item.source_raw(start, end),
         handles=item.handles(start, end),
         pieces=tuple(item.text[a:b] for a, b in sorted(set(pieces))),
         reason=reason,
-        triggers=tuple(dict.fromkeys(m.group(0).rstrip("0123456789 ") for m in _TRIGGER_RE.finditer(text))),
+        triggers=triggers,
         note_scope=item.note_scope,
         item=item.number,
     )
@@ -1321,6 +1352,7 @@ __all__ = [
     "KIND_STRUCTURAL_SLOPE",
     "KIND_UNSPECIFIED",
     "FLAG_IMPLAUSIBLE_THICKNESS",
+    "MEMBER_SLAB_STEMS",
     "QUANTITY_THICKNESS",
     "QUANTITY_TOP_ELEVATION",
     "SCOPE_AXIS_RANGE",

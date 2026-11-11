@@ -749,6 +749,110 @@ class NoteMisuseTests(unittest.TestCase):
         self.assertEqual((panel.top_elevation.value, panel.top_elevation.basis), (7.75, "sheet_note_default"))
         self.assertEqual([(item.reason, item.handles) for item in panel.top_elevation.pending], [("unparsed_clauses_present", (made["notes"][1],))])
 
+    def test_a_member_the_title_names_is_still_a_member(self) -> None:
+        """A title may name the member ("…现浇板及雨篷板配筋图"). The axis wording then repeats the
+        title, and only the member word before 板 keeps "1-2轴雨篷板厚100" off the range's slabs."""
+
+        head = "1.结构标高:7.750;未注明板厚均为140"
+        self.check("not_fully_explained", [
+            ((head, f"2.1-2轴{word}板厚100"), f"1-2轴{word}板厚100", (f"1-2轴{word}板厚100",), [(TOP, 7.75), (THICK, 140.0)],
+             f"标高7.750m处现浇板及{word}板配筋图")
+            for word in ("楼梯", "梯段", "悬挑", "外挑", "雨篷", "空调", "阳台", "平台", "降", "预制", "叠合", "空心", "屋面", "楼面", "挑檐")
+        ])
+
+    def test_a_qualified_name_does_not_join_the_next_room(self) -> None:
+        """A bare name joins the next piece only if it is a room. "仅卫生间,厨房板面标高7.700"
+        joined would bind 厨房 alone to 7.700 and lose the qualifier, so the name is withdrawn."""
+
+        def kitchen(rows: Rows) -> dict:
+            return {"kitchen": rows.text("厨房", 350.0, 345.0, 3.0, centred=True)}
+
+        head = "1.结构标高:7.750;未注明板厚均为140"
+        for name in ("次梁间", "柱间", "隔墙间", "升高房间", "抬高房间", "低于楼面卫生间", "高于楼面卫生间", "相对卫生间", "范围内房间", "两轴之间房间",
+                     "图示房间", "阴影房间", "填充房间", "三层以上房间", "三层以下房间", "面积大于房间", "面积小于房间", "面积超过房间", "仅卫生间",
+                     "用于卫生间", "适用房间"):
+            with self.subTest(name=name):
+                _, view, _ = slab_view((head, f"2.{name},厨房板面标高7.700"), drawing_id="QUALIFIED", extra=kitchen)
+                field = read_slab_notes(view)
+                self.assertEqual([(clause.text, clause.reason, clause.pieces) for clause in field.unparsed_clauses],
+                                 [(f"{name},厨房板面标高7.700", "not_fully_explained", (name,))])
+                self.assertEqual(field.exceptions, ())
+                panel = slab_faces(view, unit=UNIT).panel_at((350.0, 345.0))
+                self.assertEqual((panel.top_elevation.value, [item.reason for item in panel.top_elevation.pending]),
+                                 (7.75, ["unparsed_clauses_present"]))
+
+    def test_an_item_that_only_qualifies_the_slabs_is_withdrawn(self) -> None:
+        """An item of its own without 标高 / 板厚 / h= may still drop, raise or thicken the slabs
+        the other items set ("2.卫生间降板50"): it is withdrawn with the pieces that do, and the
+        defaults stay pending on every panel. Items about other things stay silent."""
+
+        def room(rows: Rows) -> dict:
+            return {"wc": rows.text("卫生间", 350.0, 345.0, 3.0, centred=True)}
+
+        head = "1.结构标高:7.750;平面图中未特殊注明的现浇板厚均为140"
+        for item, pieces, triggers in (
+            ("卫生间降板50", ("卫生间降板50",), ("降板",)),
+            ("卫生间降板50,详见建施", ("卫生间降板50",), ("降板",)),
+            ("卫生间降板50;阳台降板30", ("卫生间降板50", "阳台降板30"), ("降板",)),
+            ("卫生间降低50", ("卫生间降低50",), ("降低",)),
+            ("卫生间下沉300", ("卫生间下沉300",), ("下沉",)),
+            ("卫生间设沉箱", ("卫生间设沉箱",), ("沉箱",)),
+            ("设备房升高100", ("设备房升高100",), ("升高",)),
+            ("设备房抬高100", ("设备房抬高100",), ("抬高",)),
+            ("跨度大于4.5m的板加厚至150", ("跨度大于4.5m的板加厚至150",), ("加厚",)),
+            ("悬挑部分厚度150", ("悬挑部分厚度150",), ("厚度",)),
+            ("阳台板150厚", ("阳台板150厚",), ("厚",)),
+            ("卫生间结构面低于楼面50", ("卫生间结构面低于楼面50",), ("结构面",)),
+            ("卫生间顶面低50", ("卫生间顶面低50",), ("顶面",)),
+            ("电梯机房为7.700", ("电梯机房为7.700",), ("7.700",)),
+        ):
+            with self.subTest(item=item):
+                _, view, made = slab_view((head, f"2.{item}"), drawing_id="QUALIFYING", extra=room)
+                field = read_slab_notes(view)
+                self.assertEqual([(clause.text, clause.reason, clause.pieces, clause.triggers, clause.item, clause.handles)
+                                  for clause in field.unparsed_clauses], [(item, "no_rule_matched", pieces, triggers, "2", (made["notes"][2],))])
+                self.assertEqual(([(value.quantity, value.low) for value in field.values], field.exceptions), ([(TOP, 7.75), (THICK, 140.0)], ()))
+                slabs = [panel for panel in slab_faces(view, unit=UNIT).panels if panel.classification.value == "slab"]
+                defaults = {(value.value, tuple(pending.reason for pending in value.pending))
+                            for panel in slabs for value in (panel.top_elevation, panel.thickness) if value.basis == "sheet_note_default"}
+                self.assertEqual(defaults, {(7.75, ("unparsed_clauses_present",)), (140.0, ("unparsed_clauses_present",))})
+        field, _ = self.read(("1.结构标高:7.750", "2.楼面活荷载: 8.0KN/M2;", "3.凡120墙处未设梁时,板面板底在120墙位置均设置2 16的加强筋.",
+                              "4.填充墙净高>4m,在墙高中间设置水平系梁LL-1(墙厚X300,6 14 8@200).", "5.屋面现浇女儿墙内设构造柱GZ间距4000.",
+                              "6.施工前须对风井等洞口的位置尺寸进行复核.", "7.卫生间另详建施"))
+        self.assertEqual((field.unparsed_clauses, [(value.quantity, value.low) for value in field.values]), ((), [(TOP, 7.75)]))
+
+    def test_a_shared_block_with_a_qualifying_item_is_read(self) -> None:
+        """Notes shared by several views are read only if they speak of slabs; "卫生间降板50"
+        does, though it has no 标高 / 板厚 / h=."""
+
+        for lines, clauses in (
+            (("1.卫生间降板50",), [("卫生间降板50", "no_rule_matched", "shared")]),
+            (("1.施工前须对风井等洞口的位置尺寸进行复核",), []),
+        ):
+            with self.subTest(lines=lines):
+                _, view, _ = slab_view(lines, drawing_id="SHARED")
+                field = read_slab_notes(dataclasses.replace(view, notes=(), shared_notes=view.notes))
+                self.assertEqual([(clause.text, clause.reason, clause.note_scope) for clause in field.unparsed_clauses], clauses)
+                self.assertEqual(field.shared_notes_read, bool(clauses))
+
+    def test_only_a_slab_plan_reads_a_qualifying_item(self) -> None:
+        """General notes, foundation plans and details use the same words for other members
+        (保护层厚度为25mm, 加高至最高梁顶面, 垫层100厚): an item of its own qualifies the slabs
+        only on a slab plan, in its own notes and in a shared block."""
+
+        _, own, _ = slab_view(("1.结构标高:7.750", "2.卫生间降板50"), drawing_id="TYPES")
+        _, alone, _ = slab_view(("1.卫生间降板50",), drawing_id="TYPES")
+        shared = dataclasses.replace(alone, notes=(), shared_notes=alone.notes)
+        for view_type, read in (("slab_plan", True), ("beam_slab_plan", True), ("general_notes", False),
+                                ("foundation_plan", False), ("detail", False), ("beam_plan", False), (None, False)):
+            with self.subTest(view_type=view_type):
+                field = read_slab_notes(dataclasses.replace(own, view_type=view_type))
+                self.assertEqual(([clause.text for clause in field.unparsed_clauses], [(value.quantity, value.low) for value in field.values]),
+                                 (["卫生间降板50"] if read else [], [(TOP, 7.75)]))
+                field = read_slab_notes(dataclasses.replace(shared, view_type=view_type))
+                self.assertEqual(([clause.text for clause in field.unparsed_clauses], field.shared_notes_read),
+                                 (["卫生间降板50"] if read else [], read))
+
 
 # --------------------------------------------------------------------------- panels
 

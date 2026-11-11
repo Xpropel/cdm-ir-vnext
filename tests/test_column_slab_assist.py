@@ -19,6 +19,7 @@ from collections import Counter
 from pathlib import Path
 
 from cdm_ir.disciplines.structure.extractors.readers import assist_tasks as at
+from cdm_ir.disciplines.structure.extractors.readers.slab_notes import read_slab_notes
 from cdm_ir.llm.assist import (
     AssistConfig,
     AssistRegistry,
@@ -305,7 +306,7 @@ class DeclarationTests(unittest.TestCase):
             self.assertFalse(task.enabled_by_default)
         self.assertEqual(task_thinking(at.LevelAliasTask(thinking="off")), "off")
         self.assertEqual((at.LevelAliasTask.prompt_version, at.LevelAliasTask.rules_version), ("la-4", "la-rules-4"))
-        self.assertEqual((at.NoteClauseTask.prompt_version, at.NoteClauseTask.rules_version), ("nc-1", "nc-rules-5"))
+        self.assertEqual((at.NoteClauseTask.prompt_version, at.NoteClauseTask.rules_version), ("nc-1", "nc-rules-6"))
 
     def test_suggested_budget_fits_one_request_at_the_level(self):
         for level, concurrency in (("off", 4), ("high", 1), ("max", 1)):
@@ -1014,21 +1015,23 @@ class NoteClauseVerifyTests(unittest.TestCase):
         """Full-width digits and the minus signs U+2212 / U+FF0D pass the shared checks folded;
         the number is read the same way, so the drawing's answer is not lost to a verify error."""
 
+        rest = part("top_elevation", "0.000", "default", ["其余"])
         cases = [
-            ("25A49", "1-2轴板面结构标高２６．２００", part("top_elevation", "２６．２００", "axis_range", ["1-2轴"], "1", "2"), 26.2),
-            ("42685", "卫生间板面标高\u22120.050,其余板面标高0.000", part("top_elevation", "\u22120.050", "room", ["卫生间"]), -0.05),
-            ("42685", "卫生间板面标高\uff0d0.050,其余板面标高0.000", part("top_elevation", "\uff0d0.050", "room", ["卫生间"]), -0.05),
-            ("24781", "屋面标高见22.500\u221223.000", part("top_elevation", "22.500\u221223.000"), 22.5),
-            ("239FD", "现浇板厚均为１２０", part("slab_thickness", "１２０"), 120.0),
+            ("25A49", "1-2轴板面结构标高２６．２００", [part("top_elevation", "２６．２００", "axis_range", ["1-2轴"], "1", "2")], 26.2),
+            ("42685", "卫生间板面标高\u22120.050,其余板面标高0.000", [part("top_elevation", "\u22120.050", "room", ["卫生间"]), rest], -0.05),
+            ("42685", "卫生间板面标高\uff0d0.050,其余板面标高0.000", [part("top_elevation", "\uff0d0.050", "room", ["卫生间"]), rest], -0.05),
+            ("24781", "屋面标高见22.500\u221223.000", [part("top_elevation", "22.500\u221223.000")], 22.5),
+            ("239FD", "现浇板厚均为１２０", [part("slab_thickness", "１２０")], 120.0),
         ]
-        for drawing, text, answer, number in cases:
+        for drawing, text, parts, number in cases:
             with self.subTest(text):
                 [view] = slab_views(drawing)
                 clause = at.NoteClauseInput(text=text, handles=("FFFF1",), view_key=view.key, origin="evaluation")
-                outcome = run(a2_job(drawing, clauses=[clause]), scripted(a2_answer({"c1": [answer]})))
+                outcome = run(a2_job(drawing, clauses=[clause]), scripted(a2_answer({"c1": parts})))
                 self.assertEqual(outcome.status, AssistStatus.COMPLETED)
-                [item] = outcome.items
-                self.assertEqual((str(item.state), item.payload["value_text"], item.payload["low"]), ("accepted", answer["value_text"], number))
+                self.assertEqual([str(item.state) for item in outcome.items], ["accepted"] * len(parts))
+                item = outcome.items[0]
+                self.assertEqual((item.payload["value_text"], item.payload["low"]), (parts[0]["value_text"], number))
 
     def test_wrong_splits_are_dropped_with_their_reason(self):
         d, a = "dropped", "abstained"
@@ -1132,9 +1135,11 @@ class NoteClauseVerifyTests(unittest.TestCase):
         words around it; …台 / …梯 / …道 / …篷 rooms, 局部 and A轴-C轴 are places; the quantity
         word stands before the number; a beam, column, wall, slab bottom or cushion value is no
         slab value; a difference or a value on a second base is no elevation; 分别 pairs are
-        not checked. The confirmation's 20 wrong answers on real A2 inputs follow 1-2轴/A-C轴."""
+        not checked; a number no part answers holds the clause back. The confirmation's 20
+        wrong answers on real A2 inputs follow 1-2轴/A-C轴."""
 
         d, ok = "dropped", ("accepted", None)
+        unanswered = ("abstained", at.NUMBER_UNANSWERED)
         stair = "1-2轴楼梯电梯屋面为建筑找坡标高26.200;9-10轴楼梯电梯楼面结构标高28.250"
         toilet = "卫生间板面标高7.700,其余板面结构标高7.750"
         cases = [
@@ -1159,7 +1164,7 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "1-2轴卫生间7.650,其余卫生间板面标高7.700", [part("top_elevation", "7.700")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "除卫生间外板面标高7.750", [part("top_elevation", "7.750")], [ok]),
             ("239FD", "现浇板厚均为120,梁宽200", [part("slab_thickness", "200")], [(d, at.QUANTITY_WORD_MISSING)]),
-            ("239FD", "现浇板厚均为120,梁宽200", [part("slab_thickness", "120")], [ok]),
+            ("239FD", "现浇板厚均为120,梁宽200", [part("slab_thickness", "120")], [unanswered]),
             ("239FD", "板厚:卫生间100,其余120", [part("slab_thickness", "100", "room", ["卫生间"]), part("slab_thickness", "120", "default", ["其余"])],
              [ok, ok]),
             ("239FD", "现浇板厚1200", [part("slab_thickness", "1200")], [(d, "value_pattern_mismatch")]),
@@ -1167,9 +1172,14 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "卫生间板面比楼面低0.050", [part("top_elevation", "0.050", "room", ["卫生间"])], [(d, at.RELATIVE_WITHOUT_BASE)]),
             ("239FD", "卫生间降板0.050", [part("top_elevation", "0.050", "room", ["卫生间"])], [(d, at.RELATIVE_WITHOUT_BASE)]),
             ("239FD", "卫生间板面标高高出楼面0.050", [part("top_elevation", "0.050", "room", ["卫生间"])], [(d, at.RELATIVE_WITHOUT_BASE)]),
-            ("42685", "卫生间H-0.050,其余板面标高-0.050", [part("top_elevation", "-0.050", "default", ["其余"])], [ok]),
+            ("42685", "卫生间H-0.050,其余板面标高-0.050", [part("top_elevation", "-0.050", "default", ["其余"])], [unanswered]),
+            ("42685", "卫生间H-0.050,其余板面标高-0.050",
+             [part("top_elevation", "H-0.050", "room", ["卫生间"]), part("top_elevation", "-0.050", "default", ["其余"])], [ok, ok]),
             ("239FD", "板面标高7.700(卫生间)", [part("top_elevation", "7.700")], [(d, at.SCOPE_NOT_DEFAULT)]),
-            ("239FD", "除楼梯间外板厚120(阳台100)", [part("slab_thickness", "120")], [ok]),
+            ("239FD", "除楼梯间外板厚120(阳台100)", [part("slab_thickness", "120")], [unanswered]),
+            ("239FD", "除楼梯间外板厚120(阳台100)", [part("slab_thickness", "120"), part("slab_thickness", "100", "room", ["阳台"])],
+             [unanswered, (d, at.QUANTITY_WORD_MISSING)]),
+            ("239FD", "除楼梯间外板厚120,阳台板厚100", [part("slab_thickness", "120"), part("slab_thickness", "100", "room", ["阳台"])], [ok, ok]),
             ("239FD", "楼梯板厚120", [part("slab_thickness", "120")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "梁顶标高7.700,卫生间板面标高7.700", [part("top_elevation", "7.700")], [(d, at.BEAM_TOP_ELEVATION)]),
             ("239FD", "其余板h=120", [part("slab_thickness", "120")], [ok]),
@@ -1222,8 +1232,10 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "屋面结构找坡,局部建筑找坡,电梯井标高22.500", [part("top_elevation", "22.500", "room", ["电梯井"])],
              [(d, at.SCOPE_NOT_PAIRED)]),
             ("239FD", "卫生间(含前室(走道))板面标高7.700", [part("top_elevation", "7.700", "room", ["卫生间"])], [ok]),
-            ("239FD", "板厚120(卫生间100)", [part("slab_thickness", "120")], [ok]),
-            ("239FD", "板面标高7.750(局部7.700)", [part("top_elevation", "7.750")], [ok]),
+            ("239FD", "板厚120(卫生间100)", [part("slab_thickness", "120")], [unanswered]),
+            ("239FD", "板面标高7.750(局部7.700)", [part("top_elevation", "7.750")], [unanswered]),
+            ("239FD", "板面标高7.750,局部板面标高7.700", [part("top_elevation", "7.750"), part("top_elevation", "7.700", "room", ["局部"])],
+             [unanswered, (d, at.SCOPE_NOT_PLACE)]),
             ("239FD", "其余部分板厚120", [part("slab_thickness", "120", "default", ["其余部分"])], [ok]),
             ("239FD", "楼梯间以外板厚120", [part("slab_thickness", "120")], [ok]),
             ("239FD", "卫生间板面标高=7.700", [part("top_elevation", "7.700", "room", ["卫生间"])], [ok]),
@@ -1247,19 +1259,22 @@ class NoteClauseVerifyTests(unittest.TestCase):
         for the value — its piece and the pieces without a number before it — nothing may
         remain. An axis part's scope texts are not taken out, only its axes and a 至 / 到
         joining two of them; 图示 / 之间 / 范围 name an area a default does not cover (but
-        本图范围); 楼面 is another level on a roof's plan (24781 主屋面…); a symbol in
-        brackets or a lone + or / marks an area. The confirmations' wrong answers, then what
-        may stay unsaid."""
+        本图范围); 楼面 is another level on a roof's plan (24781 主屋面…), 屋面 on any other,
+        顶板 unless the title names 顶板 / 屋面 / 屋顶; a member word before 板 makes a member
+        slab; a symbol in brackets or a lone + or / marks an area. The confirmations' wrong
+        answers, then what is held back since (a number no part answers, another level, a
+        member, a room scope that is no place), then what may stay unsaid."""
 
         d, ok = "dropped", ("accepted", None)
         K, E = "slab_thickness", "top_elevation"
+        unanswered = ("abstained", at.NUMBER_UNANSWERED)
         cases = [
             ("239FD", "楼板厚度除注明外均为120,跨度大于4.5m的板厚为150", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
-            ("239FD", "楼板厚度除注明外均为120,跨度大于4.5m的板厚为150", [part(K, "120")], [ok]),
+            ("239FD", "楼板厚度除注明外均为120,跨度大于4.5m的板厚为150", [part(K, "120")], [unanswered]),
             ("239FD", "现浇板h=150(跨度大于4.5m)", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "现浇板h=150(跨度≥4.5m的板)", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "现浇板厚120(跨度大于4.2m的板厚150)", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
-            ("239FD", "现浇板厚120(跨度大于4.2m的板厚150)", [part(K, "120")], [ok]),
+            ("239FD", "现浇板厚120(跨度大于4.2m的板厚150)", [part(K, "120")], [unanswered]),
             ("239FD", "其余跨度大于4m的板厚150", [part(K, "150", "default", ["其余"])], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "跨度4.5m以内板厚120", [part(K, "120")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "短跨跨度≥3.9m板厚h=130", [part(K, "130")], [(d, at.SCOPE_NOT_DEFAULT)]),
@@ -1283,13 +1298,15 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "卫生间板面标高7.700(共2处)", [part(E, "7.700", "room", ["卫生间"])], [(d, at.SCOPE_NOT_PAIRED)]),
             ("239FD", "卫生间、厨房板面标高依次为7.700、7.650", [part(E, "7.700", "room", ["厨房"])], [(d, at.SCOPE_NOT_PAIRED)]),
             ("239FD", "1-2轴、A-C轴板厚依次为150、180", [part(K, "150", "axis_range", ["A-C轴"], "A", "C")], [(d, at.SCOPE_NOT_PAIRED)]),
-            ("239FD", "卫生间、空调板板面标高依次为7.700、7.650", [part(E, "7.700", "room", ["空调板"])], [(d, at.SCOPE_NOT_PAIRED)]),
+            ("239FD", "卫生间、空调板板面标高依次为7.700、7.650", [part(E, "7.700", "room", ["空调板"])], [(d, at.SCOPE_NOT_PLACE)]),
             ("239FD", "板厚=150,跨度大于4500时", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "板厚150,板跨≥4200时", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "1-2轴悬挑板h=150", [part(K, "150", "axis_range", ["1-2轴悬挑板"], "1", "2")], [(d, at.SCOPE_NOT_PAIRED)]),
             ("239FD", "1-2轴卫生间板面标高7.700", [part(E, "7.700", "axis_range", ["1-2轴卫生间"], "1", "2")], [(d, at.SCOPE_NOT_PAIRED)]),
             ("239FD", "1轴至3轴悬挑板厚150", [part(K, "150", "axis_range", ["1轴至3轴悬挑板"], "1", "3")], [(d, at.SCOPE_NOT_PAIRED)]),
             ("25A49", "1-2轴至楼梯板厚120", [part(K, "120", "axis_range", [], "1", "2")], [(d, at.SCOPE_NOT_PAIRED)]),
+            ("25A49", "1-2轴至电梯机房板厚120", [part(K, "120", "axis_range", [], "1", "2")], [(d, at.SCOPE_NOT_PAIRED)]),
+            ("25A49", "1-2轴电梯机房板厚120", [part(K, "120", "axis_range", [], "1", "2")], [ok]),
             ("239FD", "图示范围内板厚=150", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "图中范围内板厚=150", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "图示板厚=150", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
@@ -1302,13 +1319,22 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "图中/板厚=150", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "图中+板厚=150", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "板厚=150(+)", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
+            # held back since
+            ("239FD", "板厚120mm(卫生间100mm)", [part(K, "120")], [unanswered]),
+            ("239FD", "板厚120mm(卫生间100mm)", [part(K, "120"), part(K, "100", "room", ["卫生间"])], [unanswered, (d, at.QUANTITY_WORD_MISSING)]),
+            ("239FD", "LB1、LB2板厚150,其余板厚120", [part(K, "120", "default", ["其余"])], [unanswered]),
+            ("239FD", "LB1板厚150,其余h=120", [part(K, "120", "default", ["其余"])], [unanswered]),
+            ("239FD", "板面标高7.750m,卫生间板面标高7.700m", [part(E, "7.700", "room", ["卫生间"])], [unanswered]),
+            ("239FD", "地下室顶板厚180", [part(K, "180", "room", ["地下室"])], [(d, at.SCOPE_NOT_PAIRED)]),
+            ("239FD", "屋面h=120", [part(K, "120")], [(d, at.SCOPE_NOT_DEFAULT)]),
+            ("239FD", "屋顶h=150", [part(K, "150", "room", ["屋顶"])], [(d, at.SCOPE_NOT_PLACE)]),
+            ("25A49", "1-2轴楼梯板厚120", [part(K, "120", "axis_range", [], "1", "2")], [(d, at.SCOPE_NOT_PAIRED)]),
             # what may stay unsaid
             ("239FD", "A-C轴范围内板厚150", [part(K, "150", "axis_range", ["A-C轴"], "A", "C")], [ok]),
             ("239FD", "1-2轴范围内板面标高7.700", [part(E, "7.700", "axis_range", ["1-2轴"], "1", "2")], [ok]),
             ("239FD", "现浇板厚度均为120", [part(K, "120")], [ok]),
             ("239FD", "板厚度h=120", [part(K, "120")], [ok]),
             ("239FD", "未注明的现浇楼板厚度均为120mm", [part(K, "120")], [ok]),
-            ("239FD", "板厚120mm(卫生间100mm)", [part(K, "120")], [ok]),
             ("239FD", "板厚(mm):120", [part(K, "120")], [ok]),
             ("239FD", "其余板面标高7.750m", [part(E, "7.750", "default", ["其余"])], [ok]),
             ("239FD", "楼板面标高均为7.750", [part(E, "7.750")], [ok]),
@@ -1319,8 +1345,6 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "混凝土强度等级C30,未注明板厚为120", [part(K, "120")], [ok]),
             ("239FD", "板面标高为7.750,混凝土C30", [part(E, "7.750")], [ok]),
             ("239FD", "C30混凝土板面标高7.750", [part(E, "7.750")], [ok]),
-            ("239FD", "LB1、LB2板厚150,其余板厚120", [part(K, "120", "default", ["其余"])], [ok]),
-            ("239FD", "LB1板厚150,其余h=120", [part(K, "120", "default", ["其余"])], [ok]),
             ("239FD", "现浇板厚度均为120(未注明处)", [part(K, "120")], [ok]),
             ("239FD", "其他板面标高7.750", [part(E, "7.750", "default", ["其他"])], [ok]),
             ("239FD", "其它板面标高7.750", [part(E, "7.750", "default", ["其它"])], [ok]),
@@ -1332,12 +1356,9 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "除卫生间外,板面结构标高均为7.750", [part(E, "7.750")], [ok]),
             ("239FD", "卫生间(不含前室)板面标高7.700", [part(E, "7.700", "room", ["卫生间"])], [ok]),
             ("239FD", "卫生间降板,板面标高H-0.050", [part(E, "H-0.050", "room", ["卫生间"])], [ok]),
-            ("239FD", "地下室顶板厚180", [part(K, "180", "room", ["地下室"])], [ok]),
             ("239FD", "A1区板面标高7.700", [part(E, "7.700", "room", ["A1区"])], [ok]),
             ("239FD", "板厚:1-2轴150", [part(K, "150", "axis_range", [], "1", "2")], [ok]),
-            ("239FD", "屋面h=120", [part(K, "120")], [ok]),
-            ("239FD", "屋顶h=150", [part(K, "150", "room", ["屋顶"])], [ok]),
-            ("239FD", "板面标高7.750m,卫生间板面标高7.700m", [part(E, "7.700", "room", ["卫生间"])], [ok]),
+            ("239FD", "板面标高7.750m,卫生间板面标高7.700m", [part(E, "7.750"), part(E, "7.700", "room", ["卫生间"])], [ok, ok]),
             ("239FD", "1轴至3轴之间板厚150", [part(K, "150", "axis_range", [], "1", "3")], [ok]),
             ("239FD", "1-2轴之间范围内的板厚=150", [part(K, "150", "axis_range", [], "1", "2")], [ok]),
             ("239FD", "本图范围内板厚=120", [part(K, "120")], [ok]),
@@ -1352,7 +1373,6 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "图示卫生间板面标高7.700", [part(E, "7.700", "room", ["卫生间"])], [ok]),
             ("239FD", "卫生间范围内h=120", [part(K, "120", "room", ["卫生间"])], [ok]),
             ("239FD", "1-2轴范围板厚150", [part(K, "150", "axis_range", [], "1", "2")], [ok]),
-            ("25A49", "1-2轴楼梯板厚120", [part(K, "120", "axis_range", [], "1", "2")], [ok]),
         ]
         self._table(cases)
 
@@ -1360,12 +1380,37 @@ class NoteClauseVerifyTests(unittest.TestCase):
         """The pieces without a number after the value's may hold a note's remarks (详见结施,
         做法见图集, 钢筋双层双向, 梁顶与板顶平齐), for a default 除注明外 / 未注明者, and what
         the whitelist explains; anything more (用于卫生间, 局部, LB1, (+)) makes the value
-        abstain: it may be said of a place the answer does not name. A condition there drops."""
+        abstain: it may be said of a place the answer does not name. A condition there drops.
+        A remark is whole: a pointer to a figure (如图所示, 详见图示) may point at a marked area,
+        and 板底 / 附加板 / 屋面 name another face, slab or level; 配筋如图所示 and 楼面做法见建施
+        stay remarks (the latter no base either)."""
 
         d, a, ok = "dropped", "abstained", ("accepted", None)
         K, E = "slab_thickness", "top_elevation"
         after = [(a, at.WORDS_AFTER_VALUE)]
         cases = [
+            ("239FD", "板厚=150,如图所示", [part(K, "150")], after),
+            ("239FD", "板厚=150,详见图示", [part(K, "150")], after),
+            ("239FD", "板厚=150,见图示", [part(K, "150")], after),
+            ("239FD", "板厚=150,图中所示", [part(K, "150")], after),
+            ("239FD", "板厚=150,所示", [part(K, "150")], after),
+            ("239FD", "板厚=150,详见所示", [part(K, "150")], after),
+            ("239FD", "板厚=150,见图", [part(K, "150")], after),
+            ("239FD", "板厚=150,附加板", [part(K, "150")], after),
+            ("239FD", "板厚=150,屋面板底", [part(K, "150")], after),
+            ("24781", "板厚=150,屋面板底", [part(K, "150")], after),
+            ("24781", "板厚=150,板底", [part(K, "150")], after),
+            ("239FD", "板厚=120,屋面", [part(K, "120")], after),
+            ("24781", "板厚=120,楼面", [part(K, "120")], after),
+            ("24781", "板厚=120,屋面", [part(K, "120")], [ok]),
+            ("239FD", "板厚=120,配筋如图所示", [part(K, "120")], [ok]),
+            ("239FD", "板厚=120,附加筋见大样", [part(K, "120")], [ok]),
+            ("239FD", "板厚=120,板面附加钢筋见图", [part(K, "120")], [ok]),
+            ("239FD", "板面标高7.750,楼面做法见建施", [part(E, "7.750")], [ok]),
+            ("239FD", "板面标高7.750,建筑做法见建施", [part(E, "7.750")], [ok]),
+            ("239FD", "板面标高7.750,地面做法见建施", [part(E, "7.750")], [ok]),
+            ("239FD", "卫生间板面标高7.700,楼面做法见建施", [part(E, "7.700", "room", ["卫生间"])], [ok]),
+            ("239FD", "板面标高7.750,屋面防水做法见建施", [part(E, "7.750")], after),
             ("239FD", "板厚=150,用于卫生间", [part(K, "150")], after),
             ("239FD", "板厚=150,用于卫生间", [part(K, "150", "room", ["卫生间"])], [(d, at.SCOPE_NOT_PAIRED)]),
             ("239FD", "板面标高=7.700,见卫生间详图", [part(E, "7.700")], after),
@@ -1398,9 +1443,20 @@ class NoteClauseVerifyTests(unittest.TestCase):
         ]
         self._table(cases)
 
+    def _titled(self, title: str, text: str, parts: list[dict]) -> list[tuple[str, str | None]]:
+        """239FD's plan under another title."""
+
+        [view] = slab_views("239FD")
+        titled = dataclasses.replace(view, title=dataclasses.replace(view.title, text=title, raw=title))
+        clause = at.NoteClauseInput(text=text, handles=("FFFF1",), view_key=view.key, origin="evaluation")
+        job = at.build_note_clause_task([titled], clauses=[clause], thinking=at.THINKING)
+        outcome = run(job, scripted(a2_answer({"c1": parts})))
+        return [(str(item.state), item.drop_reason) for item in outcome.items if item.item_id.startswith("c1")]
+
     def test_roof_and_floor_follow_the_view_title(self):
-        """A default's 楼面 is another level on a roof's plan, its 屋面 on a storey's (层号,
-        楼面 in the title); a title naming neither (239FD: 标高7.750m处…) leaves both."""
+        """A default's 楼面 is another level on a roof's plan, its 屋面 on any other (a storey's,
+        or 239FD's 标高7.750m处…, which names no roof); 顶板 is the floor's own only on a roof's
+        plan or one naming 顶板 (地下室顶板…)."""
 
         d, ok = "dropped", ("accepted", None)
         K = "slab_thickness"
@@ -1413,31 +1469,63 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("屋面层现浇板配筋图", "楼面板厚=120", [(d, at.SCOPE_NOT_DEFAULT)]),
             ("电梯机房屋顶现浇板配筋图", "楼面板厚=120", [(d, at.SCOPE_NOT_DEFAULT)]),
             ("电梯机房屋顶现浇板配筋图", "屋面板厚=120", [ok]),
-            ("标高7.750m处现浇板配筋图", "屋面板厚=120", [ok]),
+            ("标高7.750m处现浇板配筋图", "屋面板厚=120", [(d, at.SCOPE_NOT_DEFAULT)]),
             ("标高7.750m处现浇板配筋图", "楼面板厚=120", [ok]),
+            ("标高7.750m处现浇板配筋图", "顶板厚=120", [(d, at.SCOPE_NOT_DEFAULT)]),
+            ("二层现浇板配筋图", "顶板厚=120", [(d, at.SCOPE_NOT_DEFAULT)]),
+            ("地下室顶板配筋图", "顶板厚=120", [ok]),
+            ("地下室顶板配筋图", "屋面板厚=120", [(d, at.SCOPE_NOT_DEFAULT)]),
+            ("屋面层现浇板配筋图", "顶板厚=120", [ok]),
+            ("电梯机房屋顶现浇板配筋图", "顶板厚=120", [ok]),
         ]
-        [view] = slab_views("239FD")
         for title, text, expected in cases:
             with self.subTest(title=title, text=text):
-                titled = dataclasses.replace(view, title=dataclasses.replace(view.title, text=title, raw=title))
-                clause = at.NoteClauseInput(text=text, handles=("FFFF1",), view_key=view.key, origin="evaluation")
-                job = at.build_note_clause_task([titled], clauses=[clause], thinking=at.THINKING)
-                outcome = run(job, scripted(a2_answer({"c1": [part(K, text[-3:])]})))
-                self.assertEqual([(str(item.state), item.drop_reason) for item in outcome.items if item.item_id == "c1"], expected)
+                self.assertEqual(self._titled(title, text, [part(K, text[-3:])]), expected)
+
+    def test_a_member_the_title_names_is_still_a_member(self):
+        """A title may name the member ("…现浇板及雨篷板配筋图"). The axis or room wording then
+        repeats the title, and only the member word before 板 keeps the member's thickness off
+        the range's or the room's slabs. Title words are whole runs of two or more characters
+        of it: 高处 is no word of 标高7.750m处…, 梯 none of 楼梯、电梯机房屋面…."""
+
+        d, ok = "dropped", ("accepted", None)
+        K, E = "slab_thickness", "top_elevation"
+        for word in ("楼梯", "梯段", "悬挑", "外挑", "雨篷", "空调", "阳台", "平台", "降", "预制", "叠合", "空心", "屋面", "楼面", "挑檐"):
+            title = f"标高7.750m处现浇板及{word}板配筋图"
+            with self.subTest(word=word):
+                self.assertEqual(self._titled(title, f"1-2轴{word}板厚100", [part(K, "100", "axis_range", [], "1", "2")]),
+                                 [(d, at.SCOPE_NOT_PAIRED)])
+                self.assertEqual(self._titled(title, f"卫生间{word}板厚100", [part(K, "100", "room", ["卫生间"])]), [(d, at.SCOPE_NOT_PAIRED)])
+        self.assertEqual(self._titled("标高7.750m处现浇板及雨篷板配筋图", "1-2轴板厚100", [part(K, "100", "axis_range", [], "1", "2")]), [ok])
+        self.assertEqual(self._titled("标高7.750m处现浇板及雨篷板配筋图", "1-2轴板厚100,雨篷板", [part(K, "100", "axis_range", [], "1", "2")]),
+                         [("abstained", at.WORDS_AFTER_VALUE)])
+        self.assertEqual(self._titled("标高7.750m处现浇板配筋图", "1-2轴高处板面标高8.350", [part(E, "8.350", "axis_range", [], "1", "2")]),
+                         [(d, at.SCOPE_NOT_PAIRED)])
+        self.assertEqual(self._titled("楼梯、电梯机房屋面现浇板配筋图", "1-2轴梯板厚120", [part(K, "120", "axis_range", [], "1", "2")]),
+                         [(d, at.SCOPE_NOT_PAIRED)])
+        self.assertEqual(self._titled("楼梯、电梯机房屋面现浇板配筋图", "1-2轴楼梯电梯板面标高7.700",
+                                      [part(E, "7.700", "axis_range", [], "1", "2")]), [ok])
 
     def test_a_bracket_after_the_value_is_the_next_value_s_only_when_alike(self):
         """A bracket right after the value (its unit allowed) gives way to the next number when
         that number is of the same kind and the bracket holds no base; otherwise the bracket is
-        the value's own: what it says must be explained, and a member or mark in it abstains."""
+        the value's own: what it says must be explained, and a member or mark in it abstains.
+        The next value's number must then be answered too; written bare in the bracket, it has
+        no quantity word, so the clause is held back whole."""
 
         d, a, ok = "dropped", "abstained", ("accepted", None)
         K, E = "slab_thickness", "top_elevation"
+        unanswered = (a, at.NUMBER_UNANSWERED)
+        toilet = part(E, "7.700", "room", ["卫生间"])
         cases = [
-            ("239FD", "板面标高7.750 (卫生间7.700)", [part(E, "7.750")], [ok]),
-            ("239FD", "板面标高7.750(卫生间7.700(含前室))", [part(E, "7.750")], [ok]),
-            ("239FD", "板厚120(跨度大于4.5m时150)", [part(K, "120")], [ok]),
+            ("239FD", "板面标高7.750 (卫生间7.700)", [part(E, "7.750")], [unanswered]),
+            ("239FD", "板面标高7.750 (卫生间7.700)", [part(E, "7.750"), toilet], [unanswered, (d, at.QUANTITY_WORD_MISSING)]),
+            ("239FD", "板面标高7.750(卫生间7.700(含前室))", [part(E, "7.750")], [unanswered]),
+            ("239FD", "板面标高7.750(卫生间7.700(含前室))", [part(E, "7.750"), toilet], [unanswered, (d, at.QUANTITY_WORD_MISSING)]),
+            ("239FD", "板厚120(跨度大于4.5m时150)", [part(K, "120")], [unanswered]),
             ("239FD", "板厚120(跨度大于4.5m时150)", [part(K, "150")], [(d, at.QUANTITY_WORD_MISSING)]),
-            ("239FD", "板面标高7.750(卫生间板面标高7.700)", [part(E, "7.700", "room", ["卫生间"])], [ok]),
+            ("239FD", "板面标高7.750(卫生间板面标高7.700)", [toilet], [unanswered]),
+            ("239FD", "板面标高7.750(卫生间板面标高7.700)", [part(E, "7.750"), toilet], [ok, ok]),
             ("239FD", "板厚120(跨度4200以内)", [part(K, "120")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "板厚120卫生间(100)", [part(K, "120")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "板面标高7.750本层(卫生间7.700)", [part(E, "7.750")], [(d, at.RELATIVE_WITHOUT_BASE)]),
@@ -1453,24 +1541,30 @@ class NoteClauseVerifyTests(unittest.TestCase):
         self._table(cases)
 
     def test_two_values_of_a_kind_naming_no_place_are_no_default(self):
+        """On a roof's plan 屋面板 is the floor's own slab, so two thicknesses are two defaults;
+        on a storey's 屋面 is another level, and the other value is left unanswered."""
+
         d, a, ok = "dropped", "abstained", ("accepted", None)
         K, E = "slab_thickness", "top_elevation"
+        unanswered = (a, at.NUMBER_UNANSWERED)
         cases = [
-            ("239FD", "现浇板h=120,屋面板h=150", [part(K, "150")], [(a, at.SEVERAL_DEFAULTS)]),
-            ("239FD", "现浇板h=120,屋面板h=150", [part(K, "120")], [(a, at.SEVERAL_DEFAULTS)]),
-            ("239FD", "楼面板面标高7.750,屋面板面标高7.800", [part(E, "7.800")], [(a, at.SEVERAL_DEFAULTS)]),
+            ("24781", "现浇板h=120,屋面板h=150", [part(K, "150")], [(a, at.SEVERAL_DEFAULTS)]),
+            ("24781", "现浇板h=120,屋面板h=150", [part(K, "120")], [(a, at.SEVERAL_DEFAULTS)]),
+            ("239FD", "现浇板h=120,屋面板h=150", [part(K, "150")], [(d, at.SCOPE_NOT_DEFAULT)]),
+            ("239FD", "现浇板h=120,屋面板h=150", [part(K, "120")], [unanswered]),
+            ("239FD", "楼面板面标高7.750,屋面板面标高7.800", [part(E, "7.800")], [(d, at.SCOPE_NOT_DEFAULT)]),
             ("239FD", "板面结构标高7.750,建筑标高7.800", [part(E, "7.750")], [(a, at.SEVERAL_DEFAULTS)]),
             ("239FD", "板厚120,楼板厚度120", [part(K, "120")], [ok]),
-            ("239FD", "悬挑板h=150,其余h=120", [part(K, "120", "default", ["其余"])], [ok]),
+            ("239FD", "悬挑板h=150,其余h=120", [part(K, "120", "default", ["其余"])], [unanswered]),
         ]
         self._table(cases)
 
     def test_a_value_on_another_base_is_relative(self):
         """Before the value: a difference word or a second base; after it in its piece (or in a
         next piece glossing it — 即 / 比 / 相对 / 低于 … — or holding no number but ±0.000): a
-        base (楼面, 本层, 建筑, ±0.000) or 以下 / 以…计 / 以…为准 / 高出 / 差 / 下调. 42685 is
-        drawn at -0.050 and 24781's title names no elevation, so none of these is held back as
-        far from it."""
+        base (楼面, 本层, 建筑, ±0.000) or 以下 / 以…计 / 以…为准 / 高出 / 差 / 下调; a next
+        piece of remarks only (楼面做法见建施) glosses nothing. 42685 is drawn at -0.050 and
+        24781's title names no elevation, so none of these is held back as far from it."""
 
         d, ok = "dropped", ("accepted", None)
         E = "top_elevation"
@@ -1503,16 +1597,19 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("42685", "卫生间板面标高为本层-0.050", [part(E, "-0.050", "room", room)], [(d, "value_not_verbatim")]),
             ("42685", "卫生间板面标高=楼面结构标高-0.050", [part(E, "-0.050", "room", room)], rel),
             ("42685", "卫生间板面标高为本层楼面建筑标高-0.050", [part(E, "-0.050", "room", room)], rel),
-            ("42685", "卫生间板面标高-0.050,其余板面标高-0.100", [part(E, "-0.050", "room", room)], [ok]),
+            ("42685", "卫生间板面标高-0.050,以建筑做法为准", [part(E, "-0.050", "room", room)], rel),
+            ("42685", "卫生间板面标高-0.050,楼面做法见建施", [part(E, "-0.050", "room", room)], [ok]),
+            ("42685", "卫生间板面标高-0.050,其余板面标高-0.100",
+             [part(E, "-0.050", "room", room), part(E, "-0.100", "default", ["其余"])], [ok, ok]),
         ]
         self._table(cases)
 
     def test_an_elevation_far_from_the_view_title_abstains(self):
         """239FD is drawn at 7.750: an absolute elevation more than 1.5 m from it is not this
         floor's slab whatever the words; a relative one, or a drawing whose title names no
-        elevation, is not judged so."""
+        elevation, is not judged so. (屋面 there is another level before any distance.)"""
 
-        a, ok = "abstained", ("accepted", None)
+        d, a, ok = "dropped", "abstained", ("accepted", None)
         E = "top_elevation"
         far = [(a, at.FAR_FROM_VIEW_ELEVATION)]
         cases = [
@@ -1521,9 +1618,10 @@ class NoteClauseVerifyTests(unittest.TestCase):
             ("239FD", "其余板面标高9.300", [part(E, "9.300")], far),
             ("239FD", "其余板面标高6.250", [part(E, "6.250")], [ok]),
             ("239FD", "其余板面标高6.200", [part(E, "6.200")], far),
-            ("239FD", "屋面标高见22.500-23.000", [part(E, "22.500-23.000")], far),
-            ("239FD", "屋面标高见9.300-9.500", [part(E, "9.300-9.500")], far),
-            ("239FD", "屋面标高见6.000-9.500", [part(E, "6.000-9.500")], [ok]),
+            ("239FD", "屋面标高见22.500-23.000", [part(E, "22.500-23.000")], [(d, at.SCOPE_NOT_DEFAULT)]),
+            ("239FD", "板面标高见22.500-23.000", [part(E, "22.500-23.000")], far),
+            ("239FD", "板面标高见9.300-9.500", [part(E, "9.300-9.500")], far),
+            ("239FD", "板面标高见6.000-9.500", [part(E, "6.000-9.500")], [ok]),
             ("239FD", "电梯机房板面结构标高22.450", [part(E, "22.450", "room", ["电梯机房"])], far),
             ("239FD", "卫生间板面标高为H-0.050", [part(E, "H-0.050", "room", ["卫生间"])], [ok]),
             ("24781", "其余板面标高-0.050", [part(E, "-0.050")], [ok]),
@@ -1575,6 +1673,183 @@ class NoteClauseVerifyTests(unittest.TestCase):
         self.assertEqual((str(item.state), item.drop_reason), ("dropped", at.SCOPE_NOT_PAIRED))
         [item] = self._synthetic("25A49", "9-A轴板面结构标高28.250", [part("top_elevation", "28.250", "axis_range", ["9-A轴"], "9", "A")])
         self.assertEqual((str(item.state), item.drop_reason), ("dropped", "axis_not_in_evidence"))
+
+    def test_every_number_of_the_clause_is_answered(self):
+        """A number of the clause no accepted part holds may qualify the parts that are
+        accepted from outside their pieces ("卫生间降板50", "跨度大于4.5m时150"): the answer
+        that leaves it out would set the value where the note does not, so every part abstains.
+        WP-C's withdrawn clauses answered the way that once passed, then whole answers; a
+        number repeated is held where each part passes, and marks, axes and C30 are words."""
+
+        d, a, ok = "dropped", "abstained", ("accepted", None)
+        K, E = "slab_thickness", "top_elevation"
+        unanswered = (a, at.NUMBER_UNANSWERED)
+        cases = [
+            ("239FD", "结构标高:7.750,卫生间降板50", [part(E, "7.750")], [unanswered]),
+            ("239FD", "结构标高:7.750;卫生间降板50;未注明板厚均为120", [part(E, "7.750"), part(K, "120")], [unanswered, unanswered]),
+            ("239FD", "现浇板厚均为120;跨度大于4.5m时150", [part(K, "120")], [unanswered]),
+            ("239FD", "现浇板厚均为120,跨度大于4.5m时150", [part(K, "120")], [unanswered]),
+            ("239FD", "未注明板厚均为120,跨度大于4.5m的板150", [part(K, "120")], [unanswered]),
+            ("239FD", "现浇板厚均为120,跨度大于4.5m的板厚150", [part(K, "120"), part(K, "150")], [unanswered, (d, at.SCOPE_NOT_DEFAULT)]),
+            ("239FD", "结构标高:7.750,卫生间降板50", [part(E, "7.750"), part(E, "50", "room", ["卫生间"])],
+             [unanswered, (d, "value_pattern_mismatch")]),
+            ("239FD", "卫生间板面标高7.700,其余板面结构标高7.750",
+             [part(E, "7.700", "room", ["卫生间"]), part(E, "7.750", "default", ["其余"])], [ok, ok]),
+            ("239FD", "卫生间板面标高7.700,其余板面结构标高7.750", [part(E, "7.750", "default", ["其余"])], [unanswered]),
+            ("239FD", "板厚120,楼板厚度120", [part(K, "120")], [ok]),
+            ("239FD", "卫生间板面标高7.700;卫生间板面标高7.700", [part(E, "7.700", "room", ["卫生间"])], [ok]),
+            ("239FD", "现浇板混凝土C30,板厚均为120", [part(K, "120")], [ok]),
+            ("239FD", "卫生间(含LB1)板面标高7.700", [part(E, "7.700", "room", ["卫生间"])], [ok]),
+            ("25A49", "1-2轴板面标高26.200", [part(E, "26.200", "axis_range", [], "1", "2")], [ok]),
+        ]
+        self._table(cases)
+
+    def test_a_room_scope_is_a_place(self):
+        """A room part names a place: not a level or a heading (结构标高, 屋顶), a default's
+        wording (其余…, 未注明的, 除…外), an axis, a mark, a member or a condition, but a name
+        ending like a room or a zone. Being a text of the plan is no place: 板面通长筋 is one
+        on 239FD."""
+
+        d, ok = "dropped", ("accepted", None)
+        K, E = "slab_thickness", "top_elevation"
+        not_place = [(d, at.SCOPE_NOT_PLACE)]
+        cases = [
+            ("239FD", "结构标高:卫生间:7.700", [part(E, "7.700", "room", ["结构标高"])], not_place),
+            ("239FD", "屋顶h=150", [part(K, "150", "room", ["屋顶"])], not_place),
+            ("239FD", "其余现浇板面结构标高7.750", [part(E, "7.750", "room", ["其余现浇板面结构标高"])], not_place),
+            ("239FD", "平面图中未特殊注明的现浇板厚均为140", [part(K, "140", "room", ["平面图中未特殊注明的"])], not_place),
+            ("239FD", "除卫生间外板面标高7.750", [part(E, "7.750", "room", ["除卫生间外"])], not_place),
+            ("239FD", "1-2轴卫生间板面标高7.700", [part(E, "7.700", "room", ["1-2轴卫生间"])], not_place),
+            ("239FD", "LB1板厚150", [part(K, "150", "room", ["LB1"])], not_place),
+            ("239FD", "卫生间悬挑板厚100", [part(K, "100", "room", ["卫生间悬挑板"])], not_place),
+            ("239FD", "电梯井悬挑板厚100", [part(K, "100", "room", ["电梯井", "悬挑板"])], not_place),
+            ("239FD", "跨度大于4.5m的卫生间板厚150", [part(K, "150", "room", ["跨度大于4.5m的卫生间"])], not_place),
+            ("239FD", "仅卫生间板面标高7.700", [part(E, "7.700", "room", ["仅卫生间"])], not_place),
+            ("239FD", "局部卫生间板面标高7.700", [part(E, "7.700", "room", ["局部卫生间"])], not_place),
+            ("239FD", "电梯井板面标高7.700", [part(E, "7.700", "room", ["电梯井"])], [ok]),
+            ("239FD", "卫生间处板面标高7.700", [part(E, "7.700", "room", ["卫生间处"])], [ok]),
+            ("239FD", "A1区板面标高7.700", [part(E, "7.700", "room", ["A1区"])], [ok]),
+            ("239FD", "设备区板面标高7.700", [part(E, "7.700", "room", ["设备区"])], [ok]),
+            ("239FD", "电梯机房h=150", [part(K, "150", "room", ["电梯机房"])], [ok]),
+            ("239FD", "主楼h=180", [part(K, "180", "room", ["主楼"])], [ok]),
+        ]
+        # the slab reader's qualified names before a room: none joins 厨房 as a place
+        # (升高 / 抬高 / 低于 / 高于 / 较 make an elevation relative before; a thickness has no base)
+        relative = ("升高房间", "抬高房间", "低于楼面卫生间", "高于楼面卫生间", "荷载较大房间")
+        for name in relative:
+            cases.append(("239FD", f"{name},厨房板厚100", [part(K, "100", "room", [name, "厨房"])], not_place))
+        for name in ("次梁间", "柱间", "隔墙间", "悬挑房间", "大跨度房间", "升高房间", "抬高房间", "低于楼面卫生间", "高于楼面卫生间", "相对卫生间",
+                     "局部房间", "部分房间", "个别房间", "范围内房间", "两轴之间房间", "两楼梯之间房间", "图示房间", "阴影房间", "填充房间",
+                     "三层以上房间", "三层以下房间", "面积大于房间", "面积小于房间", "面积超过房间", "短边≥4.2m房间", "仅卫生间", "用于卫生间",
+                     "适用房间", "荷载较大房间", "荷载大的房间", "其余房间", "除卫生间外房间", "KL3所在房间", "板面通长筋"):
+            expected = [(d, at.RELATIVE_WITHOUT_BASE)] if name in relative else not_place
+            cases.append(("239FD", f"{name},厨房板面标高7.700", [part(E, "7.700", "room", [name, "厨房"])], expected))
+        self._table(cases)
+
+    def test_a_piece_the_reader_did_not_understand_is_answered(self):
+        """Production input names the pieces the reader did not understand: each must hold an
+        accepted part's value, room or axis range, or be only remarks. A part held in a piece
+        the reader found far from the view's level abstains, and so does every part when such
+        a piece is not in the text."""
+
+        a, ok = "abstained", ("accepted", None)
+        K, E = "slab_thickness", "top_elevation"
+        unexplained = [(a, at.READER_PIECE_UNANSWERED)]
+        far = [(a, at.FAR_FROM_VIEW_ELEVATION)]
+        room = part(E, "7.700", "room", ["卫生间"])
+        cases = [
+            ("现浇板厚均为120", ("现浇板厚均为120",), None, [part(K, "120")], [ok]),
+            ("卫生间板面标高7.700,详见建施", ("详见建施",), None, [room], [ok]),
+            ("卫生间板面标高7.700,建筑找坡", ("建筑找坡",), None, [room], unexplained),
+            ("卫生间处,板面标高7.700", ("卫生间处",), None, [part(E, "7.700", "room", ["卫生间处"])], [ok]),
+            ("1-2轴范围内,板面标高7.700", ("1-2轴范围内",), None, [part(E, "7.700", "axis_range", [], "1", "2")], [ok]),
+            ("1-2轴范围内,板面标高7.700", ("1-3轴范围内",), None, [part(E, "7.700", "axis_range", [], "1", "2")], unexplained),
+            ("其余板面标高7.750", ("其余板面标高7.750",), at.UNPARSED_FAR_FROM_LEVEL, [part(E, "7.750", "default", ["其余"])], far),
+            ("其余板面标高7.750", ("板面标高7.750,",), at.UNPARSED_FAR_FROM_LEVEL, [part(E, "7.750", "default", ["其余"])], far),
+            ("卫生间处,板面标高7.700", ("卫生间处",), at.UNPARSED_FAR_FROM_LEVEL, [part(E, "7.700", "room", ["卫生间处"])], [ok]),
+        ]
+        [view] = slab_views("239FD")
+        for text, pieces, reason, parts, expected in cases:
+            with self.subTest(text=text, pieces=pieces, reason=reason):
+                clause = at.NoteClauseInput(text=text, handles=("FFFF1",), view_key=view.key, reader_reason=reason or "not_fully_explained",
+                                            pieces=pieces)
+                outcome = run(a2_job("239FD", clauses=[clause]), scripted(a2_answer({"c1": parts})))
+                self.assertEqual([(str(item.state), item.drop_reason) for item in outcome.items], expected)
+
+
+def reader_plan(lines, title=None):
+    """The slab reader's synthetic plan (``test_slab_reader``) with these note lines."""
+
+    try:
+        from test_slab_reader import PLAN_TITLE, slab_view
+    except ImportError:  # this module imported as tests.test_column_slab_assist
+        from tests.test_slab_reader import PLAN_TITLE, slab_view
+    return slab_view(lines, drawing_id="PIECES", title=title or PLAN_TITLE)[1]
+
+
+class NoteClauseReaderInputTests(unittest.TestCase):
+    """Production input, end to end on the slab reader's synthetic plan: a withdrawn clause
+    comes with the pieces the reader did not understand, and an answer is accepted only if it
+    explains them too (holds their number, names their place or axes, or they are only
+    remarks). A part held where the reader found the elevation far from the view's level
+    abstains, though the title alone could not tell."""
+
+    def judge(self, lines, clause, parts, title=None):
+        view = reader_plan(lines, title)
+        inputs = at.unparsed_note_clauses(read_slab_notes(view))
+        self.assertEqual([(item.text, item.reader_reason, item.pieces) for item in inputs], [clause])
+        outcome = run(at.build_note_clause_task([view], thinking=at.THINKING), scripted(a2_answer({"c1": parts})))
+        return [(str(item.state), item.drop_reason) for item in outcome.items if item.item_id.startswith("c1")]
+
+    def test_withdrawn_clauses_stay_withdrawn(self):
+        d, a, ok = "dropped", "abstained", ("accepted", None)
+        K, E = "slab_thickness", "top_elevation"
+        unanswered = (a, at.NUMBER_UNANSWERED)
+        loose, no_rule = "not_fully_explained", "no_rule_matched"
+        cases = [
+            (("1.结构标高:7.750,卫生间降板50",), ("结构标高:7.750,卫生间降板50", loose, ("卫生间降板50",)), [part(E, "7.750")], [unanswered]),
+            (("1.结构标高:7.750;卫生间降板50;未注明板厚均为120",), ("结构标高:7.750;卫生间降板50;未注明板厚均为120", loose, ("卫生间降板50",)),
+             [part(E, "7.750"), part(K, "120")], [unanswered, unanswered]),
+            (("1.现浇板厚均为120;跨度大于4.5m时150",), ("现浇板厚均为120;跨度大于4.5m时150", loose, ("跨度大于4.5m时150",)),
+             [part(K, "120")], [unanswered]),
+            (("1.现浇板厚均为120,跨度大于4.5m时150",), ("现浇板厚均为120,跨度大于4.5m时150", loose, ("跨度大于4.5m时150",)),
+             [part(K, "120")], [unanswered]),
+            (("1.未注明板厚均为120,跨度大于4.5m的板150",), ("未注明板厚均为120,跨度大于4.5m的板150", loose, ("跨度大于4.5m的板150",)),
+             [part(K, "120")], [unanswered]),
+            (("1.卫生间板面标高7.700,建筑找坡",), ("卫生间板面标高7.700,建筑找坡", loose, ("建筑找坡",)),
+             [part(E, "7.700", "room", ["卫生间"])], [(a, at.READER_PIECE_UNANSWERED)]),
+            (("1.卫生间板面标高7.700,以建筑图为准",), ("卫生间板面标高7.700,以建筑图为准", loose, ("以建筑图为准",)),
+             [part(E, "7.700", "room", ["卫生间"])], [(d, at.RELATIVE_WITHOUT_BASE)]),
+            (("1.1-2轴高处板面标高8.350",), ("1-2轴高处板面标高8.350", loose, ("1-2轴高处板面标高8.350",)),
+             [part(E, "8.350", "axis_range", [], "1", "2")], [(d, at.SCOPE_NOT_PAIRED)]),
+            (("1.结构标高:7.750;平面图中未特殊注明的现浇板厚均为140", "2.卫生间降板50"), ("卫生间降板50", no_rule, ("卫生间降板50",)),
+             [part(E, "50", "room", ["卫生间"])], [(d, "value_pattern_mismatch")]),
+            (("1.卫生间处,板面标高7.700",), ("卫生间处,板面标高7.700", loose, ("卫生间处",)), [part(E, "7.700", "room", ["卫生间处"])], [ok]),
+            (("1.卫生间板面标高为H-0.050",), ("卫生间板面标高为H-0.050", no_rule, ("卫生间板面标高为H-0.050",)),
+             [part(E, "H-0.050", "room", ["卫生间"])], [ok]),
+        ]
+        for lines, clause, parts, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(self.judge(lines, clause, parts), expected)
+
+    def test_a_member_the_title_names_stays_withdrawn(self):
+        title = "标高7.750m处现浇板及雨篷板配筋图"
+        self.assertEqual(self.judge(("1.1-2轴雨篷板厚100",), ("1-2轴雨篷板厚100", "not_fully_explained", ("1-2轴雨篷板厚100",)),
+                                    [part("slab_thickness", "100", "axis_range", [], "1", "2")], title), [("dropped", at.SCOPE_NOT_PAIRED)])
+
+    def test_far_from_the_view_level_stays_far(self):
+        """主屋面… names no elevation, so A2 alone accepts the toilets at -0.050 on it; the
+        reader found the roof at 22.5 m."""
+
+        roof = "主屋面现浇板配筋图"
+        lines = ("1.屋面采用结构找坡,屋面标高见22.500-23.000;卫生间板面标高-0.050",)
+        clause = ("卫生间板面标高-0.050", "far_from_view_level", ("卫生间板面标高-0.050",))
+        toilet = [part("top_elevation", "-0.050", "room", ["卫生间"])]
+        self.assertEqual(self.judge(lines, clause, toilet, roof), [("abstained", at.FAR_FROM_VIEW_ELEVATION)])
+        view = reader_plan(lines, roof)
+        evaluation = at.NoteClauseInput(text=clause[0], handles=("FFFF1",), view_key=view.key, origin="evaluation")
+        outcome = run(at.build_note_clause_task([view], clauses=[evaluation], thinking=at.THINKING), scripted(a2_answer({"c1": toilet})))
+        self.assertEqual([(str(item.state), item.drop_reason) for item in outcome.items], [("accepted", None)])
 
 
 @NEEDS_PROJECT
