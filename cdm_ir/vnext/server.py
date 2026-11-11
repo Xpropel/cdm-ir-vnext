@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -1316,6 +1317,10 @@ def is_raw_media_payload(payload: Any) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     del argv
+    from cdm_ir.vnext.runtime import close_assist_jobs, enable_assist_prewarm
+
+    # Before serve(): the project prewarm BridgeApp starts may already submit assist jobs.
+    enable_assist_prewarm()
     try:
         server = serve()
     except FileNotFoundError as error:
@@ -1324,13 +1329,22 @@ def main(argv: list[str] | None = None) -> int:
     except BridgeError as error:
         print(f"bind failed: {error.message}", file=sys.stderr)
         return 2
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("desktop-bridge stopped", file=sys.stderr)
     finally:
         server.server_close()
+        close_assist_jobs()
     return 0
+
+
+def _exit_on_sigterm(signum: int, _frame: Any) -> None:
+    """``kill`` (dev.sh stops the bridge so) ends ``serve_forever`` through ``main``'s
+    ``finally``; the default action would end the process without it."""
+
+    raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":

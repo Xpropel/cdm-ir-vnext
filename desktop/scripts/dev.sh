@@ -90,6 +90,9 @@ export CADH_DEV_API="${CADH_DEV_API:-1}"
 # Background project prewarm at bridge boot: loading a real project runtime
 # takes tens of seconds, so warm it before the first chat message needs it.
 export CADH_PREWARM="${CADH_PREWARM:-1}"
+# Model assist (assist.resolve and the prewarm's background jobs): a project
+# still runs it only when its settings/project.json turns it on. Export 0 to opt out.
+export CDM_IR_ASSIST="${CDM_IR_ASSIST:-1}"
 
 resolve_py() {
   if [[ -n "${CADH_PYTHON:-}" ]]; then

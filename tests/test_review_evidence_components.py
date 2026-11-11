@@ -1796,7 +1796,7 @@ class BridgeFactRefTests(ComponentFixture):
 
         self.assertEqual(
             PER_REF_FACT_CHECK_CAPABILITIES,
-            frozenset({RECORD_ID, "extract.column_extractor", "extract.slab_extractor"}),
+            frozenset({RECORD_ID, "extract.column_extractor", "extract.slab_extractor", "assist.resolve"}),
         )
         value = self.invoke({"fact_refs": [FACT_MISSING]}, capability_id="ground.query")
         self.assertEqual(value["error"]["code"], "not_found", value)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from cdm_ir.capabilities.assist_tools import assist_resolve_spec, executors as assist_executors
 from cdm_ir.capabilities.column_slab_tools import column_extractor_spec, slab_extractor_spec
 from cdm_ir.capabilities.compute_tools import compute_executors
 from cdm_ir.capabilities.envelope import (
@@ -501,6 +502,7 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "ui.reveal_findings",
     "ui.catalog.documents",
     "plan.locate",
+    "assist.resolve",
 )
 
 _EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
@@ -548,12 +550,14 @@ def build_full_catalog(
     plan_inbox: Any | None = None,
     findings_store: Any | None = None,
     compiler_outputs_dir: Any | None = None,
+    assist: Any | None = None,
 ) -> CapabilityRegistry:
     del view_scope, view_renderer
     del validation_engine, validation_context_resolver
     bound = {
         **extract_executors(
             index, intake_port=intake_port, compiler_outputs_dir=compiler_outputs_dir,
+            assist_overlay=assist.overlay(index=index) if assist is not None else None,
         ),
         **compute_executors(),
         **plan_executors(index, plan_inbox=plan_inbox),
@@ -570,6 +574,7 @@ def build_full_catalog(
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
         ),
+        **assist_executors(assist),
         **dict(executors or {}),
     }
     for spec, disposition, enabled_hint in _catalog_specs():
@@ -672,6 +677,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((_findings_list_spec(page_policy(LIST_LIMIT_MAX)), "llm", True))
     rows.append((_catalog_documents_spec(review_policy), "llm", True))
     rows.append((_plan_locate_spec(page_policy(LOCATE_LIMIT_MAX)), "llm", True))
+    rows.append((assist_resolve_spec(), "llm", True))
     return tuple(rows)
 
 

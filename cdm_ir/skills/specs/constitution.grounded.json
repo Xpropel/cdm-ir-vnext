@@ -91,7 +91,8 @@
     "review.findings.list",
     "ui.reveal_findings",
     "ui.catalog.documents",
-    "plan.locate"
+    "plan.locate",
+    "assist.resolve"
   ],
   "forbidden_inferences": ["invented coordinate", "invented member mark", "default height or material", "image input or output", "silent certainty from missing evidence", "citing plan_param as drawing section"],
   "output_schema": {"type": "object", "required": ["status", "answer", "citations"], "properties": {"status": {"enum": ["completed", "unknown", "draft"]}, "answer": {"type": "string"}, "citations": {"type": "array", "items": {"type": "string"}}, "answer_kind": {"type": "string", "enum": ["chat", "grounded"]}}},

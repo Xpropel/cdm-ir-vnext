@@ -1475,6 +1475,7 @@ const TOOL_TITLES: Readonly<Record<string, string>> = {
   "deterministic.compute.rectilinear_cells": "矩形单元计算",
   "governance.validate": "规则校验",
   "workspace.compose": "组装构件草稿",
+  "assist.resolve": "模型辅助判读",
   "view.2d.descriptor": "视图：二维就绪",
   "view.3d.readiness": "视图：三维就绪",
   "view.answer.citations": "视图：回答引用",
@@ -1589,6 +1590,13 @@ export function summarizeToolArgs(name: string, argsRaw: string): string {
     return [args.drawing_id ? `图纸 ${String(args.drawing_id)}` : "", findings ? `${findings} 条问题` : ""]
       .filter(Boolean).join(" · ");
   }
+  if (capabilityId === ASSIST_RESOLVE_ID) {
+    const refs = listLength(args.fact_refs);
+    return joined(
+      refs ? `${refs} 个候选` : assistTaskLabel(args.task) || "辅助任务",
+      args.drawing_id && `图纸 ${String(args.drawing_id)}`,
+    );
+  }
   return "";
 }
 
@@ -1609,7 +1617,214 @@ export function errorCodeLabel(code: string): string {
   return labelOf(ERROR_CODE_LABELS, code);
 }
 
+const ASSIST_RESOLVE_ID = "assist.resolve";
+
+const ASSIST_TASK_LABELS: Readonly<Record<string, string>> = {
+  "structure.level_alias": "标高名称归并",
+  "structure.slab_note_clause": "板说明条款拆解",
+};
+
+/** Reasons said in their own sentence; any other reads as its status (ASSIST_STATUS_TEXTS). */
+const ASSIST_REASON_TEXTS: Readonly<Record<string, string>> = {
+  project_budget: "这版图纸的模型辅助额度已用完，图纸重新入库后恢复",
+  session_quota: "本次对话的模型辅助额度已用完",
+  drawings_changed: "图纸已重新入库，按旧图纸进行的判读已停止",
+  answered_before: "之前已判读过，没有可采纳的提案",
+  nothing_to_ask: "没有需要模型判读的内容",
+  no_drawings: "还没有可读的图纸数据",
+  store_failed: "提案已核对，但没能存入工作区",
+  budget_too_small_for_level: "这项判读放不进一次工具调用，本次没有运行",
+  assist_not_wired: "本项目没有接入模型辅助，本次没有调用模型",
+};
+
+const ASSIST_STATUS_TEXTS: Readonly<Record<string, string>> = {
+  disabled: "模型辅助未开启，本次没有调用模型",
+  unavailable: "模型服务暂不可用，本次没有判读结果",
+  budget_exhausted: "模型辅助额度已用完",
+  timeout: "模型判读超时或被中断",
+  invalid_output: "模型的回答没通过代码核对，已丢弃",
+  error: "辅助任务出错，本次没有判读结果",
+  completed: "模型没有给出能通过核对的结论",
+  partial: "模型没有给出能通过核对的结论",
+};
+
+const ASSIST_CHIP_LABELS: Readonly<Record<string, string>> = {
+  running: "判读中",
+  partial: "部分完成",
+  disabled: "未开启",
+  unavailable: "不可用",
+  budget_exhausted: "额度用完",
+  timeout: "超时",
+  invalid_output: "已丢弃",
+};
+
+const ASSIST_COUNT_LABELS: ReadonlyArray<readonly [key: string, label: string]> = [
+  ["accepted", "采纳"],
+  ["abstained", "弃权"],
+  ["dropped", "未通过核对"],
+  ["unverifiable", "原文无法核对"],
+  ["not_attempted", "未作答"],
+];
+
+const ASSIST_SUBJECT_LABELS: Readonly<Record<string, string>> = {
+  proposed: "已给提案",
+  running: "判读中",
+  abstained: "模型弃权",
+  dropped: "未通过核对",
+  unverifiable: "原文无法核对",
+  no_proposal: "无可采纳提案",
+  not_found: "不在图纸事实中",
+  no_assist_task: "没有对应的辅助任务",
+};
+
+const ASSIST_FLAG_LABELS: Readonly<Record<string, string>> = {
+  architectural_elevation: "建筑标高",
+  implausible_thickness: "板厚超出常见范围",
+  scope_unlocated: "范围未在本图标出",
+};
+
+const ASSIST_SCOPE_LABELS: Readonly<Record<string, string>> = {
+  default: "默认",
+};
+
+/** Said in the card's own lines, so not repeated from the warnings. */
+const ASSIST_COVERED_WARNING = /^(assist_running|assist_stopped|result_size_truncated)：/;
+
+function assistTaskLabel(value: unknown): string {
+  const tasks = Array.isArray(value) ? value : [value];
+  return [...new Set(tasks.map((task) => ownLabel(ASSIST_TASK_LABELS, task)).filter(Boolean))].join("、");
+}
+
+/** Never a countdown once the result stops asking for the same call: the extractors read it then. */
+function assistRunningText(assist: Record<string, unknown>): string {
+  const job = asRecord(assist.job);
+  const jobs = Number(job.jobs ?? 1);
+  const elsewhere = job.reason === "running_elsewhere" ? jobs : Number(job.running_elsewhere ?? 0);
+  const done = Number(job.done ?? 0);
+  const total = Number(job.total ?? 0);
+  const progress = total > 0 ? `（模型请求 ${done}/${total}）` : "";
+  const state = jobs > 1
+    ? `${jobs} 个判读任务在后台进行${progress}${elsewhere ? `，其中 ${elsewhere} 个另一进程正在判读` : ""}`
+    : elsewhere ? "另一进程正在判读" : `后台判读中${progress}`;
+  const poll = assist.poll_after_s;
+  return joined(
+    state,
+    typeof poll === "number" && poll > 0 ? `约 ${poll} 秒后可再取` : "结果会出现在下一次提取器调用里",
+  );
+}
+
+function assistOutcomeText(assist: Record<string, unknown>): string {
+  return ownLabel(ASSIST_REASON_TEXTS, assist.reason)
+    || ownLabel(ASSIST_STATUS_TEXTS, assist.status)
+    || ASSIST_STATUS_TEXTS.completed;
+}
+
+function assistCountsText(assist: Record<string, unknown>): string {
+  const counts = asRecord(assist.counts);
+  const parts = ASSIST_COUNT_LABELS
+    .filter(([key]) => Number(counts[key] ?? 0) > 0)
+    .map(([key, label]) => `${label} ${Number(counts[key])}`);
+  if (!parts.length) return "";
+  const requested = Number(counts.requested ?? 0);
+  return joined(requested > 0 ? `判读 ${requested} 项` : "", ...parts);
+}
+
+function assistSubjectsText(data: Record<string, unknown>): string {
+  const subjects = asObjectList(data, ["subjects"]);
+  if (!subjects.length) return "";
+  const tally = new Map<string, number>();
+  for (const row of subjects) {
+    const label = ownLabel(ASSIST_SUBJECT_LABELS, row.state) || "其他";
+    tally.set(label, (tally.get(label) ?? 0) + 1);
+  }
+  return `候选 ${subjects.length} 个：${[...tally].map(([label, count]) => `${label} ${count}`).join(" · ")}`;
+}
+
+/** A binding scope written as bare axis labels, such as 9-10 or 1-2/A-G. */
+const AXIS_LABELS_ONLY = /^[A-Za-z0-9]+(?:[-–~～][A-Za-z0-9]+)?(?:\/[A-Za-z0-9]+(?:[-–~～][A-Za-z0-9]+)?)*$/;
+
+function levelAliasGist(answer: Record<string, unknown>): string {
+  const named = `${String(answer.mark ?? "").trim()}${answer.name ? `「${String(answer.name).trim()}」` : ""}`;
+  const value = present(answer.value_text) ? String(answer.value_text) : levelText(answer.value_m);
+  const candidates = textList(answer.value_texts).length ? textList(answer.value_texts) : textList(
+    (Array.isArray(answer.values_m) ? answer.values_m : []).map(levelText),
+  );
+  const range = answer.axis_from && answer.axis_to ? `${String(answer.axis_from)}–${String(answer.axis_to)} 轴` : "";
+  const scope = String(answer.binding_scope ?? "").trim();
+  return joined(
+    named,
+    value ? `标高 ${value}` : candidates.length ? `未取定，候选 ${candidates.join("、")}` : "",
+    scope ? `范围 ${scope}${AXIS_LABELS_ONLY.test(scope) ? " 轴" : ""}` : range && `范围 ${range}`,
+    present(answer.note) && clip(String(answer.note).trim()),
+  );
+}
+
+function slabClauseGist(answer: Record<string, unknown>): string {
+  const labels = textList(asRecord(answer.axis_range).labels);
+  const scope = labels.length === 2
+    ? `${labels[0]}–${labels[1]} 轴`
+    : textList(answer.scope_texts).join("、") || ownLabel(ASSIST_SCOPE_LABELS, answer.scope_kind);
+  const value = String(answer.value_text ?? "").trim();
+  return joined(
+    `${ownLabel(SLAB_QUANTITY_LABELS, answer.quantity) || "数值"}${value ? ` ${value}` : ""}`,
+    scope && `范围 ${scope}`,
+    answer.applies === false && "未套用",
+    present(answer.clause_text) && `「${clip(cadText(answer.clause_text))}」`,
+  );
+}
+
+/** One proposal as its drawing and gist; never its ref, subject or evidence handles. */
+function assistProposalLine(row: Record<string, unknown>): string {
+  const answer = asRecord(row.answer);
+  const gist = row.task === "structure.level_alias"
+    ? levelAliasGist(answer)
+    : row.task === "structure.slab_note_clause"
+      ? slabClauseGist(answer)
+      : quoted(asObjectList(row, ["evidence"]).map((item) => clip(cadText(item.text))).filter(Boolean).slice(0, 1));
+  const flags = textList(row.flags).map((flag) => ownLabel(ASSIST_FLAG_LABELS, flag)).filter(Boolean);
+  return joined(String(answer.formal_number ?? "").trim() || sheetOf(row), gist || "1 条提案", ...flags);
+}
+
+/** The assist.resolve card: its state, then the proposals' gists. No status word, task id or ref in English. */
+function formatAssistLines(data: Record<string, unknown> | null | undefined): string[] {
+  if (!data) return [];
+  const assist = asRecord(data.assist);
+  const proposals = asObjectList(data, ["proposals"]);
+  const label = assistTaskLabel(assist.task ?? asObjectList(data, ["runs"]).map((row) => row.task));
+  const running = assist.status === "running";
+  const head = running
+    ? assistRunningText(assist)
+    : proposals.length
+      ? `${proposals.length} 条提案已逐字核对（不是图纸事实）`
+      : assistOutcomeText(assist);
+  const lines = [joined(label, head)];
+  if (running && proposals.length) lines.push(`已核对的提案 ${proposals.length} 条（不是图纸事实）`);
+  const tally = assistCountsText(assist) || assistSubjectsText(data);
+  if (tally) lines.push(tally);
+  const calls = Number(assist.model_calls ?? 0);
+  if (calls > 0) lines.push(`本次请求模型 ${calls} 次`);
+  else if (proposals.length) lines.push("读取已存结果，未再请求模型");
+  lines.push(...proposals.map(assistProposalLine));
+  const pending = Number(asRecord(data.pending).count ?? 0);
+  if (pending > 0) lines.push(`还有 ${pending} 张图待处理`);
+  return lines;
+}
+
+const TRUNCATED_COUNTS = /^(\d+)\/(\d+) · /;
+
+function formatAssistOut(parsed: ParsedEnvelope): string {
+  const lines: string[] = [];
+  if (parsed.errorCode) lines.push(errorCodeLabel(parsed.errorCode));
+  if (parsed.recoveryHint) lines.push(parsed.recoveryHint);
+  lines.push(...formatAssistLines(parsed.data));
+  const truncated = TRUNCATED_COUNTS.exec(parsed.countsLine);
+  if (truncated) lines.push(`共 ${truncated[2]} 条提案，只列出前 ${truncated[1]} 条，其余已存入工作区`);
+  lines.push(...parsed.warnings.filter((warning) => !ASSIST_COVERED_WARNING.test(warning)).map(warningText));
+  return lines.join("\n");
+}
+
 export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
+  if (parsed.capabilityId === ASSIST_RESOLVE_ID) return formatAssistOut(parsed);
   const resolveLines = parsed.capabilityId === "ui.selection.resolve"
     ? formatSelectionHitLines(parsed.data)
     : [];
@@ -1680,6 +1895,12 @@ export function resolveCardSummary(parsed: ParsedEnvelope | null, fallback = "")
     if (line) return line;
     if (parsed.status === "empty") return REVIEW_EMPTY_COPY[parsed.capabilityId];
   }
+  // Its backend summary names the task by id.
+  if (parsed.capabilityId === ASSIST_RESOLVE_ID) {
+    return formatAssistLines(parsed.data)[0]
+      || joined(parsed.errorCode && errorCodeLabel(parsed.errorCode), parsed.recoveryHint)
+      || fallback;
+  }
   return parsed.summary || fallback;
 }
 
@@ -1704,6 +1925,11 @@ const STATUS_CHIP_LABELS: Readonly<Record<string, string>> = {
 /** Chip text for a raw envelope / card status; a truncated page is not a failure. */
 export function statusChipLabel(status: string, parsed: ParsedEnvelope | null = null): string {
   const key = status.trim().toLowerCase();
+  // A job still running comes back as an empty envelope; "无结果" would say it found nothing.
+  if (parsed?.capabilityId === ASSIST_RESOLVE_ID && parsed.status !== "error") {
+    const chip = ownLabel(ASSIST_CHIP_LABELS, asRecord(parsed.data?.assist).status);
+    if (chip) return chip;
+  }
   if (key === "truncated") return truncatedLabel(parsed?.nextPage === true);
   return STATUS_CHIP_LABELS[key] ?? status;
 }

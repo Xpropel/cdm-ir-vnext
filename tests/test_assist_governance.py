@@ -483,15 +483,18 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(names, {"fact_refs", "task", "drawing_id"})
         self.assertFalse(assist_resolve_spec().input_schema.get("additionalProperties", True))
 
-    def test_catalog_unchanged_until_int0_wires_the_services(self) -> None:
-        import inspect
-
-        with tempfile.TemporaryDirectory(prefix="assist-catalog-") as tmp:
-            runtime = ProjectRuntime.initialize(Path(tmp) / "project", PROJECT)
-            ids = {spec.capability_id for spec in runtime.capability_registry().specs()}
-        takes = "assist" in inspect.signature(build_full_catalog).parameters
-        if not takes:
-            self.assertNotIn(ASSIST_RESOLVE_ID, ids)
+    def test_the_project_catalog_registers_assist_resolve_on_the_runtimes_services(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="assist-catalog-")
+        self.addCleanup(tmp.cleanup)
+        runtime = ProjectRuntime.initialize(Path(tmp.name) / "project", PROJECT)
+        self.addCleanup(runtime.close)
+        catalog = runtime.capability_registry()
+        self.assertIn(ASSIST_RESOLVE_ID, {spec.capability_id for spec in catalog.specs()})
+        self.assertEqual(catalog.disposition(ASSIST_RESOLVE_ID), "llm")
+        executor = catalog.resolve(ASSIST_RESOLVE_ID, assist_resolve_spec().version)[1]
+        self.assertIs(executor.assist, runtime.assist_services())
+        bare = build_full_catalog(CapabilityRegistry())
+        self.assertIsNone(bare.resolve(ASSIST_RESOLVE_ID, assist_resolve_spec().version)[1].assist)
 
 
 if __name__ == "__main__":

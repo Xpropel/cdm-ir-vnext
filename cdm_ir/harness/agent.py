@@ -34,6 +34,7 @@ from .admission import (
     admit_emitted_fact_refs,
     admit_tool_result_ref,
     allows_zero_citation_completed,
+    asks_same_call_again,
     evidence_insufficient_guidance,
     has_fact_assertion_field,
     looks_like_project_fact_assertion,
@@ -525,7 +526,12 @@ class SupervisorAgent:
                             f"受控工具 {call.tool_name} 执行失败，未产生推测结果。", ()
                         )
                     cite_ref = tool_result_cite_ref(call.call_id)
-                    cite_ref_by_signature.setdefault(signature, cite_ref)
+                    returned = result.output or {}
+                    if asks_same_call_again(returned.get("result", returned)):
+                        consecutive_identical_calls = 0
+                        cite_ref_by_signature.pop(signature, None)
+                    else:
+                        cite_ref_by_signature.setdefault(signature, cite_ref)
                     visible = _visible_tool_result(result, cite_ref)
                     self._event(header, turn_id, step_id, EventType.TOOL_RESULT, {
                         "tool_result": visible, "attempt": attempt + 1

@@ -21,6 +21,7 @@ from cdm_ir.ground.index.sqlite_index import canonical_drawing_ref, drawing_key
 from cdm_ir.harness.admission import (
     REPEATED_IDENTICAL_CALL_LIMIT,
     REPEATED_IDENTICAL_CALL_MESSAGE,
+    asks_same_call_again,
     tool_call_signature,
 )
 from cdm_ir.harness.runtime import extract_fact_refs, is_fact_ref
@@ -60,6 +61,7 @@ PER_REF_FACT_CHECK_CAPABILITIES = frozenset({
     "review.findings.record",
     "extract.column_extractor",
     "extract.slab_extractor",
+    "assist.resolve",
 })
 INDEX_NOT_REFRESHED_WARNING = (
     "index_not_refreshed：Ground 索引这次没有刷新成功，本次返回的 fact_ref 在之后的调用里"
@@ -174,25 +176,45 @@ def invoke_error(code: str, message: str) -> dict[str, Any]:
     }
 
 
+def signature(capability_id: str, arguments: Mapping[str, Any] | None, *, drawing: str | None = None) -> str:
+    """The repeat guard's key of a call, made from the arguments as sent (before any trimming).
+
+    ``drawing`` is the one reads look at: the same call on another drawing is no repeat.
+    """
+
+    key = tool_call_signature(capability_id, arguments)
+    return key if drawing is None else f"{key}@{drawing}"
+
+
 class InvokeRepeatGuard:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._last: dict[str, tuple[str, int]] = {}
 
     def is_repeated(
-        self, session_id: str, capability_id: str, arguments: Mapping[str, Any],
+        self, session_id: str, call: str, arguments: Mapping[str, Any] | None = None,
         *, drawing: str | None = None,
     ) -> bool:
-        """``drawing`` is the one reads look at: the same call on another drawing is no repeat."""
+        """``call`` is the call's :func:`signature`, or its capability id when ``arguments`` are given."""
 
-        signature = tool_call_signature(capability_id, arguments)
-        if drawing is not None:
-            signature = f"{signature}@{drawing}"
+        key = call if arguments is None else signature(call, arguments, drawing=drawing)
         with self._lock:
             last, count = self._last.get(session_id, ("", 0))
-            count = count + 1 if last == signature else 1
-            self._last[session_id] = (signature, count)
+            count = count + 1 if last == key else 1
+            self._last[session_id] = (key, count)
             return count >= REPEATED_IDENTICAL_CALL_LIMIT
+
+    def note_result(self, session_id: str, key: str, result: Any) -> None:
+        """A result that asks for the same call again makes that call a poll: its count starts over.
+
+        ``key`` must be the one :meth:`is_repeated` counted.
+        """
+
+        if not asks_same_call_again(result):
+            return
+        with self._lock:
+            if self._last.get(session_id, ("", 0))[0] == key:
+                self._last[session_id] = (key, 0)
 
 
 _REPEAT = InvokeRepeatGuard()
@@ -320,7 +342,8 @@ def _invoke_capability_impl(
     display = hub.display.port()
     read_drawing = drawing_key(_canvas_drawing_id(display, session.project_id) or session.drawing_id)
     guard = repeat_guard or _REPEAT
-    if guard.is_repeated(session.session_id, capability_id, arguments, drawing=read_drawing):
+    call_key = signature(capability_id, arguments, drawing=read_drawing)
+    if guard.is_repeated(session.session_id, call_key):
         return invoke_ok(wrap_error(
             capability_id, "repeated_identical_call", REPEATED_IDENTICAL_CALL_MESSAGE,
             recovery_hint="结果已在上下文，请引用已有 toolresult，换参数或换工具。",
@@ -458,6 +481,7 @@ def _invoke_capability_impl(
         warning = _refresh_ground_index(runtime, capability_id)
         if warning:
             result.setdefault("warnings", []).append(warning)
+    guard.note_result(session.session_id, call_key, result)
     return invoke_ok(result)
 
 

@@ -1064,4 +1064,169 @@ assert.equal(formatEnvelopeOut(emptySlab), "这张图没有板区格；换 resul
 const refsOnly = wireEnvelope("extract_slab_extractor", { result_kind: "fact_refs", items: [{ fact_ref: "ground.other:1@1" }] });
 assert.match(formatEnvelopeOut(refsOnly), /"result_kind": "fact_refs"/);
 
+// assist.resolve: the card says the job's state in Chinese, never a task id, a ref or an English status word.
+const NO_ASSIST_INTERNALS = /structure\.|proposal|subject|cad:|workspace|ground\.|job-|running|completed|accepted|abstained|elsewhere|[a-z]+_[a-z]+/;
+const ASSIST_SUMMARY = "structure.level_alias：模型判读正在后台进行。";
+function assistEnvelope(assist, extra = {}, data = {}) {
+  return wireEnvelope("assist_resolve", { assist, ...data }, {
+    status: "empty", summary: ASSIST_SUMMARY, counts: { total: 0, returned: 0, truncated: false }, ...extra,
+  });
+}
+function runningAssist(job, poll) {
+  return assistEnvelope({
+    status: "running", task: "structure.level_alias", job, model_calls: 0, ...(poll === undefined ? {} : { poll_after_s: poll }),
+  }, {}, { recovery_hint: "模型判读正在后台进行；稍后用同样的参数再调取回结果，期间可以先做别的。" });
+}
+assert.equal(toolTitle("assist_resolve"), "模型辅助判读");
+assert.equal(canonicalCapabilityId("assist_resolve"), "assist.resolve");
+
+const polled = runningAssist({ job_id: "job-1a2b", state: "running", done: 0, total: 1, eta_s: 115 }, 115);
+assert.equal(resolveCardSummary(polled, "fallback"), "标高名称归并 · 后台判读中（模型请求 0/1） · 约 115 秒后可再取");
+assert.equal(formatEnvelopeOut(polled), "标高名称归并 · 后台判读中（模型请求 0/1） · 约 115 秒后可再取");
+assert.equal(statusChipLabel(polled.rawStatus, polled), "判读中", "a running job is not 无结果");
+// Once the session may wait no more the result stops asking for the call: no countdown then.
+const unpolled = runningAssist({ job_id: "job-1a2b", state: "running", done: 0, total: 1, eta_s: 60 });
+assert.equal(resolveCardSummary(unpolled, "fallback"), "标高名称归并 · 后台判读中（模型请求 0/1） · 结果会出现在下一次提取器调用里");
+assert.doesNotMatch(formatEnvelopeOut(unpolled), /秒/);
+assert.equal(
+  resolveCardSummary(runningAssist({ state: "running", reason: "running_elsewhere" }, 60), "fallback"),
+  "标高名称归并 · 另一进程正在判读 · 约 60 秒后可再取",
+);
+assert.equal(
+  resolveCardSummary(runningAssist({ jobs: 3, state: "running", done: 1, total: 4, running_elsewhere: 1, eta_s: 100 }), "fallback"),
+  "标高名称归并 · 3 个判读任务在后台进行（模型请求 1/4），其中 1 个另一进程正在判读 · 结果会出现在下一次提取器调用里",
+);
+for (const envelope of [polled, unpolled]) assert.doesNotMatch(formatEnvelopeOut(envelope), NO_ASSIST_INTERNALS);
+
+// One sentence per reason the job could not run; the chip names the state.
+for (const [assist, line, chip] of [
+  [{ status: "budget_exhausted", reason: "project_budget" }, "这版图纸的模型辅助额度已用完，图纸重新入库后恢复", "额度用完"],
+  [{ status: "budget_exhausted", reason: "session_quota" }, "本次对话的模型辅助额度已用完", "额度用完"],
+  [{ status: "unavailable", reason: "provider_error" }, "模型服务暂不可用，本次没有判读结果", "不可用"],
+  [{ status: "timeout", reason: "drawings_changed" }, "图纸已重新入库，按旧图纸进行的判读已停止", "超时"],
+  [{ status: "disabled", reason: "task_disabled" }, "模型辅助未开启，本次没有调用模型", "未开启"],
+  [{ status: "completed", reason: "answered_before" }, "之前已判读过，没有可采纳的提案", "无结果"],
+  [{ status: "unavailable", reason: "assist_not_wired" }, "本项目没有接入模型辅助，本次没有调用模型", "不可用"],
+]) {
+  const envelope = assistEnvelope({ task: "structure.level_alias", model_calls: 0, ...assist });
+  assert.equal(resolveCardSummary(envelope, "fallback"), `标高名称归并 · ${line}`, assist.reason);
+  assert.equal(statusChipLabel(envelope.rawStatus, envelope), chip, assist.reason);
+  assert.doesNotMatch(formatEnvelopeOut(envelope), NO_ASSIST_INTERNALS);
+}
+assert.equal(resolveCardSummary(assistEnvelope({ status: "completed", reason: "nothing_to_ask", model_calls: 0 }), "fallback"), "没有需要模型判读的内容");
+
+// Completed: how many proposals, then each one's gist, without refs, handles or the task id.
+const proposals = [
+  {
+    proposal_ref: "workspace.assist-proposal:9f2c@1", task: "structure.level_alias", subject_ref: "cad:84194:5E7B3",
+    provenance: "llm_assisted_unverified", drawing_id: "84194", flags: ["architectural_elevation"],
+    answer: {
+      unit: "column_row", drawing_id: "84194", formal_number: "08/33", handles: ["5E7B3"], name: "顶层", name_key: "顶层",
+      level_id: "L07", value_m: 22.45, value_text: "22.450", mark: "KZ-1", axis_from: "C", axis_to: "D", binding_scope: "C-D轴",
+    },
+    evidence: [{ ref: "cad:84194:5E7B3", text: "顶层" }],
+  },
+  {
+    proposal_ref: "workspace.assist-proposal:77aa@1", task: "structure.level_alias", subject_ref: "cad:84194:5E7C0",
+    answer: { formal_number: "08/33", name: "屋面", mark: "KZ-36", candidates: ["L09", "L10"], values_m: [7.75, 8.95], note: "柱位分属两个绑定的轴范围" },
+  },
+  {
+    proposal_ref: "workspace.assist-proposal:1b3d@1", task: "structure.slab_note_clause", subject_ref: "cad:84207:2A11",
+    flags: ["scope_unlocated"],
+    answer: {
+      formal_number: "16/33", quantity: "thickness_mm", value_text: "150", scope_kind: "axis_range", scope_texts: ["C-D轴"],
+      axis_range: { labels: ["C", "D"], orientation: "horizontal" }, clause_text: "C-D轴间板厚150", applies: true,
+    },
+  },
+];
+const completed = wireEnvelope("assist_resolve", {
+  assist: {
+    status: "completed", task: ["structure.level_alias", "structure.slab_note_clause"], model: "deepseek-v4-pro",
+    counts: { requested: 4, accepted: 2, abstained: 1, dropped: 1, not_attempted: 0, unverifiable: 0 },
+    dropped_reasons: { value_not_verbatim: 1 }, cache: { hits: 0, misses: 1 }, call_refs: ["assist-call:1"], model_calls: 1,
+  },
+  runs: [{ task: "structure.level_alias", status: "completed", counts: { accepted: 2 }, model_calls: 1, proposals: 2 }],
+  proposals,
+}, {
+  summary: "structure.level_alias、structure.slab_note_clause：3 条模型提案已逐字核对并存入工作区（不是图纸事实）。",
+  counts: { total: 3, returned: 3, truncated: false },
+  warnings: ["assist_subject_side：1 条提案的主体不属于本任务这一侧（方案/图纸），未存储。"],
+});
+const completedOut = formatEnvelopeOut(completed);
+assert.deepEqual(completedOut.split("\n"), [
+  "标高名称归并、板说明条款拆解 · 3 条提案已逐字核对（不是图纸事实）",
+  "判读 4 项 · 采纳 2 · 弃权 1 · 未通过核对 1",
+  "本次请求模型 1 次",
+  "08/33 · KZ-1「顶层」 · 标高 22.450 · 范围 C-D轴 · 建筑标高",
+  "08/33 · KZ-36「屋面」 · 未取定，候选 7.750、8.950 · 柱位分属两个绑定的轴范围",
+  "16/33 · 板厚 150 · 范围 C–D 轴 · 「C-D轴间板厚150」 · 范围未在本图标出",
+  "1 条提案的主体不属于本任务这一侧（方案/图纸），未存储。",
+]);
+assert.doesNotMatch(completedOut, NO_ASSIST_INTERNALS);
+assert.equal(resolveCardSummary(completed, "fallback"), "标高名称归并、板说明条款拆解 · 3 条提案已逐字核对（不是图纸事实）");
+assert.equal(statusChipLabel(completed.rawStatus, completed), "完成");
+
+// Read back from the store; the rest of a truncated answer is in the workspace, said once.
+const stored = wireEnvelope("assist_resolve", {
+  assist: { status: "completed", task: "structure.level_alias", reason: "answered_before", model_calls: 0 },
+  proposals: proposals.slice(0, 1),
+  pending: { count: 2, drawing_ids: ["84195", "84196"], reason: "max_calls" },
+}, {
+  status: "truncated",
+  counts: { total: 4, returned: 1, truncated: true },
+  warnings: [
+    "result_size_truncated：本次 4 条提案只返回前 1 条，全部已存入工作区；提取器会经叠加层读到全部已存提案，不必为此再调本工具。",
+    "assist_stopped：max_calls，其余 2 张图本次未处理；继续使用确定性结果，不要重试。",
+  ],
+});
+assert.deepEqual(formatEnvelopeOut(stored).split("\n"), [
+  "标高名称归并 · 1 条提案已逐字核对（不是图纸事实）",
+  "读取已存结果，未再请求模型",
+  "08/33 · KZ-1「顶层」 · 标高 22.450 · 范围 C-D轴 · 建筑标高",
+  "还有 2 张图待处理",
+  "共 4 条提案，只列出前 1 条，其余已存入工作区",
+]);
+assert.equal(statusChipLabel(stored.rawStatus, stored), "还有更多");
+// A scope given as bare axis labels reads as axes; one already worded stays as written.
+const bareScope = wireEnvelope("assist_resolve", {
+  assist: { status: "completed", task: "structure.level_alias", reason: "answered_before", model_calls: 0 },
+  proposals: [
+    { task: "structure.level_alias", answer: { formal_number: "11/33", mark: "KZ-34", name: "楼梯屋面", value_text: "31.600", binding_scope: "9-10" } },
+    { task: "structure.level_alias", answer: { formal_number: "29/33", name: "屋面", value_text: "28.250", binding_scope: "9-10/A-G" } },
+    { task: "structure.level_alias", answer: { formal_number: "28/33", name: "屋面", value_text: "22.500", binding_scope: "主楼部分" } },
+  ],
+});
+assert.deepEqual(formatEnvelopeOut(bareScope).split("\n").slice(2), [
+  "11/33 · KZ-34「楼梯屋面」 · 标高 31.600 · 范围 9-10 轴",
+  "29/33 · 「屋面」 · 标高 28.250 · 范围 9-10/A-G 轴",
+  "28/33 · 「屋面」 · 标高 22.500 · 范围 主楼部分",
+]);
+
+// Candidates asked by fact_refs: a tally of what became of them.
+const subjects = assistEnvelope({ status: "completed", task: "drawing.candidate_resolve", model_calls: 1 }, {}, {
+  subjects: [
+    { fact_ref: "ground.drawing-candidate:01@1", state: "proposed" },
+    { fact_ref: "ground.drawing-candidate:02@1", state: "abstained" },
+    { fact_ref: "ground.drawing-candidate:03@1", state: "not_found" },
+    { fact_ref: "ground.drawing-candidate:04@1", state: "brand_new_state" },
+  ],
+});
+assert.deepEqual(formatEnvelopeOut(subjects).split("\n"), [
+  "模型没有给出能通过核对的结论",
+  "候选 4 个：已给提案 1 · 模型弃权 1 · 不在图纸事实中 1 · 其他 1",
+  "本次请求模型 1 次",
+]);
+
+// A refused call reads as its error; the arguments name the task in Chinese while the call runs.
+const repeatedAssist = wireEnvelope("assist_resolve", null, {
+  ok: false, status: "error", summary: "assist.resolve：重复调用。",
+  error: { code: "repeated_identical_call", recovery_hint: "结果已在上下文，请引用已有 toolresult，换参数或换工具。" },
+});
+assert.equal(resolveCardSummary(repeatedAssist, "fallback"), "重复的相同调用 · 结果已在上下文，请引用已有 toolresult，换参数或换工具。");
+assert.equal(statusChipLabel(repeatedAssist.rawStatus, repeatedAssist), "出错");
+assert.equal(summarizeToolArgs("assist_resolve", JSON.stringify({ task: "structure.level_alias" })), "标高名称归并");
+assert.equal(summarizeToolArgs("assist_resolve", JSON.stringify({ task: "structure.slab_note_clause", drawing_id: "16/33" })), "板说明条款拆解 · 图纸 16/33");
+assert.equal(summarizeToolArgs("assist_resolve", JSON.stringify({ fact_refs: ["ground.drawing-candidate:01@1", "ground.drawing-candidate:02@1"] })), "2 个候选");
+assert.equal(summarizeToolArgs("assist_resolve", JSON.stringify({ task: "drawing.brand_new" })), "辅助任务");
+
 

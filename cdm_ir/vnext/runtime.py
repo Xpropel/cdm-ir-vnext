@@ -29,6 +29,16 @@ def assist_prewarm_enabled() -> bool:
     return _ASSIST_PREWARM_PID is not None and _ASSIST_PREWARM_PID == os.getpid()
 
 
+def close_assist_jobs() -> None:
+    """Stops every background assist job of this process and journals it ``interrupted``,
+    for a bridge shutting down; the ``atexit`` hook of the job tables does the same, but
+    a SIGTERM that is not turned into ``SystemExit`` skips it."""
+
+    from cdm_ir.llm.assist import close_all_jobs
+
+    close_all_jobs()
+
+
 _BUILDING_MODEL_IMPORT_LOCKS: dict[str, threading.Lock] = {}
 _BUILDING_MODEL_IMPORT_LOCKS_GUARD = threading.Lock()
 
@@ -1288,5 +1298,6 @@ __all__ = [
     "ProjectLayout",
     "ProjectRuntime",
     "assist_prewarm_enabled",
+    "close_assist_jobs",
     "enable_assist_prewarm",
 ]

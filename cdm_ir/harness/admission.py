@@ -161,6 +161,18 @@ def tool_call_signature(tool_name: str, arguments: Mapping[str, Any] | None) -> 
     })
 
 
+def asks_same_call_again(result: Any) -> bool:
+    """A result that asks for the same call later (``data.assist.poll_after_s``): the next one is a poll, not a repeat.
+
+    ``assist.resolve`` stops offering it once the session's wait budget is spent, so polling cannot loop.
+    """
+
+    data = result.get("data") if isinstance(result, Mapping) else None
+    assist = data.get("assist") if isinstance(data, Mapping) else None
+    poll = assist.get("poll_after_s") if isinstance(assist, Mapping) else None
+    return isinstance(poll, int) and not isinstance(poll, bool) and poll >= 0
+
+
 def has_fact_assertion_field(output: Mapping[str, Any]) -> bool:
     for key in FACT_ASSERTION_KEYS:
         value = output.get(key)
@@ -554,6 +566,7 @@ __all__ = [
     "admit_emitted_fact_refs",
     "admit_tool_result_ref",
     "allows_zero_citation_completed",
+    "asks_same_call_again",
     "context_item_from_resolved_record",
     "evidence_insufficient_guidance",
     "extract_emitted_fact_refs",
