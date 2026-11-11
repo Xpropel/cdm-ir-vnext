@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.2.0",
+  "record_type": "AssistReplaySample",
+  "task": "drawing.candidate_resolve",
+  "prompt_version": "dcr-replay-1",
+  "request_hash": "sha256:288f526f8e85b0fce2780468a20dbc7cb4ae0e351a6957013aff8ef3c22b3405",
+  "model": "deepseek-flash",
+  "backend": "deepseek",
+  "reasoning_effort": "none",
+  "request_params": {},
+  "base_url": null,
+  "image_preparation": null,
+  "image_sha256": [],
+  "call": {
+    "thinking": "off",
+    "max_tokens": 4096
+  },
+  "request_identity": {
+    "wire": "chat-completions/1",
+    "base_url": "https://api.deepseek.com",
+    "params": {
+      "temperature": 0,
+      "thinking": {
+        "type": "disabled"
+      },
+      "stream": false,
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "max_tokens": 4096,
+    "json_instruction": "sha256:1eb6f5ab6851332d64ab419e8442f6c8dce35abf4cbeee378e20309d59cb8f14"
+  },
+  "recorded_at": "2026-11-11T00:16:58.698464+00:00",
+  "note": "synthetic WP0-2 core sample written by a scripted provider; no model was called",
+  "prompt": "请执行下面的受控候选消歧任务，并严格按输出Schema返回JSON：\n{\n  \"task\": \"drawing.candidate_resolve\",\n  \"prompt_version\": \"dcr-replay-1\",\n  \"instructions\": \"判断抗渗等级的取值位置；只能引用给出的证据。\",\n  \"rules\": [\n    \"每个 case 最多给一条决定；option_id 只能取该 case 的 options 里的 option_id，无法判断时填 \\\"unknown\\\"。\",\n    \"evidence_ids 只能取该 case 的 evidence 里的 evidence_id，至少一个。\",\n    \"value_policy 为 verbatim 的选项必须给 value_text，并用 value_from 指明取自哪条被引证据；其他选项 value_text 填 null。\",\n    \"value_text 原样抄写证据里完整的一项取值，连同正负号和字母前缀（如 \\\"-0.050\\\"、\\\"C30\\\"、\\\"P8\\\"），不要截取其中的数字片段。\",\n    \"带比较符或限定词的数（如 \\\"≥25\\\"、\\\"不小于25mm\\\"、\\\"约0.050\\\"、\\\"300以上\\\"）和范围的一端（如 \\\"22.500~23.000\\\" 里的任一个数）都不是确定的取值：option_id 填 \\\"unknown\\\"。\",\n    \"value_policy 为 label_in_evidence 的选项，其 label 必须出现在你引用的证据原文里。\",\n    \"case 给了 value_pattern 时，value_text 必须整体符合它。\",\n    \"note 不超过 40 字。\"\n  ],\n  \"candidates\": {\n    \"cases\": [\n      {\n        \"case_id\": \"c1\",\n        \"question\": \"抗渗等级的取值在哪里？\",\n        \"options\": [\n          {\n            \"option_id\": \"o1\",\n            \"label\": \"取值在同一行\",\n            \"value_policy\": \"verbatim\"\n          },\n          {\n            \"option_id\": \"o2\",\n            \"label\": \"与本构件无关\",\n            \"value_policy\": \"none\"\n          }\n        ],\n        \"evidence\": [\n          {\n            \"evidence_id\": \"e1\",\n            \"role\": \"same_line\",\n            \"text\": \"WKL1 抗渗等级P8\"\n          }\n        ],\n        \"value_pattern\": \"P(6|8|10|12)\"\n      },\n      {\n        \"case_id\": \"c2\",\n        \"question\": \"抗渗等级的取值在哪里？\",\n        \"options\": [\n          {\n            \"option_id\": \"o1\",\n            \"label\": \"取值在同一行\",\n            \"value_policy\": \"verbatim\"\n          },\n          {\n            \"option_id\": \"o2\",\n            \"label\": \"与本构件无关\",\n            \"value_policy\": \"none\"\n          }\n        ],\n        \"evidence\": [\n          {\n            \"evidence_id\": \"e1\",\n            \"role\": \"same_line\",\n            \"text\": \"WKL2 抗渗等级P8\"\n          }\n        ],\n        \"value_pattern\": \"P(6|8|10|12)\"\n      },\n      {\n        \"case_id\": \"c3\",\n        \"question\": \"抗渗等级的取值在哪里？\",\n        \"options\": [\n          {\n            \"option_id\": \"o1\",\n            \"label\": \"取值在同一行\",\n            \"value_policy\": \"verbatim\"\n          },\n          {\n            \"option_id\": \"o2\",\n            \"label\": \"与本构件无关\",\n            \"value_policy\": \"none\"\n          }\n        ],\n        \"evidence\": [\n          {\n            \"evidence_id\": \"e1\",\n            \"role\": \"same_line\",\n            \"text\": \"WKL3 抗渗等级P8\"\n          }\n        ],\n        \"value_pattern\": \"P(6|8|10|12)\"\n      }\n    ]\n  }\n}",
+  "response": {
+    "text": "{\"task\": \"drawing.candidate_resolve\", \"decisions\": [{\"case_id\": \"c1\", \"option_id\": \"o1\", \"evidence_ids\": [\"e1\"], \"value_text\": \"P8\", \"value_from\": \"e1\"}, {\"case_id\": \"c2\", \"option_id\": \"unknown\", \"evidence_ids\": [], \"value_text\": null, \"value_from\": null}, {\"case_id\": \"c3\", \"option_id\": \"o1\", \"evidence_ids\": [\"e1\"], \"value_text\": \"P10\", \"value_from\": \"e1\"}]}",
+    "finish_reason": "stop",
+    "usage": {},
+    "latency_ms": null
+  }
+}
