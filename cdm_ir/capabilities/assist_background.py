@@ -4,17 +4,22 @@
 A unit is one task on one scope (the project, one drawing, or a set of Ground candidates),
 built from the current inputs. ``AssistBackground`` (``AssistServices.background``):
 
-- ``status(unit)``: ``active`` while a job for its key is queued or running. Otherwise, by
-  its last job on the same candidates (``basis``): ``answered`` when that completed; when
-  it spent requests and still ended partial or failed, ``answered`` (partial, proposals
-  stored) or ``cooling`` (nothing stored) for ``FAILURE_COOLDOWN_S``, then ``new``; ``new``
-  at once when it was interrupted or failed before sending anything (switched off, no
-  provider). Without such a job: ``answered`` when proposals made on these candidates are
-  stored (synchronous runs, journals lost), else ``new``.
+- ``status(unit)``: ``active`` while a job for its key is queued or running here;
+  ``elsewhere`` while another process of the project runs it (its key lock is held:
+  nothing is submitted meanwhile). Otherwise, by its last job on the same candidates
+  (``basis``): ``answered`` when that completed; when it spent requests and still ended
+  partial or failed, ``answered`` (partial, proposals stored) or ``cooling`` (nothing
+  stored) for ``FAILURE_COOLDOWN_S``, then ``new``; ``new`` at once when it was
+  interrupted or failed before sending anything (switched off, no provider). Without
+  such a job: ``answered`` when every candidate has a stored proposal or a settled answer
+  (synchronous runs, journals lost, another process's run), else ``new``: drawings
+  imported again with one note added or changed ask the unit again, and its unchanged
+  requests come from the LLM cache without counting against any budget.
 - ``answered(entry)`` / ``unsettled(entry)``: per candidate fingerprint, what the stored
-  runs of a task settled, and what they asked without getting an answer (the whole reply
-  of its batch was unusable): ``assist.resolve`` does not ask those again for
-  ``FAILURE_COOLDOWN_S``, like a drawing unit whose run fell short.
+  runs of a task settled, and what any run that sent requests asked without getting an
+  answer (the whole reply of its batch was unusable, whether or not the rest of the run
+  was): ``assist.resolve`` does not ask those again for ``FAILURE_COOLDOWN_S``, whatever
+  set of candidates they come in, like a drawing unit whose run fell short.
 - ``submit(unit)``: a job on the project's ``AssistJobs`` (``assist/jobs.jsonl``); a job
   already queued or running for the key is joined.
 - ``run_unit(unit, budget)``: the run itself, on the services' shared runner; the
@@ -32,6 +37,14 @@ before every request. Every request of every job counts against the project budg
 ``PROJECT_MAX_CALLS`` per drawings version (``ledger``), finished, running and earlier
 processes' jobs together: once it is spent no job sends anything more, the job ends with
 reason ``project_budget`` and the counts stay in ``assist/budget.jsonl``.
+
+The drawings version is a digest of the drawings' ``cache_token``, which are file stamps
+(the sheet folder's path, the size and modification time of its files), not contents:
+compiling the drawings again with nothing changed, or moving the project folder, also
+starts a new ledger and stops the drawing jobs running on the old stamps. The counts are
+read when the job table opens; a second process on the same project counts only its own
+requests from then on, so two processes can together send more than
+``PROJECT_MAX_CALLS``. One bridge per project keeps that from happening (INT-0).
 
 Units of a task's next run reuse the LLM cache, so a job interrupted by a restart costs
 again only the requests that had not come back.
@@ -66,7 +79,7 @@ from cdm_ir.llm.assist import (
     task_thinking,
 )
 from cdm_ir.llm.assist.budget import DEFAULT_TOOL_CONCURRENCY
-from cdm_ir.llm.assist.jobs import COMPLETED, FAILED, INTERRUPTED, PARTIAL
+from cdm_ir.llm.assist.jobs import COMPLETED, FAILED, INTERRUPTED, PARTIAL, RUNNING_ELSEWHERE
 
 from .assist_support import (
     AssistBuild,
@@ -139,7 +152,7 @@ class AssistUnit:
 
 @dataclass(frozen=True, slots=True)
 class UnitStatus:
-    kind: str  # active | answered | cooling | new
+    kind: str  # active | elsewhere | answered | cooling | new
     job: JobView | None = None
 
 
@@ -232,7 +245,11 @@ class AssistBackground:
         last = jobs.latest(unit.key) if jobs is not None else None
         if last is not None and last.active:
             return UnitStatus("active", last)
-        if last is not None and last.basis == unit.basis:
+        if last is not None and last.reason == RUNNING_ELSEWHERE:
+            if jobs is not None and jobs.held_elsewhere(unit.key):
+                return UnitStatus("elsewhere", last)
+            # done there, or that process is gone: read as if no job of this table had run it
+        elif last is not None and last.basis == unit.basis:
             if last.state == COMPLETED:
                 return UnitStatus("answered", last)
             # a run that spent requests and still fell short cools off; one that spent none
@@ -240,9 +257,17 @@ class AssistBackground:
             if last.state != INTERRUPTED and last.calls > 0 and not self._cooled(last):
                 return UnitStatus("answered" if last.stored else "cooling", last)
             return UnitStatus("new", last)
-        if self.stored(unit):
+        if self.covered(unit):
             return UnitStatus("answered", None)
         return UnitStatus("new", last)
+
+    def covered(self, unit: AssistUnit) -> bool:
+        """Every candidate of ``unit`` has a live stored proposal or an answer a stored run
+        settled (a unit whose task names no items: a proposal on its basis)."""
+
+        stored = {item.fingerprint for item in self.stored(unit)}
+        expected = set(expected_fingerprints(unit.entry.task, unit.candidates)) or {unit.basis}
+        return bool(stored) and expected <= stored | set(self.answered(unit.entry))
 
     def _cooled(self, view: JobView) -> bool:
         if view.ended_ts is None:
@@ -272,9 +297,9 @@ class AssistBackground:
         return self._settled_of(entry)[0]
 
     def unsettled(self, entry: RegisteredTask) -> dict[str, str]:
-        """Fingerprint → reason, of the items a run of ``entry`` asked in the last
-        ``FAILURE_COOLDOWN_S`` without an answer (its batch's reply was unusable) and no
-        run has settled since."""
+        """Fingerprint → reason, of the items a run of ``entry`` that sent requests asked in
+        the last ``FAILURE_COOLDOWN_S`` without an answer (its batch's reply was unusable,
+        however the run ended) and no stored run has settled since."""
 
         answered, asked = self._settled_of(entry)
         now = self.services.wall_clock()
@@ -297,12 +322,14 @@ class AssistBackground:
         for view in jobs.ended():
             if (
                 view.task_id != entry.task_id
-                or not view.stored
                 or view.detail.get("prompt_version") != entry.prompt_version
                 or view.detail.get("rules_version") != rules
             ):
                 continue
-            answered.update({str(key): str(value) for key, value in view.answered.items()})
+            if view.stored:  # what a run settled counts once its proposals are stored
+                answered.update({str(key): str(value) for key, value in view.answered.items()})
+            if view.calls <= 0:
+                continue
             for key, reason in view.unsettled.items():
                 ended = view.ended_ts
                 earlier = asked.get(str(key))
@@ -378,7 +405,7 @@ class AssistBackground:
             run.status = "timeout" if stop.reason == DRAWINGS_CHANGED else "disabled"
             run.reason = stop.reason
             return JobResult(
-                INTERRUPTED, stop.reason, calls=run.calls, basis=unit.basis,
+                INTERRUPTED, stop.reason, calls=run.calls, basis=unit.basis, unsettled=run.unsettled,
                 detail={**unit.versions, "status": run.status}, payload=run,
             )
         if charges.refused:
@@ -423,7 +450,8 @@ class AssistBackground:
         return None
 
     def ledger(self) -> str:
-        """The project budget's ledger: the drawings as imported now (a new import starts a new one)."""
+        """The project budget's ledger: the drawings as imported now. A new import starts a
+        new one, and so does anything that changes their file stamps (see the module docstring)."""
 
         return "drawings:" + (self._drawings_version() or "none")
 
@@ -490,8 +518,9 @@ class AssistBackground:
             )
         except AssistRequestError as error:
             return UnitRun("error", "task_error", note=redacted(error))
-        # only a usable run settles anything; one that is not cools off as a whole (``status``)
-        voided = {str(fingerprint) for fingerprint in outcome.meta.get("voided") or ()} if outcome.usable else set()
+        # entries whose batch reply was unusable were asked, not answered, whether or not the
+        # rest of the run was usable: they cool off on their own (``unsettled``)
+        voided = {str(fingerprint) for fingerprint in outcome.meta.get("voided") or ()}
         reason_of = {item.fingerprint: item.drop_reason for item in outcome.items if item.fingerprint}
         run = UnitRun(
             str(outcome.status), outcome.meta.get("reason"), outcome=outcome,

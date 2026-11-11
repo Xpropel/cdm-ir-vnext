@@ -50,6 +50,7 @@ from cdm_ir.llm.assist.jobs import (
     PARTIAL,
     QUEUED,
     RUNNING,
+    RUNNING_ELSEWHERE,
 )
 
 
@@ -404,7 +405,7 @@ class ProcessLockTests(JobsTestCase):
         with locked_elsewhere(key_lock(self.journal, "t.a:drawing:k")):
             view, _ = jobs.submit("t.a:drawing:k", work, task_id="t.a")
             [ended] = jobs.wait([view.job_id], WAIT)
-            self.assertEqual((ended.state, ended.reason, ended.calls), (INTERRUPTED, "running_elsewhere", 0))
+            self.assertEqual((ended.state, ended.reason, ended.calls), (INTERRUPTED, RUNNING_ELSEWHERE, 0))
             self.assertEqual(ran, [])
             other, _ = jobs.submit("t.a:drawing:other", work, task_id="t.a")
             self.assertEqual(jobs.wait([other.job_id], WAIT)[0].state, COMPLETED)
@@ -424,6 +425,69 @@ class ProcessLockTests(JobsTestCase):
         gate.release.set()
         jobs.wait([view.job_id], WAIT)
         jobs_module.fcntl.flock(probe.fileno(), jobs_module.fcntl.LOCK_EX | jobs_module.fcntl.LOCK_NB)
+
+    def test_the_key_is_free_before_its_job_reads_as_ended(self) -> None:
+        jobs = self.table()
+        seen: list[str] = []
+        lock_key = jobs._lock_key
+
+        class Watched:
+            def __init__(self, handle: Any) -> None:
+                self.handle = handle
+
+            def close(self) -> None:
+                seen.append(jobs.latest("k").state)
+                self.handle.close()
+
+        with mock.patch.object(jobs, "_lock_key", side_effect=lambda key, **kwargs: Watched(lock_key(key, **kwargs))):
+            view, _ = jobs.submit("k", lambda control: JobResult(COMPLETED, calls=1), task_id="t.a")
+            [ended] = jobs.wait([view.job_id], WAIT)
+        self.assertEqual((ended.state, seen), (COMPLETED, [RUNNING]))
+
+    def test_held_elsewhere_tells_a_key_another_process_is_running(self) -> None:
+        jobs = self.table()
+        bare = AssistJobs(None)
+        self.addCleanup(bare.close, 1.0)
+        key = "t.a:drawing:k"
+        self.assertFalse(jobs.held_elsewhere(key))
+        with locked_elsewhere(key_lock(self.journal, key)):
+            self.assertTrue(jobs.held_elsewhere(key))
+            self.assertTrue(jobs.held_elsewhere(key))  # looking does not take it
+            self.assertFalse(jobs.held_elsewhere("t.a:drawing:other"))
+            self.assertFalse(bare.held_elsewhere(key))  # no journal: no locks
+            with mock.patch.object(jobs_module, "fcntl", None):
+                self.assertFalse(jobs.held_elsewhere(key))
+        self.assertFalse(jobs.held_elsewhere(key))
+        gate = self.gate()
+        view, _ = jobs.submit(key, gate, task_id="t.a")
+        self.assertTrue(gate.started.wait(WAIT))
+        self.assertFalse(jobs.held_elsewhere(key))  # held by this table's own job
+        gate.release.set()
+        self.assertEqual(jobs.wait([view.job_id], WAIT)[0].state, COMPLETED)
+
+    def test_looking_at_a_key_never_makes_a_job_of_this_table_find_it_busy(self) -> None:
+        jobs = self.table()
+        probing, go_on = threading.Event(), threading.Event()
+        lock_key = jobs._lock_key
+
+        def slow_probe(key: str, *, shared: bool = False) -> Any:
+            held = lock_key(key, shared=shared)
+            if shared:  # the look holds the key's shared lock while a job of this table starts
+                probing.set()
+                go_on.wait(WAIT)
+            return held
+
+        with mock.patch.object(jobs, "_lock_key", side_effect=slow_probe):
+            looker = threading.Thread(target=jobs.held_elsewhere, args=("k",))
+            looker.start()
+            self.addCleanup(looker.join, WAIT)
+            self.addCleanup(go_on.set)
+            self.assertTrue(probing.wait(WAIT))
+            view, _ = jobs.submit("k", lambda control: JobResult(COMPLETED, calls=1), task_id="t.a")
+            time.sleep(0.2)  # its worker reaches the key lock meanwhile
+            go_on.set()
+            [ended] = jobs.wait([view.job_id], WAIT)
+        self.assertEqual((ended.state, ended.reason), (COMPLETED, None))
 
     def test_journal_lines_are_appended_under_the_file_lock(self) -> None:
         jobs = self.table()

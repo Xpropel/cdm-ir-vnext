@@ -21,6 +21,7 @@ from cdm_ir.capabilities.assist_support import (
     AssistServices,
     ProposalBook,
     discover_task_modules,
+    expected_fingerprints,
     load_task_registry,
     stored_proposal,
 )
@@ -32,6 +33,7 @@ from cdm_ir.capabilities.assist_background import (
     SWITCH_CHECK_S,
     TYPICAL_CALL_S,
     AssistBackground,
+    UnitRun,
     _JobStop,
     _ProjectCharges,
 )
@@ -74,7 +76,7 @@ from cdm_ir.llm.assist import (
 )
 from cdm_ir.llm.assist import jobs as jobs_module
 from cdm_ir.llm.assist.budget import INTERNAL_DEADLINE_FRACTION
-from cdm_ir.llm.assist.jobs import COMPLETED, LOCKS_DIR, AssistJobs, JobControl, JobResult
+from cdm_ir.llm.assist.jobs import COMPLETED, LOCKS_DIR, RUNNING_ELSEWHERE, AssistJobs, JobControl, JobResult
 from cdm_ir.workspace import Claim, PropertyHypothesis, RelationDraft, WorkspaceStore
 
 
@@ -376,6 +378,7 @@ class Harness:
         wall_clock: Any = None,
         background: bool = True,
         wait_cap_s: float | None = None,
+        cache: bool = False,
     ) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="assist-capability-")
         case.addCleanup(tmp.cleanup)
@@ -395,6 +398,7 @@ class Harness:
         self.wall_clock = wall_clock or time.time
         self.background = background
         self.wait_cap_s = wait_cap_s
+        self.cache = cache
         self.restart()
 
     def restart(self, **overrides: Any) -> AssistServices:
@@ -409,7 +413,7 @@ class Harness:
             project_ref=PROJECT,
             proposals_path=self.proposals_path,
             audit_path=self.root / "assist" / "calls.jsonl",
-            cache_dir=None,
+            cache_dir=self.root / "cache" / "llm" if self.cache else None,
             jobs_path=self.jobs_path,
             project_settings_path=self.settings_path,
             entities=self.sheets,
@@ -1200,6 +1204,17 @@ def answer_verbatim(request: AssistRequest) -> dict:
     ]}
 
 
+def answer_or_abstain(request: AssistRequest) -> dict:
+    """``answer_verbatim``, abstaining on the cases whose evidence names no grade."""
+
+    cases = prompt_input(request)["candidates"]["cases"]
+    return {"task": request.task_id, "decisions": [
+        {"case_id": case["case_id"], "option_id": "o1", "evidence_ids": ["e1"], "value_text": found.group(0), "value_from": "e1"}
+        for case in cases
+        if (found := re.search(P_GRADE, json.dumps(case, ensure_ascii=False)))
+    ]}
+
+
 def sheets_with(grades: dict[str, str]) -> FakeSheets:
     return FakeSheets({drawing: [(f"1B{index}", f"说明1：抗渗等级{grade}")] for index, (drawing, grade) in enumerate(grades.items())})
 
@@ -1365,7 +1380,8 @@ class BackgroundTests(unittest.TestCase):
         again = harness.call({"fact_refs": [ref]})
         self.assertEqual(len(harness.provider.calls), 1)
         self.assertEqual(again["data"]["assist"]["status"], "invalid_output")
-        self.assertEqual(subjects(again)[ref]["state"], "not_run")
+        row = subjects(again)[ref]
+        self.assertEqual((row["state"], row["reason"], row["answered_before"]), ("dropped", "invalid_output", True))
         self.assertIn("没有通过代码核对", again["data"]["recovery_hint"])
         self.assertNotIn("poll_after_s", again["data"]["assist"])
         wall[0] += FAILURE_COOLDOWN_S
@@ -1470,6 +1486,58 @@ class UnitLifecycleTests(unittest.TestCase):
         self.assertEqual(again["data"]["runs"][0]["reason"], "answered_before")
         self.assertTrue(again["data"]["proposals"][0]["unchanged"])
         self.assertEqual(len(harness.provider.calls), 1)
+
+    def test_a_reimport_that_adds_a_note_asks_it_and_pays_for_it_alone(self) -> None:
+        sheets = FakeSheets({"84200": [("1B0", "说明1：抗渗等级P8"), ("2B0", "说明2：抗渗等级P10")]})
+        harness = Harness(
+            self, sheets=sheets, registry=sheet_registry(max_cases_per_call=1), provider=ScriptedProvider(answer_verbatim),
+            cache=True, wait_cap_s=5.0,
+        )
+        arguments = {"task": "drawing.note_value", "drawing_id": "84200"}
+        with mock.patch("cdm_ir.capabilities.assist_background.SWITCH_CHECK_S", 0.0):
+            first = harness.call(arguments)
+            sheets.sheets["84200"].append(("3B0", "说明3：抗渗等级P12"))
+            again = harness.call(arguments)
+            ledger = harness.services.background.ledger()
+        self.assertEqual(sorted(row["answer"]["value_text"] for row in first["data"]["proposals"]), ["P10", "P8"])
+        self.assertEqual(again["data"]["assist"]["status"], "completed")
+        self.assertEqual(sorted(row["answer"]["value_text"] for row in again["data"]["proposals"]), ["P10", "P12", "P8"])
+        self.assertEqual(len(harness.provider.calls), 3)  # the unchanged notes come from the LLM cache
+        self.assertEqual(harness.services.jobs.charged(ledger), 1)  # and count against no budget
+        harness.restart()
+        self.assertEqual(harness.call(arguments)["data"]["runs"][0]["reason"], "answered_before")
+        self.assertEqual(len(harness.provider.calls), 3)
+
+    def test_a_reimport_that_changes_the_note_left_unanswered_asks_it_again(self) -> None:
+        sheets = FakeSheets({"84200": [("1B0", "说明1：抗渗等级见总说明"), ("2B0", "说明2：抗渗等级P8")]})
+        harness = Harness(
+            self, sheets=sheets, registry=sheet_registry(max_cases_per_call=1), provider=ScriptedProvider(answer_or_abstain),
+            cache=True, wait_cap_s=5.0,
+        )
+        arguments = {"task": "drawing.note_value", "drawing_id": "84200"}
+        first = harness.call(arguments)
+        self.assertEqual([row["answer"]["value_text"] for row in first["data"]["proposals"]], ["P8"])
+        sheets.sheets["84200"][0] = ("1B0", "说明1：抗渗等级P10")
+        again = harness.call(arguments)
+        self.assertEqual(sorted(row["answer"]["value_text"] for row in again["data"]["proposals"]), ["P10", "P8"])
+        self.assertEqual(len(harness.provider.calls), 3)
+
+    def test_a_reimport_that_drops_a_note_leaves_the_rest_answered_its_abstention_included(self) -> None:
+        sheets = FakeSheets({"84200": [
+            ("1B0", "说明1：抗渗等级见总说明"), ("2B0", "说明2：抗渗等级P8"), ("3B0", "说明3：抗渗等级P10"),
+        ]})
+        harness = Harness(
+            self, sheets=sheets, registry=sheet_registry(max_cases_per_call=1), provider=ScriptedProvider(answer_or_abstain),
+            wait_cap_s=5.0,
+        )
+        arguments = {"task": "drawing.note_value", "drawing_id": "84200"}
+        first = harness.call(arguments)
+        self.assertEqual(sorted(row["answer"]["value_text"] for row in first["data"]["proposals"]), ["P10", "P8"])
+        del sheets.sheets["84200"][2]
+        again = harness.call(arguments)
+        self.assertEqual(again["data"]["runs"][0]["reason"], "answered_before")
+        self.assertEqual([row["answer"]["value_text"] for row in again["data"]["proposals"]], ["P8"])
+        self.assertEqual(len(harness.provider.calls), 3)
 
     def test_a_run_whose_proposals_were_not_stored_is_asked_again_after_the_cooldown(self) -> None:
         wall = [1_000_000.0]
@@ -1710,6 +1778,59 @@ class UnsettledItemTests(unittest.TestCase):
         harness.call({"fact_refs": refs})
         self.assertEqual(len(harness.provider.calls), 3)
 
+    def test_after_a_wholly_unusable_run_no_set_of_its_refs_is_asked_within_the_cooldown(self) -> None:
+        wall = [1_000_000.0]
+        records = [candidate(1), candidate(2)]
+        refs = [record["record_id"] for record in records]
+        harness = Harness(
+            self, records=records, registry=task_registry(fact=fact_task(max_cases_per_call=1)),
+            provider=ScriptedProvider(lambda request: "not json"), wall_clock=lambda: wall[0], wait_cap_s=5.0,
+        )
+        first = harness.call({"fact_refs": refs})
+        self.assertEqual(first["data"]["assist"]["status"], "invalid_output")
+        [ended] = [line for line in harness.journal() if line["state"] == "failed"]
+        self.assertEqual((ended["answered"], sorted(ended["unsettled"].values())), ({}, ["invalid_output"] * 2))
+
+        wall[0] += 60
+        for restarted in (False, True):
+            if restarted:
+                harness.restart()
+            one = harness.call({"fact_refs": [refs[1]]})
+            row = subjects(one)[refs[1]]
+            self.assertEqual((row["state"], row["reason"], row["answered_before"]), ("dropped", "invalid_output", True))
+            self.assertEqual(one["data"]["assist"]["status"], "invalid_output")
+            self.assertIn("没有通过代码核对", one["data"]["recovery_hint"])
+            self.assertNotIn("poll_after_s", one["data"]["assist"])
+            self.assertEqual(len(harness.provider.calls), 2)
+
+        wall[0] += FAILURE_COOLDOWN_S
+        harness.call({"fact_refs": [refs[1]]})
+        self.assertEqual(len(harness.provider.calls), 3)
+
+    def test_a_job_switched_off_keeps_the_entries_it_got_no_answer_for_cooling(self) -> None:
+        record = candidate(1)
+        harness = Harness(self, records=[record], wait_cap_s=5.0)
+        entry = harness.registry.find("drawing.candidate_resolve")
+        unit = harness.services.background.unit(entry, "facts", records=[record])
+        [fingerprint] = expected_fingerprints(entry.task, unit.candidates)
+
+        def run_unit(_background, _unit, budget, **_kwargs) -> UnitRun:
+            harness.set_settings({"assist": {"enabled": False}})
+            self.assertTrue(budget.stop())  # switched off after its batch came back unusable
+            return UnitRun("invalid_output", "malformed_response", calls=1, unsettled={fingerprint: "invalid_output"})
+
+        with mock.patch.object(AssistBackground, "run_unit", autospec=True, side_effect=run_unit):
+            harness.call({"fact_refs": [record["record_id"]]})
+        ended = harness.journal()[-1]
+        self.assertEqual(
+            (ended["state"], ended["reason"], ended["unsettled"]),
+            ("interrupted", "project_disabled", {fingerprint: "invalid_output"}),
+        )
+        harness.set_settings(ON)
+        row = subjects(harness.call({"fact_refs": [record["record_id"]]}))[record["record_id"]]
+        self.assertEqual((row["state"], row["reason"]), ("dropped", "invalid_output"))
+        self.assertEqual(harness.provider.calls, [])
+
 
 class StopRuleTests(unittest.TestCase):
     """A running job sends nothing more once assist is switched off or its drawing is
@@ -1751,6 +1872,38 @@ class StopRuleTests(unittest.TestCase):
                     harness.services.wait_cap_s = 5.0
                     done = harness.call({"task": "drawing.note_value"})
                     self.assertEqual([row["answer"]["value_text"] for row in done["data"]["proposals"]], ["P10"] * 6)
+
+    def test_another_drawing_imported_again_does_not_stop_this_one(self) -> None:
+        with mock.patch("cdm_ir.capabilities.assist_background.SWITCH_CHECK_S", 0.2):
+            harness, hold = held(self, sheets=sheets_of(2, lines=6), registry=sheet_registry(max_cases_per_call=1))
+            output = harness.call({"task": "drawing.note_value", "drawing_id": "84200"})
+            self.assertTrue(until(lambda: len(harness.provider.calls) == 4))
+            other = harness.sheets.sheets["84201"]
+            harness.sheets.sheets["84201"] = [(handle, text.replace("P8", "P10")) for handle, text in other]
+            time.sleep(0.6)  # three check intervals
+            self.assertTrue(harness.services.jobs.get(job_of(output)["job_id"]).active)
+            hold.release.set()
+            [ended] = harness.services.jobs.wait([job_of(output)["job_id"]], 5.0)
+        self.assertEqual((ended.state, ended.reason, ended.calls), ("completed", None, 6))
+
+    def test_a_job_stopped_by_a_reimport_reads_as_timed_out_not_as_switched_off(self) -> None:
+        box: dict[str, Any] = {}
+        with mock.patch("cdm_ir.capabilities.assist_background.SWITCH_CHECK_S", 0.2):
+            harness, _hold = held(
+                self, sheets=sheets_of(1, lines=6), registry=sheet_registry(max_cases_per_call=1), wait_cap_s=5.0,
+            )
+            caller = threading.Thread(target=lambda: box.update(output=harness.call({"task": "drawing.note_value"})))
+            caller.start()
+            self.assertTrue(until(lambda: len(harness.provider.calls) == 4))
+            lines = harness.sheets.sheets["84200"]
+            harness.sheets.sheets["84200"] = [(handle, text.replace("P8", "P10")) for handle, text in lines]
+            caller.join(5.0)
+        output = box["output"]
+        self.assertEqual([(row["status"], row.get("reason")) for row in output["data"]["runs"]], [("timeout", DRAWINGS_CHANGED)])
+        self.assertIn("图纸已重新入库", output["data"]["recovery_hint"])
+        ended = harness.journal()[-1]
+        self.assertEqual((ended["state"], ended["reason"], ended["detail"]["status"]), ("interrupted", DRAWINGS_CHANGED, "timeout"))
+        self.assertEqual(len(harness.provider.calls), 4)
 
     def test_the_switches_and_the_drawings_are_read_at_most_once_a_check_interval(self) -> None:
         reads: list[float] = []
@@ -1872,21 +2025,84 @@ class ProjectBudgetTests(unittest.TestCase):
 
 
 class ProcessTests(unittest.TestCase):
-    @unittest.skipIf(jobs_module.fcntl is None, "no fcntl on this platform")
-    def test_a_unit_another_process_is_asking_reads_as_running_and_sends_nothing(self) -> None:
-        harness = Harness(self, sheets=sheets_of(1), wait_cap_s=5.0)
+    ELSEWHERE_JOB = {"state": "running", "reason": RUNNING_ELSEWHERE}
+
+    def elsewhere(self, harness: Harness) -> Any:
+        """The 84200 unit's key lock, held as another process would hold it (an flock belongs
+        to its open file, so a second open file of this process stands in for that process)."""
+
         unit = harness.services.background.unit(harness.registry.find("drawing.note_value"), "drawing", drawing_id="84200")
         lock = harness.jobs_path.parent / LOCKS_DIR / (hashlib.sha256(unit.key.encode("utf-8")).hexdigest()[:32] + ".lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
-        with lock.open("a") as elsewhere:  # an flock belongs to its open file, as another process's would
-            jobs_module.fcntl.flock(elsewhere.fileno(), jobs_module.fcntl.LOCK_EX)
+        handle = lock.open("a")
+        self.addCleanup(handle.close)
+        jobs_module.fcntl.flock(handle.fileno(), jobs_module.fcntl.LOCK_EX)
+        return handle
+
+    @unittest.skipIf(jobs_module.fcntl is None, "no fcntl on this platform")
+    def test_a_unit_another_process_is_asking_reads_as_running_and_sends_nothing(self) -> None:
+        harness = Harness(self, sheets=sheets_of(1), wait_cap_s=5.0)
+        with self.elsewhere(harness):
             output = harness.call({"task": "drawing.note_value"})
         assist = output["data"]["assist"]
-        self.assertEqual((assist["status"], assist["poll_after_s"]), ("running", 60))
-        self.assertEqual([(row["status"], row.get("reason")) for row in output["data"]["runs"]], [("running", "running_elsewhere")])
+        self.assertEqual((assist["status"], assist["poll_after_s"], assist["job"]), ("running", 60, self.ELSEWHERE_JOB))
+        self.assertEqual(
+            [(row["status"], row.get("reason"), row["job"]) for row in output["data"]["runs"]],
+            [("running", RUNNING_ELSEWHERE, self.ELSEWHERE_JOB)],
+        )
+        self.assertIn("另一进程在判读", output["data"]["recovery_hint"])
         self.assertEqual(harness.provider.calls, [])
         self.assertEqual(harness.call({"task": "drawing.note_value"})["data"]["assist"]["status"], "completed")
         self.assertEqual(len(harness.provider.calls), 1)
+
+    @unittest.skipIf(jobs_module.fcntl is None, "no fcntl on this platform")
+    def test_polling_it_submits_nothing_and_costs_the_session_no_call(self) -> None:
+        harness = Harness(self, sheets=sheets_of(1), wait_cap_s=0.05)
+        with self.elsewhere(harness):
+            outputs = [harness.call({"task": "drawing.note_value"}) for _ in range(15)]
+        for output in outputs:
+            assist = output["data"]["assist"]
+            self.assertEqual((assist["status"], assist["poll_after_s"], assist["job"]), ("running", 60, self.ELSEWHERE_JOB))
+        self.assertEqual([line["state"] for line in harness.journal()], ["queued", "running", "interrupted"])
+        self.assertEqual(harness.services.session_waits("desktop:s1").snapshot()["tool_calls"], 1)
+        self.assertEqual(harness.provider.calls, [])
+        harness.services.wait_cap_s = 5.0
+        self.assertEqual(harness.call({"task": "drawing.note_value"})["data"]["assist"]["status"], "completed")
+        self.assertEqual(len(harness.provider.calls), 1)
+
+    @unittest.skipIf(jobs_module.fcntl is None, "no fcntl on this platform")
+    def test_polling_it_ends_once_the_session_may_wait_no_more(self) -> None:
+        with mock.patch("cdm_ir.capabilities.assist_support.SESSION_MAX_WAIT_S", 0.3):
+            harness = Harness(self, sheets=sheets_of(1), wait_cap_s=0.1)
+            with self.elsewhere(harness):
+                outputs = [harness.call({"task": "drawing.note_value"}) for _ in range(6)]
+        polls = [output["data"]["assist"].get("poll_after_s") for output in outputs]
+        offered = [poll for poll in polls if poll is not None]
+        self.assertIn(len(offered), (3, 4))  # every call after the first waits 0.1 s of the 0.3 for the lock
+        self.assertEqual(polls, [60] * len(offered) + [None] * (len(polls) - len(offered)))
+        self.assertEqual(outputs[-1].get("next_hints") or [], [])
+        self.assertIn("不要再调本工具", outputs[-1]["data"]["recovery_hint"])
+        self.assertEqual(harness.provider.calls, [])
+
+    @unittest.skipIf(jobs_module.fcntl is None, "no fcntl on this platform")
+    def test_once_the_other_process_lets_go_its_proposals_are_read_back(self) -> None:
+        harness = Harness(self, sheets=sheets_of(1), wait_cap_s=5.0)
+        background = harness.services.background
+        unit = background.unit(harness.registry.find("drawing.note_value"), "drawing", drawing_id="84200")
+        lock = self.elsewhere(harness)
+        self.assertEqual(harness.call({"task": "drawing.note_value"})["data"]["assist"]["status"], "running")
+        # that process's run stores its proposals in the project's workspace file, then lets go
+        background.run_unit(unit, AssistBudget.for_job("max", planned=1), context=AssistCallContext(PROJECT))
+        threading.Timer(0.3, lock.close).start()
+        began = time.monotonic()
+        output = harness.call({"task": "drawing.note_value"})
+        self.assertLess(time.monotonic() - began, 2.0)  # the wait ended with the lock, not the 5 s cap
+        self.assertEqual(
+            (output["data"]["assist"]["status"], output["data"]["runs"][0]["reason"]), ("completed", "answered_before"),
+        )
+        self.assertEqual(len(output["data"]["proposals"]), 1)
+        self.assertEqual(len(harness.provider.calls), 1)
+        self.assertEqual(harness.services.session_waits("desktop:s1").snapshot()["tool_calls"], 1)
 
     def test_services_closed_while_a_reader_waits_for_their_lock_open_no_table(self) -> None:
         harness = Harness(self, sheets=sheets_of(1))

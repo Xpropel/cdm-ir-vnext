@@ -23,7 +23,10 @@ with other work. ``poll_after_s`` is present exactly when the same call should b
 again (jobs running, or drawings left), so the bridge does not count that call as a
 repeat; never once the session may wait no more (its waiting seconds or its calls
 spent): the jobs go on, their proposals reach the extractors through the overlay, and
-the hint says not to call again, so polling cannot go on unbounded.
+the hint says not to call again, so polling cannot go on unbounded. A unit another
+process of the project is asking (``running_elsewhere``) reads as running too and is
+waited for the same way, until that process lets go of it; it is not submitted here
+meanwhile, so polling it starts nothing and costs the session no call.
 
 Without a background (closed, or services built with ``background=False``) the call runs
 what fits its window itself, the old way: only tasks at ``off`` fit, the others are
@@ -50,6 +53,7 @@ from typing import Any
 from cdm_ir.llm.assist import (
     AssistBudget,
     AssistCallContext,
+    AssistJobs,
     AssistOutcome,
     AssistRequestError,
     JobsClosed,
@@ -59,6 +63,7 @@ from cdm_ir.llm.assist import (
     task_thinking,
 )
 from cdm_ir.llm.assist.budget import INTERNAL_DEADLINE_FRACTION, BudgetTracker
+from cdm_ir.llm.assist.jobs import RUNNING_ELSEWHERE
 
 from .assist_background import DRAWINGS_CHANGED, ORIGIN_TOOL, PROJECT_BUDGET, PROJECT_MAX_CALLS, AssistUnit, UnitRun
 from .assist_support import (
@@ -85,6 +90,7 @@ EVIDENCE_TEXT_MAX = 160
 PENDING_LISTED = 20
 POLL_MIN_S = 15
 POLL_MAX_S = 300
+ELSEWHERE_CHECK_S = 0.5  # a call waiting on another process's unit looks at its lock this often
 RESPONSE_BUDGET = INLINE_BUDGET - 2_000  # room for the runtime's own warnings
 TASK_ID_PATTERN = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$"
 SCOPED_TASKS = ("project", "drawing")
@@ -264,11 +270,19 @@ class _Run:
             row["model_calls"] = self.calls
         if self.stored:
             row["proposals"] = sum(len(stored.items) for stored in self.stored)
-        if self.job is not None and self.status == "running":
-            row["job"] = self.job.block()
+        job = self.job_block() if self.status == "running" else None
+        if job is not None:
+            row["job"] = job
         if self.note:
             row["note"] = self.note
         return row
+
+    def job_block(self) -> dict[str, Any] | None:
+        if self.job is not None:
+            return self.job.block()
+        if self.reason == RUNNING_ELSEWHERE:  # that process's job: its lock is all this one sees
+            return {"state": "running", "reason": RUNNING_ELSEWHERE}
+        return None
 
     def take(self, other: "_Run") -> None:
         for name in ("status", "reason", "outcome", "stored", "evidence", "calls", "note", "job"):
@@ -406,6 +420,8 @@ class _Call:
         status = self.bg.status(unit)
         if status.kind == "active":
             return self.watch(unit, status.job)
+        if status.kind == "elsewhere":
+            return self.elsewhere(unit)
         if status.kind in ("answered", "cooling"):
             return self.from_store(unit, status.job)
         if self.background:
@@ -440,12 +456,23 @@ class _Call:
         self.watched.append((run, unit))
         return run
 
+    def elsewhere(self, unit: AssistUnit, *, watched: bool = True) -> _Run:
+        """A unit another process of the project is asking: running, waited for like a job
+        of this one, and not submitted here meanwhile."""
+
+        run = _Run(unit.task_id, "running", RUNNING_ELSEWHERE, drawing_id=unit.drawing_id)
+        if watched:
+            self.watched.append((run, unit))
+        return run
+
     def from_store(self, unit: AssistUnit, view: JobView | None) -> _Run:
         """The unit as its stored proposals and its last job (if any) left it."""
 
         stored = self.bg.stored(unit)
         if view is None or view.state == "completed":
             status, reason = "completed", "answered_before"
+        elif view.state == "interrupted" and view.reason == RUNNING_ELSEWHERE:
+            return self.elsewhere(unit, watched=False)
         elif view.state == "interrupted":
             status, reason = _interrupted(view.reason)
         elif str(view.detail.get("note") or "").startswith("store_failed"):
@@ -478,7 +505,8 @@ class _Call:
         )
 
     def wait(self) -> None:
-        """Waits for the watched jobs within the window and the session's waiting quota."""
+        """Waits for the watched jobs, and for the units other processes are asking, within
+        the window and the session's waiting quota."""
 
         jobs = self.jobs
         if not self.watched or jobs is None:
@@ -489,11 +517,16 @@ class _Call:
         granted = self.quota.reserve(window) if window > 0 else None
         began = time.monotonic()
         ids = [run.job.job_id for run, _unit in self.watched if run.job is not None]
-        views = {view.job_id: view for view in jobs.wait(ids, granted or 0.0)}
+        others = [unit for run, unit in self.watched if run.job is None]
+        views = {view.job_id: view for view in _wait_for(jobs, ids, others, granted or 0.0)}
         if granted is not None:
             self.quota.settle(granted, time.monotonic() - began)
         for run, unit in self.watched:
-            view = views.get(run.job.job_id, run.job) if run.job is not None else None
+            if run.job is None:  # another process's: read back once it is done there
+                if self.bg.status(unit).kind == "answered":
+                    run.take(self.from_store(unit, None))
+                continue
+            view = views.get(run.job.job_id, run.job)
             if view is None or view.active:
                 run.job = view
                 continue
@@ -568,31 +601,30 @@ class _Call:
         answered = self.bg.answered(entry)
         unsettled = self.bg.unsettled(entry)
         stored = {item.fingerprint: item for item in self.bg.stored(unit)}
-        known = [
-            ref for ref in refs
-            if fingerprint_of.get(ref) in answered or fingerprint_of.get(ref) in stored
-            or fingerprint_of.get(ref) in unsettled
-        ]
+        settled = [ref for ref in refs if fingerprint_of.get(ref) in answered or fingerprint_of.get(ref) in stored]
+        cooling = [ref for ref in refs if ref not in settled and fingerprint_of.get(ref) in unsettled]
         self._mark([ref for ref in refs if ref not in fingerprint_of], "no_question")
-        if known:
+        if settled:
             served = {
                 stored[fingerprint_of[ref]].record_id: stored[fingerprint_of[ref]]
-                for ref in known if fingerprint_of[ref] in stored
+                for ref in settled if fingerprint_of[ref] in stored
             }
             self.runs.append(_Run(
                 entry.task_id, "completed", "answered_before", stored=tuple(served.values()), evidence=_texts(unit),
             ))
-        for ref in known:
+        if cooling:  # their batch's reply was unusable: the run reads as that failure, cooling off
+            self.runs.append(_Run(entry.task_id, "invalid_output", unsettled[fingerprint_of[cooling[0]]]))
+        for ref in settled:
             fingerprint = fingerprint_of[ref]
             subject = self.subjects[ref]
             if fingerprint in stored:
                 subject.update(state="proposed", answered_before=True, proposal_ref=stored[fingerprint].record_id)
-            elif fingerprint in answered:
+            else:
                 state = answered[fingerprint]
                 subject.update(state=_SUBJECT_STATES.get(state, state), answered_before=True)
-            else:  # asked again once the cooldown is over
-                subject.update(state="dropped", reason=unsettled[fingerprint], answered_before=True)
-        return [ref for ref in refs if ref in fingerprint_of and ref not in known]
+        for ref in cooling:  # asked again once the cooldown is over
+            self.subjects[ref].update(state="dropped", reason=unsettled[fingerprint_of[ref]], answered_before=True)
+        return [ref for ref in refs if ref in fingerprint_of and ref not in settled and ref not in cooling]
 
     def _mark(self, refs: Sequence[str], state: str, reason: str | None = None) -> None:
         for ref in refs:
@@ -811,13 +843,19 @@ class _Call:
         )
 
     def _progress(self) -> str:
-        jobs = [run.job for run in self.running() if run.job is not None]
-        done, total = sum(job.done for job in jobs), sum(job.total for job in jobs)
-        etas = [job.eta_s for job in jobs if job.eta_s is not None]
-        text = f"{len(jobs)} 个任务，模型请求 {done}/{total}"
-        if etas:
-            text += f"，预计还需约 {int(round(max(etas)))} 秒"
-        return text
+        running = self.running()
+        jobs = [run.job for run in running if run.job is not None]
+        parts = []
+        if jobs:
+            done, total = sum(job.done for job in jobs), sum(job.total for job in jobs)
+            etas = [job.eta_s for job in jobs if job.eta_s is not None]
+            text = f"{len(jobs)} 个任务，模型请求 {done}/{total}"
+            if etas:
+                text += f"，预计还需约 {int(round(max(etas)))} 秒"
+            parts.append(text)
+        if len(jobs) < len(running):
+            parts.append(f"{len(running) - len(jobs)} 个由本项目的另一进程在判读")
+        return "；".join(parts)
 
     def _rest_hint(self) -> str:
         """How to see the proposals a truncated result left out."""
@@ -868,8 +906,7 @@ class _Call:
         outcomes = [run.outcome for run in self.runs if run.outcome is not None]
         reason = next((run.reason for run in self.runs if run.reason and run.status not in ("completed", "running")), None)
         if running:
-            jobs = [run.job for run in running if run.job is not None]
-            block: dict[str, Any] = {"status": "running", "task": task, "job": _job_block(jobs)}
+            block: dict[str, Any] = {"status": "running", "task": task, "job": _job_block(running)}
         elif not self.runs:
             block = {"status": "completed", "reason": "nothing_to_ask"}
         elif len(self.runs) == 1 and outcomes:
@@ -971,28 +1008,49 @@ def _fingerprints_by_subject(unit: AssistUnit) -> dict[str, str]:
     return found
 
 
-def _job_block(jobs: Sequence[JobView]) -> dict[str, Any]:
-    if len(jobs) == 1:
-        return jobs[0].block()
+def _job_block(running: Sequence[_Run]) -> dict[str, Any]:
+    if len(running) == 1:
+        return running[0].job_block() or {"state": "running"}
+    jobs = [run.job for run in running if run.job is not None]
+    elsewhere = len(running) - len(jobs)
     etas = [job.eta_s for job in jobs if job.eta_s is not None]
     block: dict[str, Any] = {
-        "jobs": len(jobs),
-        "state": "running" if any(job.state == "running" for job in jobs) else "queued",
+        "jobs": len(running),
+        "state": "running" if elsewhere or any(job.state == "running" for job in jobs) else "queued",
         "done": sum(job.done for job in jobs),
         "total": sum(job.total for job in jobs),
     }
+    if elsewhere:
+        block[RUNNING_ELSEWHERE] = elsewhere
     if etas:
         block["eta_s"] = int(round(max(etas)))
     return block
 
 
+def _wait_for(jobs: AssistJobs, ids: list[str], others: list[AssistUnit], timeout: float) -> list[JobView]:
+    """``jobs.wait(ids, timeout)``, and until no unit of ``others`` is held by another
+    process any more (looked at every ``ELSEWHERE_CHECK_S``)."""
+
+    if not others:
+        return jobs.wait(ids, timeout)
+    end = time.monotonic() + max(0.0, timeout)
+    while True:
+        step = min(ELSEWHERE_CHECK_S, max(0.0, end - time.monotonic()))
+        began = time.monotonic()
+        views = jobs.wait(ids, step)
+        if time.monotonic() >= end or not (
+            any(view.active for view in views) or any(jobs.held_elsewhere(unit.key) for unit in others)
+        ):
+            return views
+        time.sleep(max(0.0, step - (time.monotonic() - began)))
+
+
 def _interrupted(reason: str | None) -> tuple[str, str]:
-    """(status, reason) of a unit whose last job was interrupted."""
+    """(status, reason) of a unit whose last job was interrupted (not ``running_elsewhere``:
+    that one is still running, see ``_Call.elsewhere``)."""
 
     if reason in SWITCH_REASONS:
         return "disabled", str(reason)
-    if reason == "running_elsewhere":  # another process on this project is asking it
-        return "running", reason
     if reason == DRAWINGS_CHANGED:
         return "timeout", reason
     return "timeout", "stopped"

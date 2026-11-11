@@ -17,6 +17,9 @@ holds the project runtime. ``AssistJobs`` is the job table of one project:
   requests of ``ledger`` are counted, by this table's jobs or by earlier processes'.
   ``charged(ledger)`` is the count. Every count is appended to ``budget.jsonl`` beside
   the journal (one line: ledger, job, its count so far) and read back by a new table.
+  A table reads that file once, when it opens: two processes on one project each count
+  their own requests from then on, so together they can count more than ``limit``. The
+  desktop runs one bridge per project, which keeps that from happening.
 - ``wait(job_ids, timeout)`` blocks until those jobs end or ``timeout`` real seconds pass.
 - Every state change is appended to the journal (``assist/jobs.jsonl``), one JSON line with
   the key, task, scope, state, reason, times, progress, request count, basis, answered
@@ -24,9 +27,11 @@ holds the project runtime. ``AssistJobs`` is the job table of one project:
   back: the last line of a key is its latest job, and one that was queued or running in
   a process that is gone reads as ``interrupted`` (``process_ended``).
 - Two processes on one project have a table each. A job runs holding an exclusive
-  ``fcntl`` lock on ``assist/locks/<key hash>.lock``; while another process holds it the
-  job ends ``interrupted`` (``running_elsewhere``) without running. Journal lines are
-  appended under a lock too. Without ``fcntl`` neither lock is taken.
+  ``fcntl`` lock on ``assist/locks/<key hash>.lock``, released before the job reads as
+  ended; while another process holds it the job ends ``interrupted``
+  (``running_elsewhere``) without running, and ``held_elsewhere(key)`` tells so without
+  submitting anything. Journal lines are appended under a lock too. Without ``fcntl``
+  neither lock is taken.
 - ``close()`` refuses new jobs, interrupts the queued ones, raises ``stopped()`` for the
   running ones (their runs send nothing more and abandon their requests in flight) and
   joins the workers for at most ``CLOSE_JOIN_S``. Workers are daemon threads, so a job
@@ -86,6 +91,7 @@ DEFAULT_JOB_WORKERS = 2
 CLOSE_JOIN_S = 5.0
 HISTORY_RUNS = 20  # completed runs per task the ETA median looks at
 MIN_ETA_S = 5.0
+RUNNING_ELSEWHERE = "running_elsewhere"  # the reason of a job whose key another process holds
 _KEPT_JOBS = 4096
 _BUSY = object()  # a key lock held by another process
 
@@ -224,6 +230,7 @@ class AssistJobs:
         self._wall_clock = wall_clock
         self._redact = redactor
         self._cv = threading.Condition()
+        self._locking = threading.Lock()  # key locks are taken or probed one at a time here
         self._jobs: dict[str, _Job] = {}  # job id → job of this process
         self._latest: dict[str, _Job] = {}  # key → its latest job (journal included)
         self._queue: deque[_Job] = deque()
@@ -271,6 +278,22 @@ class AssistJobs:
 
         with self._cv:
             return sum(self._ledgers.get(ledger, {}).values())
+
+    def held_elsewhere(self, key: str) -> bool:
+        """True while another process holds ``key``'s lock (it is running that key's job);
+        never for a key this table has a job queued or running for, nor without locks."""
+
+        with self._locking:
+            with self._cv:
+                current = self._latest.get(key)
+                if current is not None and current.state in ACTIVE_STATES and not current.previous:
+                    return False
+            held = self._lock_key(key, shared=True)
+            if held is _BUSY:
+                return True
+            if held is not None:
+                held.close()
+            return False
 
     def wait(self, job_ids: list[str] | tuple[str, ...], timeout: float) -> list[JobView]:
         """The jobs once all of them have ended, or as they stand after ``timeout`` seconds."""
@@ -369,10 +392,11 @@ class AssistJobs:
 
     def _run(self, job: _Job) -> None:
         result: JobResult | None = None
-        held = self._lock_key(job.key)
+        with self._locking:
+            held = self._lock_key(job.key)
         try:
             if held is _BUSY:
-                result = JobResult(INTERRUPTED, "running_elsewhere")
+                result = JobResult(INTERRUPTED, RUNNING_ELSEWHERE)
             else:
                 result = job.work(JobControl(self, job))
                 if not isinstance(result, JobResult):
@@ -382,16 +406,21 @@ class AssistJobs:
         finally:
             if result is None:  # the worker itself is going down (SystemExit and kin)
                 result = JobResult(INTERRUPTED, "worker_ended")
+            if held is not None and held is not _BUSY:
+                # before the job reads as ended: whoever sees it ended and submits the key again
+                # (this process included) finds the key free
+                try:
+                    held.close()
+                except OSError:
+                    pass
             with self._cv:
                 self._end(job, result)
                 self._prune()
-            if held is not None and held is not _BUSY:
-                held.close()
 
-    def _lock_key(self, key: str) -> Any:
-        """An open file holding ``key``'s lock; ``_BUSY`` while another process holds it;
-        None when no lock can be taken (no journal, no ``fcntl``, an unwritable directory):
-        the job then runs unlocked."""
+    def _lock_key(self, key: str, *, shared: bool = False) -> Any:
+        """An open file holding ``key``'s lock (exclusive, or ``shared`` for a probe);
+        ``_BUSY`` while another holder keeps it; None when no lock can be taken (no journal,
+        no ``fcntl``, an unwritable directory): the job then runs unlocked."""
 
         if self.journal is None or fcntl is None:
             return None
@@ -403,7 +432,7 @@ class AssistJobs:
         except OSError:
             return None
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
             handle.close()
             return _BUSY
@@ -727,6 +756,7 @@ __all__ = [
     "RECORD_CHARGE",
     "RECORD_JOB",
     "RUNNING",
+    "RUNNING_ELSEWHERE",
     "STORED_STATES",
     "close_all_jobs",
     "open_jobs",
