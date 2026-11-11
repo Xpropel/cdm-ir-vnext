@@ -339,6 +339,24 @@ class PreparedAssembly:
     validation: ValidationReport
 
 
+@dataclass(frozen=True, slots=True)
+class _ToolRegistry:
+    """A built ``tools/invoke`` registry and what it was built from (``ProjectRuntime.tool_registry``)."""
+
+    display_port: Any
+    intake_port: Any
+    stamps: tuple[Any, ...]
+    registry: CapabilityRegistry
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return (status.st_size, status.st_mtime_ns, status.st_ino)
+
+
 class ProjectRuntime:
     """One application composition root shared by CLI, Harness, slices, and Views."""
 
@@ -390,6 +408,8 @@ class ProjectRuntime:
         self._intake_port: Any | None = None
         self._assist: Any | None = None
         self._assist_lock = threading.Lock()
+        self._tool_registry: _ToolRegistry | None = None
+        self._tool_registry_lock = threading.Lock()
 
     def invalidate(self, changes: Iterable[Change]) -> dict[str, Any]:
         result = InvalidationEngine(self.dependencies).invalidate(tuple(changes))
@@ -887,9 +907,50 @@ class ProjectRuntime:
             assist=self.assist_services(),
         )
 
+    def tool_registry(self, display_port: Any | None = None) -> CapabilityRegistry:
+        """The registry ``tools/invoke`` runs, rebuilt only when what it was built from changed.
+
+        A build checks every capability schema: one to several seconds under load, which every
+        tool call used to pay against host timeouts as short as 5 s. Executors read Ground, the
+        plan inbox, findings, settings and compiler outputs when they run; a build binds only the
+        display and intake ports, the Ground index or its absence, and the compiler outputs ref.
+        The key is those plus the stamps of the files everything else is read from, so the call
+        after a Ground write, an intake, an upload or a settings change gets a fresh registry.
+        One build at a time; callers that waited for it take it.
+        """
+
+        with self._tool_registry_lock:
+            intake_port = self.intake_port()
+            stamps = self._tool_registry_stamps()
+            cached = self._tool_registry
+            if (
+                cached is not None
+                and cached.display_port is display_port
+                and cached.intake_port is self._intake_port
+                and cached.stamps == stamps
+            ):
+                return cached.registry
+            registry = self.capability_registry(display_port=display_port, intake_port=intake_port)
+            self._tool_registry = _ToolRegistry(display_port, self._intake_port, stamps, registry)
+            return registry
+
+    def _tool_registry_stamps(self) -> tuple[Any, ...]:
+        compiler_ref = str(self._manifest_get("compiler_outputs_ref") or "")
+        paths = [
+            self.layout.manifest,
+            self.layout.project_settings,
+            self.layout.ground_index,
+            self.layout.inbox_manifest,
+            self.layout.plan_intake_status,
+        ]
+        if compiler_ref:
+            paths.append(Path(compiler_ref))
+        return (compiler_ref, *(_file_stamp(path) for path in paths))
+
     def assist_services(self) -> Any:
-        """The project's ``AssistServices``: one per runtime, since the catalog is rebuilt per call
-        and the session quotas, provider and task registry must outlive it."""
+        """The project's ``AssistServices``: one per runtime, since registries are rebuilt (each
+        ``capability_registry`` call, ``tool_registry`` when its inputs change) and the session
+        quotas, provider and task registry must outlive them."""
 
         with self._assist_lock:
             if self._assist is None:

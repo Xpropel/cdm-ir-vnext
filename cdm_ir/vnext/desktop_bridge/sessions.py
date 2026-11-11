@@ -386,6 +386,8 @@ def browse_objects(runtime: ProjectRuntime) -> list[dict[str, Any]]:
 
 
 def _capability_registry(runtime: ProjectRuntime, display_port: Any | None) -> Any:
+    if isinstance(runtime, ProjectRuntime):
+        return runtime.tool_registry(display_port)
     method = runtime.capability_registry
     try:
         import inspect
@@ -1276,7 +1278,7 @@ class SessionHub:
                 continue
             started = time.monotonic()
             try:
-                self.runtime(project_id)
+                runtime = self.runtime(project_id)
             except Exception:
                 logger.warning(
                     "project prewarm failed for %s", project_id, exc_info=True,
@@ -1286,6 +1288,16 @@ class SessionHub:
                 "project prewarm loaded %s in %dms",
                 project_id, int((time.monotonic() - started) * 1000),
             )
+            self._prebuild_tool_registry(project_id, runtime)
+
+    def _prebuild_tool_registry(self, project_id: str, runtime: ProjectRuntime) -> None:
+        """Build the tools/invoke registry before a tool call needs it: the first call after boot,
+        an import swap or an intake is often ``ui.state.get``, whose host timeout is 5 s."""
+
+        try:
+            runtime.tool_registry(self.display.port())
+        except Exception:
+            logger.warning("tool registry prebuild failed for %s", project_id, exc_info=True)
 
     def building_model_import_status(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -1511,6 +1523,7 @@ class SessionHub:
                 duration_ms=int((time.monotonic() - refresh_started) * 1000),
             )
         self._schedule_resolve_warmup(project_id, runtime, force=True)
+        self._prebuild_tool_registry(project_id, runtime)
 
     def resolve_warmup_status(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -1594,13 +1607,15 @@ class SessionHub:
         with lock:
             result = runtime.run_intake()
             digest = runtime.load_digest() or {}
-            return {
+            summary = {
                 "session_id": result.session_id,
                 "playbook_id": result.playbook_id,
                 "stop_reason": result.stop_reason.value,
                 "sheet_count": int(digest.get("sheet_count") or 0),
                 "digest_fresh": not runtime.digest_is_stale(),
             }
+        self._prebuild_tool_registry(token, runtime)
+        return summary
 
     def get(self, session_id: str) -> SessionState:
         token = check_token(session_id, kind="session")

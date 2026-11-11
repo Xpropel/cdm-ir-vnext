@@ -481,6 +481,7 @@ def _invoke_capability_impl(
         warning = _refresh_ground_index(runtime, capability_id)
         if warning:
             result.setdefault("warnings", []).append(warning)
+        _rebuild_registry_after_write(runtime, display, capability_id)
     guard.note_result(session.session_id, call_key, result)
     return invoke_ok(result)
 
@@ -531,6 +532,16 @@ def _refresh_ground_index(runtime: Any, capability_id: str) -> str | None:
         )
         return INDEX_REBUILD_REQUIRED_WARNING
     return None
+
+
+def _rebuild_registry_after_write(runtime: Any, display: Any, capability_id: str) -> None:
+    """Rebuild the registry inside the writer's call (30 s or more) once the index refresh changed
+    its key, so the next call, often a 5 or 10 s UI tool, finds it built."""
+
+    try:
+        _capability_registry(runtime, display)
+    except Exception:
+        logger.exception("tools/invoke %s: capability registry rebuild after the write failed", capability_id)
 
 
 def _forbidden_capability(capability_id: str) -> bool:
