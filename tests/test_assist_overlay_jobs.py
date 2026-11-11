@@ -1,7 +1,8 @@
 """The overlay of deterministic tools tells whether a task's background job is queued or
 running (``AssistOverlay.job`` through ``assist_background.JobStates``), in this process or
 another, without holding the job table, submitting anything or reaching a model
-(docs/llm-assisted-tools-architecture.md §4.1). No test touches the network."""
+(docs/llm-assisted-tools-architecture.md §4.1), and whether the project runs a task at all
+(``AssistOverlay.task_enabled``). No test touches the network."""
 
 from __future__ import annotations
 
@@ -79,10 +80,11 @@ class OverlayJobTests(unittest.TestCase):
         self.registry.register(self.task, scope="project", builder=builder_for(self.task))
         self.journal = self.runtime.layout.assist_jobs
 
-    def switch(self, on: bool) -> None:
+    def switch(self, on: bool, tasks: dict[str, bool] | None = None) -> None:
         settings = self.runtime.layout.project_settings
         settings.parent.mkdir(parents=True, exist_ok=True)
-        settings.write_text(json.dumps({"assist": {"enabled": on}}), encoding="utf-8")
+        block = {"enabled": on, **({"tasks": tasks} if tasks else {})}
+        settings.write_text(json.dumps({"assist": block}), encoding="utf-8")
 
     def services(self, **kwargs) -> AssistServices:
         services = AssistServices.for_layout(
@@ -203,6 +205,24 @@ class OverlayJobTests(unittest.TestCase):
         self.assertIsNone(self.services(background=False).overlay().job(self.task.task_id, {"project_ref": PROJECT}))
         self.switch(False)
         self.assertIsNone(self.job(overlay))
+
+    def test_the_overlay_tells_whether_the_project_runs_a_task(self) -> None:
+        dormant = ClosedChoiceTask(
+            "structure.test_overlay_dormant", "otj-2", "判断取值位置；只能引用给出的证据。", task_label="默认关闭", enabled_by_default=False,
+        )
+        self.registry.register(dormant, scope="project", builder=builder_for(dormant))
+        services = self.services()
+        overlay = services.overlay(index=self.runtime.ground_index())
+        self.assertTrue(overlay.task_enabled(self.task.task_id))
+        self.assertFalse(overlay.task_enabled(dormant.task_id))  # off by default and not listed
+        self.assertFalse(overlay.task_enabled("structure.unknown_task"))
+        self.switch(True, {self.task.task_id: False, dormant.task_id: True})
+        self.assertFalse(overlay.task_enabled(self.task.task_id))
+        self.assertTrue(overlay.task_enabled(dormant.task_id))
+        self.assertEqual(overlay.read(self.task.task_id, {"project_ref": PROJECT}), ())
+        self.switch(False, {dormant.task_id: True})
+        self.assertFalse(overlay.task_enabled(dormant.task_id))
+        self.assertIsNone(services._jobs)  # telling opens no job table
 
 
 if __name__ == "__main__":

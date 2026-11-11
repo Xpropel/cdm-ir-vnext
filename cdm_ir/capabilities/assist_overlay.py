@@ -12,7 +12,8 @@ probe of another process's key lock may leave the key's empty lock file behind).
 
 An item is shown only when
 
-- the project and its task are switched on (``enabled`` is False when the project is off);
+- the project and its task are switched on (``enabled`` is False when the project is off,
+  ``task_enabled(task_id)`` when the task is);
 - its record has the task's current prompt and rules version;
 - the task's builder, run on the current inputs, still asks for its fingerprint (or,
   for items keyed on the candidates, builds the same candidates): a revised drawing
@@ -75,15 +76,11 @@ class AssistOverlay:
         subjects = None if subject_refs is None else {str(ref) for ref in subject_refs}
         drawing = self._drawing(scope.get("drawing_id"))
         config = self._reads.config()
-        registry = self._reads.registry()
         rows: list[dict[str, Any]] = []
         seen: set[Any] = set()
-        for name in [task_id] if task_id is not None else registry.task_ids():
-            entry = registry.find(name)
-            if entry is None or config.disabled_reason(
-                entry.task_id, enabled_by_default=entry.enabled_by_default,
-                offline_provider=True, needs_vision=entry.vision,
-            ) is not None:
+        for name in [task_id] if task_id is not None else self._reads.registry().task_ids():
+            entry = self._entry(name, config)
+            if entry is None:
                 continue
             records = [
                 stored for stored in self._reads.proposals.live(entry.task_id)
@@ -115,10 +112,8 @@ class AssistOverlay:
         project = scope.get("project_ref")
         if (project and project != self._reads.project_ref) or not self.enabled:
             return None
-        entry = self._reads.registry().find(task_id)
-        if entry is None or entry.scope not in ("project", "drawing") or self._reads.config().disabled_reason(
-            entry.task_id, enabled_by_default=entry.enabled_by_default, offline_provider=True, needs_vision=entry.vision,
-        ) is not None:
+        entry = self._entry(task_id, self._reads.config())
+        if entry is None or entry.scope not in ("project", "drawing"):
             return None
         drawing = self._drawing(scope.get("drawing_id")) if entry.scope == "drawing" else None
         if entry.scope == "drawing" and drawing is None:
@@ -128,6 +123,25 @@ class AssistOverlay:
         except Exception as error:  # noqa: BLE001 - an overlay never fails the deterministic result
             self.errors.append(f"{entry.task_id} job: {type(error).__name__}: {error}"[:200])
             return None
+
+    def task_enabled(self, task_id: str) -> bool:
+        """Whether the project runs ``task_id`` at all: the project is on and the task is
+        registered and switched on (its ``tasks`` setting, else its default), whatever the
+        provider. A task that is off has no items here and no job; deterministic tools read
+        it ``disabled`` and point nowhere."""
+
+        return self._entry(task_id, self._reads.config()) is not None
+
+    def _entry(self, task_id: str, config: Any) -> RegisteredTask | None:
+        """The registered task when ``config`` lets it run, the provider aside (``disabled_reason``
+        checks the switches ``enabled`` does first)."""
+
+        entry = self._reads.registry().find(task_id)
+        if entry is None or config.disabled_reason(
+            entry.task_id, enabled_by_default=entry.enabled_by_default, offline_provider=True, needs_vision=entry.vision,
+        ) is not None:
+            return None
+        return entry
 
     def _drawing(self, token: Any) -> str | None:
         if not isinstance(token, str) or not token.strip():

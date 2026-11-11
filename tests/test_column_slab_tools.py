@@ -420,14 +420,24 @@ def synthetic_project() -> tuple[FakeSheetPort, dict]:
 class StaticOverlay:
     """A read-only assist overlay returning stored items per task; records what it was asked.
     ``jobs`` maps a task to the ``job`` block of its running background job (or to
-    ``{drawing_id: block}`` for a drawing task)."""
+    ``{drawing_id: block}`` for a drawing task); ``off`` lists the tasks the project has
+    switched off (an exception: ``task_enabled`` raises it)."""
 
-    def __init__(self, items: dict | None = None, *, fail: bool = False, enabled: bool = True, jobs: dict | None = None) -> None:
+    def __init__(
+        self, items: dict | None = None, *, fail: bool = False, enabled: bool = True, jobs: dict | None = None,
+        off: set[str] | tuple[str, ...] | Exception = (),
+    ) -> None:
         self.items = items or {}
         self.fail = fail
         self.enabled = enabled
         self.jobs = jobs or {}
+        self.off = off
         self.reads: list[tuple[str, dict]] = []
+
+    def task_enabled(self, task_id):
+        if isinstance(self.off, Exception):
+            raise self.off
+        return self.enabled and task_id not in self.off
 
     def read(self, task_id, scope):
         self.reads.append((task_id, dict(scope)))
@@ -2146,6 +2156,54 @@ class AssistOverlayTests(unittest.TestCase):
         self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "04/07"}])
         self.assertIn((LEVEL_ALIAS_TASK, {"project_ref": PROJECT}), overlay.reads)
         self.assertIn(SLAB_NOTE_CLAUSE_TASK, [task for task, _ in overlay.reads])
+
+    def test_a_task_the_project_switched_off_reads_disabled_and_points_nowhere(self) -> None:
+        # the official project's switches: assist on, A1 on, A2 off (its default)
+        a2_off = "本项目未开启板说明条款的模型辅助，这些条款保持未解析。"
+        for level_items, column_status in (([], "not_run"), ([row_level(self.made)], "applied")):
+            with self.subTest(column_status):
+                clear_column_slab_memo()
+                overlay = StaticOverlay(
+                    {LEVEL_ALIAS_TASK: level_items, SLAB_NOTE_CLAUSE_TASK: [CLAUSE_PROPOSAL]}, off={SLAB_NOTE_CLAUSE_TASK},
+                )
+                harness, column, slab = self.run_with(overlay)
+                self.assertEqual(slab["data"]["assist"], {"status": "disabled", "used_for": [], "proposal_refs": []})
+                self.assertFalse(any(ASSIST_TOOL in str(hint) for hint in slab.get("next_hints") or ()))
+                self.assertEqual(warned(slab, "本项目未开启"), [a2_off])
+                (field,) = items(slab)
+                self.assertEqual(field["unparsed_clauses"], ["卫生间降板标高比楼面低0.050"])
+                self.assertNotIn("assisted_exceptions", field)
+                self.assertNotIn(SLAB_NOTE_CLAUSE_TASK, [task for task, _ in overlay.reads])
+                self.assertEqual(harness.slabs(result_kind="panels", drawing_id="04/07")["data"]["assist"]["status"], "disabled")
+                self.assertEqual(column["data"]["assist"]["status"], column_status)
+                self.assertEqual(hint_args(column, ASSIST_TOOL), [{"task": LEVEL_ALIAS_TASK}] if column_status == "not_run" else [])
+                self.assertFalse(warned(column, "本项目未开启"))
+        self.assertEqual(self.harness().slabs(result_kind="panels", drawing_id="04/07")["data"]["assist"]["status"], "not_run")
+
+    def test_a_switched_off_level_task_leaves_the_names_unresolved_without_a_hint(self) -> None:
+        overlay = StaticOverlay({LEVEL_ALIAS_TASK: [row_level(self.made)]}, off={LEVEL_ALIAS_TASK})
+        _, column, slab = self.run_with(overlay)
+        self.assertEqual(column["data"]["assist"], {"status": "disabled", "used_for": [], "proposal_refs": []})
+        self.assertEqual(hint_args(column, ASSIST_TOOL), [])
+        self.assertTrue(all("assisted_levels" not in card for card in items(column)))
+        (unresolved,) = warned(column, "named_level_unresolved：")
+        self.assertTrue(unresolved.endswith("不能据此说图纸没有给出数值。"))
+        self.assertEqual(warned(column, "本项目未开启"), ["本项目未开启名称标高的模型辅助，这些名称保持未解。"])
+        self.assertNotIn(LEVEL_ALIAS_TASK, [task for task, _ in overlay.reads])
+        self.assertEqual(slab["data"]["assist"]["status"], "not_run")
+        self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "04/07"}])
+        self.assertFalse(warned(slab, "本项目未开启"))
+
+    def test_a_reader_that_cannot_tell_whether_a_task_is_off_reads_as_before(self) -> None:
+        plain = SimpleNamespace(read=lambda task_id, scope: ())
+        for case, overlay in (("raises", StaticOverlay(off=RuntimeError("settings unreadable"))), ("no switch", plain)):
+            with self.subTest(case):
+                clear_column_slab_memo()
+                _, column, slab = self.run_with(overlay)
+                self.assertEqual((column["data"]["assist"]["status"], slab["data"]["assist"]["status"]), ("not_run", "not_run"))
+                self.assertEqual(hint_args(column, ASSIST_TOOL), [{"task": LEVEL_ALIAS_TASK}])
+                self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "04/07"}])
+                self.assertFalse(warned(column, "本项目未开启") or warned(slab, "本项目未开启"))
 
     def test_a_schedule_row_proposal_reaches_its_row_its_type_and_the_columns_it_bounds(self) -> None:
         statement = {"formal_number": "07/07", "text": "1-2轴基础顶面为建筑完成面标高-1.500", "handles": ["9A"]}

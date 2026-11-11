@@ -1156,6 +1156,13 @@ for (const status of ["applied", "not_run", "not_applicable", "disabled"]) {
   assert.doesNotMatch(out, /模型辅助判读进行中/, status);
   assert.match(out, /模型判读正在后台进行/, status);
 }
+// A task the project has switched off: the card says so in the extractor's words and nothing else about assist.
+const A2_OFF_WARNING = "本项目未开启板说明条款的模型辅助，这些条款保持未解析。";
+const switchedOffOut = formatEnvelopeOut(wireEnvelope("extract_slab_extractor", {
+  result_kind: "fields", items: [], recovery_hint: "这张图没有板说明。", assist: { status: "disabled", used_for: [], proposal_refs: [] },
+}, { warnings: [A2_OFF_WARNING] }));
+assert.match(switchedOffOut, new RegExp(`^${A2_OFF_WARNING}$`, "m"));
+assert.doesNotMatch(switchedOffOut, /模型辅助判读进行中|assist\.resolve|disabled/);
 // An empty extractor result says what to try instead; an unknown item shape keeps the JSON preview.
 const emptySlab = wireEnvelope("extract_slab_extractor", {
   result_kind: "panels", items: [], recovery_hint: "这张图没有板区格；换 result_kind=fields 看板说明。",

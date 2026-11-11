@@ -113,6 +113,11 @@ LEVEL_ALIAS_TASK = "structure.level_alias"
 SLAB_NOTE_CLAUSE_TASK = "structure.slab_note_clause"
 ASSIST_TOOL = "assist.resolve"
 ASSISTED_NOTE = "模型辅助提案，不是图纸事实"
+# What a page with something a task would read says while the project has that task switched off
+TASK_OFF_TEXT = {
+    LEVEL_ALIAS_TASK: "本项目未开启名称标高的模型辅助，这些名称保持未解。",
+    SLAB_NOTE_CLAUSE_TASK: "本项目未开启板说明条款的模型辅助，这些条款保持未解析。",
+}
 RUNNING_ELSEWHERE = "running_elsewhere"  # a job another process of the project runs (assist jobs)
 # A1 units (assist_tasks UNIT_SCHEDULE_ROW / UNIT_TITLE_BLOCK): a schedule row's end, a view title's end
 LEVEL_UNIT_ROW = "schedule_row"
@@ -312,7 +317,10 @@ class AssistOverlayReader(Protocol):
     ``task_id`` for ``scope`` (``{"project_ref": …}``, plus ``"drawing_id"`` for
     ``structure.slab_note_clause``); it never calls a model. Every item carries
     ``assist_ref`` (the proposal record id). An optional ``enabled`` attribute set to
-    False reports the overlay as switched off. An optional ``job(task_id, scope)`` gives
+    False reports the overlay as switched off; an optional ``task_enabled(task_id)``
+    returning False reports that task as switched off for the project: it reads
+    ``disabled``, no hint points at ``assist.resolve`` for it, and a page with what it would
+    read says so (``TASK_OFF_TEXT``). An optional ``job(task_id, scope)`` gives
     the ``job`` block of the task's background run on ``scope`` while it is queued or
     running, in ``assist.resolve``'s shape (``{"state": "running", "reason":
     "running_elsewhere"}`` while another process of the project runs it), else None: the
@@ -338,20 +346,24 @@ class AssistOverlayReader(Protocol):
 
 @dataclass
 class _Assist:
-    """What the overlay gave for one task in one call: ``disabled``; ``not_run`` (nothing
-    stored, or the read failed); ``stored`` (items, whether this page uses them or not);
-    ``running`` (its background job is queued or running: ``job`` is that job's block)."""
+    """What the overlay gave for one task in one call: ``disabled`` (``off``: the overlay is
+    on but the project has this task switched off); ``not_run`` (nothing stored, or the read
+    failed); ``stored`` (items, whether this page uses them or not); ``running`` (its
+    background job is queued or running: ``job`` is that job's block)."""
 
     status: str
     items: tuple[Mapping[str, Any], ...] = ()
     warning: str | None = None
     failed: bool = False
     job: Mapping[str, Any] | None = None
+    off: bool = False
 
 
 def _read_assist(reader: AssistOverlayReader | None, task_id: str, scope: Mapping[str, Any]) -> _Assist:
     if reader is None or getattr(reader, "enabled", True) is False:
         return _Assist("disabled")
+    if _task_off(reader, task_id):
+        return _Assist("disabled", off=True)
     try:
         raw = reader.read(task_id, dict(scope))
     except Exception:  # an overlay failure must never fail the deterministic result
@@ -380,6 +392,19 @@ def _running_job(reader: Any, task_id: str, scope: Mapping[str, Any]) -> dict[st
     except Exception:  # an overlay failure must never fail the deterministic result
         return None
     return dict(block) if isinstance(block, Mapping) and block else None
+
+
+def _task_off(reader: Any, task_id: str) -> bool:
+    """Whether the overlay says the project has ``task_id`` switched off; a reader that
+    cannot tell, or fails to, leaves it on (the call reads as it would without)."""
+
+    enabled = getattr(reader, "task_enabled", None)
+    if not callable(enabled):
+        return False
+    try:
+        return enabled(task_id) is False
+    except Exception:  # an overlay failure must never fail the deterministic result
+        return False
 
 
 def _job_block(blocks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -426,10 +451,11 @@ class _AssistLedger:
     """Collects what the overlay contributed to the returned page.
 
     ``default`` is the status when no task was read in this call: ``not_run`` when an
-    overlay reader is wired, ``disabled`` when none is. The status is ``running`` while
-    a background job of a task read here runs (with its ``job`` block), else ``applied``
-    when the page shows a proposal, ``not_run`` when a task read here has nothing stored,
-    ``not_applicable`` when what is stored concerns nothing on the page.
+    overlay reader is wired, ``disabled`` when none is or the tool's task is switched off
+    (``_overlay_default``). The status is ``running`` while a background job of a task read
+    here runs (with its ``job`` block), else ``applied`` when the page shows a proposal,
+    ``not_run`` when a task read here has nothing stored, ``not_applicable`` when what is
+    stored concerns nothing on the page, ``disabled`` when every task read here is off.
     """
 
     def __init__(self, *reads: _Assist, default: str = "disabled") -> None:
@@ -473,6 +499,11 @@ class _AssistLedger:
         not fail and no job of it is running."""
 
         return self.block()["status"] == "not_run" and not any(read.failed for read in self.reads)
+
+    def task_off(self) -> bool:
+        """Whether a task read here is switched off for the project (``_Assist.off``)."""
+
+        return any(read.off for read in self.reads)
 
     def warnings(self) -> list[str]:
         found = [read.warning for read in self.reads if read.warning]
@@ -4176,6 +4207,8 @@ def _level_hint(run: _Run, unresolved: int, names: Sequence[str], assisted: int 
         f"named_level_unresolved：{unresolved} 条的标高端点只写了名称（{shown}），规则未能确定这些名称对应的标高，保持未解；"
         f"{helped}不能据此说图纸没有给出数值{'，可由辅助判读补充（见 next_hints）' if suggest else ''}。"
     )
+    if run.ledger.task_off():
+        run.warn(TASK_OFF_TEXT[LEVEL_ALIAS_TASK])
     if suggest:
         run.hint(ASSIST_TOOL, "规则未能确定名称标高的数值；可让辅助按图纸说明归并名称标高，之后再查本工具", {"task": LEVEL_ALIAS_TASK})
 
@@ -4951,9 +4984,13 @@ def _respond_slabs(run: _Run, overlay: AssistOverlayReader | None) -> dict[str, 
     _slab_quality(run, scope_fields if kind != "instances" else [], [fact for fact, _ in chunk])
     running = run.ledger.block()["status"] == "running"  # the page then asks not to call assist.resolve again
     for fact, _ in chunk:
+        if fact.kind != SLAB_FIELD_KIND or not fact.value["unparsed_clauses"]:
+            continue
         read = clauses.get(fact.drawing_id, _Assist(run.ledger.default))
-        if (fact.kind == SLAB_FIELD_KIND and fact.value["unparsed_clauses"] and read.status == "not_run"
-                and not read.failed and not running):
+        if read.off:
+            run.warn(TASK_OFF_TEXT[SLAB_NOTE_CLAUSE_TASK])
+            break
+        if read.status == "not_run" and not read.failed and not running:
             number = run.number(fact.drawing_id)
             run.hint(ASSIST_TOOL, f"{number} 有板说明未能解析，可让辅助解析条款后再查本工具",
                      {"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": number})
@@ -5073,15 +5110,16 @@ class _Tool:
     respond: Callable[[_Run, Any], dict[str, Any]]
     sheets: Callable[[Any], Sequence[str]]
     noun: str
+    assist_task: str  # the assist task whose proposals the tool shows
 
 
 _COLUMN_TOOL = _Tool(
     COLUMN_EXTRACTOR_ID, COLUMN_EXTRACTOR_INPUT_SCHEMA, COLUMN_RESULT_KINDS, COLUMN_FACT_KINDS, _COLUMN_MEMO,
-    _build_columns, _respond_columns, lambda build: build.column_sheets, "柱",
+    _build_columns, _respond_columns, lambda build: build.column_sheets, "柱", LEVEL_ALIAS_TASK,
 )
 _SLAB_TOOL = _Tool(
     SLAB_EXTRACTOR_ID, SLAB_EXTRACTOR_INPUT_SCHEMA, SLAB_RESULT_KINDS, SLAB_FACT_KINDS, _SLAB_MEMO,
-    _build_slabs, _respond_slabs, lambda build: build.slab_sheets, "板",
+    _build_slabs, _respond_slabs, lambda build: build.slab_sheets, "板", SLAB_NOTE_CLAUSE_TASK,
 )
 
 
@@ -5131,8 +5169,13 @@ def _port_of(source: Any) -> Any | None:
     return port
 
 
-def _overlay_default(overlay: Any) -> str:
-    return "not_run" if overlay is not None and getattr(overlay, "enabled", True) is not False else "disabled"
+def _overlay_default(overlay: Any, task_id: str) -> str:
+    """A page's assist status when it reads no task: ``disabled`` without an overlay, with
+    one switched off, or with the tool's task switched off for the project."""
+
+    if overlay is None or getattr(overlay, "enabled", True) is False or _task_off(overlay, task_id):
+        return "disabled"
+    return "not_run"
 
 
 def _render(
@@ -5160,7 +5203,7 @@ def _render(
             return _unknown_drawing(tool, view, args.drawing)
 
     def respond(current: _Args) -> dict[str, Any]:
-        ledger = _AssistLedger(default=_overlay_default(overlay))
+        ledger = _AssistLedger(default=_overlay_default(overlay, tool.assist_task))
         run = _Run(tool.capability_id, view, written, current, project_ref, drawing, ledger, lookup=lookup)
         return tool.respond(run, overlay)
 
