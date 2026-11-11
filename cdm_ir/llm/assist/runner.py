@@ -693,7 +693,10 @@ class VisionSelfCheck:
     the reply as invalid output or the image as unsupported) marks image
     input unavailable for ``retry_after_s`` (24 h); a transport failure
     (timeout, 429, 5xx, network) is not remembered. Replay and scripted
-    providers are not probed. Thread-safe.
+    providers are not probed. Thread-safe; one run at a time probes a
+    (backend, model): it ``claim``s before probing and ``release``s after,
+    and runs that find it probing wait for its result instead of sending
+    (and paying for) a probe of their own.
     """
 
     def __init__(
@@ -707,6 +710,7 @@ class VisionSelfCheck:
         self._clock = _SafeClock(clock)
         self._digits = digits or _random_digits
         self._results: dict[tuple[str, str], tuple[bool, float]] = {}
+        self._probing: dict[tuple[str, str], threading.Event] = {}
         self._lock = threading.Lock()
 
     def state(self, backend: str, model: str) -> bool | None:
@@ -714,12 +718,37 @@ class VisionSelfCheck:
 
         with self._lock:
             entry = self._results.get((backend, model))
+        return self._known(entry)
+
+    def _known(self, entry: tuple[bool, float] | None) -> bool | None:
         if entry is None:
             return None
         passed, at = entry
         if passed:
             return True
         return False if self._clock() - at < self.retry_after_s else None
+
+    def claim(self, backend: str, model: str) -> bool | threading.Event | None:
+        """None when the caller is to probe (and ``release`` after), the result when one is
+        known by now (as ``state``), else the event set when the run probing ends."""
+
+        key = (backend, model)
+        with self._lock:
+            known = self._known(self._results.get(key))
+            if known is not None:
+                return known
+            probing = self._probing.get(key)
+            if probing is None:
+                self._probing[key] = threading.Event()
+            return probing
+
+    def release(self, backend: str, model: str) -> None:
+        """Ends a ``claim`` that returned None, whatever became of the probe."""
+
+        with self._lock:
+            probing = self._probing.pop((backend, model), None)
+        if probing is not None:
+            probing.set()
 
     def _remember(self, provider: AssistProvider, passed: bool) -> None:
         identity = _identity(provider)
@@ -1148,18 +1177,38 @@ class AssistRunner:
         return slot
 
     def _ensure_vision(self, state: _RunState) -> tuple[AssistStatus, OutcomeReason] | None:
+        """None when the run may send its images. A run that finds another one probing the
+        same model waits for that result, minding its own budget and stop signal, and sends
+        and is charged nothing."""
+
         identity = state.identity
         if identity.offline:
             return None
-        known = self.vision_check.state(identity.backend, identity.model)
-        if known is True:
-            return None
-        if known is False:
+        check = self.vision_check
+        while True:
+            known = check.state(identity.backend, identity.model)
+            if known is None:
+                blocked = state.tracker.blocked_reason(count_call=False)
+                if blocked is not None:
+                    return AssistStatus.BUDGET_EXHAUSTED, blocked
+                claimed = check.claim(identity.backend, identity.model)
+                if claimed is None:
+                    break
+                if isinstance(claimed, threading.Event):
+                    claimed.wait(STOP_POLL_S)
+                    continue
+                known = claimed
+            if known:
+                return None
             return AssistStatus.UNAVAILABLE, OutcomeReason.VISION_SELF_CHECK_FAILED
+        try:
+            return self._self_check(state)
+        finally:
+            check.release(identity.backend, identity.model)
+
+    def _self_check(self, state: _RunState) -> tuple[AssistStatus, OutcomeReason] | None:
+        identity = state.identity
         tracker = state.tracker
-        blocked = tracker.blocked_reason(count_call=False)
-        if blocked is not None:
-            return AssistStatus.BUDGET_EXHAUSTED, blocked
         slot = self._acquire(state, self._gate_wait(tracker))
         if slot is None:
             return AssistStatus.BUDGET_EXHAUSTED, OutcomeReason.CONCURRENCY_LIMIT

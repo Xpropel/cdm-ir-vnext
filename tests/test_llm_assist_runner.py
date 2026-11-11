@@ -2965,6 +2965,32 @@ class TranscribeTask(SchemaTask):
 TRANSCRIPT = {"kind": "table", "rows": [["混凝土", "C30"]], "free_text": [], "illegible": False}
 
 
+class ClaimWatch(VisionSelfCheck):
+    """Tells when a run finds another one probing (``claim`` hands it that probe's event)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.waiting = threading.Event()
+
+    def claim(self, backend: str, model: str) -> bool | threading.Event | None:
+        claimed = super().claim(backend, model)
+        if isinstance(claimed, threading.Event):
+            self.waiting.set()
+        return claimed
+
+
+class CountingQuota(SessionQuota):
+    """A session quota that counts the requests reserved for."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.reserves = 0
+
+    def reserve(self, seconds: float, *, min_seconds: float = 0.0) -> float | None:
+        self.reserves += 1
+        return super().reserve(seconds, min_seconds=min_seconds)
+
+
 class VisionTests(AssistTestCase):
     def setUp(self) -> None:
         self.image = AssistImage("i1", render_digits_png("1357"))
@@ -2982,6 +3008,120 @@ class VisionTests(AssistTestCase):
     def run_twice(self, provider, check, **kwargs):
         runner = AssistRunner(provider, config=VISION_ON, vision_check=check, **kwargs)
         return [runner.run(TranscribeTask(), self.candidates, images=[self.image]) for _ in range(2)]
+
+    def held_probe(self, *answers: Any) -> tuple[LiveScriptedProvider, threading.Event, threading.Event]:
+        """A provider whose probes answer ``answers`` in turn; the first is sent (``probing``)
+        and answers once ``release`` is set."""
+
+        probing, release = threading.Event(), threading.Event()
+        pending = list(answers)
+
+        def script(request: AssistRequest):
+            if request.task_id != VISION_PROBE_TASK_ID:
+                return TRANSCRIPT
+            if len(pending) == len(answers):
+                probing.set()
+                release.wait(5)
+            return pending.pop(0)
+
+        provider = LiveScriptedProvider(script, model="deepseek-flash", backend="deepseek")
+        return provider, probing, release
+
+    def start_run(self, runner: AssistRunner, budget: AssistBudget, outcomes: dict[str, Any], name: str) -> threading.Thread:
+        def run() -> None:
+            outcomes[name] = runner.run(TranscribeTask(), self.candidates, budget, images=[self.image])
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        return thread
+
+    def test_claim_names_the_one_run_that_probes(self) -> None:
+        check = VisionSelfCheck(digits=lambda: "4821")
+        self.assertIsNone(check.claim("deepseek", "deepseek-flash"))
+        probing = check.claim("deepseek", "deepseek-flash")
+        self.assertIsInstance(probing, threading.Event)
+        self.assertIsNone(check.claim("deepseek", "deepseek-pro"))
+        self.assertFalse(probing.is_set())
+        check.release("deepseek", "deepseek-flash")
+        self.assertTrue(probing.is_set())
+        provider = self.vision_provider({"digits": "4821"})
+        AssistRunner(provider, config=VISION_ON, vision_check=check).run(TranscribeTask(), self.candidates, images=[self.image])
+        self.assertEqual(len(provider.calls), 2)
+        self.assertIs(check.claim("deepseek", "deepseek-flash"), True)  # known by now: nobody probes again
+
+    def test_concurrent_first_runs_send_one_probe(self) -> None:
+        provider, probing, release = self.held_probe({"digits": "4821"})
+        check = ClaimWatch(digits=lambda: "4821")
+        quotas = {"first": CountingQuota(max_seconds=1000), "second": CountingQuota(max_seconds=1000)}
+        outcomes: dict[str, Any] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = AssistAuditLog(Path(tmp) / "calls.jsonl")
+            runner = AssistRunner(provider, config=VISION_ON, vision_check=check, audit=audit)
+            threads = [self.start_run(runner, AssistBudget(timeout_s=30, session=quotas["first"]), outcomes, "first")]
+            try:
+                self.assertTrue(probing.wait(5))
+                threads.append(self.start_run(runner, AssistBudget(timeout_s=30, session=quotas["second"]), outcomes, "second"))
+                self.assertTrue(check.waiting.wait(5))
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(5)
+            records = audit.read()
+        self.assertEqual({name: outcome.status for name, outcome in outcomes.items()}, dict.fromkeys(quotas, AssistStatus.COMPLETED))
+        self.assertEqual([request.task_id for request in provider.calls], [VISION_PROBE_TASK_ID] + ["plan.image_transcribe"] * 2)
+        self.assertEqual([record["passed"] for record in records if record["record_type"] == "AssistVisionCheck"], [True])
+        self.assertEqual({name: quota.reserves for name, quota in quotas.items()}, {"first": 2, "second": 1})
+
+    def test_a_run_waiting_for_another_runs_probe_minds_its_own_budget(self) -> None:
+        provider, probing, release = self.held_probe({"digits": "4821"})
+        check = ClaimWatch(digits=lambda: "4821")
+        runner = AssistRunner(provider, config=VISION_ON, vision_check=check)
+        stop, quota = threading.Event(), CountingQuota(max_seconds=1000)
+        outcomes: dict[str, Any] = {}
+        threads = [self.start_run(runner, AssistBudget(timeout_s=30), outcomes, "first")]
+        try:
+            self.assertTrue(probing.wait(5))
+            for name, budget in (
+                ("deadline", AssistBudget(timeout_s=0.4, min_call_s=0.05, session=quota)),
+                ("stopped", AssistBudget(timeout_s=30, stop=stop.is_set, session=quota)),
+            ):
+                check.waiting.clear()
+                waiter = self.start_run(runner, budget, outcomes, name)
+                threads.append(waiter)
+                self.assertTrue(check.waiting.wait(5))
+                if name == "stopped":
+                    stop.set()
+                waiter.join(5)
+                self.assertFalse(waiter.is_alive())
+            sent_meanwhile = [request.task_id for request in provider.calls]
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(5)
+        for name in ("deadline", "stopped"):
+            self.assertEqual((outcomes[name].status, outcomes[name].meta["reason"]), (AssistStatus.BUDGET_EXHAUSTED, name))
+        self.assertEqual((sent_meanwhile, quota.reserves), ([VISION_PROBE_TASK_ID], 0))
+        self.assertEqual(outcomes["first"].status, AssistStatus.COMPLETED)
+
+    def test_a_waiting_run_probes_itself_when_the_probe_it_waited_for_left_no_result(self) -> None:
+        provider, probing, release = self.held_probe(AssistProviderError("rate_limited", "429"), {"digits": "4821"})
+        check = ClaimWatch(digits=lambda: "4821")
+        runner = AssistRunner(provider, config=VISION_ON, vision_check=check)
+        quota = CountingQuota(max_seconds=1000)
+        outcomes: dict[str, Any] = {}
+        threads = [self.start_run(runner, AssistBudget(timeout_s=30), outcomes, "first")]
+        try:
+            self.assertTrue(probing.wait(5))
+            threads.append(self.start_run(runner, AssistBudget(timeout_s=30, session=quota), outcomes, "second"))
+            self.assertTrue(check.waiting.wait(5))
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual((outcomes["first"].status, outcomes["second"].status), (AssistStatus.UNAVAILABLE, AssistStatus.COMPLETED))
+        self.assertEqual([request.task_id for request in provider.calls], [VISION_PROBE_TASK_ID] * 2 + ["plan.image_transcribe"])
+        self.assertEqual(quota.reserves, 2)
+        self.assertIs(check.state("deepseek", "deepseek-flash"), True)
 
     def test_render_digits_png(self) -> None:
         self.assertTrue(render_digits_png("4821").startswith(b"\x89PNG"))

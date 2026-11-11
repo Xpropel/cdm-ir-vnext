@@ -33,6 +33,7 @@ from cdm_ir.llm.assist import (
     ProjectAssistSettings,
     ScriptedProvider,
     close_all_jobs,
+    key_status,
     level_budget,
     open_jobs,
     release_jobs,
@@ -364,18 +365,18 @@ class LedgerTests(JobsTestCase):
 
 
 @contextlib.contextmanager
-def locked_elsewhere(path: Path):
-    """``path`` flock'ed by another process until the block ends."""
+def locked_elsewhere(path: Path, *, shared: bool = False):
+    """``path`` flock'ed by another process until the block ends (``shared``: as a look holds it)."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     holder = subprocess.Popen(
         [sys.executable, "-c", (
             "import fcntl, sys\n"
             "handle = open(sys.argv[1], 'a')\n"
-            "fcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+            "fcntl.flock(handle.fileno(), fcntl.LOCK_SH if sys.argv[2] == 'shared' else fcntl.LOCK_EX)\n"
             "print('locked', flush=True)\n"
             "sys.stdin.read()\n"
-        ), str(path)],
+        ), str(path), "shared" if shared else "exclusive"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
     try:
@@ -503,6 +504,106 @@ class ProcessLockTests(JobsTestCase):
             view, _ = jobs.submit("k", lambda control: JobResult(COMPLETED, calls=1), task_id="t.a")
             jobs.wait([view.job_id], WAIT)
         self.assertEqual(len(exclusive), len(journal_lines(self.journal)))
+
+    def key_tries(self) -> tuple[Any, list[bool]]:
+        """A patch of ``flock`` that notes each try of a key's exclusive lock (True: it was had)."""
+
+        flock = jobs_module.fcntl.flock
+        tries: list[bool] = []
+
+        def spy(descriptor: int, operation: int) -> None:
+            exclusive = operation == jobs_module.fcntl.LOCK_EX | jobs_module.fcntl.LOCK_NB
+            try:
+                flock(descriptor, operation)
+            except BlockingIOError:
+                if exclusive:
+                    tries.append(False)
+                raise
+            if exclusive:
+                tries.append(True)
+
+        return mock.patch.object(jobs_module.fcntl, "flock", side_effect=spy), tries
+
+    def test_a_job_waits_out_another_processs_look_at_its_key(self) -> None:
+        jobs = self.table()
+        key = "t.a:drawing:k"
+        spy, tries = self.key_tries()
+        with mock.patch.object(jobs_module, "KEY_LOCK_RETRY_S", 60.0), spy:
+            with locked_elsewhere(key_lock(self.journal, key), shared=True):
+                view, _ = jobs.submit(key, lambda control: JobResult(COMPLETED, calls=1), task_id="t.a")
+                self.assertTrue(until(lambda: len(tries) >= 2))
+                self.assertTrue(jobs.latest(key).active)
+            [ended] = jobs.wait([view.job_id], WAIT)
+        self.assertEqual((ended.state, ended.reason, ended.calls), (COMPLETED, None, 1))
+        self.assertEqual((tries[0], tries[-1], tries.count(True)), (False, True, 1))
+
+    def test_another_processs_job_is_told_at_once_however_long_looks_are_waited_out(self) -> None:
+        jobs = self.table()
+        key = "t.a:drawing:k"
+        spy, tries = self.key_tries()
+        with mock.patch.object(jobs_module, "KEY_LOCK_RETRY_S", 60.0), spy:
+            with locked_elsewhere(key_lock(self.journal, key)):
+                view, _ = jobs.submit(key, lambda control: JobResult(COMPLETED, calls=1), task_id="t.a")
+                [ended] = jobs.wait([view.job_id], WAIT)
+        self.assertEqual((ended.state, ended.reason, tries), (INTERRUPTED, RUNNING_ELSEWHERE, [False]))
+
+    def test_looks_holding_the_key_past_the_retry_window_end_the_job_running_elsewhere(self) -> None:
+        jobs = self.table()
+        key = "t.a:drawing:k"
+        spy, tries = self.key_tries()
+        with mock.patch.object(jobs_module, "KEY_LOCK_RETRY_S", 0.05), spy:
+            with locked_elsewhere(key_lock(self.journal, key), shared=True):
+                view, _ = jobs.submit(key, lambda control: JobResult(COMPLETED, calls=1), task_id="t.a")
+                [ended] = jobs.wait([view.job_id], WAIT)
+        self.assertEqual((ended.state, ended.reason, ended.calls), (INTERRUPTED, RUNNING_ELSEWHERE, 0))
+        self.assertGreater(len(tries), 1)
+        self.assertNotIn(True, tries)
+
+
+@unittest.skipIf(jobs_module.fcntl is None, "no fcntl on this platform")
+class KeyStatusTests(JobsTestCase):
+    def test_with_no_table_open_only_the_keys_lock_is_looked_at(self) -> None:
+        key = "t.a:drawing:k"
+        ran = self.table()
+        view, _ = ran.submit(key, lambda control: JobResult(COMPLETED, calls=1), task_id="t.a")
+        ran.wait([view.job_id], WAIT)
+        ran.close(1.0)
+        before = self.journal.read_bytes()
+        unread = mock.patch.object(AssistJobs, "_load", side_effect=AssertionError("the journal was read"))
+        with mock.patch.object(jobs_module, "_OPEN", {}), unread:
+            self.assertEqual(key_status(self.journal, key), (None, False))
+            self.assertEqual(key_status(self.journal, "t.a:drawing:never"), (None, False))
+            with locked_elsewhere(key_lock(self.journal, key)):
+                self.assertEqual(key_status(self.journal, key), (None, True))
+                with mock.patch.object(jobs_module, "fcntl", None):
+                    self.assertEqual(key_status(self.journal, key), (None, False))
+            with locked_elsewhere(key_lock(self.journal, key), shared=True):  # another reader's look
+                self.assertEqual(key_status(self.journal, key), (None, False))
+            self.assertEqual(jobs_module._OPEN, {})
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertFalse(key_lock(self.journal, "t.a:drawing:never").exists())
+
+    def test_the_processs_open_table_tells_its_own_jobs(self) -> None:
+        key = "t.a:drawing:k"
+        with mock.patch.object(jobs_module, "_OPEN", {}):
+            jobs = open_jobs(self.journal)
+            self.addCleanup(jobs.close, 1.0)
+            gate = self.gate()
+            view, _ = jobs.submit(key, gate, task_id="t.a")
+            self.assertTrue(gate.started.wait(WAIT))
+            job, elsewhere = key_status(self.journal, key)
+            self.assertEqual((job.job_id, job.state, elsewhere), (view.job_id, RUNNING, False))
+            self.assertEqual(jobs_module._OPEN[str(self.journal.resolve())][1], 1)
+            with locked_elsewhere(key_lock(self.journal, "t.a:drawing:other")):
+                self.assertEqual(key_status(self.journal, "t.a:drawing:other"), (None, True))
+            gate.release.set()
+            jobs.wait([view.job_id], WAIT)
+            self.assertEqual(key_status(self.journal, key), (None, False))
+            release_jobs(jobs, timeout=1.0)
+            self.assertTrue(jobs.closed)
+            with mock.patch.object(AssistJobs, "_load", side_effect=AssertionError("the journal was read")):
+                self.assertEqual(key_status(self.journal, key), (None, False))
+            self.assertEqual(jobs_module._OPEN, {})
 
 
 class UnsettledTests(JobsTestCase):

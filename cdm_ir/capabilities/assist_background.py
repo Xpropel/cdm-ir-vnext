@@ -90,8 +90,7 @@ from cdm_ir.llm.assist.jobs import (
     PARTIAL,
     RUNNING,
     RUNNING_ELSEWHERE,
-    open_jobs,
-    release_jobs,
+    key_status,
 )
 
 from .assist_support import (
@@ -173,9 +172,10 @@ class UnitStatus:
 class JobStates:
     """Read-only states of a project's background jobs, for the overlay of deterministic
     tools. It holds the journal path and the table options, never a table (a deterministic
-    tool reaches no model, docs/llm-assisted-tools-architecture.md §4.1): each read joins
-    the process's table for the journal (``open_jobs``, the services' while they hold it,
-    else one that only reads the journal) and lets go. Nothing is submitted or changed."""
+    tool reaches no model, docs/llm-assisted-tools-architecture.md §4.1): each read is a
+    ``key_status`` of the unit's key, which looks at the process's table for the journal
+    while one is open (the services' while they hold it), else at the key's lock only,
+    and opens no table. Nothing is submitted or changed."""
 
     journal: Path | None
     options: Mapping[str, Any] = field(default_factory=dict)
@@ -187,17 +187,10 @@ class JobStates:
 
         if self.journal is None or not self.journal.is_file():
             return None
-        key = AssistUnit(entry, kind, None, "", drawing_id).key
-        jobs = open_jobs(self.journal, **self.options)
-        try:
-            last = jobs.latest(key)
-            if last is not None and last.active:
-                return last.block()
-            if jobs.held_elsewhere(key):
-                return {"state": RUNNING, "reason": RUNNING_ELSEWHERE}
-            return None
-        finally:
-            release_jobs(jobs)
+        job, elsewhere = key_status(self.journal, AssistUnit(entry, kind, None, "", drawing_id).key)
+        if job is not None:
+            return job.block()
+        return {"state": RUNNING, "reason": RUNNING_ELSEWHERE} if elsewhere else None
 
 
 @dataclass

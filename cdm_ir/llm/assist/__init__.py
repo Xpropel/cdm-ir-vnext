@@ -168,6 +168,7 @@ from .jobs import (
     JobsClosed,
     JobView,
     close_all_jobs,
+    key_status,
     open_jobs,
     release_jobs,
 )
@@ -336,6 +337,7 @@ __all__ = [
     "find_verbatim",
     "is_numeric_literal",
     "is_offline_provider",
+    "key_status",
     "level_budget",
     "level_session_quota",
     "normalise_value",

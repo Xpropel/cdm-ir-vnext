@@ -30,8 +30,12 @@ holds the project runtime. ``AssistJobs`` is the job table of one project:
   ``fcntl`` lock on ``assist/locks/<key hash>.lock``, released before the job reads as
   ended; while another process holds it the job ends ``interrupted``
   (``running_elsewhere``) without running, and ``held_elsewhere(key)`` tells so without
-  submitting anything. Journal lines are appended under a lock too. Without ``fcntl``
-  neither lock is taken.
+  submitting anything. A look takes the shared lock for a moment, so a job that finds
+  the key locked but its shared lock free tries again for up to ``KEY_LOCK_RETRY_S``.
+  Journal lines are appended under a lock too. Without ``fcntl`` neither lock is taken.
+- ``key_status(journal, key)`` is the look of a reader that opens no table (the overlay of
+  deterministic tools): the process's table while one is open, else only the key's lock,
+  without reading the journal.
 - ``close()`` refuses new jobs, interrupts the queued ones, raises ``stopped()`` for the
   running ones (their runs send nothing more and abandon their requests in flight) and
   joins the workers for at most ``CLOSE_JOIN_S``. Workers are daemon threads, so a job
@@ -92,6 +96,8 @@ CLOSE_JOIN_S = 5.0
 HISTORY_RUNS = 20  # completed runs per task the ETA median looks at
 MIN_ETA_S = 5.0
 RUNNING_ELSEWHERE = "running_elsewhere"  # the reason of a job whose key another process holds
+KEY_LOCK_RETRY_S = 1.0  # how long a job waits out looks holding its key's shared lock
+_KEY_LOCK_STEP_S = 0.005
 _KEPT_JOBS = 4096
 _BUSY = object()  # a key lock held by another process
 
@@ -424,15 +430,17 @@ class AssistJobs:
 
         if self.journal is None or fcntl is None:
             return None
-        name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".lock"
         try:
-            path = self.journal.parent / LOCKS_DIR / name
+            path = _key_lock_path(self.journal, key)
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = path.open("a")
         except OSError:
             return None
         try:
-            fcntl.flock(handle.fileno(), (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            if shared:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            else:
+                _lock_exclusive(handle)
         except BlockingIOError:
             handle.close()
             return _BUSY
@@ -685,6 +693,49 @@ def _count(value: Any) -> int:
     return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+def _key_lock_path(journal: Path, key: str) -> Path:
+    return journal.parent / LOCKS_DIR / (hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".lock")
+
+
+def _lock_exclusive(handle: Any) -> None:
+    """Takes ``handle``'s exclusive lock. Only a job holds it exclusively, so while the
+    shared lock can still be had the key is held by looks, which let go at once: tried
+    again until ``KEY_LOCK_RETRY_S``. ``BlockingIOError`` when a job holds it (at once)
+    or when looks still hold it then."""
+
+    end = time.monotonic() + KEY_LOCK_RETRY_S
+    while True:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)  # raises while a job holds it
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            if time.monotonic() >= end:
+                raise
+        time.sleep(_KEY_LOCK_STEP_S)
+
+
+def _key_held(journal: Path, key: str) -> bool:
+    """Whether a job of any table holds ``key``'s lock; creates nothing (no lock file: no job
+    ever ran the key)."""
+
+    if fcntl is None:
+        return False
+    try:
+        handle = _key_lock_path(journal, key).open("r")
+    except OSError:
+        return False
+    with handle:  # closing it drops the shared lock
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
 # --------------------------------------------------------------------------- one table per journal
 
 _OPEN: dict[str, list[Any]] = {}  # resolved journal path → [table, holders]
@@ -692,10 +743,14 @@ _OPEN_LOCK = threading.Lock()
 _LIVE: "weakref.WeakSet[AssistJobs]" = weakref.WeakSet()
 
 
+def _resolved(journal: str | Path) -> str:
+    return str(Path(journal).expanduser().resolve())
+
+
 def open_jobs(journal: str | Path, **kwargs: Any) -> AssistJobs:
     """The process's table for ``journal`` (opened on first use); pair with ``release_jobs``."""
 
-    path = str(Path(journal).expanduser().resolve())
+    path = _resolved(journal)
     with _OPEN_LOCK:
         entry = _OPEN.get(path)
         if entry is None or entry[0].closed:
@@ -717,6 +772,30 @@ def release_jobs(jobs: AssistJobs, *, timeout: float = CLOSE_JOIN_S) -> None:
                 del _OPEN[path]
                 break
     jobs.close(timeout)
+
+
+def key_status(journal: str | Path, key: str) -> tuple[JobView | None, bool]:
+    """``(job, held_elsewhere)`` of ``key`` for a reader that opens no table: ``job`` is the
+    key's job queued or running in the process's table for ``journal`` while one is open,
+    ``held_elsewhere`` whether another table holds the key's lock. With no table open the
+    journal is not read and nothing is written; only the key's lock is looked at (a table
+    read back from the journal has no job queued or running, so it could tell no more)."""
+
+    path = _resolved(journal)
+    with _OPEN_LOCK:
+        entry = _OPEN.get(path)
+        table = entry[0] if entry is not None and not entry[0].closed else None
+        if table is not None:
+            entry[1] += 1
+    if table is None:
+        return None, _key_held(Path(path), key)
+    try:
+        job = table.latest(key)
+        if job is not None and job.active:
+            return job, False
+        return None, table.held_elsewhere(key)
+    finally:
+        release_jobs(table)
 
 
 def close_all_jobs(timeout: float = CLOSE_JOIN_S) -> None:
@@ -750,6 +829,7 @@ __all__ = [
     "JobResult",
     "JobView",
     "JobsClosed",
+    "KEY_LOCK_RETRY_S",
     "LOCKS_DIR",
     "PARTIAL",
     "QUEUED",
@@ -759,6 +839,7 @@ __all__ = [
     "RUNNING_ELSEWHERE",
     "STORED_STATES",
     "close_all_jobs",
+    "key_status",
     "open_jobs",
     "release_jobs",
 ]
