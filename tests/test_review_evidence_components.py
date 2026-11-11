@@ -758,16 +758,20 @@ class ObjectRefTests(ComponentFixture):
     def test_input_schema_accepts_object_refs_without_a_hard_cap(self) -> None:
         from jsonschema import Draft202012Validator
 
-        evidence = REVIEW_FINDINGS_RECORD_INPUT["properties"]["findings"]["items"]["properties"]["evidence"]
-        for name in ("handles", "fact_refs", "object_refs"):
-            schema = evidence["items"]["properties"][name]
-            self.assertNotIn("maxItems", schema, name)
-            self.assertEqual(schema["items"], {"type": "string"}, name)
-            self.assertIn(f"只解析前 {MAX_OBJECT_REFS_PER_EVIDENCE} 个", schema["description"], name)
+        from cdm_ir.capabilities.review_findings_tools import _RECORD_INPUT_WITH_LIMITS, _RECORD_VALIDATOR
+
+        for root in (REVIEW_FINDINGS_RECORD_INPUT, _RECORD_INPUT_WITH_LIMITS):
+            evidence = root["properties"]["findings"]["items"]["properties"]["evidence"]
+            for name in ("handles", "fact_refs", "object_refs"):
+                schema = evidence["items"]["properties"][name]
+                self.assertNotIn("maxItems", schema, name)
+                self.assertEqual(schema["items"], {"type": "string"}, name)
+                self.assertIn(f"只解析前 {MAX_OBJECT_REFS_PER_EVIDENCE} 个", schema["description"], name)
         payload = {"inbox_entry_id": ENTRY_ID, "findings": [finding([
             {"drawing_id": "08/33", "object_refs": [f"canonical:column:c{i}" for i in range(20)]},
         ])]}
         self.assertEqual(list(Draft202012Validator(REVIEW_FINDINGS_RECORD_INPUT).iter_errors(payload)), [])
+        self.assertEqual(list(_RECORD_VALIDATOR.iter_errors(payload)), [])
 
     def test_object_resolves_through_its_geometry_fact(self) -> None:
         result = self.record_ok(finding(

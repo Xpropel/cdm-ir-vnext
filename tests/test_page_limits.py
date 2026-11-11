@@ -941,7 +941,7 @@ class DrawingPageLimitTests(unittest.TestCase):
         for named in (
             "decision_eligibility_reasons", "candidate_id_collision", "model_review_required",
             "deterministic_or_model", "raw_text_clipped", "clause_text_clipped", "ground.expand 按 fact_ref",
-            "不要全量翻页",
+            "按属性分组翻页", "不要不加 filters 从头翻全池",
         ):
             self.assertIn(named, hint)
         self.assertNotIn("next_offset 为 null", hint)

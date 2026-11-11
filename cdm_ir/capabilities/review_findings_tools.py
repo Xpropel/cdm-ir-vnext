@@ -88,6 +88,7 @@ LIST_LIMIT_DEFAULT = 20
 LIST_LIMIT_MAX = 50
 LIST_MAX_BYTES = 56000
 LIST_STATUSES = ("open", "withdrawn", "all")
+SIZE_VIOLATIONS_SHOWN = 8
 STORE_MISSING_MESSAGE = "审查问题库不可用：工程运行目录未就绪。"
 _QUOTE_FOLD = str.maketrans({
     **dict.fromkeys("“”„‟〝〞「」『』", '"'),
@@ -179,7 +180,7 @@ FINDING_INPUT = {
         },
     },
 }
-REVIEW_FINDINGS_RECORD_INPUT = {
+_RECORD_INPUT_WITH_LIMITS = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
@@ -201,6 +202,29 @@ REVIEW_FINDINGS_RECORD_INPUT = {
         },
     },
 }
+_SIZE_KEYWORDS = frozenset(("minLength", "maxLength", "minItems", "maxItems"))
+
+
+def _without_size_keywords(schema: Any) -> Any:
+    if isinstance(schema, list):
+        return [_without_size_keywords(item) for item in schema]
+    if not isinstance(schema, Mapping):
+        return schema
+    return {
+        key: (
+            {name: _without_size_keywords(child) for name, child in value.items()}
+            if key == "properties" and isinstance(value, Mapping)
+            else _without_size_keywords(value)
+        )
+        for key, value in schema.items()
+        if key not in _SIZE_KEYWORDS
+    }
+
+
+# The capability runtime checks the published schema before the executor and only answers
+# "参数不合法"; the size limits stay in the executor's check (DSH hides them from the model
+# anyway) so its error names the field, the actual length and the limit.
+REVIEW_FINDINGS_RECORD_INPUT = _without_size_keywords(_RECORD_INPUT_WITH_LIMITS)
 REVIEW_FINDINGS_LIST_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
@@ -237,7 +261,7 @@ LIST_DATA_PROPERTIES = {
     "status": {"type": "string"},
 }
 
-_RECORD_VALIDATOR = Draft202012Validator(REVIEW_FINDINGS_RECORD_INPUT)
+_RECORD_VALIDATOR = Draft202012Validator(_RECORD_INPUT_WITH_LIMITS)
 _LIST_VALIDATOR = Draft202012Validator(REVIEW_FINDINGS_LIST_INPUT)
 
 
@@ -563,26 +587,74 @@ def schema_error(
     validator: Draft202012Validator,
     parameters: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """First input-schema violation as an ``invalid_args`` envelope (limits stripped by DSH)."""
+    """Input-schema violations as an ``invalid_args`` envelope (limits stripped by DSH).
+
+    Every size violation is listed with its field, actual length and limit, so one retry
+    can fix them all; otherwise the first violation is named.
+    """
 
     errors = sorted(
         validator.iter_errors(dict(parameters)),
-        key=lambda item: [str(part) for part in item.absolute_path],
+        key=lambda item: [(0, part) if isinstance(part, int) else (1, str(part)) for part in item.absolute_path],
     )
     if not errors:
         return None
+    classified = [(item, _size_violation(item)) for item in errors]
+    sizes = [size for _item, size in classified if size is not None]
+    others = [item for item, size in classified if size is None]
     first = errors[0]
     where = _json_path(first.absolute_path) or "参数"
+    details: dict[str, Any] = {
+        "field": where,
+        "constraint": str(first.validator),
+        "violations": len(errors),
+    }
+    if not sizes:
+        return wrap_error(
+            capability_id,
+            "invalid_args",
+            f"{where} 不符合约束（{first.validator}={_short(first.validator_value)}）。",
+            details=details,
+        )
+    shown = sizes[:SIZE_VIOLATIONS_SHOWN]
+    parts = [item["text"] for item in shown]
+    if len(sizes) > len(shown):
+        parts.append(f"另有 {len(sizes) - len(shown)} 处超限未列出")
+    if others:
+        other = others[0]
+        other_where = _json_path(other.absolute_path) or "参数"
+        parts.append(f"{other_where} 不符合约束（{other.validator}={_short(other.validator_value)}）")
+    details.update(
+        field=shown[0]["field"], constraint=shown[0]["constraint"],
+        actual=shown[0]["actual"], limit=shown[0]["limit"],
+        size_violations=[{key: value for key, value in item.items() if key != "text"} for item in shown],
+    )
     return wrap_error(
         capability_id,
         "invalid_args",
-        f"{where} 不符合约束（{first.validator}={_short(first.validator_value)}）。",
-        details={
-            "field": where,
-            "constraint": str(first.validator),
-            "violations": len(errors),
-        },
+        "；".join(parts) + "。",
+        recovery_hint="把列出的字段改到限值内（过长的删短，为空或过短的补足，列表条目过多就分批发送）后重发，其余内容不用改。",
+        details=details,
     )
+
+
+def _size_violation(error: Any) -> dict[str, Any] | None:
+    kind = str(error.validator)
+    instance, limit = error.instance, error.validator_value
+    where = _json_path(error.absolute_path) or "参数"
+    if kind in ("maxLength", "minLength") and isinstance(instance, str):
+        actual, unit = len(instance), "字"
+    elif kind in ("maxItems", "minItems") and isinstance(instance, list):
+        actual, unit = len(instance), "项"
+    else:
+        return None
+    if kind.startswith("max"):
+        text = f"{where} {actual} {unit}，超过上限 {limit} {unit}"
+    elif actual == 0:
+        text = f"{where} 为空，至少 {limit} {unit}"
+    else:
+        text = f"{where} {actual} {unit}，少于下限 {limit} {unit}"
+    return {"field": where, "constraint": kind, "actual": actual, "limit": limit, "text": text}
 
 
 def compact_text(text: str) -> str:

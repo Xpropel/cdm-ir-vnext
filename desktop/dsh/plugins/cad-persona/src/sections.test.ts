@@ -51,7 +51,7 @@ describe('cad persona sections', () => {
     assert.match(blob, /本回合不适用方案硬规则/)
     assert.match(blob, /只许 plan_\*\/review_\*/)
     assert.match(blob, /禁止其余 extract_\*、ground_\*、view_object_\*/)
-    assert.match(blob, /bash、read、glob、grep/)
+    assert.match(blob, /run_code、bash、read、glob、grep/)
     assert.match(blob, /禁止纯反问/)
     assert.match(blob, /KL\/LB/)
     assert.match(blob, /仍先 plan_\*/)
@@ -104,7 +104,7 @@ describe('cad persona sections', () => {
     assert.doesNotMatch(blob, /\d+\s*个\s*CAD\s*工具/)
   })
 
-  it('routes whole-plan review through record and reveal tools', () => {
+  it('routes plan review through the L2 flow, then record and reveal tools', () => {
     const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
     assert.ok(planRoute, 'cdm:plan-route section missing')
     const reviewAt = planRoute.text.indexOf('【方案审查】')
@@ -112,21 +112,23 @@ describe('cad persona sections', () => {
     const review = planRoute.text.slice(reviewAt)
     for (const step of ['审查', '核对', '找问题', '标注']) assert.ok(review.includes(step), step)
     const order = [
-      'ui_catalog_documents',
-      'plan_read',
-      'review_drawing_evidence_for_plan',
+      'review_full_plan_against_drawings',
       'review_findings_record',
       'ui_reveal_findings',
       'plan_annotate_review',
     ].map((name) => review.indexOf(name))
     assert.ok(order.every((at) => at >= 0), `review flow is missing a tool: ${order.join(',')}`)
     assert.deepEqual([...order].sort((left, right) => left - right), order)
-    assert.match(review, /plan_locate/)
-    assert.match(review, /分页/)
+    assert.match(review, /流程照 review_full_plan_against_drawings 说明（按属性分组翻页，全面审查按主题逐个走）/)
+    assert.match(review, /口径与严重度照 review_findings_record 说明/)
     assert.match(review, /quote/)
     assert.match(review, /handle\/坐标只抄工具结果/)
     assert.match(review, /嵌入图片未转写，不得称已读/)
     assert.match(review, /要 Word 批注版才 plan_annotate_review/)
+    const recordAt = review.indexOf('先 review_findings_record 落库')
+    const mentionedAt = review.indexOf('答复提到的问题都要落库')
+    assert.ok(recordAt >= 0 && mentionedAt > recordAt, 'findings named in the answer are recorded first')
+    assert.ok(mentionedAt < review.indexOf('ui_reveal_findings 上图'), 'recording comes before the reveal')
 
     const concurrency = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:tool-concurrency')
     assert.ok(concurrency, 'cdm:tool-concurrency section missing')
@@ -134,13 +136,12 @@ describe('cad persona sections', () => {
     assert.match(concurrency.text, /ui_reveal_findings/)
   })
 
-  it('keeps single-point review cheap and ends it with a short Chinese summary', () => {
+  it('pages the drawing pool by property group and ends with a short Chinese summary', () => {
     const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
     assert.ok(planRoute, 'cdm:plan-route section missing')
     const review = planRoute.text.slice(planRoute.text.indexOf('【方案审查】'))
-    assert.match(review, /plan_locate\/review_drawing_evidence_for_plan 取图号与 handle（单段\/单处先 plan_locate，不够再分页后者）/)
-    assert.match(review, /不要全量翻页或 run_code 批量导出/)
-    assert.match(review, /plan_read 分页读完（每页 limit≤50）/)
+    assert.match(review, /按属性分组翻页/)
+    assert.doesNotMatch(planRoute.text, /不要全量翻页/)
     const summaryAt = review.indexOf('中文简短结论，每条一句含图号')
     assert.ok(summaryAt > review.indexOf('ui_reveal_findings'), 'the summary follows the reveal')
     const identity = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:drawing-identity')
@@ -155,11 +156,18 @@ describe('cad persona sections', () => {
     assert.ok(allowAt > hard.indexOf('只许 plan_*/review_*'), 'the two extractors are allowed after the plan_* whitelist')
     assert.match(hard, /取柱\/板图纸事实与 fact_ref，仅作核对和证据/)
     assert.ok(hard.indexOf('禁止其余 extract_*、ground_*、view_object_*') > allowAt, 'every other extractor stays banned')
-    const review = planRoute.text.slice(planRoute.text.indexOf('【方案审查】'))
-    const citeAt = review.indexOf('柱、板区格、编号板（如筏板）用柱/板提取器取 fact_ref 写进 evidence，按出现的图各写一项')
-    assert.ok(citeAt > 0 && citeAt < review.indexOf('review_findings_record'), 'column and slab refs are taken before recording')
-    assert.match(review, /图号\+handle\/fact_ref/)
     assert.doesNotMatch(planRoute.text, /BPB\d/, 'no project-specific slab marks in the persona')
+  })
+
+  it('keeps run_code and bash out of plan turns and offers them elsewhere', () => {
+    const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
+    assert.ok(planRoute, 'cdm:plan-route section missing')
+    const hard = planRoute.text.slice(planRoute.text.indexOf('【方案问句硬规则】'), planRoute.text.indexOf('问答：'))
+    assert.match(hard, /禁止其余[^。]*run_code[^。]*bash/)
+    const docs = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:docs-fs')
+    assert.match(docs?.text ?? '', /非方案问句可用 bash\/[^。]*run_code/)
+    const tools = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:drawing-tools')
+    assert.match(tools?.text ?? '', /开图前先用 ui_catalog_sheets 认路/)
   })
 
   it('answers content behind untranscribed plan pictures as unchecked, not unwritten', () => {

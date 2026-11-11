@@ -911,6 +911,77 @@ class RegistryAndRuntimeTests(ReviewFixture):
         self.assertIn("不得记为“方案缺项”（category 不用 missing_in_plan，改用 needs_confirmation）", record)
         self.assertIn("问题描述写“方案文字未写，图片内容未核对”", record)
 
+    def test_review_flow_and_judgement_rules_live_in_l2_hints(self) -> None:
+        from cdm_ir.review.findings_store import FINDING_CATEGORIES
+        from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
+
+        flow = load_l2_hint("review.full_plan_against_drawings").split("# do_not", 1)[0]
+        steps = [flow.index(f"\n{n}) ") for n in range(1, 8)]
+        self.assertEqual(sorted(steps), steps)
+        for phrase in (
+            "【审查流程】", "按属性分组翻页（filters.properties）", "next_offset 为空再换下一组",
+            "filters.drawing_numbers 翻总说明类图纸", "不要改用 ground_*",
+            "每条先确认两处说的是同一对象、同一适用小节", "某类构件或某种基础形式小节下的条款只管该小节的对象",
+            "方案没写的图纸要求记为缺项", "点名构件", "extract.slab_extractor / extract.column_extractor",
+            "drawing_id 先给它的配筋图或详图", "写明“方案未写”", "上图时每张都要框到", "含 4) 的点名构件核对",
+            "有 plan.consistency_scan 时先用它取候选", "没有这个工具或它没覆盖的，照样逐类查",
+            "每张图各写一项", "同一参数（温度、时间、厚度、比例、人数）在各节取值不同", "表格分项与合计复算",
+            "占位名称", "模板残留", "“全面审查”", "按主题逐个核对", "已翻过的页不要重翻",
+            "先 review.findings.record 落库，再 ui.reveal_findings 上图",
+        ):
+            self.assertIn(phrase, flow)
+        head = flow.split("\n1) ", 1)[0]
+        for phrase in ("含“全面审查”", "不要用本工具代替", "只在用户明确要导出全量比对表或覆盖概览时调用", "不等于审查完成"):
+            self.assertIn(phrase, head)
+        group_properties = (
+            "material.concrete.grade", "durability.impermeability_grade", "waterproof_concrete_required",
+            "material.concrete_type", "durability.concrete_cover", "post_cast_strip_type",
+            "post_cast_strip_earliest_closure_time", "construction_joint_presence", "detail_reference",
+            "concrete_admixture",
+        )
+        sources = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (REPO_ROOT / "cdm_ir" / "disciplines" / "structure").rglob("*.py")
+        )
+        for name in group_properties:
+            self.assertIn(name, flow)
+            self.assertIn(f'"{name}"', sources, f"{name} is not a property any structure extractor writes")
+        evidence = load_l2_hint("review.drawing_evidence_for_plan")
+        self.assertIn("审查时按属性分组翻页", evidence)
+        self.assertIn("review.full_plan_against_drawings 的审查流程", evidence)
+
+        record = load_l2_hint("review.findings.record")
+        for category in FINDING_CATEGORIES:
+            self.assertIn(category, record.split("上限：", 1)[0])
+        for phrase in (
+            "同一对象、同一适用小节", "某种基础形式或某类构件小节下的条款不套用到别的基础、底板或构件",
+            "“口径未声明”（scope_mismatch）",
+            "“依据不足、需复核”（needs_confirmation）", "critical 只给结构安全、强度或抗渗等级低于设计要求的问题",
+        ):
+            self.assertIn(phrase, record)
+        do_not = record.split("# do_not", 1)[1]
+        self.assertIn("critical=严重、high=高、medium=中、low=低", do_not)
+        self.assertIn("答复里提到的每个问题都要先在这里落库、再上图", do_not)
+        self.assertIn("critical=严重、high=高、medium=中、low=低", load_l2_hint("review.findings.list"))
+        hints = load_l2_hint("review.full_plan_against_drawings") + record
+        for word in ("某工程", "条形基础", "筏板属大体积", "高层", "校内", "1.3 强度等级表"):
+            self.assertNotIn(word, hints, word)
+
+    def test_review_flow_sends_possible_picture_content_to_needs_confirmation(self) -> None:
+        from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL
+        from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
+
+        flow = load_l2_hint("review.full_plan_against_drawings").split("# do_not", 1)[0]
+        drawing_side = flow[flow.index("\n3) "):flow.index("\n4) ")]
+        members = flow[flow.index("\n4) "):flow.index("\n5) ")]
+        self.assertLess(drawing_side.index("方案没写的图纸要求记为缺项"), drawing_side.index("可能在未转写图片里"))
+        self.assertIn("按 review.findings.record 的图片规则记 needs_confirmation", drawing_side)
+        self.assertIn("写“方案文字未写，图片内容未核对”，不记缺项", drawing_side)
+        self.assertIn(f"图片已有转写（标“{TRANSCRIPT_LABEL}”）的按转写内容判断", drawing_side)
+        self.assertIn("可能在未转写图片里的照 3) 的图片例外记", members)
+        record = load_l2_hint("review.findings.record")
+        self.assertIn("不得记为“方案缺项”（category 不用 missing_in_plan，改用 needs_confirmation）", record)
+
     def test_unbound_tools_fail_at_call_time(self) -> None:
         from cdm_ir.vnext.ports import build_capability_registry
 
@@ -1004,6 +1075,64 @@ class RegistryAndRuntimeTests(ReviewFixture):
             self._run(plan_only, "review.drawing_evidence_for_plan", {
                 "inbox_entry_id": ENTRY_ID, "filters": {"limit": 0},
             })
+
+    def test_record_size_errors_name_field_length_and_limit(self) -> None:
+        from cdm_ir.capabilities import review_findings_tools as tools
+        from cdm_ir.vnext.ports import build_capability_registry
+
+        registry = build_capability_registry(
+            self.index,
+            plan_inbox=self.inbox,
+            compiler_outputs_dir=self.outputs,
+            findings_store=self.store,
+        )
+        evidence = slab_finding()["evidence"][0]
+        output = self._run(registry, "review.findings.record", {
+            "inbox_entry_id": ENTRY_ID,
+            "findings": [
+                slab_finding(reason="理" * 523, title=""),
+                slab_finding(label="另一条", evidence=[evidence] * 7),
+            ],
+        })
+        error = output["error"]
+        self.assertEqual(error["code"], "invalid_args")
+        self.assertEqual(error["message"], (
+            "findings[0].reason 523 字，超过上限 400 字；findings[0].title 为空，至少 1 字；"
+            "findings[1].evidence 7 项，超过上限 6 项。"
+        ))
+        self.assertTrue(output["summary"].startswith(
+            "review.findings.record 失败：findings[0].reason 523 字，超过上限 400 字；",
+        ), output["summary"])
+        self.assertIn("为空或过短的补足", error["recovery_hint"])
+        details = error["details"]
+        self.assertEqual(
+            (details["field"], details["constraint"], details["actual"], details["limit"]),
+            ("findings[0].reason", "maxLength", 523, 400),
+        )
+        self.assertEqual([item["field"] for item in details["size_violations"]], [
+            "findings[0].reason", "findings[0].title", "findings[1].evidence",
+        ])
+        self.assertEqual(self.store.latest(), {})
+        many = self._run(registry, "review.findings.record", {
+            "inbox_entry_id": ENTRY_ID,
+            "findings": [slab_finding(title=f"问题{i}") for i in range(21)],
+        })
+        self.assertEqual(many["error"]["message"], "findings 21 项，超过上限 20 项。")
+        ordered = self._run(registry, "review.findings.record", {
+            "inbox_entry_id": ENTRY_ID,
+            "findings": [slab_finding(title=f"问题{i}", reason="理" * (401 if i in (2, 10) else 1)) for i in range(11)],
+        })
+        self.assertEqual(
+            [item["field"] for item in ordered["error"]["details"]["size_violations"]],
+            ["findings[2].reason", "findings[10].reason"],
+        )
+        published = json.dumps(tools.REVIEW_FINDINGS_RECORD_INPUT, ensure_ascii=False)
+        for keyword in ("minLength", "maxLength", "minItems", "maxItems"):
+            self.assertNotIn(keyword, published)
+        self.assertEqual(
+            self._walk_keys(tools.REVIEW_FINDINGS_RECORD_INPUT),
+            self._walk_keys(tools._RECORD_INPUT_WITH_LIMITS),
+        )
 
     def test_dsh_wire_names_map_back_to_dotted_ids(self) -> None:
         from cdm_ir.vnext.desktop_bridge.sessions import _dsh_tool_name, capability_id_from_tool_name

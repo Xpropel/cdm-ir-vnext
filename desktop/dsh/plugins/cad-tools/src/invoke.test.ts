@@ -6,6 +6,7 @@ import {
   fetchCapabilityRows,
   isToolEnvelope,
   renderEnvelope,
+  toolTimeoutMs,
   wrapTransportError,
 } from './invoke.ts'
 
@@ -125,5 +126,21 @@ describe('capabilities fetch', () => {
       { name: 'AbortError' },
     )
     assert.equal(calls, 1)
+  })
+})
+
+describe('cad-tools tool timeouts', () => {
+  it('gives catalog tools at least 30 s and leaves the other budgets alone', () => {
+    assert.equal(toolTimeoutMs('ui.catalog.sheets', 10), 30_000)
+    assert.equal(toolTimeoutMs('ui.catalog.regions', 10), 30_000)
+    assert.equal(toolTimeoutMs('ui.catalog.documents', 30), 30_000)
+    assert.equal(toolTimeoutMs('ui.reveal_findings', 10), 10_000)
+    assert.equal(toolTimeoutMs('ui.show_sheet', 5), 5_000)
+    assert.equal(toolTimeoutMs('extract.slab_extractor', 30), 30_000)
+  })
+
+  it('keeps a catalog budget above the floor and never goes below 1 s', () => {
+    assert.equal(toolTimeoutMs('ui.catalog.documents', 45), 45_000)
+    assert.equal(toolTimeoutMs('plan.read', 0.2), 1000)
   })
 })

@@ -69,6 +69,18 @@ export function dumpSearchPaths(repoRoot: string, runtimeDir: string): string[] 
 
 export const CAPABILITIES_FETCH_TIMEOUT_MS = 5000
 
+/**
+ * Floor for ui.catalog.* tools. Their bridge budget (10 s) covers the executor only;
+ * the host also waits for the per-call registry build and digest hash (~4-7 s typical,
+ * far more while boot warmups still run).
+ */
+export const CATALOG_TOOL_MIN_TIMEOUT_MS = 30_000
+
+export function toolTimeoutMs(capabilityId: string, timeoutSeconds: number): number {
+  const budget = Math.max(1000, Math.round(timeoutSeconds * 1000))
+  return capabilityId.startsWith('ui.catalog.') ? Math.max(budget, CATALOG_TOOL_MIN_TIMEOUT_MS) : budget
+}
+
 export interface FetchCapabilityOptions {
   signal?: AbortSignal
   timeoutMs?: number

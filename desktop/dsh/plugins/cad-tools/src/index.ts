@@ -33,6 +33,7 @@ import {
   resolveProjectId,
   invokeCapability,
   renderEnvelope,
+  toolTimeoutMs,
 } from './invoke.ts'
 
 export const name = 'cad-tools'
@@ -142,7 +143,7 @@ function buildDefinition(
         return [{ type: 'text', text: renderEnvelope(value, rewrite) }]
       },
     },
-    timeoutMs: Math.max(1000, Math.round(row.timeout_seconds * 1000)),
+    timeoutMs: toolTimeoutMs(row.capability_id, row.timeout_seconds),
     async execute(
       args: unknown,
       exec: { signal: AbortSignal; callId?: string; agent?: { id?: string } },
