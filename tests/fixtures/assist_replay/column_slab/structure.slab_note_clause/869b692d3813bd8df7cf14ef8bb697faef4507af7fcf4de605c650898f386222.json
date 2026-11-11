@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.2.0",
+  "record_type": "AssistReplaySample",
+  "task": "structure.slab_note_clause",
+  "prompt_version": "nc-1",
+  "request_hash": "sha256:869b692d3813bd8df7cf14ef8bb697faef4507af7fcf4de605c650898f386222",
+  "model": "deepseek-flash",
+  "backend": "deepseek",
+  "reasoning_effort": "none",
+  "request_params": {},
+  "base_url": "https://api.deepseek.com",
+  "image_preparation": {
+    "version": 2,
+    "background": "white",
+    "max_edge_px": 1600,
+    "resample": "lanczos",
+    "jpeg_quality": 90,
+    "high_bit_depth": "scaled-to-8-bit"
+  },
+  "image_sha256": [],
+  "call": {
+    "thinking": "off",
+    "max_tokens": 4096
+  },
+  "request_identity": {
+    "wire": "chat-completions/1",
+    "base_url": "https://api.deepseek.com",
+    "params": {
+      "temperature": 0,
+      "thinking": {
+        "type": "disabled"
+      },
+      "stream": false,
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "max_tokens": 4096,
+    "json_instruction": "sha256:1eb6f5ab6851332d64ab419e8442f6c8dce35abf4cbeee378e20309d59cb8f14"
+  },
+  "recorded_at": "2026-11-11T01:52:38.542577+00:00",
+  "note": "WP-E real call (a2, thinking off, a2_off_plain); deepseek-flash",
+  "prompt": "请执行下面的受控板说明条款拆解任务，并严格按输出Schema返回JSON：\n{\n  \"task\": \"structure.slab_note_clause\",\n  \"prompt_version\": \"nc-1\",\n  \"instructions\": \"下面是一张结构板平面图说明里的句子（clauses）。把每句拆成若干条“适用范围 + 取值”，每个取值一条 part。views 给出各子图的图名、轴号 axes 和平面上的房间/部位文字 room_labels，仅供对照；不要据此补写句子里没有的内容。\",\n  \"rules\": [\n    \"clause_id 取自 clauses，每个 clause 最多回答一次；一句里有几个取值就给几条 part，没有可拆的取值时 parts 填空列表。\",\n    \"quantity：top_elevation（板面或结构标高，单位米）、slab_thickness（板厚，单位毫米）、other（其他数值，不拆）。\",\n    \"value_text 从句子原样抄写完整的一项取值，连同正负号；写成范围的（如“22.500-23.000”）整段照抄，不要只抄一端；相对标高（如“H-0.050”）连同字母一起抄。带“约”“不小于”“≥”等限定词的数不要拆。\",\n    \"scope_kind：default（未注明处、其余、全部，或句子没有给这个取值限定范围）、room（某些房间或部位）、axis_range（某轴线范围）、other。句子给某个取值写了房间或轴线的，不能填 default。\",\n    \"scope_texts 从句子原样抄写范围文字，房间名逐个列出；scope_kind 为 axis_range 时另填 axis_from、axis_to（句子里写的轴号），其他情况两者填 null。\",\n    \"范围在本图上找不到也照实拆出，不要改写，不要补充句子里没有的范围或轴号。\"\n  ],\n  \"candidates\": {\n    \"sheet\": \"33/33\",\n    \"views\": [\n      {\n        \"view\": \"V1\",\n        \"title\": \"标高7.650m处现浇板配筋图\",\n        \"axes\": \"\",\n        \"room_labels\": []\n      },\n      {\n        \"view\": \"V2\",\n        \"title\": \"标高15.150m处现浇板配筋图\",\n        \"axes\": \"\",\n        \"room_labels\": []\n      }\n    ],\n    \"clauses\": [\n      {\n        \"id\": \"c1\",\n        \"view\": \"V1\",\n        \"text\": \"结构标高:7.650\"\n      },\n      {\n        \"id\": \"c2\",\n        \"view\": \"V1\",\n        \"text\": \"平面图中未特殊注明的现浇板厚均为120\"\n      },\n      {\n        \"id\": \"c3\",\n        \"view\": \"V2\",\n        \"text\": \"结构标高:15.150\"\n      },\n      {\n        \"id\": \"c4\",\n        \"view\": \"V2\",\n        \"text\": \"平面图中未特殊注明的现浇板厚均为120\"\n      }\n    ]\n  },\n  \"output_example\": {\n    \"clauses\": [\n      {\n        \"clause_id\": \"c1\",\n        \"parts\": [\n          {\n            \"quantity\": \"top_elevation\",\n            \"value_text\": \"3.950\",\n            \"scope_kind\": \"room\",\n            \"scope_texts\": [\n              \"设备间\"\n            ],\n            \"axis_from\": null,\n            \"axis_to\": null\n          },\n          {\n            \"quantity\": \"slab_thickness\",\n            \"value_text\": \"150\",\n            \"scope_kind\": \"axis_range\",\n            \"scope_texts\": [\n              \"C-D轴\"\n            ],\n            \"axis_from\": \"C\",\n            \"axis_to\": \"D\"\n          }\n        ]\n      }\n    ]\n  }\n}",
+  "response": {
+    "text": "{\"clauses\":[{\"clause_id\":\"c1\",\"parts\":[{\"quantity\":\"top_elevation\",\"value_text\":\"7.650\",\"scope_kind\":\"default\",\"scope_texts\":[],\"axis_from\":null,\"axis_to\":null}]},{\"clause_id\":\"c2\",\"parts\":[{\"quantity\":\"slab_thickness\",\"value_text\":\"120\",\"scope_kind\":\"default\",\"scope_texts\":[],\"axis_from\":null,\"axis_to\":null}]},{\"clause_id\":\"c3\",\"parts\":[{\"quantity\":\"top_elevation\",\"value_text\":\"15.150\",\"scope_kind\":\"default\",\"scope_texts\":[],\"axis_from\":null,\"axis_to\":null}]},{\"clause_id\":\"c4\",\"parts\":[{\"quantity\":\"slab_thickness\",\"value_text\":\"120\",\"scope_kind\":\"default\",\"scope_texts\":[],\"axis_from\":null,\"axis_to\":null}]}]}",
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 1305,
+      "completion_tokens": 190,
+      "total_tokens": 1495,
+      "prompt_cache_hit_tokens": 768,
+      "prompt_cache_miss_tokens": 537
+    },
+    "latency_ms": 1578
+  }
+}
