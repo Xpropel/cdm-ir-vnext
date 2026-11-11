@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
-import math
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,9 +21,6 @@ from .backends.cursor import (
     parse_cursor_envelope,
 )
 from .backends.openai_http import (
-    IMAGE_PREPARATION,
-    JSON_INSTRUCTION,
-    WIRE_VERSION,
     HttpBackendError,
     HttpCompletion,
     ImageInput,
@@ -33,8 +30,8 @@ from .backends.openai_http import (
     ensure_enabled,
     invoke_openai_http,
     redact_secrets,
+    request_identity,
     validate_base_url,
-    wire_parameters,
 )
 from .cache import (
     LLMCache,
@@ -62,16 +59,17 @@ from .settings import (
     REFACTOR_ROOT,
     VISION_MODELS,
     LLMSettings,
+    http_reasoning_effort,
     resolve_http_base_url,
+    resolve_http_call,
     resolve_http_key_ref,
-    resolve_http_max_tokens,
-    resolve_http_timeout,
     resolve_llm_settings,
 )
 from .. import events as live_events
 
 
 SCHEMA_ERROR_CHARS = 200
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,9 +97,10 @@ class LLMResponse:
 class LLMRequest:
     """One item for ``LLMProvider.complete_many`` (order-preserving).
 
-    An explicit ``timeout_s`` counts from the ``complete_many`` call, so it includes
-    time queued behind other items; without one, each item gets the default HTTP
-    budget from the moment it starts running.
+    ``timeout_s``, ``thinking`` and ``max_tokens`` as in ``LLMProvider.complete``. An
+    explicit ``timeout_s`` counts from the ``complete_many`` call, so it includes time
+    queued behind other items; without one, each item gets its default budget from the
+    moment it starts running.
     """
 
     prompt: str
@@ -110,6 +109,8 @@ class LLMRequest:
     tag: Any = None
     images: tuple[ImageInput, ...] = ()
     timeout_s: float | None = None
+    thinking: str | None = None
+    max_tokens: int | None = None
 
 
 class LLMProvider:
@@ -193,6 +194,8 @@ class LLMProvider:
         sample_index: int | None = None,
         images: Sequence[ImageInput | bytes] = (),
         timeout_s: float | None = None,
+        thinking: str | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         """Answer one prompt, from the cache when possible.
 
@@ -200,17 +203,30 @@ class LLMProvider:
         in this process, so a repeated request is a cache miss and a new model
         call. Pass ``sample_index=0`` for one stable, cacheable answer per request.
 
-        HTTP backends only: ``images`` (vision models only; their sha256 and the
-        wire parameters are folded into the keyed prompt, so ``request_key`` is
-        unchanged), ``timeout_s`` (wall-clock budget of the whole call, counted from
-        here, default ``CDM_IR_LLM_HTTP_TIMEOUT_S``; cache hits are served even when
-        it is spent), and strict output checks: the whole text must be JSON matching
-        ``output_schema``, else ``HttpBackendError``. Cached HTTP answers are
-        re-checked on every read; a failing entry counts as a miss.
+        HTTP backends only: ``images`` (vision models only); the call's thinking level,
+        output budget and wall-clock budget: ``thinking`` (``off``, ``low``, ``high``,
+        ``max``, or ``configured``), ``max_tokens`` and ``timeout_s`` (the whole call,
+        counted from here; cache hits are served even when it is spent). What is not
+        passed comes from ``settings.resolve_http_call``: a call that passes only a level
+        gets that level's budgets, and a call that passes no level runs at
+        ``CDM_IR_LLM_HTTP_THINKING``, else off. The level is reported as
+        ``reasoning_effort`` (``none`` when off). Strict output checks: the whole text
+        must be JSON matching ``output_schema``, else ``HttpBackendError``. Image sha256s
+        and ``request_identity`` (wire, level, output budget, ...) are folded into the
+        keyed prompt, so ``request_key`` is unchanged. Cached HTTP answers are re-checked
+        on every read; a failing entry counts as a miss. CLI backends ignore ``thinking``
+        and ``max_tokens`` with a logged warning.
         """
 
         return self._complete(
-            prompt, output_schema, sample_index, images, timeout_s, time.monotonic()
+            prompt,
+            output_schema,
+            sample_index,
+            images,
+            timeout_s,
+            time.monotonic(),
+            thinking,
+            max_tokens,
         )
 
     def _complete(
@@ -221,16 +237,22 @@ class LLMProvider:
         images: Sequence[ImageInput | bytes],
         timeout_s: float | None,
         started: float,
+        thinking: str | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         if not prompt.strip():
             raise ValueError("prompt must not be empty")
         image_inputs = as_image_inputs(images)
         http = self.backend in HTTP_BACKENDS
         budget_s = 0.0
+        reasoning_effort = self.reasoning_effort
+        level = "off"
         if http:
-            budget_s = resolve_http_timeout() if timeout_s is None else float(timeout_s)
-            if not math.isfinite(budget_s):
-                raise ValueError("timeout_s must be finite")
+            call = resolve_http_call(thinking=thinking, max_tokens=max_tokens, timeout_s=timeout_s)
+            level, max_tokens, budget_s = call.thinking, call.max_tokens, call.timeout_s
+            reasoning_effort = http_reasoning_effort(level)
+        elif thinking is not None or max_tokens is not None:
+            _warn_ignored(self.backend)
         if image_inputs and not http:
             raise LLMProviderError(f"backend {self.backend!r} does not accept image input")
         if image_inputs and self.model not in VISION_MODELS:
@@ -244,13 +266,17 @@ class LLMProvider:
         if http and schema_canonical is not None:
             _schema_validator(schema_canonical)
         keyed_prompt = (
-            self._keyed_prompt(prompt, schema_text, image_inputs) if http else prompt
+            self._keyed_prompt(
+                prompt, schema_text, image_inputs, thinking=level, max_tokens=max_tokens
+            )
+            if http
+            else prompt
         )
         base_key = request_key(
             prompt=keyed_prompt,
             schema_canonical=schema_canonical,
             model=self.model,
-            reasoning_effort=self.reasoning_effort,
+            reasoning_effort=reasoning_effort,
         )
         if sample_index is None:
             with self._sample_lock:
@@ -283,9 +309,7 @@ class LLMProvider:
                         text=text,
                         data=data,
                         model=str(cached.get("model") or self.model),
-                        reasoning_effort=str(
-                            cached.get("reasoning_effort") or self.reasoning_effort
-                        ),
+                        reasoning_effort=str(cached.get("reasoning_effort") or reasoning_effort),
                         cache_hit=True,
                         sample_index=int(sample_index),
                         cache_key=cache_key(base_key, sample_index),
@@ -297,7 +321,12 @@ class LLMProvider:
         finish_reason = ""
         if http:
             completion = self._invoke_http(
-                prompt, schema_text, image_inputs, budget_s - (time.monotonic() - started)
+                prompt,
+                schema_text,
+                image_inputs,
+                budget_s - (time.monotonic() - started),
+                thinking=level,
+                max_tokens=max_tokens,
             )
             text = completion.text
             usage = dict(completion.usage)
@@ -318,14 +347,14 @@ class LLMProvider:
                 prompt=keyed_prompt,
                 schema_canonical=schema_canonical,
                 model=self.model,
-                reasoning_effort=self.reasoning_effort,
+                reasoning_effort=reasoning_effort,
                 response_text=text,
             )
         return LLMResponse(
             text=text,
             data=data,
             model=self.model,
-            reasoning_effort=self.reasoning_effort,
+            reasoning_effort=reasoning_effort,
             cache_hit=False,
             sample_index=int(sample_index),
             cache_key=stored_key,
@@ -354,6 +383,9 @@ class LLMProvider:
         schema_text: str | None,
         images: Sequence[ImageInput],
         timeout_s: float,
+        *,
+        thinking: str,
+        max_tokens: int,
     ) -> HttpCompletion:
         """Dispatch to the HTTP backend; ``timeout_s`` is what is left of the call budget."""
 
@@ -370,9 +402,10 @@ class LLMProvider:
             messages=messages,
             key_resolver=self._key_resolver,
             timeout_s=timeout_s - (time.monotonic() - preparing),
-            max_tokens=resolve_http_max_tokens(),
+            max_tokens=max_tokens,
             json_mode=schema_text is not None,
             backend=self.backend,
+            thinking=thinking,
         )
 
     def _keyed_prompt(
@@ -380,20 +413,22 @@ class LLMProvider:
         prompt: str,
         schema_text: str | None,
         images: Sequence[ImageInput],
+        *,
+        thinking: str,
+        max_tokens: int,
     ) -> str:
         envelope: dict[str, Any] = {
             "backend": self.backend,
-            "base_url": self.base_url,
-            "wire": WIRE_VERSION,
-            "params": wire_parameters(json_mode=schema_text is not None),
+            "request": request_identity(
+                base_url=str(self.base_url),
+                json_mode=schema_text is not None,
+                thinking=thinking,
+                max_tokens=max_tokens,
+                images=bool(images),
+            ),
         }
-        if schema_text is not None:
-            envelope["instruction"] = JSON_INSTRUCTION
         if images:
-            envelope["images"] = {
-                "sha256": [image.sha256 for image in images],
-                "preparation": IMAGE_PREPARATION,
-            }
+            envelope["images"] = [image.sha256 for image in images]
         encoded = json.dumps(
             envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
@@ -474,7 +509,16 @@ class LLMProvider:
             request.images,
             request.timeout_s,
             started,
+            request.thinking,
+            request.max_tokens,
         )
+
+
+@functools.cache
+def _warn_ignored(backend: str) -> None:
+    _LOGGER.warning(
+        "backend %r ignores thinking and max_tokens; they apply to HTTP backends only", backend
+    )
 
 
 def ask_llm(

@@ -12,6 +12,7 @@ from .openai_http import (
     HttpCompletion,
     ImageInput,
     invoke_openai_http,
+    request_identity,
 )
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     "invoke_cursor",
     "invoke_openai_http",
     "parse_cursor_envelope",
+    "request_identity",
 ]

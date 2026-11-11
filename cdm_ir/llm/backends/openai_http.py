@@ -2,9 +2,23 @@
 
 Request parameters follow the DeepSeek probes (docs/llm-assisted-tools-architecture.md
 §3.3, §7): ``response_format={"type": "json_object"}`` needs the word "json" in the
-messages, thinking is disabled and temperature is 0. ``json_schema`` response formats are
-refused by the server (HTTP 400), so output schemas are checked client-side by the
-provider. A ``finish_reason`` other than ``stop`` or a blank content is a failure.
+messages. ``json_schema`` response formats are refused by the server (HTTP 400), so
+output schemas are checked client-side by the provider. A ``finish_reason`` other than
+``stop`` or a blank content is a failure.
+
+Thinking ``off`` sends ``thinking={"type": "disabled"}`` and temperature 0. An effort
+(``low``, ``high``, ``max``) sends ``thinking={"type": "enabled"}`` and
+``reasoning_effort`` and no temperature: the server ignores it while thinking (temperature
+0 gave three different answers to one prompt, 2026-11-10). A call's level and budgets are
+resolved by ``settings.resolve_http_call``. Reasoning tokens are spent from ``max_tokens``,
+so thinking that uses up the budget fails as ``truncated``. The reasoning text
+(``reasoning_content``) can restate the prompt and is never read: callers, the cache and
+logs only get its token count, ``usage["reasoning_tokens"]``, and no traceback frame or
+exception chain keeps a body that holds it. Responses are not streamed. While a long
+non-streaming call is still thinking, the server sends a keep-alive blank line every 60 s;
+calls of 8.6 minutes arrived intact. A stream of a 128K budget is about 40 MB of events.
+Thinking calls wait for slots of their own (``MAX_CONCURRENT_THINKING_CALLS``), so calls
+that run for minutes cannot starve calls without thinking.
 
 ``timeout_s`` bounds the whole call in wall-clock time. No blocking step may wait past
 the deadline: the DNS lookup runs on a daemon helper thread that is abandoned when its
@@ -40,12 +54,20 @@ from urllib.parse import urlsplit
 from ... import events as live_events
 from ..errors import LLMProviderError
 from ..runtime import _REAL_LLM_DISABLED_ENVIRONMENT_VARIABLE, _real_llm_disabled
-from ..settings import HTTP_CONNECT_TIMEOUT_S, MAX_CONCURRENT_INVOCATIONS, VISION_MODELS
+from ..settings import (
+    HTTP_CONNECT_TIMEOUT_S,
+    MAX_CONCURRENT_INVOCATIONS,
+    MAX_CONCURRENT_THINKING_CALLS,
+    VISION_MODELS,
+    resolve_http_call,
+    resolve_http_thinking,
+)
 
 
 WIRE_VERSION = "chat-completions/1"
 JSON_RESPONSE_FORMAT = {"type": "json_object"}
 THINKING_DISABLED = {"type": "disabled"}
+THINKING_ENABLED = {"type": "enabled"}
 JSON_INSTRUCTION = (
     "Reply with exactly one json object that validates against the JSON Schema "
     "below. No markdown fences, no commentary."
@@ -62,6 +84,8 @@ IMAGE_PREPARATION = {
 }
 RETRY_BACKOFF_S = 1.0
 RETRY_MIN_REMAINING_S = 2.0
+# Quick thinking calls (closed choice, clause splitting) measured 8 to 40 s.
+THINKING_RETRY_MIN_REMAINING_S = 30.0
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 64 * 1024
 ERROR_DETAIL_CHARS = 300
@@ -73,7 +97,9 @@ _OVERLOADED_FINISH_REASONS = frozenset({"insufficient_system_resource"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _HIGH_BIT_DEPTH_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N"})
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_NOT_JSON = object()
 _HTTP_GATE = threading.BoundedSemaphore(MAX_CONCURRENT_INVOCATIONS)
+_THINKING_GATE = threading.BoundedSemaphore(MAX_CONCURRENT_THINKING_CALLS)
 _LOOKUPS: dict[tuple[str, int], _Lookup] = {}
 _LOOKUPS_LOCK = threading.Lock()
 
@@ -235,17 +261,58 @@ def build_messages(
     return messages
 
 
-def wire_parameters(*, json_mode: bool) -> dict[str, Any]:
-    """Probe-fixed body parameters. The provider folds them into its request key."""
+def wire_parameters(*, json_mode: bool, thinking: str | None = None) -> dict[str, Any]:
+    """Body parameters besides model, messages and ``max_tokens``.
 
-    params: dict[str, Any] = {
-        "temperature": 0,
-        "thinking": dict(THINKING_DISABLED),
-        "stream": False,
-    }
+    ``thinking`` as the call passes it; ``settings.resolve_http_thinking`` resolves it.
+    """
+
+    level = resolve_http_thinking(thinking)
+    if level == "off":
+        params: dict[str, Any] = {
+            "temperature": 0,
+            "thinking": dict(THINKING_DISABLED),
+            "stream": False,
+        }
+    else:
+        params = {
+            "thinking": dict(THINKING_ENABLED),
+            "reasoning_effort": level,
+            "stream": False,
+        }
     if json_mode:
         params["response_format"] = dict(JSON_RESPONSE_FORMAT)
     return params
+
+
+def request_identity(
+    *,
+    base_url: str,
+    json_mode: bool,
+    thinking: str | None = None,
+    max_tokens: int | None = None,
+    images: bool = False,
+) -> dict[str, Any]:
+    """Everything besides model and messages that decides an answer of this backend.
+
+    ``thinking`` and ``max_tokens`` as the call passes them (``None``: it passes none). The
+    provider keys its cache on this; records of HTTP answers kept elsewhere should key on it
+    too, so that they go stale together when the wire or a setting changes.
+    """
+
+    call = resolve_http_call(thinking=thinking, max_tokens=max_tokens)
+    identity: dict[str, Any] = {
+        "wire": WIRE_VERSION,
+        "base_url": validate_base_url(base_url),
+        "params": wire_parameters(json_mode=json_mode, thinking=call.thinking),
+        "max_tokens": call.max_tokens,
+    }
+    if json_mode:
+        digest = hashlib.sha256(JSON_INSTRUCTION.encode("utf-8")).hexdigest()
+        identity["json_instruction"] = f"sha256:{digest}"
+    if images:
+        identity["image_preparation"] = dict(IMAGE_PREPARATION)
+    return identity
 
 
 def validate_base_url(base_url: str) -> str:
@@ -311,15 +378,17 @@ def invoke_openai_http(
     messages: Sequence[Mapping[str, Any]],
     key_resolver: Callable[[], str],
     timeout_s: float,
-    max_tokens: int,
+    max_tokens: int | None = None,
     json_mode: bool = True,
     backend: str = "openai-http",
+    thinking: str | None = None,
 ) -> HttpCompletion:
     """POST one chat completion; ``timeout_s`` bounds the whole call, retry included.
 
     429, 5xx and timeouts are retried once, and only when ``RETRY_MIN_REMAINING_S`` of
-    the budget is left after the back-off. The key is resolved per call, after the
-    kill switch.
+    the budget (``THINKING_RETRY_MIN_REMAINING_S`` while thinking) is left after the
+    back-off. The key is resolved per call, after the kill switch. ``thinking`` and
+    ``max_tokens`` as in ``settings.resolve_http_call``, which caps ``max_tokens``.
     """
 
     ensure_enabled()
@@ -327,8 +396,9 @@ def invoke_openai_http(
     if not math.isfinite(timeout_s):
         raise ValueError("timeout_s must be finite")
     deadline = _Deadline(timeout_s)
-    if int(max_tokens) < 1:
-        raise ValueError("max_tokens must be >= 1")
+    call = resolve_http_call(thinking=thinking, max_tokens=max_tokens)
+    thinks = call.thinking != "off"
+    params = wire_parameters(json_mode=json_mode, thinking=call.thinking)
     texts = _message_texts(messages)
     if json_mode and not any("json" in text.casefold() for text in texts):
         raise ValueError('json mode needs the word "json" in the messages')
@@ -346,8 +416,8 @@ def invoke_openai_http(
         {
             "model": model,
             "messages": list(messages),
-            "max_tokens": int(max_tokens),
-            **wire_parameters(json_mode=json_mode),
+            "max_tokens": call.max_tokens,
+            **params,
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -357,9 +427,12 @@ def invoke_openai_http(
         "Accept": "application/json",
         "Authorization": f"Bearer {key}",
     }
-    if not _HTTP_GATE.acquire(timeout=max(0.0, deadline.remaining())):
+    gate = _THINKING_GATE if thinks else _HTTP_GATE
+    if not gate.acquire(timeout=max(0.0, deadline.remaining())):
         raise HttpBackendError(
-            "timeout", f"{backend} ran out of time waiting for a request slot"
+            "timeout",
+            f"{backend} ran out of time waiting for a request slot"
+            + (" for thinking calls" if thinks else ""),
         )
     try:
         live_events.emit(
@@ -370,9 +443,18 @@ def invoke_openai_http(
             model=model,
             images=images,
         )
-        return _send(url, body, headers, deadline, backend=backend, model=model, key=key)
+        return _send(
+            url,
+            body,
+            headers,
+            deadline,
+            backend=backend,
+            model=model,
+            key=key,
+            retry_floor_s=THINKING_RETRY_MIN_REMAINING_S if thinks else RETRY_MIN_REMAINING_S,
+        )
     finally:
-        _HTTP_GATE.release()
+        gate.release()
 
 
 def _send(
@@ -384,6 +466,7 @@ def _send(
     backend: str,
     model: str,
     key: str,
+    retry_floor_s: float,
 ) -> HttpCompletion:
     started = time.monotonic()
     attempts = 0
@@ -400,7 +483,7 @@ def _send(
                 if (
                     attempts > 1
                     or delay is None
-                    or deadline.remaining() - delay < RETRY_MIN_REMAINING_S
+                    or deadline.remaining() - delay < retry_floor_s
                 ):
                     raise
                 time.sleep(delay)
@@ -464,7 +547,11 @@ def _try_once(
             status=status,
             retry_after_s=_retry_after(response_headers),
         )
-    return _parse_completion(raw or b"", backend=backend, secrets=secrets)
+    parsed = _parse_completion(raw or b"", backend=backend, secrets=secrets)
+    del raw
+    if isinstance(parsed, HttpBackendError):
+        raise parsed
+    return parsed
 
 
 def _transport_error(
@@ -487,48 +574,71 @@ def _transport_error(
 
 def _parse_completion(
     raw: bytes, *, backend: str, secrets: Sequence[str] = ()
-) -> tuple[str, str, dict[str, int]]:
+) -> tuple[str, str, dict[str, int]] | HttpBackendError:
+    """The answer, its finish reason and usage, or the failure for the caller to raise.
+
+    Raising here would leave this frame, which holds the body, on the traceback.
+    """
+
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
-        raise HttpBackendError("malformed", f"{backend} response body is not JSON") from None
+        payload = _NOT_JSON
+    if payload is _NOT_JSON:
+        return HttpBackendError("malformed", f"{backend} response body is not JSON")
     choices = payload.get("choices") if isinstance(payload, Mapping) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
-        raise HttpBackendError("malformed", f"{backend} response has no choices")
+        return HttpBackendError("malformed", f"{backend} response has no choices")
     choice = choices[0]
     message = choice.get("message")
     if not isinstance(message, Mapping):
-        raise HttpBackendError("malformed", f"{backend} response choice has no message")
+        return HttpBackendError("malformed", f"{backend} response choice has no message")
+    usage = _usage(payload.get("usage"))
     finish_reason = choice.get("finish_reason")
     if finish_reason == "length":
-        raise HttpBackendError(
-            "truncated", f"{backend} output was cut off at max_tokens (finish_reason=length)"
+        spent = ""
+        if "reasoning_tokens" in usage:
+            spent = (
+                f", {usage['reasoning_tokens']} of {usage.get('completion_tokens', '?')} "
+                "output tokens were reasoning"
+            )
+        return HttpBackendError(
+            "truncated",
+            f"{backend} output was cut off at max_tokens (finish_reason=length{spent})",
         )
     if isinstance(finish_reason, str) and finish_reason in _OVERLOADED_FINISH_REASONS:
-        raise HttpBackendError(
+        return HttpBackendError(
             "server_error", f"{backend} ran out of capacity (finish_reason={finish_reason})"
         )
     if finish_reason != "stop":
         reason = redact_secrets(repr(finish_reason), secrets)[:ERROR_DETAIL_CHARS]
-        raise HttpBackendError(
+        return HttpBackendError(
             "incomplete", f"{backend} finished with finish_reason={reason}"
         )
+    # message["reasoning_content"] must stay unread: it can restate the prompt.
     content = message.get("content")
     if content is None or (isinstance(content, str) and not content.strip()):
-        raise HttpBackendError("empty", f"{backend} returned empty content")
+        return HttpBackendError("empty", f"{backend} returned empty content")
     if not isinstance(content, str):
-        raise HttpBackendError("malformed", f"{backend} message content is not a string")
-    return content, finish_reason, _usage(payload.get("usage"))
+        return HttpBackendError("malformed", f"{backend} message content is not a string")
+    return content, finish_reason, usage
 
 
 def _usage(raw: Any) -> dict[str, int]:
+    """Top-level token counts, plus ``reasoning_tokens`` from ``completion_tokens_details``."""
+
     if not isinstance(raw, Mapping):
         return {}
-    return {
-        str(name): value
-        for name, value in raw.items()
-        if isinstance(value, int) and not isinstance(value, bool)
-    }
+    usage = {str(name): value for name, value in raw.items() if _is_count(value)}
+    details = raw.get("completion_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, Mapping) else None
+    if _is_count(reasoning):
+        usage["reasoning_tokens"] = reasoning
+    return usage
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _status_kind(status: int) -> str:
@@ -940,6 +1050,7 @@ __all__ = [
     "JSON_RESPONSE_FORMAT",
     "MAX_IMAGE_EDGE_PX",
     "THINKING_DISABLED",
+    "THINKING_ENABLED",
     "WIRE_VERSION",
     "HttpBackendError",
     "HttpCompletion",
@@ -952,6 +1063,7 @@ __all__ = [
     "invoke_openai_http",
     "prepare_image",
     "redact_secrets",
+    "request_identity",
     "validate_base_url",
     "wire_parameters",
 ]

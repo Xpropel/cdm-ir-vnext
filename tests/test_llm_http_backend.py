@@ -1,13 +1,17 @@
 """HTTP chat/completions backend and LLMProvider extension (unittest, local fake server).
 
-Covers WP0-1 in docs/llm-assisted-tools-architecture.md §6.3: fixed request parameters,
-the wall-clock time budget over HTTP and HTTPS (slow DNS, connect, proxy tunnel, TLS
-handshake, stalled uploads, trickled headers and bodies, keep-alive blank lines),
-finish_reason / empty-content failures, HTTP error classification and the single
-bounded retry, client-side schema validation, image encoding and hashing, key
-redaction, the CDM_IR_REAL_LLM_DISABLED kill switch, and unchanged cursor/codex paths
-(faked subprocess, no real CLI). Nothing here touches the network; the TLS cases need
-the ``openssl`` command and skip without it.
+Covers WP0-1 in docs/llm-assisted-tools-architecture.md §6.3: request parameters of calls
+that pass no thinking level and of calls that pass one with or without budgets, the global
+default that only ``configured`` calls inherit, the request identity in the cache key,
+reasoning text that must never leak, separate request slots and retry floors for thinking
+calls, the wall-clock time budget over
+HTTP and HTTPS (slow DNS, connect, proxy tunnel, TLS handshake, stalled uploads,
+trickled headers and bodies, keep-alive blank lines), finish_reason / empty-content
+failures, HTTP error classification and the single bounded retry, client-side schema
+validation, image encoding and hashing, key redaction, the CDM_IR_REAL_LLM_DISABLED
+kill switch, and unchanged cursor/codex paths (faked subprocess, no real CLI). Nothing
+here touches the network; the TLS cases need the ``openssl`` command and skip without
+it.
 
 Run::
     python -m unittest tests.test_llm_http_backend -v
@@ -18,6 +22,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import email.utils
+import hashlib
 import http.client
 import http.server
 import io
@@ -47,6 +52,7 @@ from PIL import Image, ImageDraw
 
 from cdm_ir.llm import provider as provider_module
 from cdm_ir.llm import runtime as llm_runtime
+from cdm_ir.llm import settings as settings_module
 from cdm_ir.llm.backends import codex as codex_backend
 from cdm_ir.llm.backends import cursor as cursor_backend
 from cdm_ir.llm.backends import openai_http
@@ -64,12 +70,25 @@ from cdm_ir.llm.settings import (
     CODEX_MODEL,
     CURSOR_MODEL,
     DEFAULT_HTTP_MAX_TOKENS,
+    DEFAULT_HTTP_THINKING,
     DEFAULT_HTTP_TIMEOUT_S,
+    HTTP_MAX_TOKENS_LIMIT,
+    HTTP_THINKING_MAX_TOKENS,
+    HTTP_THINKING_TIMEOUT_S,
+    HTTP_TIMEOUT_LIMIT_S,
     MAX_CONCURRENT_INVOCATIONS,
+    MAX_CONCURRENT_THINKING_CALLS,
+    OWNER_HTTP_MAX_TOKENS,
+    OWNER_HTTP_THINKING,
+    OWNER_HTTP_TIMEOUT_S,
     PROJECT_ROOT,
+    HttpCallSettings,
     normalize_backend,
     resolve_http_base_url,
+    resolve_http_call,
     resolve_http_max_tokens,
+    resolve_http_thinking,
+    resolve_http_thinking_concurrency,
     resolve_http_timeout,
     resolve_llm_settings,
 )
@@ -91,6 +110,13 @@ _SCRUBBED_ENV = (
     "CDM_IR_LLM_TIMEOUT_S",
     "CDM_IR_LLM_HTTP_TIMEOUT_S",
     "CDM_IR_LLM_HTTP_MAX_TOKENS",
+    *(
+        f"{name}_{level}"
+        for name in ("CDM_IR_LLM_HTTP_TIMEOUT_S", "CDM_IR_LLM_HTTP_MAX_TOKENS")
+        for level in ("LOW", "HIGH", "MAX")
+    ),
+    "CDM_IR_LLM_HTTP_THINKING",
+    "CDM_IR_LLM_HTTP_THINKING_CONCURRENCY",
     "CDM_IR_LLM_CACHE",
     "CDM_IR_LLM_CACHE_DIR",
     "DEEPSEEK_API_KEY",
@@ -117,6 +143,71 @@ def completion(content: Any, *, finish_reason: Any = "stop") -> dict[str, Any]:
             "prompt_tokens_details": {"cached_tokens": 0},
         },
     }
+
+
+def thinking_completion(
+    content: Any,
+    *,
+    reasoning: str,
+    reasoning_tokens: int,
+    completion_tokens: int,
+    finish_reason: Any = "stop",
+) -> dict[str, Any]:
+    """A thinking-mode answer: the reasoning beside the content, counted inside usage."""
+
+    body = completion(content, finish_reason=finish_reason)
+    body["choices"][0]["message"]["reasoning_content"] = reasoning
+    body["usage"].update(
+        completion_tokens=completion_tokens,
+        total_tokens=11 + completion_tokens,
+        completion_tokens_details={"reasoning_tokens": reasoning_tokens},
+    )
+    return body
+
+
+OWNER_SETTINGS = (OWNER_HTTP_THINKING, OWNER_HTTP_MAX_TOKENS, OWNER_HTTP_TIMEOUT_S)
+OFF_BUDGETS = (4096, 20.0)
+LEVEL_BUDGETS = {"low": (32_768, 240.0), "high": (65_536, 480.0), "max": (131_072, 900.0)}
+
+
+def global_default(thinking: str) -> contextlib.AbstractContextManager[Any]:
+    """Run as if ``DEFAULT_HTTP_THINKING`` shipped as ``thinking``."""
+
+    return mock.patch.object(settings_module, "DEFAULT_HTTP_THINKING", thinking)
+
+
+@contextlib.contextmanager
+def backend_calls() -> Iterator[list[dict[str, Any]]]:
+    """The prompt, thinking, max_tokens and timeout_s of each provider call to the backend."""
+
+    calls: list[dict[str, Any]] = []
+    real = openai_http.invoke_openai_http
+
+    def spy(**kwargs: Any) -> Any:
+        content = kwargs["messages"][-1]["content"]
+        calls.append({
+            "prompt": content if isinstance(content, str) else content[0]["text"],
+            **{name: kwargs[name] for name in ("thinking", "max_tokens", "timeout_s")},
+        })
+        return real(**kwargs)
+
+    with mock.patch.object(provider_module, "invoke_openai_http", spy):
+        yield calls
+
+
+def settings_of(calls: list[dict[str, Any]]) -> list[tuple[str, int, int]]:
+    """(thinking, max_tokens, whole seconds of budget) per recorded call, in call order."""
+
+    return [(call["thinking"], call["max_tokens"], round(call["timeout_s"])) for call in calls]
+
+
+def free_slots(gate: threading.BoundedSemaphore) -> int:
+    taken = 0
+    while gate.acquire(blocking=False):
+        taken += 1
+    for _ in range(taken):
+        gate.release()
+    return taken
 
 
 def png_bytes(image: Image.Image) -> bytes:
@@ -424,6 +515,13 @@ class _HttpCase(_HermeticCase):
         backoff = mock.patch.object(openai_http, "RETRY_BACKOFF_S", 0.01)
         backoff.start()
         self.addCleanup(backoff.stop)
+        # Slots of their own per test: a leaked slot fails its test instead of stalling the
+        # later ones for whole call budgets (900 s at max).
+        for name, slots in (("_HTTP_GATE", MAX_CONCURRENT_INVOCATIONS), ("_THINKING_GATE", MAX_CONCURRENT_THINKING_CALLS)):
+            gate = mock.patch.object(openai_http, name, threading.BoundedSemaphore(slots))
+            gate.start()
+            self.addCleanup(gate.stop)
+        self.addCleanup(self.assertGateIsFree)
 
     def provider(self, **kwargs: Any) -> LLMProvider:
         kwargs.setdefault("backend", "deepseek")
@@ -447,12 +545,8 @@ class _HttpCase(_HermeticCase):
         return error, time.monotonic() - started
 
     def assertGateIsFree(self) -> None:
-        taken = 0
-        while openai_http._HTTP_GATE.acquire(blocking=False):
-            taken += 1
-        for _ in range(taken):
-            openai_http._HTTP_GATE.release()
-        self.assertEqual(taken, MAX_CONCURRENT_INVOCATIONS)
+        self.assertEqual(free_slots(openai_http._HTTP_GATE), MAX_CONCURRENT_INVOCATIONS)
+        self.assertEqual(free_slots(openai_http._THINKING_GATE), MAX_CONCURRENT_THINKING_CALLS)
 
     def assertNoLookupThreads(self) -> None:
         lookups = [thread for thread in threading.enumerate() if thread.name == "cdm-llm-dns"]
@@ -506,9 +600,7 @@ class _HttpCase(_HermeticCase):
 
 class RequestShapeTest(_HttpCase):
     def test_body_carries_probe_fixed_parameters(self) -> None:
-        response = self.provider().complete(
-            "返回 json：答案", output_schema=SCHEMA, sample_index=0
-        )
+        response = self.provider().complete("返回 json：答案", output_schema=SCHEMA, sample_index=0)
 
         self.assertEqual(len(self.server.requests), 1)
         request = self.server.requests[0]
@@ -520,7 +612,7 @@ class RequestShapeTest(_HttpCase):
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertEqual(body["thinking"], {"type": "disabled"})
         self.assertEqual(body["temperature"], 0)
-        self.assertEqual(body["max_tokens"], DEFAULT_HTTP_MAX_TOKENS)
+        self.assertEqual(body["max_tokens"], 4096)
         self.assertIs(body["stream"], False)
         system, user = body["messages"]
         self.assertEqual(system["role"], "system")
@@ -622,6 +714,519 @@ class RequestShapeTest(_HttpCase):
             results = self.provider().complete_many(requests, max_workers=2)
 
         self.assertEqual([getattr(result, "kind", "ok") for result in results], ["ok"] * 4)
+
+
+class ThinkingTest(_HttpCase):
+    """Levels and budgets per call, the global default, and reasoning that never leaks."""
+
+    def test_the_global_default_is_off_or_the_owner_level(self) -> None:
+        self.assertIn(DEFAULT_HTTP_THINKING, {"off", OWNER_HTTP_THINKING})
+        self.assertEqual(OWNER_SETTINGS, ("max", 131_072, 900.0))
+        self.assertEqual((DEFAULT_HTTP_MAX_TOKENS, DEFAULT_HTTP_TIMEOUT_S), OFF_BUDGETS)
+        levels = {
+            level: (HTTP_THINKING_MAX_TOKENS[level], HTTP_THINKING_TIMEOUT_S[level])
+            for level in LEVEL_BUDGETS
+        }
+        self.assertEqual(levels, LEVEL_BUDGETS)
+        for level, (max_tokens, timeout_s) in levels.items():
+            with self.subTest(level=level):
+                # A runaway call must spend its tokens before its time.
+                self.assertGreaterEqual(timeout_s, max_tokens / 150)
+        # No call that passes no level changes with the global default, so the wire stays.
+        self.assertEqual(openai_http.WIRE_VERSION, "chat-completions/1")
+
+    def test_the_global_default_reaches_only_calls_that_ask_for_it(self) -> None:
+        def calls_without_a_level(name: str) -> dict[str, Any]:
+            # As the compile pipeline makes them: neither thinking nor timeout_s.
+            first = len(self.server.requests)
+            provider = self.provider(cache_dir=self.tmp / name)
+            with backend_calls() as calls, contextlib.redirect_stdout(io.StringIO()):
+                answers = [
+                    provider.complete("json implicit", output_schema=SCHEMA, sample_index=0),
+                    provider.complete("free implicit", sample_index=0),
+                    *provider.complete_many([LLMRequest(f"json many {index}", SCHEMA, 0) for index in range(2)]),
+                ]
+            return {
+                "bodies": sorted(
+                    json.dumps(request["body"], sort_keys=True) for request in self.server.requests[first:]
+                ),
+                "settings": sorted(settings_of(calls)),
+                "keys": [answer.cache_key for answer in answers],
+                "efforts": [provider.reasoning_effort, *(answer.reasoning_effort for answer in answers)],
+                "wire": (
+                    openai_http.wire_parameters(json_mode=True),
+                    resolve_http_max_tokens(),
+                    resolve_http_timeout(),
+                    openai_http.request_identity(base_url=self.server.base_url, json_mode=True),
+                ),
+            }
+
+        with global_default("off"):
+            off = calls_without_a_level("off")
+            configured_off = resolve_http_call(thinking="configured")
+        with global_default(OWNER_HTTP_THINKING):
+            flipped = calls_without_a_level("flipped")
+            with backend_calls() as calls:
+                answer = self.provider().complete(
+                    "json configured", output_schema=SCHEMA, sample_index=0, thinking=" Configured "
+                )
+
+        self.assertEqual(flipped, off)
+        self.assertEqual(off["settings"], [("off", 4096, 20)] * 4)
+        self.assertEqual(set(off["efforts"]), {"none"})
+        self.assertEqual(configured_off, HttpCallSettings("off", *OFF_BUDGETS))
+        self.assertEqual(settings_of(calls), [("max", 131_072, 900)])
+        body = self.server.requests[-1]["body"]
+        self.assertEqual((body["reasoning_effort"], body["max_tokens"]), ("max", 131_072))
+        self.assertEqual(answer.reasoning_effort, "max")
+
+    def test_calls_that_pass_no_level_stay_off(self) -> None:
+        params = openai_http.wire_parameters(json_mode=True)
+        provider = self.provider()
+        response = provider.complete("json please", output_schema=SCHEMA, sample_index=0)
+        timeout_s = resolve_http_timeout()
+
+        self.assertEqual(
+            params,
+            {
+                "temperature": 0,
+                "thinking": {"type": "disabled"},
+                "stream": False,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        body = self.server.requests[0]["body"]
+        self.assertNotIn("reasoning_effort", body)
+        self.assertEqual((body["thinking"], body["temperature"], body["max_tokens"]), ({"type": "disabled"}, 0, 4096))
+        self.assertEqual((response.reasoning_effort, provider.reasoning_effort), ("none", "none"))
+        self.assertEqual(timeout_s, 20.0)
+        self.assertEqual(resolve_http_call(), HttpCallSettings("off", *OFF_BUDGETS))
+
+    def test_a_call_that_passes_a_level_gets_its_budgets(self) -> None:
+        self.server.push(
+            Reply(body=thinking_completion('{"answer": 42}', reasoning="...", reasoning_tokens=900, completion_tokens=910))
+        )
+        provider = self.provider()
+
+        with backend_calls() as calls:
+            response = provider.complete("json please", output_schema=SCHEMA, sample_index=0, thinking="max")
+
+        body = self.server.requests[0]["body"]
+        self.assertEqual((body["thinking"], body["reasoning_effort"]), ({"type": "enabled"}, "max"))
+        self.assertNotIn("temperature", body)
+        self.assertEqual(body["max_tokens"], 131_072)
+        self.assertIs(body["stream"], False)
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        self.assertAlmostEqual(calls[0]["timeout_s"], 900.0, delta=1.0)
+        self.assertEqual((response.data, response.reasoning_effort, provider.reasoning_effort), ({"answer": 42}, "max", "none"))
+        self.assertEqual(
+            (response.usage["completion_tokens"], response.usage["reasoning_tokens"], response.finish_reason),
+            (910, 900, "stop"),
+        )
+
+        # The plain variables budget calls without thinking; each level has its own.
+        os.environ.update({
+            "CDM_IR_LLM_HTTP_MAX_TOKENS": "5000",
+            "CDM_IR_LLM_HTTP_TIMEOUT_S": "7",
+            "CDM_IR_LLM_HTTP_MAX_TOKENS_HIGH": "20000",
+            "CDM_IR_LLM_HTTP_TIMEOUT_S_HIGH": "100",
+        })
+        with backend_calls() as calls:
+            for level in ("max", "high", "low", "off"):
+                provider.complete(f"json {level}", output_schema=SCHEMA, sample_index=0, thinking=level)
+            provider.complete("json implicit", output_schema=SCHEMA, sample_index=0)
+
+        self.assertEqual(
+            settings_of(calls),
+            [("max", 131_072, 900), ("high", 20_000, 100), ("low", 32_768, 240), ("off", 5000, 7), ("off", 5000, 7)],
+        )
+        self.assertEqual(
+            [request["body"]["max_tokens"] for request in self.server.requests[1:]],
+            [131_072, 20_000, 32_768, 5000, 5000],
+        )
+
+    def test_budgets_passed_with_a_call_win(self) -> None:
+        provider = self.provider()
+
+        with backend_calls() as calls:
+            provider.complete(
+                "json both", output_schema=SCHEMA, sample_index=0, thinking="max", max_tokens=2048, timeout_s=30
+            )
+            provider.complete("json capped", output_schema=SCHEMA, sample_index=0, max_tokens=HTTP_MAX_TOKENS_LIMIT + 1)
+            provider.complete_many([LLMRequest("json many", SCHEMA, 0, thinking="low", max_tokens=777, timeout_s=9)])
+
+        self.assertEqual(
+            settings_of(calls), [("max", 2048, 30), ("off", HTTP_MAX_TOKENS_LIMIT, 20), ("low", 777, 9)]
+        )
+        self.assertEqual(
+            [request["body"]["max_tokens"] for request in self.server.requests], [2048, HTTP_MAX_TOKENS_LIMIT, 777]
+        )
+        self.server.push(Reply(delay_s=3.0))
+        error, elapsed = self.timed_failure(provider, "json slow max", thinking="max", timeout_s=0.4)
+        self.assertEqual(error.kind, "timeout")
+        self.assertLess(elapsed, 0.4 + self.SLACK_S)
+        for bad, expected in ((0, ValueError), (-5, ValueError), (True, TypeError), (16.0, TypeError), ("16", TypeError)):
+            with self.subTest(max_tokens=bad), self.assertRaises(expected):
+                provider.complete("json bad budget", output_schema=SCHEMA, sample_index=0, max_tokens=bad)
+        self.assertEqual(len(self.server.requests), 4)
+
+    def test_complete_many_items_carry_their_own_call_settings(self) -> None:
+        requests = [
+            LLMRequest("json item max", SCHEMA, 0, thinking="max"),
+            LLMRequest("json item high", SCHEMA, 0, thinking="high", max_tokens=7000, timeout_s=50),
+            LLMRequest("json item plain", SCHEMA, 0),
+            LLMRequest("json item budget", SCHEMA, 0, max_tokens=300),
+        ]
+
+        with backend_calls() as calls, contextlib.redirect_stdout(io.StringIO()):
+            results = self.provider().complete_many(requests)
+
+        self.assertEqual(
+            {call["prompt"]: (call["thinking"], call["max_tokens"], round(call["timeout_s"])) for call in calls},
+            {
+                "json item max": ("max", 131_072, 900),
+                "json item high": ("high", 7000, 50),
+                "json item plain": ("off", 4096, 20),
+                "json item budget": ("off", 300, 20),
+            },
+        )
+        self.assertEqual([result.reasoning_effort for result in results], ["max", "high", "none", "none"])
+        self.assertEqual(len({result.cache_key for result in results}), 4)
+
+    def test_thinking_comes_from_the_environment_or_the_call(self) -> None:
+        provider = self.provider()
+        os.environ["CDM_IR_LLM_HTTP_THINKING"] = " High "
+
+        high = provider.complete("json env", output_schema=SCHEMA, sample_index=0)
+        off = provider.complete("json call", output_schema=SCHEMA, sample_index=0, thinking="off")
+        [low] = provider.complete_many([LLMRequest("json many", SCHEMA, 0, thinking="LOW")])
+        configured = provider.complete("json configured", output_schema=SCHEMA, sample_index=0, thinking="configured")
+
+        sent = [request["body"] for request in self.server.requests]
+        self.assertEqual([body["thinking"]["type"] for body in sent], ["enabled", "disabled", "enabled", "enabled"])
+        self.assertEqual([body.get("reasoning_effort") for body in sent], ["high", None, "low", "high"])
+        self.assertEqual([body.get("temperature") for body in sent], [None, 0, None, None])
+        self.assertEqual([body["max_tokens"] for body in sent], [65_536, 4096, 32_768, 65_536])
+        self.assertEqual(
+            [result.reasoning_effort for result in (high, off, low, configured)], ["high", "none", "low", "high"]
+        )
+        self.assertEqual(self.provider().reasoning_effort, "high")
+        # What the assist layer hashes for calls that pass no level.
+        self.assertEqual(openai_http.wire_parameters(json_mode=True)["reasoning_effort"], "high")
+        self.assertEqual(resolve_http_max_tokens(), 65_536)
+        with self.assertRaisesRegex(ValueError, "thinking"):
+            openai_http.wire_parameters(json_mode=True, thinking="medium")
+        for bad in ("medium", "none", "on"):
+            with self.subTest(bad=bad):
+                os.environ["CDM_IR_LLM_HTTP_THINKING"] = "off"
+                with self.assertRaisesRegex(ValueError, "thinking"):
+                    provider.complete("json bad", output_schema=SCHEMA, sample_index=0, thinking=bad)
+                os.environ["CDM_IR_LLM_HTTP_THINKING"] = bad
+                with self.assertRaisesRegex(ValueError, "CDM_IR_LLM_HTTP_THINKING"):
+                    resolve_http_thinking()
+                with self.assertRaisesRegex(ValueError, "CDM_IR_LLM_HTTP_THINKING"):
+                    provider.complete("json bad env", output_schema=SCHEMA, sample_index=0)
+        resolver = mock.Mock(return_value=FAKE_KEY)
+        with self.assertRaises(ValueError):
+            invoke_openai_http(
+                base_url=self.server.base_url,
+                model="deepseek-flash",
+                messages=[{"role": "user", "content": "json"}],
+                key_resolver=resolver,
+                timeout_s=5,
+                max_tokens=16,
+                thinking="ultra",
+            )
+        resolver.assert_not_called()
+        self.assertEqual(len(self.server.requests), 4)
+
+    def test_reasoning_text_never_reaches_answers_cache_logs_events_or_errors(self) -> None:
+        marker = "REASONING-7d1f restates the prompt"
+        events = self.tmp / "events.ndjson"
+        os.environ["CDM_IR_LIVE_EVENTS"] = str(events)
+        log_stream = io.StringIO()
+        handler = logging.StreamHandler(log_stream)
+        root = logging.getLogger()
+        previous_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.setLevel, previous_level)
+        self.addCleanup(root.removeHandler, handler)
+
+        def thought(content: Any, finish_reason: str = "stop", reasoning: str = marker) -> Reply:
+            return Reply(body=thinking_completion(
+                content, reasoning=reasoning, reasoning_tokens=40, completion_tokens=50, finish_reason=finish_reason
+            ))
+
+        self.server.push(
+            thought('{"answer": 42}'),
+            thought("plain answer"),
+            thought('{"answer": 4', "length"),
+            thought("   "),
+            # Reasoning that reads as a valid answer still must not stand in for the content.
+            thought("", reasoning='{"answer": 42}'),
+            thought(None),
+            thought('{"answer": "x"}'),
+            Reply(body=('{"choices": [{"message": {"reasoning_content": "' + marker).encode("utf-8")),
+        )
+        kinds: list[str] = []
+        captured: list[str] = []
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            provider = self.provider()
+            thinking = {"sample_index": 0, "thinking": "max", "timeout_s": 5}
+            answers = [
+                provider.complete("json one", output_schema=SCHEMA, **thinking),
+                provider.complete("free text", **thinking),
+                provider.complete("json one", output_schema=SCHEMA, **thinking),
+            ]
+            for prompt in ("json cut", "json blank", "json empty", "json null", "json wrong", "json broken"):
+                try:
+                    provider.complete(prompt, output_schema=SCHEMA, **thinking)
+                except LLMProviderError as error:
+                    kinds.append(error.kind)
+                    # What a debugger shows below this frame: every local and every linked exception.
+                    shown = traceback.TracebackException(
+                        type(error), error, error.__traceback__.tb_next, capture_locals=True
+                    )
+                    links, pending = [], [error]
+                    while pending:
+                        current = pending.pop()
+                        for link in (current.__cause__, current.__context__):
+                            if link is not None:
+                                links.append(f"{link!r} {vars(link)!r}")
+                                pending.append(link)
+                    captured += [str(error), repr(error), "".join(shown.format()), *links]
+
+        self.assertEqual([answer.text for answer in answers], ['{"answer": 42}', "plain answer", '{"answer": 42}'])
+        self.assertEqual([answer.cache_hit for answer in answers], [False, False, True])
+        self.assertEqual(kinds, ["truncated", "empty", "empty", "empty", "schema_mismatch", "malformed"])
+        self.assertEqual(len(self.server.requests), 8)
+        self.assertIn("llm_call_finished", events.read_text(encoding="utf-8"))
+        blobs = [*(repr(answer) for answer in answers), *captured, stdout.getvalue(), stderr.getvalue()]
+        blobs += [log_stream.getvalue()]
+        blobs += [path.read_bytes().decode("utf-8", "replace") for path in self.tmp.rglob("*") if path.is_file()]
+        for blob in blobs:
+            self.assertNotIn("REASONING-7d1f", blob)
+
+    def test_thinking_that_spends_the_budget_is_truncated(self) -> None:
+        self.server.push(
+            Reply(body=thinking_completion(
+                "", reasoning="r" * 64, reasoning_tokens=2000, completion_tokens=2000, finish_reason="length"
+            ))
+        )
+
+        error = self.failure(self.provider(), thinking="max")
+
+        self.assertEqual(error.kind, "truncated")
+        self.assertIn("2000 of 2000 output tokens were reasoning", str(error))
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_thinking_and_max_tokens_enter_the_request_identity_and_cache_key(self) -> None:
+        base = {"base_url": self.server.base_url, "json_mode": True}
+        digest = hashlib.sha256(openai_http.JSON_INSTRUCTION.encode("utf-8")).hexdigest()
+
+        def identity(**kwargs: Any) -> dict[str, Any]:
+            return openai_http.request_identity(**base, **kwargs)
+
+        plain = identity()
+        variants = [
+            plain,
+            identity(thinking="max"),
+            identity(thinking="high"),
+            identity(max_tokens=OWNER_HTTP_MAX_TOKENS),
+            identity(thinking="max", max_tokens=2048),
+            openai_http.request_identity(base_url="https://api.example.test", json_mode=True),
+        ]
+
+        self.assertEqual(
+            plain,
+            {
+                "wire": openai_http.WIRE_VERSION,
+                "base_url": self.server.base_url,
+                "params": {
+                    "temperature": 0,
+                    "thinking": {"type": "disabled"},
+                    "stream": False,
+                    "response_format": {"type": "json_object"},
+                },
+                "max_tokens": 4096,
+                "json_instruction": f"sha256:{digest}",
+            },
+        )
+        self.assertEqual(len({json.dumps(variant, sort_keys=True) for variant in variants}), 6)
+        self.assertEqual(
+            [identity(thinking=level)["max_tokens"] for level in ("off", "low", "high", "max")],
+            [4096, 32_768, 65_536, 131_072],
+        )
+        self.assertEqual(identity(thinking="max")["params"]["reasoning_effort"], "max")
+        self.assertEqual(identity(max_tokens=HTTP_MAX_TOKENS_LIMIT + 1)["max_tokens"], HTTP_MAX_TOKENS_LIMIT)
+        with self.assertRaises(ValueError):
+            identity(max_tokens=0)
+        with global_default("off"):
+            self.assertEqual(identity(thinking="configured"), plain)
+        with global_default(OWNER_HTTP_THINKING):
+            self.assertEqual(identity(), plain)
+            self.assertEqual(identity(thinking="configured"), identity(thinking="max"))
+        self.assertEqual(identity(images=True)["image_preparation"], openai_http.IMAGE_PREPARATION)
+        self.assertNotIn("json_instruction", openai_http.request_identity(base_url=self.server.base_url, json_mode=False))
+
+        provider = self.provider()
+
+        def ask(**kwargs: Any) -> Any:
+            return provider.complete("json keyed", output_schema=SCHEMA, sample_index=0, **kwargs)
+
+        off = ask(thinking="off")
+        thinking = ask(thinking="max")
+        budget = ask(thinking="max", max_tokens=2048)
+        os.environ["CDM_IR_LLM_HTTP_MAX_TOKENS"] = "8192"
+        bigger = ask(thinking="off")
+
+        self.assertEqual(len({off.cache_key, thinking.cache_key, budget.cache_key, bigger.cache_key}), 4)
+        self.assertTrue(ask().cache_hit)
+        self.assertTrue(ask(thinking="max").cache_hit)
+        self.assertTrue(ask(thinking="max", max_tokens=2048).cache_hit)
+        self.assertEqual(len(self.server.requests), 4)
+
+    def test_thinking_calls_keep_the_deadline(self) -> None:
+        os.environ["CDM_IR_LLM_HTTP_THINKING"] = "max"
+        self.assertTricklesEndAtTheDeadline()
+        self.server.push(Reply(raw=keep_alive_lines(0.6)))
+        response = self.provider().complete("json please", output_schema=SCHEMA, sample_index=0, timeout_s=5)
+        os.environ["CDM_IR_LLM_HTTP_TIMEOUT_S_MAX"] = "0.4"
+        self.server.push(Reply(delay_s=3.0))
+        error, elapsed = self.timed_failure(self.provider(), "json level budget", thinking="max")
+
+        self.assertEqual(response.data, {"answer": 42})
+        self.assertEqual(error.kind, "timeout")
+        self.assertLess(elapsed, 0.4 + self.SLACK_S)
+        self.assertEqual({request["body"]["reasoning_effort"] for request in self.server.requests}, {"max"})
+
+
+class ThinkingSlotsTest(_HttpCase):
+    """Request slots, retry floors and direct-call budgets of thinking calls."""
+
+    def hold(self, provider: LLMProvider, count: int, **kwargs: Any) -> list[threading.Thread]:
+        """Start ``count`` calls the server answers after 2 s; return once all were sent."""
+
+        self.server.push(*[Reply(delay_s=2.0)] * count)
+        first = len(self.server.requests)
+        threads = [
+            threading.Thread(
+                target=provider.complete,
+                args=(f"json held {index} {kwargs}",),
+                kwargs={"output_schema": SCHEMA, "sample_index": 0, "timeout_s": 10, **kwargs},
+            )
+            for index in range(count)
+        ]
+        for thread in threads:
+            thread.start()
+        until = time.monotonic() + 5
+        while len(self.server.requests) < first + count and time.monotonic() < until:
+            time.sleep(0.01)
+        self.addCleanup(lambda: [thread.join(10) for thread in threads])
+        return threads
+
+    def small_gates(self, *, off: int, thinking: int) -> tuple[threading.BoundedSemaphore, ...]:
+        gates = (threading.BoundedSemaphore(off), threading.BoundedSemaphore(thinking))
+        for name, gate in zip(("_HTTP_GATE", "_THINKING_GATE"), gates):
+            patcher = mock.patch.object(openai_http, name, gate)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return gates
+
+    def test_long_thinking_calls_cannot_starve_calls_without_thinking(self) -> None:
+        off_gate, thinking_gate = self.small_gates(off=2, thinking=2)
+        provider = self.provider()
+        held = self.hold(provider, 2, thinking="max")
+
+        started = time.monotonic()
+        quick = provider.complete("json quick", output_schema=SCHEMA, sample_index=0, timeout_s=1.0)
+        quick_s = time.monotonic() - started
+        error, waited = self.timed_failure(provider, "json third thinker", thinking="high", timeout_s=0.3)
+        for thread in held:
+            thread.join(10)
+
+        self.assertEqual(quick.data, {"answer": 42})
+        self.assertLess(quick_s, 1.0)
+        self.assertEqual(error.kind, "timeout")
+        self.assertIn("waiting for a request slot for thinking calls", str(error))
+        self.assertLess(waited, 0.3 + self.SLACK_S)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual((free_slots(off_gate), free_slots(thinking_gate)), (2, 2))
+
+    def test_calls_without_thinking_cannot_starve_thinking_calls(self) -> None:
+        off_gate, thinking_gate = self.small_gates(off=1, thinking=1)
+        provider = self.provider()
+        held = self.hold(provider, 1)
+
+        thought = provider.complete("json thinker", output_schema=SCHEMA, sample_index=0, thinking="max", timeout_s=1.0)
+        error, _ = self.timed_failure(provider, "json second plain", timeout_s=0.3)
+        for thread in held:
+            thread.join(10)
+
+        self.assertEqual(thought.data, {"answer": 42})
+        self.assertEqual(error.kind, "timeout")
+        self.assertTrue(str(error).endswith("waiting for a request slot"))
+        self.assertEqual((free_slots(off_gate), free_slots(thinking_gate)), (1, 1))
+
+    def test_the_thinking_slot_count_is_configurable(self) -> None:
+        expected = {None: 6, "3": 3, " 12 ": 12, "0": 1, "-4": 1, "999": 32, "many": 6}
+        for raw, slots in expected.items():
+            with self.subTest(raw=raw):
+                if raw is None:
+                    os.environ.pop("CDM_IR_LLM_HTTP_THINKING_CONCURRENCY", None)
+                else:
+                    os.environ["CDM_IR_LLM_HTTP_THINKING_CONCURRENCY"] = raw
+                self.assertEqual(resolve_http_thinking_concurrency(), slots)
+        script = (
+            "from cdm_ir.llm.backends import openai_http as o; from cdm_ir.llm import settings as s; "
+            "print(s.MAX_CONCURRENT_THINKING_CALLS, o._THINKING_GATE._value, o._HTTP_GATE._value)"
+        )
+        environment = {**os.environ, "CDM_IR_LLM_HTTP_THINKING_CONCURRENCY": "3", "CDM_IR_LLM_MAX_CONCURRENCY": "4"}
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=PROJECT_ROOT, env=environment, capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.stdout.split(), ["3", "3", "4"], result.stderr)
+
+    def test_thinking_calls_retry_only_with_time_for_another_thought(self) -> None:
+        provider = self.provider()
+        # Each failing call queues only the replies it should use; a stray retry gets an answer.
+        for thinking, timeout_s, replies in (("off", 5, 2), ("max", 5, 1), ("max", 40, 2)):
+            with self.subTest(thinking=thinking, timeout_s=timeout_s):
+                first = len(self.server.requests)
+                self.server.push(*[Reply(status=503)] * replies)
+                error = self.failure(provider, f"json retry {thinking} {timeout_s}", thinking=thinking, timeout_s=timeout_s)
+                self.assertEqual(error.kind, "server_error")
+                self.assertEqual(len(self.server.requests) - first, replies)
+        self.assertEqual(openai_http.THINKING_RETRY_MIN_REMAINING_S, 30.0)
+
+    def test_direct_calls_check_and_cap_the_output_budget(self) -> None:
+        resolver = mock.Mock(return_value=FAKE_KEY)
+
+        def invoke(**kwargs: Any) -> Any:
+            return invoke_openai_http(
+                base_url=self.server.base_url,
+                model="deepseek-flash",
+                messages=[{"role": "user", "content": "json"}],
+                key_resolver=resolver,
+                timeout_s=5,
+                **kwargs,
+            )
+
+        for bad, expected in ((0, ValueError), (-1, ValueError), (False, TypeError), (2.5, TypeError)):
+            with self.subTest(max_tokens=bad), self.assertRaises(expected):
+                invoke(max_tokens=bad)
+        resolver.assert_not_called()
+        self.assertEqual(self.server.requests, [])
+        invoke(max_tokens=HTTP_MAX_TOKENS_LIMIT + 1)
+        invoke(thinking="high")
+        invoke()
+
+        self.assertEqual(
+            [request["body"]["max_tokens"] for request in self.server.requests], [HTTP_MAX_TOKENS_LIMIT, 65_536, 4096]
+        )
+        self.assertEqual([request["body"].get("reasoning_effort") for request in self.server.requests], [None, "high", None])
 
 
 class FailureTest(_HttpCase):
@@ -1183,14 +1788,17 @@ class CacheAndImageTest(_HttpCase):
             return provider.complete("json keyed", output_schema=SCHEMA, sample_index=0, images=[image])
 
         first = ask()
-        with mock.patch.object(provider_module, "JSON_INSTRUCTION", "Reply in json only."):
+        with mock.patch.object(openai_http, "JSON_INSTRUCTION", "Reply in json only."):
             reworded = ask()
-        with mock.patch.object(provider_module, "IMAGE_PREPARATION", {"version": -1}):
+        with mock.patch.object(openai_http, "IMAGE_PREPARATION", {"version": -1}):
             reprepared = ask()
+        with mock.patch.object(openai_http, "WIRE_VERSION", "chat-completions/next"):
+            rewired = ask()
 
-        self.assertEqual(len({first.cache_key, reworded.cache_key, reprepared.cache_key}), 3)
+        keys = {first.cache_key, reworded.cache_key, reprepared.cache_key, rewired.cache_key}
+        self.assertEqual(len(keys), 4)
         self.assertTrue(ask().cache_hit)
-        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(len(self.server.requests), 4)
 
     def test_image_bytes_stay_out_of_reprs(self) -> None:
         data = png_bytes(Image.new("RGB", (8, 8)))
@@ -1403,15 +2011,67 @@ class SettingsTest(_HttpCase):
         self.assertEqual(self.provider(model="deepseek-flash").model, "deepseek-flash")
 
     def test_http_limits_fall_back_to_defaults(self) -> None:
+        variables = [
+            f"{name}{suffix}"
+            for name in ("CDM_IR_LLM_HTTP_TIMEOUT_S", "CDM_IR_LLM_HTTP_MAX_TOKENS")
+            for suffix in ("", "_LOW", "_HIGH", "_MAX")
+        ]
         for raw in ("", "abc", "0", "-3", "inf", "nan"):
             with self.subTest(raw=raw):
-                os.environ["CDM_IR_LLM_HTTP_TIMEOUT_S"] = raw
-                os.environ["CDM_IR_LLM_HTTP_MAX_TOKENS"] = raw
+                os.environ.update(dict.fromkeys(variables, raw))
                 self.assertEqual(resolve_http_timeout(), DEFAULT_HTTP_TIMEOUT_S)
                 self.assertEqual(resolve_http_max_tokens(), DEFAULT_HTTP_MAX_TOKENS)
+                for level, budgets in LEVEL_BUDGETS.items():
+                    self.assertEqual(resolve_http_call(thinking=level), HttpCallSettings(level, *budgets))
+        for raw in ("", "  "):
+            os.environ["CDM_IR_LLM_HTTP_THINKING"] = raw
+            self.assertEqual(resolve_http_thinking(), "off")
+            self.assertEqual(resolve_http_thinking("configured"), DEFAULT_HTTP_THINKING)
+        self.assertEqual((HTTP_MAX_TOKENS_LIMIT, HTTP_TIMEOUT_LIMIT_S), (393_216, 3600.0))
+        os.environ.update({
+            "CDM_IR_LLM_HTTP_MAX_TOKENS": str(HTTP_MAX_TOKENS_LIMIT + 1),
+            "CDM_IR_LLM_HTTP_MAX_TOKENS_MAX": str(HTTP_MAX_TOKENS_LIMIT + 1),
+            "CDM_IR_LLM_HTTP_TIMEOUT_S": "1e9",
+            "CDM_IR_LLM_HTTP_TIMEOUT_S_MAX": str(HTTP_TIMEOUT_LIMIT_S + 1),
+        })
+        limits = (HTTP_MAX_TOKENS_LIMIT, HTTP_TIMEOUT_LIMIT_S)
+        self.assertEqual(resolve_http_call(), HttpCallSettings("off", *limits))
+        self.assertEqual(resolve_http_call(thinking="max"), HttpCallSettings("max", *limits))
+        # A timeout passed with the call is the caller's to choose; only a finite one is required.
+        self.assertEqual(resolve_http_call(timeout_s=7200).timeout_s, 7200.0)
+        with self.assertRaisesRegex(ValueError, "finite"):
+            resolve_http_call(timeout_s=float("inf"))
         os.environ["CDM_IR_LLM_HTTP_MAX_TOKENS"] = "512"
         self.provider().complete("json please", output_schema=SCHEMA, sample_index=0)
         self.assertEqual(self.server.requests[0]["body"]["max_tokens"], 512)
+
+    def test_a_bad_thinking_variable_fails_calls_but_not_imports(self) -> None:
+        environment = {**os.environ, "CDM_IR_LLM_BACKEND": "deepseek", "CDM_IR_LLM_HTTP_THINKING": "maximum"}
+        script = "import cdm_ir.llm.provider; from cdm_ir.llm import settings; print(settings.REASONING_EFFORT)"
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=PROJECT_ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "none"), result.stderr)
+        self.assertIn("CDM_IR_LLM_HTTP_THINKING='maximum' is not one of off, low, high, max", result.stderr)
+
+        os.environ.update({"CDM_IR_LLM_BACKEND": "deepseek", "CDM_IR_LLM_HTTP_THINKING": "maximum"})
+        settings_module._warn_once.cache_clear()
+        self.addCleanup(settings_module._warn_once.cache_clear)
+        with self.assertLogs("cdm_ir.llm.settings", "WARNING") as logs:
+            provider = self.provider()
+            self.provider()
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(provider.reasoning_effort, "none")
+        for thinking in (None, "configured"):
+            with self.subTest(thinking=thinking), self.assertRaisesRegex(ValueError, "CDM_IR_LLM_HTTP_THINKING"):
+                provider.complete("json unnamed", output_schema=SCHEMA, sample_index=0, thinking=thinking)
+        provider.complete("json named", output_schema=SCHEMA, sample_index=0, thinking="high")
+        self.assertEqual([request["body"]["reasoning_effort"] for request in self.server.requests], ["high"])
 
     def test_http_backend_skips_the_working_directory_check(self) -> None:
         outside = self.tmp / "project-copy"
@@ -1516,6 +2176,28 @@ class CliBackendRegressionTest(_HermeticCase):
         self.assertTrue(final.is_relative_to(self.tmp / "runtime"))
         self.assertEqual((response.text, response.data), ('{"answer": 7}', {"answer": 7}))
         self.assertEqual((response.backend, response.model, response.reasoning_effort), ("codex", CODEX_MODEL, "high"))
+
+    def test_cli_backends_warn_that_they_ignore_http_call_settings(self) -> None:
+        provider_module._warn_ignored.cache_clear()
+        self.addCleanup(provider_module._warn_ignored.cache_clear)
+        envelope = json.dumps({"type": "result", "result": "plain"})
+
+        def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(command, 0, stdout=envelope, stderr="")
+
+        with self._patched(run, cursor=Path("/fake/agent"), codex=Path("/fake/codex")), self.assertLogs(
+            "cdm_ir.llm.provider", "WARNING"
+        ) as logs:
+            provider = LLMProvider(backend="cursor", use_cache=False)
+            answers = [
+                provider.complete("with level", sample_index=0, thinking="max", max_tokens=100),
+                provider.complete("with budget", sample_index=0, max_tokens=5),
+                provider.complete("without", sample_index=0),
+            ]
+
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("'cursor' ignores thinking and max_tokens", logs.output[0])
+        self.assertEqual([(answer.text, answer.reasoning_effort) for answer in answers], [("plain", "xhigh")] * 3)
 
     def test_cli_kill_switch_and_settings_unchanged(self) -> None:
         os.environ["CDM_IR_REAL_LLM_DISABLED"] = "1"

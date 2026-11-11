@@ -1,8 +1,69 @@
-"""Live LLM backend settings. New provider instances re-read the environment."""
+"""Live LLM backend settings. New provider instances re-read the environment.
+
+An HTTP (DeepSeek) call runs with a thinking level, an output budget and a time budget. A
+call may pass all three (``LLMProvider.complete(thinking=..., max_tokens=..., timeout_s=...)``
+or the ``LLMRequest`` fields); ``resolve_http_call`` fills in the rest on every call:
+
+Level
+    ``off``, ``low``, ``high`` or ``max`` as passed. A call that passes none runs at
+    ``CDM_IR_LLM_HTTP_THINKING``, else ``off``. ``configured`` runs at that variable, else
+    ``DEFAULT_HTTP_THINKING``. Other values raise ``ValueError`` when the call is made; at
+    import an invalid variable only logs a warning.
+Budgets of a call that passes ``low``, ``high`` or ``max``
+    ``HTTP_THINKING_MAX_TOKENS[level]`` and ``HTTP_THINKING_TIMEOUT_S[level]``, overridden per
+    level by ``CDM_IR_LLM_HTTP_MAX_TOKENS_<LEVEL>`` and ``CDM_IR_LLM_HTTP_TIMEOUT_S_<LEVEL>``
+    (e.g. ``CDM_IR_LLM_HTTP_TIMEOUT_S_MAX=600``).
+Budgets of any other call (``off``, no level, ``configured``)
+    ``CDM_IR_LLM_HTTP_MAX_TOKENS`` and ``CDM_IR_LLM_HTTP_TIMEOUT_S``, else the defaults of the
+    level it runs at; for ``off`` those are ``DEFAULT_HTTP_MAX_TOKENS`` and
+    ``DEFAULT_HTTP_TIMEOUT_S``.
+
+Output budgets are capped at ``HTTP_MAX_TOKENS_LIMIT``, timeouts from the environment at
+``HTTP_TIMEOUT_LIMIT_S``. Reasoning tokens are spent from the output budget, and a call that
+thinks it away fails as ``truncated``. Thinking calls share
+``CDM_IR_LLM_HTTP_THINKING_CONCURRENCY`` request slots (default 6: the review sent its 120
+calls, 83 of them thinking, six at a time without a failure); calls without thinking keep
+``CDM_IR_LLM_MAX_CONCURRENCY`` slots of their own.
+
+Basis of the level defaults: 157 measured tool calls (2026-11-10, and the review on 2026-11-11:
+closed choice over 24 or 48 candidates, clause splitting, table images). The largest outputs were
+18,820 tokens at ``high`` and 35,256 at ``max``; ``low`` was only measured on a puzzle prompt
+(4.7K to 7.5K). Each budget is at least three times the largest output measured at its level.
+``max`` is also the owner's 128K, 2.4 times the 54,760 tokens of the planner's long-context
+reading at ``max``. Each timeout lets the whole budget arrive at 150 tokens/s, below the slowest
+rate measured (159 tokens/s), so a runaway call fails on its budget, with its reasoning count,
+rather than on the clock. Measured calls took at most 93 s at ``high`` and 314 s at ``max``.
+
+Direction (2026-11-11): tool-internal calls pick a level per task and the global default stays
+off. The owner's settings (2026-11-10: thinking ``max``, a 128K output budget; 900 s) are the
+``OWNER_HTTP_*`` constants and the ``max`` level's defaults, so ``thinking="max"`` gets them
+whole. Switching the global default is the owner's decision and the single line
+``DEFAULT_HTTP_THINKING = OWNER_HTTP_THINKING``. Only calls that pass ``configured`` inherit it,
+so the review's checklist for the switch stands as:
+
+1. That line. ``DEFAULT_HTTP_MAX_TOKENS`` and ``DEFAULT_HTTP_TIMEOUT_S`` are the budgets of off
+   calls and stay. ``WIRE_VERSION`` stays too: no call that passes no level changes.
+2. Hashes of ``wire_parameters(json_mode=True)`` or ``resolve_http_max_tokens()`` (assist replay
+   fixtures, ``test_http_identity_reads_the_wp01_wire``) describe calls that pass no level and
+   stay valid.
+3. A ``timeout_s`` passed with a call wins at every level, so callers with budgets of their own
+   (``assist/budget.py``) pass one that fits the level they ask for.
+4. Records of HTTP answers kept outside the provider cache (assist replay records) key on
+   ``request_identity`` with the ``thinking`` and ``max_tokens`` each call passes, or they go stale
+   apart from the cache.
+5. Callers that pass neither ``thinking`` nor ``timeout_s`` (eight in the compile pipeline,
+   ``context/query.py`` among them) stay off with 4096 tokens and 20 s. Only
+   ``CDM_IR_LLM_HTTP_THINKING`` in their process environment changes them.
+6. Thinking calls have their own request slots and retry floor (``backends/openai_http.py``).
+7. This note.
+"""
 
 from __future__ import annotations
 
+import functools
+import logging
 import math
+import operator
 import os
 import shutil
 from dataclasses import dataclass
@@ -22,6 +83,8 @@ CONCURRENCY_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_MAX_CONCURRENCY"
 TIMEOUT_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_TIMEOUT_S"
 HTTP_TIMEOUT_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_TIMEOUT_S"
 HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_MAX_TOKENS"
+HTTP_THINKING_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_THINKING"
+HTTP_THINKING_CONCURRENCY_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_THINKING_CONCURRENCY"
 
 DEFAULT_BACKEND = "cursor"
 DEEPSEEK_BACKEND = "deepseek"
@@ -39,10 +102,25 @@ DEFAULT_CODEX_BINARY = Path("/opt/homebrew/bin/codex")
 
 DEFAULT_MAX_CONCURRENT_INVOCATIONS = 10
 DEFAULT_INVOKE_TIMEOUT_S = 180
-DEFAULT_HTTP_TIMEOUT_S = 20.0
 HTTP_CONNECT_TIMEOUT_S = 5.0
+# What deepseek-flash advertises; "off" sends thinking disabled.
+HTTP_THINKING_LEVELS = ("off", "low", "high", "max")
+HTTP_THINKING_CONFIGURED = "configured"
+# The API answers HTTP 400 above this.
+HTTP_MAX_TOKENS_LIMIT = 393_216
+# The whole HTTP_MAX_TOKENS_LIMIT at 150 tokens/s takes about 2,600 s.
+HTTP_TIMEOUT_LIMIT_S = 3600.0
+OWNER_HTTP_THINKING = "max"
+OWNER_HTTP_MAX_TOKENS = 131_072
+OWNER_HTTP_TIMEOUT_S = 900.0
+HTTP_THINKING_MAX_TOKENS = {"low": 32_768, "high": 65_536, "max": OWNER_HTTP_MAX_TOKENS}
+HTTP_THINKING_TIMEOUT_S = {"low": 240.0, "high": 480.0, "max": OWNER_HTTP_TIMEOUT_S}
+DEFAULT_HTTP_THINKING = "off"
 DEFAULT_HTTP_MAX_TOKENS = 4096
+DEFAULT_HTTP_TIMEOUT_S = 20.0
+DEFAULT_HTTP_THINKING_CONCURRENCY = 6
 _CONCURRENCY_CEILING = 32
+_LOGGER = logging.getLogger(__name__)
 
 
 def normalize_backend(value: str) -> str:
@@ -83,8 +161,25 @@ def default_reasoning(backend: str) -> str:
     if backend == "cursor":
         return CURSOR_REASONING_EFFORT
     if backend == DEEPSEEK_BACKEND:
-        return DEEPSEEK_REASONING_EFFORT
+        try:
+            level = resolve_http_thinking()
+        except ValueError as error:
+            _warn_once(f"{error}; HTTP calls without an explicit level fail until it is fixed")
+            level = "off"
+        return http_reasoning_effort(level)
     return CODEX_REASONING_EFFORT
+
+
+@functools.cache
+def _warn_once(message: str) -> None:
+    _LOGGER.warning("%s", message)
+
+
+def http_reasoning_effort(thinking: str) -> str:
+    """The ``reasoning_effort`` recorded for an HTTP call: ``none`` when thinking is off."""
+
+    level = normalize_http_thinking(thinking)
+    return DEEPSEEK_REASONING_EFFORT if level == "off" else level
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,26 +281,150 @@ def resolve_http_key_ref(backend: str) -> str:
     raise ValueError(f"backend {backend!r} is not an HTTP backend")
 
 
-def resolve_http_timeout() -> float:
-    """Default total budget of one HTTP call; always bounded."""
+@dataclass(frozen=True, slots=True)
+class HttpCallSettings:
+    """What one HTTP call runs with: its thinking level and its two budgets."""
 
-    raw = os.environ.get(HTTP_TIMEOUT_ENVIRONMENT_VARIABLE, "")
-    try:
-        value = float(raw)
-    except ValueError:
-        return DEFAULT_HTTP_TIMEOUT_S
-    if not math.isfinite(value) or value <= 0:
-        return DEFAULT_HTTP_TIMEOUT_S
-    return value
+    thinking: str
+    max_tokens: int
+    timeout_s: float
+
+
+def resolve_http_call(
+    *,
+    thinking: str | None = None,
+    max_tokens: int | None = None,
+    timeout_s: float | None = None,
+) -> HttpCallSettings:
+    """Fill in what a call leaves out, as the module docstring describes."""
+
+    level = resolve_http_thinking(thinking)
+    named = level != "off" and thinking is not None and not _asks_for_configured(thinking)
+    return HttpCallSettings(
+        thinking=level,
+        max_tokens=(
+            _default_max_tokens(level, named=named)
+            if max_tokens is None
+            else _checked_max_tokens(max_tokens)
+        ),
+        timeout_s=(
+            _default_timeout(level, named=named)
+            if timeout_s is None
+            else _checked_timeout(timeout_s)
+        ),
+    )
+
+
+def resolve_http_timeout() -> float:
+    """Time budget of a call that passes no level and no ``timeout_s``."""
+
+    return resolve_http_call().timeout_s
 
 
 def resolve_http_max_tokens() -> int:
-    raw = os.environ.get(HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE, "")
+    """Output budget of a call that passes no level and no ``max_tokens``."""
+
+    return resolve_http_call().max_tokens
+
+
+def resolve_http_thinking_concurrency() -> int:
+    raw = os.environ.get(HTTP_THINKING_CONCURRENCY_ENVIRONMENT_VARIABLE, "")
     try:
         value = int(raw)
     except ValueError:
+        value = DEFAULT_HTTP_THINKING_CONCURRENCY
+    return max(1, min(value, _CONCURRENCY_CEILING))
+
+
+def normalize_http_thinking(value: str) -> str:
+    level = str(value or "").strip().lower()
+    if level not in HTTP_THINKING_LEVELS:
+        raise ValueError(
+            f"unknown HTTP thinking setting {value!r}; expected one of "
+            + ", ".join(HTTP_THINKING_LEVELS)
+        )
+    return level
+
+
+def resolve_http_thinking(thinking: str | None = None) -> str:
+    """The level of a call that passes ``thinking`` (``None``: it passes none)."""
+
+    configured = _asks_for_configured(thinking)
+    if thinking is not None and not configured:
+        return normalize_http_thinking(thinking)
+    raw = os.environ.get(HTTP_THINKING_ENVIRONMENT_VARIABLE, "").strip()
+    if raw:
+        if raw.lower() not in HTTP_THINKING_LEVELS:
+            raise ValueError(
+                f"{HTTP_THINKING_ENVIRONMENT_VARIABLE}={raw!r} is not one of "
+                + ", ".join(HTTP_THINKING_LEVELS)
+            )
+        return raw.lower()
+    return normalize_http_thinking(DEFAULT_HTTP_THINKING) if configured else "off"
+
+
+def _asks_for_configured(thinking: object) -> bool:
+    return isinstance(thinking, str) and thinking.strip().lower() == HTTP_THINKING_CONFIGURED
+
+
+def _default_max_tokens(level: str, *, named: bool) -> int:
+    if not named:
+        value = _environment_max_tokens(HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE)
+        if value is not None:
+            return value
+    if level == "off":
         return DEFAULT_HTTP_MAX_TOKENS
-    return value if value > 0 else DEFAULT_HTTP_MAX_TOKENS
+    value = _environment_max_tokens(_level_variable(HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE, level))
+    return HTTP_THINKING_MAX_TOKENS[level] if value is None else value
+
+
+def _default_timeout(level: str, *, named: bool) -> float:
+    if not named:
+        value = _environment_seconds(HTTP_TIMEOUT_ENVIRONMENT_VARIABLE)
+        if value is not None:
+            return value
+    if level == "off":
+        return DEFAULT_HTTP_TIMEOUT_S
+    value = _environment_seconds(_level_variable(HTTP_TIMEOUT_ENVIRONMENT_VARIABLE, level))
+    return HTTP_THINKING_TIMEOUT_S[level] if value is None else value
+
+
+def _level_variable(name: str, level: str) -> str:
+    return f"{name}_{level.upper()}"
+
+
+def _environment_max_tokens(name: str) -> int | None:
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return None
+    return min(value, HTTP_MAX_TOKENS_LIMIT) if value > 0 else None
+
+
+def _environment_seconds(name: str) -> float | None:
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return min(value, HTTP_TIMEOUT_LIMIT_S)
+
+
+def _checked_max_tokens(value: int) -> int:
+    if isinstance(value, bool):
+        raise TypeError("max_tokens must be an integer")
+    count = operator.index(value)
+    if count < 1:
+        raise ValueError("max_tokens must be >= 1")
+    return min(count, HTTP_MAX_TOKENS_LIMIT)
+
+
+def _checked_timeout(value: float) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds):
+        raise ValueError("timeout_s must be finite")
+    return seconds
 
 
 _IMPORT_SETTINGS = resolve_llm_settings()
@@ -215,3 +434,4 @@ REASONING_EFFORT = _IMPORT_SETTINGS.reasoning_effort
 CODEX_BINARY = resolve_codex_binary()
 CURSOR_BINARY = resolve_cursor_binary()
 MAX_CONCURRENT_INVOCATIONS = resolve_max_concurrency()
+MAX_CONCURRENT_THINKING_CALLS = resolve_http_thinking_concurrency()
