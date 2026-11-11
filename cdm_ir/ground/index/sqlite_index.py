@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -22,6 +23,51 @@ PAYLOAD_POLICY = "canonical_jsonl_locator_only"
 # How much of the stream the index covers, and the SHA-256 of exactly those bytes.
 INDEXED_BYTES_KEY = "ground_indexed_bytes"
 INDEXED_SHA256_KEY = "ground_indexed_sha256"
+DRAWING_REF_PREFIX = "drawing:"
+_FACT_COLUMNS = (
+    "record_id", "fact_kind", "source_namespace", "project_ref", "drawing_ref",
+    "sheet_ref", "region_ref", "discipline", "producer", "engine",
+    "availability", "coordinate_system_ref", "unit", "evidence_class", "title",
+)
+_ATTRIBUTION_BATCH_MAX = 1000
+
+
+def drawing_key(value: Any) -> str | None:
+    """The bare drawing id in ``drawing:<id>`` or ``<id>``; None when there is none.
+
+    Scopes are written ``drawing:<id>`` (``canonical_drawing_ref``) but Ground
+    also holds facts scoped with the bare id, so drawings are compared by this.
+    """
+
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if text.startswith(DRAWING_REF_PREFIX):
+        text = text[len(DRAWING_REF_PREFIX):].strip()
+    return text or None
+
+
+def canonical_drawing_ref(value: Any) -> str | None:
+    key = drawing_key(value)
+    return f"{DRAWING_REF_PREFIX}{key}" if key else None
+
+
+def fact_drawing_key(record: Mapping[str, Any]) -> str | None:
+    """The drawing a Ground fact is on: the one its value names, else its scope's.
+
+    Value first because extractors run from a session stamp that session's
+    drawing on facts read off other drawings; the value keeps the drawing the
+    evidence came from.
+    """
+
+    value = record.get("value") if isinstance(record.get("value"), Mapping) else {}
+    payload = value.get("payload") if isinstance(value.get("payload"), Mapping) else {}
+    scope = record.get("scope") if isinstance(record.get("scope"), Mapping) else {}
+    for raw in (value.get("drawing_id"), payload.get("drawing_id"), scope.get("drawing_ref")):
+        key = drawing_key(raw)
+        if key:
+            return key
+    return None
 
 
 def build_ground_index(
@@ -424,13 +470,16 @@ class GroundIndex:
         availability: str | None = None,
         coordinate_system_ref: str | None = None,
         unit: str | None = None,
+        drawing: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        """Facts matching every given filter; ``drawing_ref`` and ``drawing`` as in ``search``."""
+
         clauses: list[str] = []
         parameters: list[Any] = []
         for column, value in (
             ("project_ref", project_ref), ("sheet_ref", sheet_ref),
-            ("region_ref", region_ref), ("drawing_ref", drawing_ref),
+            ("region_ref", region_ref),
             ("discipline", discipline), ("source_namespace", source_namespace),
             ("producer", producer), ("engine", engine),
             ("availability", availability),
@@ -439,6 +488,7 @@ class GroundIndex:
             if value is not None:
                 clauses.append(f"{column} = ?")
                 parameters.append(value)
+        _drawing_clauses(clauses, parameters, "drawing_ref", drawing_ref, drawing)
         if fact_kinds:
             clauses.append("fact_kind IN (" + ",".join("?" for _ in fact_kinds) + ")")
             parameters.extend(fact_kinds)
@@ -447,69 +497,87 @@ class GroundIndex:
                 "evidence_class IN (" + ",".join("?" for _ in evidence_classes) + ")"
             )
             parameters.extend(evidence_classes)
-        parameters.append(max(1, int(limit)))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        query = (
+            "SELECT " + ", ".join(_FACT_COLUMNS) + " FROM facts"
+            + where + " ORDER BY fact_kind, record_id"
+        )
+        cap = max(1, int(limit))
         with closing(self._connect()) as connection:
-            rows = connection.execute(
-                "SELECT record_id, fact_kind, source_namespace, project_ref, drawing_ref, "
-                "sheet_ref, region_ref, discipline, producer, engine, availability, "
-                "coordinate_system_ref, unit, evidence_class, title FROM facts"
-                + where
-                + " ORDER BY fact_kind, record_id LIMIT ?",
-                parameters,
-            ).fetchall()
-        return [_metadata(row) for row in rows]
+            if drawing is None:
+                rows = connection.execute(query + " LIMIT ?", [*parameters, cap]).fetchall()
+                return [_metadata(row) for row in rows]
+            matches = (_metadata(row) for row in connection.execute(query, parameters))
+            return self._on_drawing(matches, drawing, cap)
 
     def search(
         self, text: str, *, project_ref: str | None = None,
         drawing_ref: str | None = None, sheet_ref: str | None = None,
-        discipline: str | None = None, limit: int = 20
+        discipline: str | None = None, drawing: str | None = None,
+        substring: bool = False, limit: int = 20
     ) -> list[dict[str, Any]]:
+        """Facts whose text matches ``text``, best first.
+
+        ``drawing_ref`` is the stored scope string, compared as is. ``drawing``
+        keeps the facts on that drawing (``fact_drawing_key``) however either
+        side spells it, and also finds unscoped facts whose value names it; a
+        fact scoped to another drawing is not looked at even if its value names
+        this one.
+        ``substring`` follows the token matches with facts holding ``text``
+        inside a longer token: the tokenizer keeps a CJK run together with the
+        letters and digits glued to it, so ``抗渗`` alone misses ``抗渗等级P6``.
+        ASCII letters and digits next to the text still reject a hit, so
+        ``KZ-1`` does not find ``KZ-10``.
+        """
+
         if not text.strip():
             return []
+        clauses: list[str] = []
+        values: list[Any] = []
+        for column, value in (
+            ("project_ref", project_ref), ("sheet_ref", sheet_ref), ("discipline", discipline),
+        ):
+            if value is not None:
+                clauses.append(f"facts.{column} = ?")
+                values.append(value)
+        _drawing_clauses(clauses, values, "facts.drawing_ref", drawing_ref, drawing)
+        where = "".join(f" AND {clause}" for clause in clauses)
+        columns = "SELECT " + ", ".join(f"facts.{column}" for column in _FACT_COLUMNS)
+        source = " FROM fact_search JOIN facts ON facts.fact_rowid=fact_search.rowid"
+        cap = max(1, int(limit))
         with closing(self._connect()) as connection:
             mode = connection.execute(
                 "SELECT value FROM metadata WHERE key='fts_mode'"
             ).fetchone()[0]
-            scope_clauses: list[str] = []
-            scope_values: list[str] = []
-            for column, value in (
-                ("project_ref", project_ref), ("drawing_ref", drawing_ref),
-                ("sheet_ref", sheet_ref), ("discipline", discipline),
-            ):
-                if value is not None:
-                    scope_clauses.append(f" AND facts.{column} = ?")
-                    scope_values.append(value)
-            project_clause = "".join(scope_clauses)
             parameters: list[Any]
             if mode == "fts5":
                 query = (
-                    "SELECT facts.record_id, facts.fact_kind, facts.source_namespace, "
-                    "facts.project_ref, facts.drawing_ref, facts.sheet_ref, facts.region_ref, "
-                    "facts.discipline, facts.producer, facts.engine, facts.availability, "
-                    "facts.coordinate_system_ref, facts.unit, facts.evidence_class, facts.title "
-                    "FROM fact_search "
-                    "JOIN facts ON facts.fact_rowid=fact_search.rowid "
-                    "WHERE fact_search MATCH ?" + project_clause
-                    + " ORDER BY rank, facts.record_id LIMIT ?"
+                    columns + source + " WHERE fact_search MATCH ?" + where
+                    + " ORDER BY rank, facts.record_id"
                 )
-                parameters = [_fts_phrase(text)]
+                parameters = [_fts_phrase(text), *values]
             else:
                 query = (
-                    "SELECT facts.record_id, facts.fact_kind, facts.source_namespace, "
-                    "facts.project_ref, facts.drawing_ref, facts.sheet_ref, facts.region_ref, "
-                    "facts.discipline, facts.producer, facts.engine, facts.availability, "
-                    "facts.coordinate_system_ref, facts.unit, facts.evidence_class, facts.title "
-                    "FROM fact_search "
-                    "JOIN facts ON facts.fact_rowid=fact_search.rowid "
-                    "WHERE fact_search.search_text LIKE ?" + project_clause
-                    + " ORDER BY facts.record_id LIMIT ?"
+                    columns + source + " WHERE fact_search.search_text LIKE ?" + where
+                    + " ORDER BY facts.record_id"
                 )
-                parameters = [f"%{text}%"]
-            parameters.extend(scope_values)
-            parameters.append(max(1, int(limit)))
-            rows = connection.execute(query, parameters).fetchall()
-        return [_metadata(row) for row in rows]
+                parameters = [f"%{text}%", *values]
+            substring = substring and mode == "fts5"
+            if drawing is None and not substring:
+                rows = connection.execute(query + " LIMIT ?", [*parameters, cap]).fetchall()
+                return [_metadata(row) for row in rows]
+            seen: set[str] = set()
+            matches: Iterator[dict[str, Any]] = _remember(
+                (_metadata(row) for row in connection.execute(query, parameters)), seen,
+            )
+            if substring:
+                matches = itertools.chain(
+                    matches,
+                    _substring_matches(connection, text.strip(), columns, source, where, values, seen),
+                )
+            if drawing is None:
+                return list(itertools.islice(matches, cap))
+            return self._on_drawing(matches, drawing, cap)
 
     def in_bbox(
         self,
@@ -649,6 +717,26 @@ class GroundIndex:
         connection.execute("PRAGMA query_only=ON")
         return connection
 
+    def _on_drawing(
+        self, rows: Iterator[dict[str, Any]], drawing: Any, limit: int
+    ) -> list[dict[str, Any]]:
+        """The first ``limit`` rows whose fact is on ``drawing``, read in growing batches."""
+
+        key = drawing_key(drawing)
+        kept: list[dict[str, Any]] = []
+        size = limit
+        while key is not None and len(kept) < limit:
+            batch = list(itertools.islice(rows, size))
+            if not batch:
+                break
+            records = self.get_many([str(row["record_id"]) for row in batch])
+            kept.extend(
+                row for row, record in zip(batch, records)
+                if record is not None and fact_drawing_key(record) == key
+            )
+            size = min(size * 2, _ATTRIBUTION_BATCH_MAX)
+        return kept[:limit]
+
     def _read_locator(
         self,
         row: Sequence[Any],
@@ -722,12 +810,51 @@ def _create_search(connection: sqlite3.Connection) -> str:
 
 
 def _metadata(row: Sequence[Any]) -> dict[str, Any]:
-    keys = (
-        "record_id", "fact_kind", "source_namespace", "project_ref", "drawing_ref",
-        "sheet_ref", "region_ref", "discipline", "producer", "engine",
-        "availability", "coordinate_system_ref", "unit", "evidence_class", "title",
+    return dict(zip(_FACT_COLUMNS, row))
+
+
+def _drawing_clauses(
+    clauses: list[str], parameters: list[Any], column: str,
+    drawing_ref: Any, drawing: Any,
+) -> None:
+    """``drawing_ref``: the column holds exactly that string. ``drawing``: the fact may be
+    on it -- the column names it in either spelling or is empty; ``GroundIndex._on_drawing``
+    settles which."""
+
+    if drawing_ref is not None:
+        clauses.append(f"{column} = ?")
+        parameters.append(drawing_ref)
+    if drawing is not None:
+        key = drawing_key(drawing) or str(drawing)
+        clauses.append(f"({column} IN (?, ?) OR {column} IS NULL)")
+        parameters.extend((key, f"{DRAWING_REF_PREFIX}{key}"))
+
+
+def _remember(rows: Iterable[dict[str, Any]], seen: set[str]) -> Iterator[dict[str, Any]]:
+    for row in rows:
+        seen.add(str(row["record_id"]))
+        yield row
+
+
+def _substring_matches(
+    connection: sqlite3.Connection, text: str, columns: str, source: str,
+    where: str, values: Sequence[Any], seen: set[str],
+) -> Iterator[dict[str, Any]]:
+    """Facts not in ``seen`` whose search text holds ``text`` (see ``GroundIndex.search``)."""
+
+    head = r"(?<![0-9A-Za-z])" if re.match(r"[0-9A-Za-z]", text) else ""
+    tail = r"(?![0-9A-Za-z])" if re.search(r"[0-9A-Za-z]$", text) else ""
+    pattern = re.compile(head + re.escape(text) + tail, re.IGNORECASE)
+    escaped = re.sub(r"([\\%_])", r"\\\1", text)
+    rows = connection.execute(
+        columns + ", fact_search.search_text" + source
+        + " WHERE fact_search.search_text LIKE ? ESCAPE '\\'" + where
+        + " ORDER BY facts.record_id",
+        [f"%{escaped}%", *values],
     )
-    return dict(zip(keys, row))
+    for row in rows:
+        if str(row[0]) not in seen and pattern.search(str(row[-1] or "")):
+            yield _metadata(row[:-1])
 
 
 def _index_fields(

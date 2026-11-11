@@ -17,6 +17,7 @@ from cdm_ir.capabilities.envelope import from_executor_payload, from_runtime_den
 from cdm_ir.capabilities.models import GroundedAction, ToolCallRequest
 from cdm_ir.capabilities.runtime import ToolRuntimeDenied
 from cdm_ir.ground.index import indexed_ground_bytes, update_ground_index
+from cdm_ir.ground.index.sqlite_index import canonical_drawing_ref, drawing_key
 from cdm_ir.harness.admission import (
     REPEATED_IDENTICAL_CALL_LIMIT,
     REPEATED_IDENTICAL_CALL_MESSAGE,
@@ -178,8 +179,15 @@ class InvokeRepeatGuard:
         self._lock = threading.Lock()
         self._last: dict[str, tuple[str, int]] = {}
 
-    def is_repeated(self, session_id: str, capability_id: str, arguments: Mapping[str, Any]) -> bool:
+    def is_repeated(
+        self, session_id: str, capability_id: str, arguments: Mapping[str, Any],
+        *, drawing: str | None = None,
+    ) -> bool:
+        """``drawing`` is the one reads look at: the same call on another drawing is no repeat."""
+
         signature = tool_call_signature(capability_id, arguments)
+        if drawing is not None:
+            signature = f"{signature}@{drawing}"
         with self._lock:
             last, count = self._last.get(session_id, ("", 0))
             count = count + 1 if last == signature else 1
@@ -309,14 +317,16 @@ def _invoke_capability_impl(
                     recovery_hint="先 POST /sessions 创建会话，使用返回的 session_id。",
                 ))
             raise
+    display = hub.display.port()
+    read_drawing = drawing_key(_canvas_drawing_id(display, session.project_id) or session.drawing_id)
     guard = repeat_guard or _REPEAT
-    if guard.is_repeated(session.session_id, capability_id, arguments):
+    if guard.is_repeated(session.session_id, capability_id, arguments, drawing=read_drawing):
         return invoke_ok(wrap_error(
             capability_id, "repeated_identical_call", REPEATED_IDENTICAL_CALL_MESSAGE,
             recovery_hint="结果已在上下文，请引用已有 toolresult，换参数或换工具。",
         ))
     runtime = hub.runtime(session.project_id)
-    registry = _capability_registry(runtime, hub.display.port())
+    registry = _capability_registry(runtime, display)
     spec = next(
         (item for item in registry.catalog() if item.capability_id == capability_id),
         None,
@@ -338,9 +348,12 @@ def _invoke_capability_impl(
     skill_ref = session.skill_ids[-1] if session.skill_ids else "constitution.grounded"
     scope = RecordScope(
         project_ref=session.project_ref,
-        drawing_ref=f"drawing:{session.drawing_id}" if session.drawing_id else None,
+        drawing_ref=canonical_drawing_ref(session.drawing_id),
         sheet_ref=session.sheet_ref,
         discipline=session.disciplines[0] if session.disciplines else None,
+    )
+    read_scope = RecordScope(
+        project_ref=session.project_ref, drawing_ref=canonical_drawing_ref(read_drawing),
     )
     index = runtime.ground_index() if runtime.layout.ground_index.is_file() else None
     if capability_id in PER_REF_FACT_CHECK_CAPABILITIES:
@@ -419,6 +432,7 @@ def _invoke_capability_impl(
         session_ref=session.session_id,
         writer=writer,
         index=index,
+        read_scope=read_scope,
     )
     try:
         record = port.runtime.execute(action, bound)
@@ -445,6 +459,19 @@ def _invoke_capability_impl(
         if warning:
             result.setdefault("warnings", []).append(warning)
     return invoke_ok(result)
+
+
+def _canvas_drawing_id(display: Any, project_id: str) -> str | None:
+    """The drawing the project's canvas last reported, read as ``SessionHub._turn_prompt`` reads it."""
+
+    get_state = getattr(display, "get_state", None)
+    if not callable(get_state):
+        return None
+    try:
+        snapshot = get_state(project_id)
+    except BridgeError:
+        return None
+    return drawing_key(snapshot.get("drawing_id")) if isinstance(snapshot, Mapping) else None
 
 
 def _refresh_ground_index(runtime: Any, capability_id: str) -> str | None:

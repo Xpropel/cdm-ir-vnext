@@ -30,6 +30,10 @@ class CapabilityContext:
     session_ref: str
     writer: Any = None
     index: Any = None
+    # What read-only lookups filter by; unset, they use ``scope``. The desktop
+    # bridge puts the drawing on the canvas here, while ``scope`` stays what
+    # writes are stamped with and what the call record keeps.
+    read_scope: RecordScope | None = None
 
 
 __all__ = ["CapabilityContext", "ResultSizePolicy"]

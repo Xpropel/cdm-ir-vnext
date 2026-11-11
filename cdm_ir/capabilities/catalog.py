@@ -206,6 +206,10 @@ SEARCH_TEXT_INPUT = {
             "type": "integer", "minimum": 1,
             "description": f"最多 {SEARCH_TEXT_MAX_ITEMS} 条，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回",
         },
+        "drawing_id": {
+            "type": "string", "minLength": 1, "maxLength": 40,
+            "description": "查哪张图：正式图号（如 06/33）或图纸 id；all 查全项目。缺省查画布当前的图",
+        },
     },
 }
 MEASURE_INPUT = {
@@ -679,6 +683,8 @@ def _search_text_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         discipline="common",
         purpose=(
             "search Ground text and return summaries for closed-set admission; "
+            "默认只查画布当前的图，drawing_id 可指定别的图（图号如 06/33）或 all 查全项目，"
+            "命中带 drawing_id 和图号 formal_number；"
             f"limit 默认且最多 {SEARCH_TEXT_MAX_ITEMS}，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回，"
             "不分页，要看其余命中请换更具体的 text"
         ),

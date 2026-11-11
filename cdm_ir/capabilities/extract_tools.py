@@ -7,8 +7,18 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from cdm_ir.capabilities.cad_entity import cad_entity_key
+from cdm_ir.capabilities.envelope import (
+    empty_counts,
+    empty_refs,
+    wrap_empty,
+    wrap_error,
+    wrap_ok,
+    wrap_truncated,
+)
 from cdm_ir.capabilities.paging import limit_warnings
+from cdm_ir.ground.index.sqlite_index import drawing_key, fact_drawing_key
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
+from cdm_ir.review.evidence_boxes import DrawingInfo, drawing_catalog, formal_number_label, resolve_drawing_id
 from cdm_ir.spatial.axis_geometry import bbox, classify_axis_label
 from cdm_ir.spatial.grids import grid_axis_id, grid_system_id
 
@@ -17,6 +27,8 @@ from cdm_ir.spatial.grids import grid_axis_id, grid_system_id
 AXIS_SNAP_TOL_MM = 1.0
 LABEL_MATCH_TOL_MM = 1.0
 SEARCH_TEXT_MAX_ITEMS = 20
+# ``drawing_id`` value that searches the whole project instead of one drawing.
+SEARCH_ALL_DRAWINGS = "all"
 AXIS_SOURCE_QUERY_LIMIT = 500
 _AXIS_FAMILY_TOKENS = frozenset({"axis", "grid", "tch"})
 _LABEL_KEYS = ("label", "text", "raw_text", "mark", "name", "title", "value")
@@ -51,7 +63,7 @@ def extract_executors(
 
     column_slab = column_slab_executors(compiler_outputs_dir, assist_overlay=assist_overlay)
     return {
-        "ground.search_text": make_search_text_executor(index),
+        "ground.search_text": make_search_text_executor(index, compiler_outputs_dir=compiler_outputs_dir),
         "extract.axis_grid": make_axis_grid_executor(index, intake_port=port),
         "extract.sheet_census": make_sheet_census_executor(port),
         "extract.region_extractor": make_region_extractor_executor(port),
@@ -98,7 +110,14 @@ def register_extract_capabilities(registry: Any, context_factory: Any = None) ->
     build_full_catalog(registry, index=getattr(registry, "index", None), executors=extract_executors())
 
 
-def make_search_text_executor(bound_index: Any | None = None) -> Callable[..., Any]:
+def make_search_text_executor(
+    bound_index: Any | None = None, *, compiler_outputs_dir: Any | None = None,
+) -> Callable[..., Any]:
+    """Search one drawing -- the one on the canvas unless ``drawing_id`` names another -- or the project.
+
+    ``compiler_outputs_dir`` gives the drawing catalog: formal numbers in, formal numbers on the cards.
+    """
+
     def execute_search_text(
         parameters: Mapping[str, Any], context: Any
     ) -> dict[str, Any]:
@@ -108,38 +127,120 @@ def make_search_text_executor(bound_index: Any | None = None) -> Callable[..., A
         text = str(parameters.get("text") or "")
         requested = max(1, int(parameters.get("limit") or SEARCH_TEXT_MAX_ITEMS))
         limit = min(requested, SEARCH_TEXT_MAX_ITEMS)
-        scope = _context_scope(context)
+        scope = _read_scope(context)
+        catalog = drawing_catalog(compiler_outputs_dir)
+        token = str(parameters.get("drawing_id") or "").strip()
+        if token.casefold() == SEARCH_ALL_DRAWINGS:
+            drawing = None
+        elif token:
+            drawing = resolve_drawing_id(catalog, token)
+            if drawing is None and catalog:
+                return wrap_error(
+                    "ground.search_text", "not_found", f"未知图纸：{token}。",
+                    recovery_hint=f"drawing_id 传正式图号（如 06/33）或图纸 id；查全项目传 {SEARCH_ALL_DRAWINGS}。",
+                )
+            drawing = drawing or drawing_key(token)
+        else:
+            drawing = drawing_key(scope.drawing_ref) if scope else None
         rows = index.search(
             text,
             project_ref=scope.project_ref if scope else None,
-            drawing_ref=scope.drawing_ref if scope else None,
-            sheet_ref=scope.sheet_ref if scope else None,
-            discipline=scope.discipline if scope else None,
+            drawing=drawing,
+            substring=True,
             limit=limit + 1,
         )
         truncated = len(rows) > limit
         rows = rows[:limit]
         records = _index_get_many(index, [str(row["record_id"]) for row in rows])
-        facts = [
-            _search_summary(row, record)
-            for row, record in zip(rows, records)
-        ]
+        facts = [_search_card(row, record, catalog) for row, record in zip(rows, records)]
         warnings = limit_warnings(
             requested, SEARCH_TEXT_MAX_ITEMS, paged=False,
             more="还有命中未返回，请换更具体的 text 再查。" if truncated else "",
         )
-        if truncated:
-            warnings.append("result_size_truncated")
-        return {
-            "facts": facts,
-            "emitted_fact_refs": [str(row["record_id"]) for row in rows],
-            "warnings": warnings,
-            "limit": limit,
-        }
+        return _search_envelope(
+            text, facts, _searched(catalog, drawing),
+            limit=limit, truncated=truncated, warnings=warnings,
+        )
 
     execute_search_text.capability_id = "ground.search_text"
     execute_search_text.enabled = True
     return execute_search_text
+
+
+def _searched(catalog: Mapping[str, DrawingInfo], drawing: str | None) -> dict[str, Any]:
+    """Where a search looked, as the model would name it in ``drawing_id``."""
+
+    if drawing is None:
+        return {"drawing_id": SEARCH_ALL_DRAWINGS}
+    info = catalog.get(drawing)
+    searched = {"drawing_id": drawing}
+    if info is not None and info.number:
+        searched["formal_number"] = formal_number_label(info.number)
+    if info is not None and info.title:
+        searched["drawing_title"] = info.title
+    return searched
+
+
+def _search_card(
+    row: Mapping[str, Any], record: Mapping[str, Any] | None, catalog: Mapping[str, DrawingInfo],
+) -> dict[str, Any]:
+    card: dict[str, Any] = {
+        "fact_ref": str(row["record_id"]),
+        "fact_kind": row.get("fact_kind"),
+        "producer": row.get("producer"),
+        "title": row.get("title"),
+        "evidence_class": row.get("evidence_class"),
+    }
+    if record is not None:
+        payload = _payload(record)
+        box = bbox(payload.get("bbox") or payload.get("extents"))
+        if box is not None:
+            card["bbox"] = list(box)
+            card["unit"] = "mm"
+        drawing = fact_drawing_key(record)
+        if drawing:
+            card["drawing_id"] = drawing
+            info = catalog.get(drawing)
+            if info is not None and info.number:
+                card["formal_number"] = formal_number_label(info.number)
+    return {key: value for key, value in card.items() if value is not None}
+
+
+def _search_envelope(
+    text: str,
+    facts: list[dict[str, Any]],
+    searched: Mapping[str, Any],
+    *,
+    limit: int,
+    truncated: bool,
+    warnings: list[str],
+) -> dict[str, Any]:
+    drawing = searched["drawing_id"]
+    where = "全项目" if drawing == SEARCH_ALL_DRAWINGS else f"图纸 {searched.get('formal_number') or drawing} 上"
+    quoted = f"「{text.strip() or '查询'}」"
+    refs = empty_refs()
+    refs["facts"] = [card["fact_ref"] for card in facts]
+    data = {"facts": facts, "emitted_fact_refs": list(refs["facts"]), "searched": dict(searched)}
+    page = {"page": 1, "limit": limit, "next": None}
+    if not facts:
+        wider = "" if drawing == SEARCH_ALL_DRAWINGS else f"；查全项目传 drawing_id: {SEARCH_ALL_DRAWINGS}"
+        return wrap_empty(
+            "ground.search_text", f"{where}没有匹配{quoted}的 Ground 文本{wider}。", data,
+            refs=refs, page=page, warnings=warnings,
+        )
+    if truncated:
+        return wrap_truncated(
+            "ground.search_text",
+            f"{where}命中多于 {len(facts)} 条{quoted}，本次返回 {len(facts)}。要看其余命中请换更具体的 text。",
+            data,
+            counts=empty_counts(total=None, returned=len(facts), truncated=True),
+            refs=refs, page=page, warnings=[*warnings, "result_size_truncated", "total_unknown"],
+        )
+    return wrap_ok(
+        "ground.search_text", f"{where}命中 {len(facts)} 条{quoted}。", data,
+        counts=empty_counts(total=len(facts), returned=len(facts), truncated=False),
+        refs=refs, page=page, warnings=warnings,
+    )
 
 
 def make_axis_grid_executor(
@@ -302,11 +403,17 @@ def assemble_axis_grid(sources: list[dict[str, Any]]) -> dict[str, Any]:
 def _collect_axis_sources(
     parameters: Mapping[str, Any], context: Any, index: Any
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Return (sources, truncated); truncated means the filtered query hit its cap."""
+    """Return (sources, truncated); truncated means the filtered query hit its cap.
+
+    Without ``fact_refs`` the sources are the axis and text facts on the read
+    scope's drawing (the whole project when it names none); named refs are
+    taken as given, only kept to the project.
+    """
 
     requested = tuple(str(item) for item in (parameters.get("fact_refs") or ()))
     allowed = set(getattr(context, "allowed_fact_refs", ()) or ())
-    scope = _context_scope(context)
+    scope = _read_scope(context)
+    project_ref = scope.project_ref if scope else None
     records: list[tuple[str, Mapping[str, Any]]] = []
     truncated = False
     if requested:
@@ -324,11 +431,8 @@ def _collect_axis_sources(
         if index is None:
             raise RuntimeError("Ground index is absent; run the index command first")
         rows = index.query(
-            project_ref=scope.project_ref if scope else None,
-            drawing_ref=scope.drawing_ref if scope else None,
-            sheet_ref=scope.sheet_ref if scope else None,
-            region_ref=scope.region_ref if scope else None,
-            discipline=scope.discipline if scope else None,
+            project_ref=project_ref,
+            drawing=drawing_key(scope.drawing_ref) if scope else None,
             evidence_classes=("axis", "text"),
             limit=AXIS_SOURCE_QUERY_LIMIT + 1,
         )
@@ -338,15 +442,16 @@ def _collect_axis_sources(
         for reference, record in zip(wanted, _index_get_many(index, wanted)):
             if record is not None:
                 records.append((reference, record))
-    return _axis_sources_from_records(records, scope), truncated
+    return _axis_sources_from_records(records, project_ref), truncated
 
 
 def _axis_sources_from_records(
-    records: list[tuple[str, Mapping[str, Any]]], scope: RecordScope | None
+    records: list[tuple[str, Mapping[str, Any]]], project_ref: str | None
 ) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
     for reference, record in records:
-        if scope is not None and not _scope_contains(scope, record.get("scope") or {}):
+        record_scope = record.get("scope") if isinstance(record.get("scope"), Mapping) else {}
+        if project_ref is not None and record_scope.get("project_ref") != project_ref:
             continue
         if not is_axis_source_kind(
             str(record.get("fact_kind") or ""),
@@ -599,25 +704,6 @@ def _index_get_many(index: Any, record_ids: Sequence[str]) -> list[Any]:
     return [index.get(item) for item in record_ids]
 
 
-def _search_summary(row: Mapping[str, Any], record: Mapping[str, Any] | None) -> dict[str, Any]:
-    summary: dict[str, Any] = {
-        "fact_ref": str(row["record_id"]),
-        "fact_kind": row.get("fact_kind"),
-        "producer": row.get("producer"),
-        "title": row.get("title"),
-        "evidence_class": row.get("evidence_class"),
-    }
-    if record is not None:
-        payload = _payload(record)
-        box = bbox(payload.get("bbox") or payload.get("extents"))
-        if box is not None:
-            summary["bbox"] = list(box)
-        points = payload.get("points") or payload.get("vertices")
-        if isinstance(points, list):
-            summary["vertex_count"] = len(points)
-    return {key: value for key, value in summary.items() if value is not None}
-
-
 def _payload(record: Mapping[str, Any]) -> Mapping[str, Any]:
     value = record.get("value")
     if not isinstance(value, Mapping):
@@ -694,27 +780,25 @@ def _context_scope(context: Any) -> RecordScope | None:
     return None
 
 
+def _read_scope(context: Any) -> RecordScope | None:
+    """What read-only lookups filter by: the context's ``read_scope`` when set, else its scope.
+
+    Only its project and drawing are used.
+    """
+
+    read_scope = getattr(context, "read_scope", None)
+    return read_scope if isinstance(read_scope, RecordScope) else _context_scope(context)
+
+
 def _record_scope(record: Mapping[str, Any]) -> RecordScope:
     return RecordScope.from_record(record["scope"])
-
-
-def _scope_contains(requested: RecordScope, actual: Mapping[str, Any] | RecordScope) -> bool:
-    scope = actual if isinstance(actual, RecordScope) else RecordScope.from_record(actual)
-    if requested.project_ref != scope.project_ref:
-        return False
-    for field in (
-        "drawing_ref", "sheet_ref", "region_ref", "building_ref", "storey_ref", "discipline",
-    ):
-        want = getattr(requested, field)
-        if want is not None and getattr(scope, field) != want:
-            return False
-    return True
 
 
 __all__ = [
     "AXIS_SNAP_TOL_MM",
     "LABEL_MATCH_TOL_MM",
     "SEARCH_TEXT_MAX_ITEMS",
+    "SEARCH_ALL_DRAWINGS",
     "AXIS_EMPTY_RECOVERY",
     "assemble_axis_grid",
     "cad_entity_key",
