@@ -580,6 +580,7 @@ def build_full_catalog(
             plan_inbox=plan_inbox,
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
+            image_reads=plan_image_reads(assist),
         ),
         **plan_consistency_executors(plan_inbox=plan_inbox),
         **assist_executors(assist),
@@ -1415,7 +1416,8 @@ def _catalog_documents_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         discipline="common",
         purpose=(
             "列出当前工程里用户上传的资料（施工方案等）和图纸集概况；"
-            "回答“我上传了什么、你在看哪份”之前先调用。方案内嵌图片未转写"
+            "回答“我上传了什么、你在看哪份”之前先调用。方案图片有转写的按转写、标“图片转写·待核对”，"
+            "未转写的内容未核对"
         ),
         input_schema=CATALOG_DOCUMENTS_INPUT,
         output_schema=envelope_output_schema(DOCUMENTS_DATA_PROPERTIES),

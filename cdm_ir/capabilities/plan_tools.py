@@ -443,6 +443,11 @@ class _PageImages:
         shown = len(self.shown())
         if shown:
             parts.append(f"本页 {shown} 张图片附模型转写（{TRANSCRIPT_LABEL}，非方案原文，不作校验）")
+            whole = sum(
+                1 for block in self.shown() if (block["transcript"].get("read_check") or {}).get("all_uncertain")
+            )
+            if whole:
+                parts.append(f"其中 {whole} 张两遍读得出入大，整张看不清")
         by_status = [block.get("transcript_status") for block in self.blocks]
         if by_status.count(NOT_RUN):
             parts.append(f"{by_status.count(NOT_RUN)} 张图片尚未转写")
@@ -1707,9 +1712,11 @@ def _search_summary(
                 kinds = ""
         extra = []
         if drawn:
-            extra.append(f"{FIGURE_TEXT_LABEL} {drawn} 条（match=figure_text，方案原文，图形未读）")
+            extra.append(f"{FIGURE_TEXT_LABEL} {drawn} 条（方案原文，图形未读）")
         if pictures:
-            extra.append(f"图片转写 {pictures} 条（match=image_transcript，{TRANSCRIPT_LABEL}，非方案原文）")
+            unsure = sum(1 for card in body.image_hits if card.get("uncertain"))
+            doubt = f"，其中 {unsure} 条看不清" if unsure else ""
+            extra.append(f"图片转写 {pictures} 条（待核对，非方案原文{doubt}）")
         if extra and kinds:
             kinds += "，另有" + "、".join(extra)
         elif extra and member and text:
@@ -1720,9 +1727,13 @@ def _search_summary(
             kinds += f"，只返回前 {len(shown)} 条"
         images = sum(1 for card in shown if card.get("images_after"))
         note = f"{images} 段后接未转写图片（images_after）。" if images else ""
-        if any(card.get("match") == "image_transcript" for card in shown):
+        transcripts = [card for card in shown if card.get("match") == "image_transcript"]
+        cite = "引用 quote 与 section_path，不得当图纸事实。"
+        if transcripts and len(transcripts) == len(shown):
+            cite = f"引用须注明“{TRANSCRIPT_LABEL}”与 image_id，不得当图纸事实，不得说已核对。"
+        elif transcripts:
             note += f"图片转写的命中引用时须标注“{TRANSCRIPT_LABEL}”与 image_id，不得说已核对。"
-        return f"施工方案侧：{head}{kinds}。引用 quote 与 section_path，不得当图纸事实。{note}"
+        return f"施工方案侧：{head}{kinds}。{cite}{note}"
     if not body.searched:
         if not body.unsearched:
             return f"施工方案侧：项目内还没有入库的方案，无从检索{quoted}。"
@@ -1738,7 +1749,8 @@ def _search_summary(
         tails = [f"另有 {unread} 张图片没有转写，其内容未核对"] if unread else []
         if figures:
             tails.append(figures)
-        tail = "；".join(tails) or "转写可能有遗漏，不能据此断言图片里没有"
+        tails.append("转写可能有遗漏" if tails else "转写可能有遗漏，不能据此断言图片里没有")
+        tail = "；".join(tails)
         return (
             f"施工方案侧：查过参数、正文{searched_figures}和 {searched} 张图片的模型转写（{TRANSCRIPT_LABEL}），"
             f"都没有{quoted}；{tail}。"

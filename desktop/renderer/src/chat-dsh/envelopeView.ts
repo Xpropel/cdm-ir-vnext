@@ -933,7 +933,11 @@ export function formatPlanHitLines(
       const anchor = formatPlanAnchor(hit.section_path, quote);
       if (!quote) return clause ? `${clause}：${PLAN_EMPTY_COPY}` : PLAN_EMPTY_COPY;
       const line = clause ? `${clause} · ${anchor}` : anchor;
-      if (hit.match === "image_transcript") return `${line}（${IMAGE_TRANSCRIPT_LABEL}）`;
+      if (hit.match === "image_transcript") {
+        return hit.uncertain === true
+          ? `${UNCERTAIN_MARK} ${line}（${IMAGE_TRANSCRIPT_LABEL}，看不清）`
+          : `${line}（${IMAGE_TRANSCRIPT_LABEL}）`;
+      }
       if (hit.match === "figure_text") return `${line}（${FIGURE_TEXT_LABEL}）`;
       return hit.images_after === true ? `${line}（后接未转写图片）` : line;
     });
@@ -1397,12 +1401,14 @@ function formatDocumentLines(data: Record<string, unknown>): string[] {
     const status = labelOf(INTAKE_LABELS, row.intake_status);
     const error = String(row.intake_error ?? "").trim();
     const images = Number(row.image_count ?? 0);
+    const transcribed = Number(row.transcribed_image_count ?? 0) || 0;
     lines.push([
       String(row.original_name || row.title || row.stored_name || row.inbox_entry_id || "").trim(),
       error ? `${status || "入库失败"}：${error}` : status,
       Number(row.section_count) > 0 ? `${String(row.section_count)} 节` : "",
       Number(row.table_count) > 0 ? `${String(row.table_count)} 个表格` : "",
-      images > 0 && row.images_transcribed !== true ? `${images} 张图片未转写` : "",
+      images > 0 && transcribed > 0 ? `${images} 张图片（${transcribed} 张有转写，${IMAGE_TRANSCRIPT_LABEL}）`
+        : images > 0 ? `${images} 张图片未转写` : "",
     ].filter(Boolean).join(" · "));
   }
   return lines;
@@ -1967,7 +1973,7 @@ function transcriptLines(transcript: Record<string, unknown>): string[] {
   const shown = lines.slice(0, IMAGE_ROWS_SHOWN).map((line) => detailLine(clip(line, IMAGE_LINE_MAX)));
   if (lines.length > IMAGE_ROWS_SHOWN) shown.push(detailLine(`…共 ${lines.length} 行`));
   const doubt = whole
-    ? "两遍读图出入大或第二遍没读成，整张按看不清对待，需人工核对"
+    ? "两遍读图出入大，整张按看不清对待，需人工核对"
     : marks ? `${UNCERTAIN_MARK} 为看不清或两遍读得不一样的格或条（${marks} 处），需人工核对` : "";
   return doubt ? [detailLine(doubt), ...shown] : shown;
 }

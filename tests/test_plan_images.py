@@ -3,7 +3,8 @@
 Covers the deterministic image anchors (header and footer marks, pictures too small or
 drawn too small, repeats, formats the model does not take); plan.read and plan.search
 with the switch off (unchanged but for the pictures' position blocks and counts) and on
-(stored transcripts labelled 图片转写·待核对, never said to be checked); plan.read_images
+(stored transcripts labelled 图片转写·待核对, never said to be checked), and the plan
+catalog counting the pictures with one; plan.read_images
 through the ToolRuntime on a scripted provider: not wired, switched off, submit and
 wait, answered from the store, running and polled, the plan's request budget, a failed
 job cooling down, the jobs of a killed process submitted again; the prewarm; who holds a
@@ -43,9 +44,11 @@ from cdm_ir.capabilities.assist_support import AssistServices, ProposalBook
 from cdm_ir.capabilities.catalog import APPROVED_GROUND_WRITERS, _catalog_specs
 from cdm_ir.capabilities.ground_writer import CapabilityGroundWriter
 from cdm_ir.capabilities.models import GroundedAction
+from cdm_ir.capabilities.plan_documents_tools import DOCUMENTS_ID, _pictures_said, make_catalog_documents_executor
 from cdm_ir.capabilities.plan_image_tools import (
     ORIGIN_PREWARM,
     PLAN_READ_IMAGES_ID,
+    SECOND_READ_FAILED,
     PlanImageTranscriber,
     PlanReadImagesExecutor,
     plan_image_executors,
@@ -70,10 +73,16 @@ from cdm_ir.harness.contracts import StopReason, reject_media
 from cdm_ir.kernel import RecordScope
 from cdm_ir.kernel.store import AppendOnlyJsonlStore
 from cdm_ir.llm.assist import AssistRegistry, ReplayProvider, ScriptedProvider
-from cdm_ir.llm.assist.jobs import COMPLETED, INTERRUPTED
+from cdm_ir.llm.assist.jobs import COMPLETED, FAILED, INTERRUPTED
 from cdm_ir.plan import assist_tasks
-from cdm_ir.plan.assist_tasks import cross_checked
-from cdm_ir.plan.image_transcripts import TRANSCRIBE_TASK_ID, TRANSCRIPT_LABEL, TRANSCRIPTS_WARNING, TranscriptWriter
+from cdm_ir.plan.assist_tasks import CHECK_VERSION, cross_checked
+from cdm_ir.plan.image_transcripts import (
+    SECOND_READ_MISSING,
+    TRANSCRIBE_TASK_ID,
+    TRANSCRIPT_LABEL,
+    TRANSCRIPTS_WARNING,
+    TranscriptWriter,
+)
 from cdm_ir.plan.images import (
     ELIGIBLE,
     MODEL_IMAGE_VERSION,
@@ -87,8 +96,9 @@ from cdm_ir.plan.images import (
 )
 from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox
 from cdm_ir.plan.parse_docx import IMAGES_UNREADABLE_WARNING, parse_docx_bytes
+from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
 from cdm_ir.vnext.inbox import register_inbox_bytes
-from cdm_ir.vnext.ports import CapabilityToolPort
+from cdm_ir.vnext.ports import CapabilityToolPort, build_capability_registry
 from cdm_ir.vnext.providers import ScriptedProvider as TurnScript
 from cdm_ir.vnext.runtime import ProjectRuntime, enable_assist_prewarm
 
@@ -351,6 +361,7 @@ class Project:
         provider: Any = None,
         wait_cap_s: float | None = None,
         wall_clock: Any = None,
+        cache: bool = False,
     ) -> None:
         if root is None:
             tmp = tempfile.TemporaryDirectory(prefix="plan-images-")
@@ -370,6 +381,7 @@ class Project:
             proposals_path=root / "workspace" / "assist.jsonl",
             audit_path=root / "assist" / "calls.jsonl",
             jobs_path=root / "assist" / "jobs.jsonl",
+            cache_dir=root / "cache" / "llm" if cache else None,
             project_settings_path=self.settings_path,
             environ={"CDM_IR_ASSIST": "1"},
             provider=self.provider,
@@ -412,6 +424,14 @@ class Project:
 
     def search(self, text: str, *, wired: bool = True) -> dict:
         return self.plan_tool("plan.search", {"inbox_entry_id": ENTRY, "text": text}, wired=wired)
+
+    def documents(self) -> dict:
+        """ui.catalog.documents as the project's tool registry wires it."""
+
+        registry = build_capability_registry(self.index, plan_inbox=self.inbox, assist=self.services)
+        version = next(spec.version for spec in registry.specs() if spec.capability_id == DOCUMENTS_ID)
+        context = SimpleNamespace(scope=SCOPE, index=self.index, session_ref="desktop:s1", action=None)
+        return registry.resolve(DOCUMENTS_ID, version)[1]({}, context)
 
     def read_images(self, *ids: str, session: str = "desktop:s1", entry_id: str = ENTRY) -> dict:
         spec = plan_read_images_spec()
@@ -582,6 +602,19 @@ class SwitchedOffTests(unittest.TestCase):
         self.assertNotIn("image_transcripts", output["data"]["reading_coverage"])
         self.assertEqual(project.search("电梯基坑", wired=False)["summary"], output["summary"])
 
+    def test_the_plan_catalog_off_counts_no_transcript(self) -> None:
+        project = Project(self, settings=OFF)
+        project.store()
+        output = project.documents()
+        [plan] = output["data"]["plans"]
+        self.assertEqual((plan["image_count"], plan["transcribed_image_count"]), (6, 0))
+        self.assertTrue(output["summary"].endswith("。方案图片未转写（共 6 张），图片内容未核对。"), output["summary"])
+        # Not wired, as on the HTTP documents route: the count is not known, so it is left out.
+        context = SimpleNamespace(scope=SCOPE, index=project.index, session_ref="desktop:s1", action=None)
+        bare = make_catalog_documents_executor(plan_inbox=project.inbox, bound_index=project.index)({}, context)
+        self.assertNotIn("transcribed_image_count", bare["data"]["plans"][0])
+        self.assertEqual(bare["summary"], output["summary"])
+
     def test_plan_read_images_switched_off_asks_no_model(self) -> None:
         for settings, reason in ((OFF, "task_disabled"), ({"assist": {"enabled": True, "tasks": {TRANSCRIBE_TASK_ID: True}}}, "vision_disabled"), (None, "project_disabled")):
             with self.subTest(reason):
@@ -645,9 +678,17 @@ class TranscriptReadTests(unittest.TestCase):
         self.assertEqual(hit["proposal_ref"], self.stored.record_id)
         self.assertNotIn("uncertain", hit)
         self.assertEqual(output["data"]["match_counts"]["image_transcript"], 1)
-        self.assertIn("图片转写·待核对", output["summary"])
+        self.assertEqual(
+            output["summary"],
+            "施工方案侧：「电梯基坑」方案文字未命中，命中图片转写 1 条（待核对，非方案原文）。"
+            "引用须注明“图片转写·待核对”与 image_id，不得当图纸事实，不得说已核对。",
+        )
         never_checked(self, output)
-        self.assertTrue(self.project.search("C35")["data"]["hits"][-1].get("uncertain"))
+        # A hit on a cell in doubt says so, to the agent too.
+        doubted = self.project.search("C35")
+        self.assertTrue(doubted["data"]["hits"][-1].get("uncertain"))
+        self.assertIn("其中 1 条看不清", doubted["summary"])
+        self.assertFalse(doubted["summary"].endswith("…"), doubted["summary"])
 
     def test_a_word_in_no_text_and_no_transcript_names_the_pictures_not_read(self) -> None:
         output = self.project.search("C40")
@@ -694,6 +735,29 @@ class TranscriptReadTests(unittest.TestCase):
         self.assertEqual(output["data"]["reading_coverage"]["embedded_images"], "transcribed_by_model")
         self.assertEqual(output["warnings"], [TRANSCRIPTS_WARNING])
         self.assertFalse([hint for hint in output.get("next_hints") or () if hint.get("tool") == PLAN_READ_IMAGES_ID])
+
+    def test_the_plan_catalog_counts_the_pictures_plan_read_shows_a_transcript_of(self) -> None:
+        output = self.project.documents()
+        [plan] = output["data"]["plans"]
+        self.assertEqual(
+            (plan["image_count"], plan["transcribed_image_count"], plan["images_transcribed"]), (6, 1, False),
+        )
+        self.assertEqual(
+            output["summary"],
+            "已上传方案 1 份（入库 1 份）：混凝土工程施工方案.docx；图纸集 0 张。"
+            "方案图片 6 张，1 张有转写（图片转写·待核对），其余未转写、内容未核对。",
+        )
+        never_checked(self, output)
+        self.assertEqual(
+            _pictures_said([{"image_count": 2, "transcribed_image_count": 2}]), "方案图片 2 张都有转写（图片转写·待核对）。",
+        )
+        self.assertEqual(_pictures_said([{"image_count": 0}, {"image_count": 0, "transcribed_image_count": 0}]), "")
+        spec = next(spec for spec, _d, _e in _catalog_specs() if spec.capability_id == DOCUMENTS_ID)
+        self.assertIn(f"方案图片有转写的按转写、标“{TRANSCRIPT_LABEL}”，未转写的内容未核对", spec.purpose)
+        self.assertNotIn("图片未转写", spec.purpose)
+        hint = load_l2_hint(DOCUMENTS_ID)
+        self.assertIn(f"transcribed_image_count 是 plan.read 会附上转写的图片张数，转写是“{TRANSCRIPT_LABEL}”", hint)
+        self.assertIn("其余图片未转写，内容未核对，不得声称读过", hint)
 
     def test_a_paragraph_is_flagged_only_while_a_picture_after_it_has_no_transcript(self) -> None:
         def flagged(output: dict) -> set[str]:
@@ -744,7 +808,7 @@ class FigureTests(unittest.TestCase):
         self.assertEqual(
             absent["summary"],
             "施工方案侧：查过参数、正文、图形内文本框文字和 1 张图片的模型转写（图片转写·待核对），"
-            "都没有「钢筋笼」；1 处 Word 图形只读了其中的文字，图形未读。",
+            "都没有「钢筋笼」；1 处 Word 图形只读了其中的文字，图形未读；转写可能有遗漏。",
         )
         found = project.search("不小于600mm")
         [hit] = found["data"]["hits"]
@@ -753,7 +817,7 @@ class FigureTests(unittest.TestCase):
             ("figure_text", FIGURE_TEXT_LABEL, FIGURE_LINES[0], "3.3", figure["figure_id"]),
         )
         self.assertEqual(found["data"]["match_counts"]["figure_text"], 1)
-        self.assertIn("命中图形内文本框文字 1 条（match=figure_text，方案原文，图形未读）", found["summary"])
+        self.assertIn("命中图形内文本框文字 1 条（方案原文，图形未读）", found["summary"])
         self.assertFalse(found["summary"].endswith("…"), found["summary"])
 
     def test_a_chart_s_text_is_said_not_read(self) -> None:
@@ -879,25 +943,93 @@ class ReadImagesTests(unittest.TestCase):
         self.assertEqual(len(project.provider.calls), 4)
         self.assertEqual(polled["next_hints"], [])
 
-    def test_the_plan_budget_counts_every_request(self) -> None:
+    def test_the_plan_budget_counts_every_request_and_starts_no_job_without_both_reads(self) -> None:
         project = Project(self)
-        with mock.patch.object(plan_image_tools, "PLAN_IMAGE_MAX_CALLS", 1):
+        with mock.patch.object(plan_image_tools, "PLAN_IMAGE_MAX_CALLS", 3):
             read = project.read_images(image_id(TABLE))
             self.assertEqual(read["status"], "ok")
             output = project.read_images(image_id(CHART))
+            self.assertEqual(prewarm_images_now(project.transcriber()), [])
         self.assertEqual(output["status"], "empty")
         self.assertEqual((output["data"]["assist"]["status"], output["data"]["assist"]["reason"]), ("budget_exhausted", "plan_image_budget"))
-        self.assertIn("方案重新入库后才重置", output["data"]["recovery_hint"])
-        self.assertEqual(len(project.provider.calls), 1)
-        ledger = project.transcriber().ledger(sha(project.document.data))
-        self.assertEqual(project.services.jobs.charged(ledger), 1)
-        # The second read was refused: nothing of the first read is taken as agreed.
-        transcript = images_of(read)[image_id(TABLE)]["transcript"]
-        self.assertEqual(transcript["read_check"], {"reads": 1, "places": 10, "agreed": 0, "all_uncertain": True})
-        self.assertLessEqual(TABLE_WRITTEN, set(transcript["uncertain"]))
-        self.assertIn("其中 1 张两遍读图出入大或第二遍没读成，整张列为看不清", read["summary"])
-        [record] = project.stream()
-        self.assertIn("second_read_missing", record["value"]["transcription"]["flags"])
+        self.assertIn("方案重新入库或转写版本更新后才重置", output["data"]["recovery_hint"])
+        self.assertEqual(len(project.provider.calls), 2)
+        transcriber = project.transcriber()
+        self.assertEqual(project.services.jobs.charged(transcriber.ledger(transcriber.entry(), sha(project.document.data))), 2)
+
+    def test_the_budget_is_counted_per_transcription_version(self) -> None:
+        project = Project(self)
+        transcriber = project.transcriber()
+        entry, document = transcriber.entry(), sha(project.document.data)
+        ledger = transcriber.ledger(entry, document)
+        self.assertEqual(
+            ledger, f"plan-images:{document[:24]}:{assist_tasks.PROMPT_VERSION}:{MODEL_IMAGE_VERSION}:{CHECK_VERSION}",
+        )
+        with mock.patch.object(plan_image_tools, "PLAN_IMAGE_MAX_CALLS", 2):
+            self.assertEqual(project.read_images(image_id(TABLE))["status"], "ok")
+            self.assertEqual(transcriber.calls_left(entry, document), 0)
+            with mock.patch.object(plan_image_tools, "MODEL_IMAGE_VERSION", "edge1600-x2-jpeg"):
+                self.assertNotEqual(transcriber.ledger(entry, document), ledger)
+                self.assertEqual(transcriber.calls_left(entry, document), 2)
+            with mock.patch.object(assist_tasks.PlanImageTranscribeTask, "check_version", "xc-next"):
+                self.assertEqual(transcriber.calls_left(entry, document), 2)
+
+    def test_a_second_read_that_does_not_come_back_stores_nothing_and_is_read_again(self) -> None:
+        wall = [1_000_000.0]
+        answers = [TABLE_ANSWER, TimeoutError("read timed out"), TABLE_ANSWER]
+        project = Project(self, provider=scripted(answers), wall_clock=lambda: wall[0], cache=True)
+        failed = project.read_images(image_id(TABLE))
+        self.assertEqual((failed["status"], failed["data"]["assist"]["status"]), ("empty", "unavailable"))
+        self.assertEqual(images_of(failed)[image_id(TABLE)]["reason"], SECOND_READ_FAILED)
+        self.assertIn("这次转写未保存", failed["data"]["recovery_hint"])
+        self.assertEqual(project.stream(), [])
+        transcriber = project.transcriber()
+        last = project.services.jobs.latest(transcriber.key(transcriber.entry(), sha(TABLE)))
+        self.assertEqual((last.state, last.reason, last.calls), (FAILED, SECOND_READ_FAILED, 2))
+        cooling = project.read_images(image_id(TABLE))
+        self.assertEqual(cooling["data"]["assist"]["reason"], "failed_recently")
+        self.assertEqual(len(project.provider.calls), 2)
+        wall[0] += FAILURE_COOLDOWN_S + 1
+        output = project.read_images(image_id(TABLE))
+        self.assertEqual(output["status"], "ok", output)
+        # The first read comes from the cache: only the second is sent again.
+        self.assertEqual(len(project.provider.calls), 3)
+        transcript = images_of(output)[image_id(TABLE)]["transcript"]
+        self.assertEqual(transcript["read_check"], {"reads": 2, "places": 10, "agreed": 10, "all_uncertain": False})
+        self.assertEqual(transcript["uncertain"], ["r3c4"])
+
+    def test_a_second_read_the_budget_refuses_stores_nothing(self) -> None:
+        def first_read(_request: Any) -> dict:
+            plan_image_tools.PLAN_IMAGE_MAX_CALLS = 1  # another job took the last request meanwhile
+            return TABLE_ANSWER
+
+        project = Project(self, provider=scripted(first_read))
+        with mock.patch.object(plan_image_tools, "PLAN_IMAGE_MAX_CALLS", 2):
+            output = project.read_images(image_id(TABLE))
+        self.assertEqual((output["data"]["assist"]["status"], output["data"]["assist"]["reason"]), ("budget_exhausted", "plan_image_budget"))
+        self.assertEqual((len(project.provider.calls), project.stream()), (1, []))
+
+    def test_a_transcript_read_once_where_two_were_due_is_read_again(self) -> None:
+        project = Project(self)
+        project.store(
+            flags=[SECOND_READ_MISSING], read_check={"reads": 1, "places": 10, "agreed": 0, "all_uncertain": True},
+        )
+        self.assertEqual(project.read()["data"]["reading_coverage"]["embedded_images"], "not_transcribed")
+        output = project.read_images(image_id(TABLE))
+        self.assertEqual(output["data"]["assist"]["model_calls"], 2)
+        self.assertEqual(images_of(output)[image_id(TABLE)]["transcript"]["read_check"]["all_uncertain"], False)
+        self.assertEqual(len(project.stream()), 2)
+
+    def test_a_transcript_compared_by_older_rules_is_compared_again_from_the_cache(self) -> None:
+        project = Project(self, cache=True)
+        self.assertEqual(project.read_images(image_id(TABLE))["status"], "ok")
+        project.store(read_check={"reads": 2, "places": 10, "agreed": 10, "all_uncertain": False})
+        self.assertEqual(project.read()["data"]["reading_coverage"]["embedded_images"], "not_transcribed")
+        again = project.read_images(image_id(TABLE))
+        self.assertEqual(again["status"], "ok", again)
+        self.assertEqual(len(project.provider.calls), 2)
+        rules = [record["value"]["transcription"]["read_check"].get("rule") for record in project.stream()]
+        self.assertEqual(rules, [CHECK_VERSION, None, CHECK_VERSION])
 
     def test_a_failed_job_cools_down_before_it_is_asked_again(self) -> None:
         wall = [1_000_000.0]
@@ -924,7 +1056,7 @@ class ReadImagesTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         shutil.copytree(first.root / "assist", root / "assist", ignore=shutil.ignore_patterns("locks"))
-        second = Project(self, root=root)
+        second = Project(self, root=root, data=first.document.data)  # plan_docx() differs by the second it is made
         transcriber = second.transcriber()
         state, last = transcriber.status(transcriber.entry(), sha(TABLE))
         self.assertEqual((state, last.state, last.reason), ("new", INTERRUPTED, "process_ended"))
@@ -932,7 +1064,7 @@ class ReadImagesTests(unittest.TestCase):
         self.assertEqual(output["status"], "ok", output)
         self.assertEqual(output["data"]["assist"]["model_calls"], 2)
         # The request the killed process sent still counts against the plan.
-        self.assertEqual(second.services.jobs.charged(transcriber.ledger(sha(second.document.data))), 3)
+        self.assertEqual(second.services.jobs.charged(transcriber.ledger(transcriber.entry(), sha(second.document.data))), 3)
 
     def test_a_picture_prepared_another_way_is_read_again(self) -> None:
         project = Project(self)
@@ -962,10 +1094,10 @@ class SecondReadTests(unittest.TestCase):
 
     def read_twice(self, second: dict) -> dict:
         answers = [TABLE_ANSWER, second]
-        project = Project(self, provider=scripted(lambda _request: answers.pop(0)))
-        output = project.read_images(image_id(TABLE))
-        self.assertEqual(output["status"], "ok", output)
-        transcript = images_of(output)[image_id(TABLE)]["transcript"]
+        self.project = Project(self, provider=scripted(lambda _request: answers.pop(0)))
+        self.output = self.project.read_images(image_id(TABLE))
+        self.assertEqual(self.output["status"], "ok", self.output)
+        transcript = images_of(self.output)[image_id(TABLE)]["transcript"]
         self.assertEqual(transcript["rows"], TABLE_ANSWER["rows"])
         return transcript
 
@@ -981,6 +1113,12 @@ class SecondReadTests(unittest.TestCase):
         transcript = self.read_twice({**TABLE_ANSWER, "rows": rows})
         self.assertEqual(transcript["read_check"], {"reads": 2, "places": 10, "agreed": 6, "all_uncertain": True})
         self.assertLessEqual(TABLE_WRITTEN, set(transcript["uncertain"]))
+        self.assertIn("其中 1 张两遍读图出入大，整张列为看不清", self.output["summary"])
+        # The table is placed twice on the page: two pictures, as the page counts them.
+        self.assertIn("本页 2 张图片附模型转写（图片转写·待核对，非方案原文，不作校验）；其中 2 张两遍读得出入大，整张看不清", self.project.read()["summary"])
+        found = self.project.search("电梯基坑")
+        self.assertTrue(found["data"]["hits"][0]["uncertain"])
+        self.assertIn("其中 1 条看不清", found["summary"])
 
     def test_a_picture_without_text_is_read_once(self) -> None:
         project = Project(self, provider=scripted(lambda _request: PHOTO_ANSWER))
@@ -993,26 +1131,60 @@ class SecondReadTests(unittest.TestCase):
         other = ("标高 7750", "构造柱,圈梁", "C30", "北环路", "自动车间（在建）")
         payload, check = cross_checked(table_payload([], lines), table_payload([], other))
         self.assertEqual(payload["uncertain"], ["t1"])
-        self.assertEqual(check, {"reads": 2, "places": 5, "agreed": 4, "all_uncertain": False})
+        self.assertEqual(check, {"reads": 2, "places": 5, "agreed": 4, "all_uncertain": False, "rule": CHECK_VERSION})
+
+    def test_signs_and_marks_that_change_what_a_cell_says_count(self) -> None:
+        differ = [
+            ("-0.050", "0.050"), ("－0.050", "0.050"), ("−0.050", "0.050"), ("±0.000", "0.000"),
+            ("10%", "10"), ("Φ12@200", "Φ12200"), ("3#楼", "3楼"), ("≥C30", "C30"), ("<0.2mm", "0.2mm"),
+            ("1:100", "1100"), ("7.750", "7750"), ("1~3层", "1-3层"),
+        ]
+        alike = [
+            ("−0.050", "-0.050"), ("－0.050", "-0.050"), ("–0.050", "-0.050"), ("构造柱、圈梁", "构造柱,圈梁"),
+            ("《混凝土规范》", "<<混凝土规范>>"), ("自动车间(在建)", "自动车间（在建）"), ("2.配合", "2 配合"),
+            ("Ｃ３０", "C30"), ("北环路——", "北环路"),
+        ]
+        for pairs, agreed in ((differ, 0), (alike, 1)):
+            for first, second in pairs:
+                with self.subTest(first=first, second=second):
+                    _payload, check = cross_checked(table_payload([], (first,)), table_payload([], (second,)))
+                    self.assertEqual(check["agreed"], agreed)
 
     def test_a_cell_only_the_second_read_found_is_uncertain(self) -> None:
         first = table_payload([["A", "B", "C"], ["D", "E", ""]])
         payload, check = cross_checked(first, table_payload([["A", "B", "C"], ["D", "E", "F"]]))
         self.assertEqual((payload["uncertain"], check["all_uncertain"]), (["r2c3"], False))
 
-    def test_tables_read_in_another_shape_are_compared_by_their_text(self) -> None:
+    def test_tables_read_in_another_shape_leave_every_place_uncertain(self) -> None:
         first = table_payload([["A", "B"], ["C", "D"]], ("E",))
         payload, check = cross_checked(first, {**table_payload([], ("E", "D", "C", "B", "A")), "image_kind": "drawing"})
-        self.assertEqual((payload["uncertain"], check["agreed"]), ([], 5))
-        payload, check = cross_checked(first, table_payload([["A", "B", "X"], ["C", "D", "Y"]], ("E",)))
-        self.assertEqual(check, {"reads": 2, "places": 7, "agreed": 5, "all_uncertain": True})
+        self.assertEqual(
+            check,
+            {"reads": 2, "places": 5, "agreed": 1, "all_uncertain": True, "rule": CHECK_VERSION, "shapes_differ": True},
+        )
         self.assertEqual(payload["uncertain"], ["r1c1", "r1c2", "r2c1", "r2c2", "t1"])
+        _payload, check = cross_checked(first, table_payload([["A", "B", "X"], ["C", "D", "Y"]], ("E",)))
+        self.assertEqual((check["all_uncertain"], check.get("shapes_differ")), (True, True))
 
-    def test_without_a_second_read_everything_is_uncertain(self) -> None:
-        first = table_payload([["A", ""]], ("B",))
-        payload, check = cross_checked({**first, "uncertain": ["r1c2"]}, None)
-        self.assertEqual(payload["uncertain"], ["r1c1", "r1c2", "t1"])
-        self.assertEqual(check, {"reads": 1, "places": 2, "agreed": 0, "all_uncertain": True})
+    def test_values_moved_between_rows_are_caught_past_an_empty_column(self) -> None:
+        first = table_payload([["地下构件", "垫层", "C15"], ["", "基础", "C35"]])
+        swapped = table_payload([["地下构件", "垫层", "C35", ""], ["", "基础", "C15", ""], ["", "", "", ""]])
+        payload, check = cross_checked(first, swapped)
+        self.assertEqual((check["agreed"], check["all_uncertain"]), (3, True))
+        self.assertNotIn("shapes_differ", check)
+        self.assertEqual(payload["uncertain"], ["r1c1", "r1c2", "r1c3", "r2c2", "r2c3"])
+        same = table_payload([["地下构件", "垫层", "C15", ""], ["", "基础", "C35", ""], ["", "", "", ""]])
+        payload, check = cross_checked(first, same)
+        self.assertEqual((payload["uncertain"], check["agreed"], check["all_uncertain"]), ([], 5, False))
+
+    def test_what_the_second_read_doubted_stays_in_doubt(self) -> None:
+        first = table_payload([["A", "B"], ["C", "D"]], ("E", "F"))
+        second = {**table_payload([["A", "B"], ["C", "D"]], ("F", "E")), "uncertain": ["r2c1", "t1"], "illegible": True}
+        payload, check = cross_checked(first, second)
+        self.assertEqual((payload["uncertain"], check["agreed"], check["all_uncertain"]), (["r2c1", "t2"], 6, False))
+        self.assertTrue(payload["illegible"])
+        payload, _check = cross_checked({**first, "illegible": True, "uncertain": ["r1c2"]}, table_payload(first["rows"], ("E", "F")))
+        self.assertEqual((payload["uncertain"], payload["illegible"]), (["r1c2"], True))
 
 
 # --------------------------------------------------------------------------- prewarm
@@ -1029,6 +1201,15 @@ class PrewarmTests(unittest.TestCase):
         self.assertEqual(len(project.provider.calls), 4)
         self.assertEqual(prewarm_images_now(project.transcriber()), [])
         self.assertEqual(project.read()["data"]["reading_coverage"]["embedded_images"], "transcribed_by_model")
+
+    def test_prewarm_spends_the_plan_budget_to_the_last_pair_of_reads(self) -> None:
+        project = Project(self)
+        project.store()
+        with mock.patch.object(plan_image_tools, "PLAN_IMAGE_MAX_CALLS", 4):
+            submitted = prewarm_images_now(project.transcriber())
+        self.assertEqual(sorted(view.scope["image_id"] for view in submitted), sorted([image_id(CHART), image_id(PICTURE_GIF)]))
+        self.assertEqual({view.state for view in submitted}, {COMPLETED})
+        self.assertEqual(len(project.provider.calls), 4)
 
     def test_prewarm_reads_one_picture_at_a_time(self) -> None:
         flight = InFlight()

@@ -98,11 +98,11 @@ assert.deepEqual(formatEnvelopeOut(doubted).split("\n").slice(1, 6), [
   "  ※所有拌制混凝土的水泥,粗细骨料,水及其他的外加剂,必须进行严格的验收.",
 ]);
 const unclear = wireEnvelope("plan_read_images", {
-  images: [picture({ transcript: { ...TABLE, uncertain: ["r1c1", "r2c3"], read_check: { reads: 1, places: 9, agreed: 0, all_uncertain: true } } })],
-  assist: { status: "completed", model_calls: 1 },
+  images: [picture({ transcript: { ...TABLE, uncertain: ["r1c1", "r2c3"], read_check: { reads: 2, places: 9, agreed: 3, all_uncertain: true } } })],
+  assist: { status: "completed", model_calls: 2 },
 });
 const unclearLines = formatEnvelopeOut(unclear).split("\n");
-assert.equal(unclearLines[1], "  两遍读图出入大或第二遍没读成，整张按看不清对待，需人工核对");
+assert.equal(unclearLines[1], "  两遍读图出入大，整张按看不清对待，需人工核对");
 assert.ok(!unclearLines.some((line) => line.includes("※")));
 assert.match(resolveCardSummary(read, "fallback"), /^方案图片转写：1 张图片附模型转写（图片转写·待核对/);
 assert.equal(statusChipLabel(read.rawStatus, read), "完成");
@@ -158,13 +158,17 @@ assert.deepEqual(formatPlanHitLines("plan.read", {
   "3.3施工缝留置 · Word 图表 · 文字和图形未读",
 ]);
 
-// plan.search: a transcript hit says what it is.
+// plan.search: a transcript hit says what it is; one on a place in doubt (uncertain) says so too.
 assert.deepEqual(formatPlanHitLines("plan.search", {
   hits: [
     { match: "body", section_path: "3.1", quote: "基础筏板属大体积混凝土" },
     {
       match: "image_transcript", source: "image_transcript", label: IMAGE_TRANSCRIPT_LABEL, section_path: "1.3",
       quote: "地下构件 | 垫层 | C15 |  | ±0.0以下P8仅用于电梯基坑处", place: "r2", image_id: "img:26f41401071d215d",
+    },
+    {
+      match: "image_transcript", source: "image_transcript", label: IMAGE_TRANSCRIPT_LABEL, section_path: "1.4",
+      quote: "浆纱染色车间", place: "t8", uncertain: true, image_id: "img:13632cb11b62168c",
     },
     {
       match: "figure_text", label: FIGURE_TEXT_LABEL, section_path: "3.3", quote: "不小于梁高且不小于600mm",
@@ -174,8 +178,27 @@ assert.deepEqual(formatPlanHitLines("plan.search", {
 }), [
   "3.1 「基础筏板属大体积混凝土」",
   "1.3 「地下构件 | 垫层 | C15 |  | ±0.0以下P8仅用于电梯基坑处」（图片转写·待核对）",
+  "※ 1.4 「浆纱染色车间」（图片转写·待核对，看不清）",
   "3.3 「不小于梁高且不小于600mm」（图形内文本框文字）",
 ]);
+
+// The plan list counts a plan's pictures with a transcript, labelled; "未转写" only where none has one.
+const catalog = wireEnvelope("ui_catalog_documents", {
+  plans: [
+    { original_name: "混凝土工程施工方案.docx", intake_status: "ingested", image_count: 7, images_transcribed: false, transcribed_image_count: 6 },
+    { original_name: "模板方案.docx", intake_status: "ingested", image_count: 3, images_transcribed: false, transcribed_image_count: 0 },
+    { original_name: "脚手架方案.docx", intake_status: "ingested", image_count: 0, images_transcribed: false, transcribed_image_count: 0 },
+  ],
+  drawing_set: { sheet_count: 33 },
+  counts: { plans: 3, ingested: 3 },
+});
+assert.deepEqual(formatEnvelopeOut(catalog).split("\n"), [
+  "方案文件 3 份 · 已入库 3 份 · 图纸 33 张",
+  "混凝土工程施工方案.docx · 已入库 · 7 张图片（6 张有转写，图片转写·待核对）",
+  "模板方案.docx · 已入库 · 3 张图片未转写",
+  "脚手架方案.docx · 已入库",
+]);
+assert.doesNotMatch(formatEnvelopeOut(catalog), NEVER_CHECKED);
 
 // An empty search: "neither text nor transcripts" only when every picture was transcribed.
 function emptySearch(coverage) {

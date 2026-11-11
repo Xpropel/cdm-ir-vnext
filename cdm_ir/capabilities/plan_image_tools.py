@@ -6,7 +6,8 @@ Input ``{inbox_entry_id, image_ids: [1..8]}``, the ids of plan.read's image bloc
 Read or submit, per picture (by its content):
 
 - a transcript stored by the current prompt version from the picture prepared the current
-  way (``MODEL_IMAGE_VERSION``): returned at once, no model;
+  way (``MODEL_IMAGE_VERSION``), its two reads compared by the current rules
+  (``CHECK_VERSION``): returned at once, no model;
 - a job reading it, here or in another process of the project: waited for;
 - its last job sent requests and failed less than ``FAILURE_COOLDOWN_S`` ago:
   ``unavailable`` (``failed_recently``) until then;
@@ -21,9 +22,13 @@ Once the session may wait no more, the hint says not to call again; the jobs go 
 their transcripts reach plan.read and plan.search.
 
 Budget: every request of these jobs, the vision self-check included, counts against
-``PLAN_IMAGE_MAX_CALLS`` per plan document version (ledger ``plan-images:<sha256>``, in
-the job table's budget journal); the drawings' project budget of ``assist.resolve`` is
-not touched. The call that submits a job counts once against the session's tool calls.
+``PLAN_IMAGE_MAX_CALLS`` per plan document version and transcription version (ledger
+``plan-images:<sha256>:<prompt>:<image>:<check>``, in the job table's budget journal); a
+job starts only with ``READS`` requests left. The drawings' project budget of
+``assist.resolve`` is not touched. The call that submits a job counts once against the
+session's tool calls. A second read that does not come back (budget, timeout, 429) fails
+the job and stores nothing; the picture is read again once the failure has cooled, the
+first read then from the runner's cache.
 
 Each transcript is a ``Claim`` in ``workspace/assist.jsonl`` (``TranscriptWriter``),
 labelled 图片转写·待核对: a model's reading of a picture, checked against nothing; the
@@ -107,6 +112,7 @@ PLAN_READ_IMAGES_TIMEOUT_S = 60
 PLAN_IMAGE_MAX_CALLS = 60  # model requests per plan document version, the vision self-check included
 READS = 2  # requests a picture with text takes: the read and the one that checks it
 PLAN_IMAGE_BUDGET = "plan_image_budget"
+SECOND_READ_FAILED = "second_read_failed"
 ORIGIN_TOOL = PLAN_READ_IMAGES_ID
 ORIGIN_PREWARM = "plan.images_prewarm"
 PREWARM_JOB_WAIT_S = 900.0  # the prewarm submits the next picture after this, the last job ended or not
@@ -164,9 +170,10 @@ _REASON_TEXTS = {
     TASK_UNAVAILABLE: "方案图片转写任务没有加载",
     "assist_not_wired": "本项目未接入模型辅助",
     "session_quota": "本会话的模型辅助额度已用完",
-    PLAN_IMAGE_BUDGET: f"这份方案的图片转写已用满 {PLAN_IMAGE_MAX_CALLS} 次模型请求，方案重新入库后才重置",
+    PLAN_IMAGE_BUDGET: f"这份方案的图片转写已用满 {PLAN_IMAGE_MAX_CALLS} 次模型请求，方案重新入库或转写版本更新后才重置",
     "no_background": "后台任务不可用，图片转写不在工具调用内同步运行",
     "failed_recently": "这张图片最近一次转写失败，半小时内不再重试",
+    SECOND_READ_FAILED: "核对用的第二遍读图没有完成，这次转写未保存",
     "store_failed": "转写已完成，但未能存入工作区",
     "stopped": "转写被中断",
     "task_error": "转写任务出错",
@@ -249,28 +256,35 @@ class PlanImageTranscriber:
         return None if reason is None else str(reason.value)
 
     def stored(self, entry: Any, sha256: str) -> StoredTranscript | None:
-        return self.writer.reader.current(sha256, entry.prompt_version)
+        return self.writer.reader.current_for(entry, sha256)
 
     @staticmethod
-    def key(entry: Any, sha256: str) -> str:
+    def version(entry: Any) -> str:
+        """The transcription version: the prompt, how the picture is prepared and the rules
+        two reads are compared by; a transcript of another version is read again."""
+
+        check = getattr(entry.task, "check_version", None) or "-"
+        return f"{entry.prompt_version}:{MODEL_IMAGE_VERSION}:{check}"
+
+    @classmethod
+    def key(cls, entry: Any, sha256: str) -> str:
         identity = {
             "task": entry.task_id,
-            "prompt_version": entry.prompt_version,
+            "version": cls.version(entry),
             "rules_version": getattr(entry.task, "rules_version", None),
-            "image_version": MODEL_IMAGE_VERSION,
             "sha256": sha256,
         }
         return f"{entry.task_id}:image:{canonical_hash(identity)[:24]}"
 
-    @staticmethod
-    def ledger(document_sha256: str) -> str:
-        return f"plan-images:{document_sha256[:24]}"
+    @classmethod
+    def ledger(cls, entry: Any, document_sha256: str) -> str:
+        return f"plan-images:{document_sha256[:24]}:{cls.version(entry)}"
 
-    def calls_left(self, document_sha256: str) -> int:
+    def calls_left(self, entry: Any, document_sha256: str) -> int:
         jobs = self.services.jobs
         if jobs is None:
             return PLAN_IMAGE_MAX_CALLS
-        return max(0, PLAN_IMAGE_MAX_CALLS - jobs.charged(self.ledger(document_sha256)))
+        return max(0, PLAN_IMAGE_MAX_CALLS - jobs.charged(self.ledger(entry, document_sha256)))
 
     def status(self, entry: Any, sha256: str) -> tuple[str, JobView | None]:
         """``answered`` (a transcript is stored), ``active`` (a job here), ``elsewhere``
@@ -288,7 +302,7 @@ class PlanImageTranscriber:
             if jobs is not None and jobs.held_elsewhere(key):
                 return "elsewhere", last
         elif (
-            last is not None and last.basis == sha256 and last.state != INTERRUPTED
+            last is not None and last.basis == sha256 and last.state not in (INTERRUPTED, COMPLETED)
             and last.calls > 0 and not self._cooled(last)
         ):
             return "cooling", last
@@ -336,10 +350,12 @@ class PlanImageTranscriber:
         session_ref: str | None,
         control: JobControl,
     ) -> JobResult:
-        """One picture: the switches and the plan's budget as they are now, then a run of the
-        task on it and, when it read text, a second run that checks it; the transcript stored
-        in the assist stream, nothing else written. A second read that does not come back
-        (the budget, an error) leaves every cell and line uncertain."""
+        """One picture: the switches and the plan's budget as they are now (``READS`` requests
+        left, or it does not start), then a run of the task on it and, when it read text, a
+        second run that checks it; the transcript stored in the assist stream, nothing else
+        written. A second read that does not come back (the budget, an error) fails the job
+        and stores nothing: once it has cooled, the picture is read again, the first read
+        from the runner's cache."""
 
         services = self.services
         sha = anchor.sha256
@@ -350,8 +366,8 @@ class PlanImageTranscriber:
             return JobResult(FAILED, blocked, basis=sha, detail={**detail, "status": "disabled"})
         if self.stored(entry, sha) is not None:
             return JobResult(COMPLETED, "answered_before", basis=sha, detail={**detail, "status": "completed"})
-        charges = _PlanImageCharges(control, self.ledger(document_sha256))
-        if charges.spent() >= PLAN_IMAGE_MAX_CALLS:
+        charges = _PlanImageCharges(control, self.ledger(entry, document_sha256))
+        if PLAN_IMAGE_MAX_CALLS - charges.spent() < READS:
             return JobResult(
                 FAILED, PLAN_IMAGE_BUDGET, basis=sha, detail={**detail, "status": "budget_exhausted", **charges.detail()},
             )
@@ -385,24 +401,26 @@ class PlanImageTranscriber:
             return JobResult(FAILED, reason, calls=calls, basis=sha, detail=detail)
         payload, flags, read_check = item.payload, list(item.flags), None
         if needs_second_read(payload):
-            second = None
             try:
                 checking, second, more = read_once(2)
             except AssistRequestError as error:
-                detail["second_read_note"] = redacted(error)
-            else:
-                calls += more
-                call_refs += list(checking.meta.get("call_refs") or ())
-                detail["call_refs"] = call_refs[:4]
-                if stop.reason is not None:
-                    return JobResult(INTERRUPTED, stop.reason, calls=calls, basis=sha, detail={**detail, "status": "disabled"})
-                if charges.refused:
-                    detail.update(charges.detail())
-            payload, read_check = cross_checked(payload, None if second is None else second.payload)
+                return JobResult(
+                    FAILED, SECOND_READ_FAILED, calls=calls, basis=sha,
+                    detail={**detail, "status": "error", "second_read_note": redacted(error)},
+                )
+            calls += more
+            call_refs += list(checking.meta.get("call_refs") or ())
+            detail["call_refs"] = call_refs[:4]
+            if stop.reason is not None:
+                return JobResult(INTERRUPTED, stop.reason, calls=calls, basis=sha, detail={**detail, "status": "disabled"})
+            if charges.refused:
+                detail.update(charges.detail())
             if second is None:
-                flags.append("second_read_missing")
-            else:
-                read_check["call_ref"] = second.call_ref
+                reason = PLAN_IMAGE_BUDGET if charges.refused else SECOND_READ_FAILED
+                detail["second_read_note"] = _text(checking.meta.get("reason") or checking.status)
+                return JobResult(FAILED, reason, calls=calls, basis=sha, detail={**detail, "status": "error"})
+            payload, read_check = cross_checked(payload, second.payload)
+            read_check["call_ref"] = second.call_ref
         try:
             stored = self.writer.save(
                 sha, payload,
@@ -743,7 +761,7 @@ class _ImagesCall:
         if self.jobs is None:
             picture.status, picture.reason = UNAVAILABLE, "no_background"
             return
-        if self.transcriber.calls_left(self.document_sha256) - self.planned <= 0:
+        if self.transcriber.calls_left(self.entry, self.document_sha256) - self.planned < READS:
             picture.status, picture.reason = "budget_exhausted", PLAN_IMAGE_BUDGET
             return
         if not self.admitted():
@@ -932,7 +950,7 @@ class _ImagesCall:
             if picture.shown and picture.transcript is not None and (picture.transcript.read_check or {}).get("all_uncertain")
         )
         if doubtful:
-            parts.append(f"其中 {doubtful} 张两遍读图出入大或第二遍没读成，整张列为看不清")
+            parts.append(f"其中 {doubtful} 张两遍读图出入大，整张列为看不清")
         running = self.running()
         if running:
             parts.append(f"{len(running)} 张正在后台转写")
@@ -1068,7 +1086,7 @@ def prewarm_images_now(transcriber: PlanImageTranscriber, entry_ids: Sequence[st
             state, _last = transcriber.status(entry, anchor.sha256)
             if state != "new":
                 continue
-            if transcriber.calls_left(document_sha256) - planned <= 0:
+            if transcriber.calls_left(entry, document_sha256) - planned < READS:
                 logger.info(
                     "plan image prewarm stopped for %s: its budget of %d model requests is spent",
                     document.entry_id, PLAN_IMAGE_MAX_CALLS,
@@ -1078,8 +1096,9 @@ def prewarm_images_now(transcriber: PlanImageTranscriber, entry_ids: Sequence[st
                 view, joined = transcriber.submit(entry, document, document_sha256, anchor, origin=ORIGIN_PREWARM)
             except JobsClosed:
                 return submitted
-            planned += READS
             ended = transcriber.services.jobs.wait([view.job_id], PREWARM_JOB_WAIT_S)
+            if any(seen.active for seen in ended):  # still reading: its requests are not all counted yet
+                planned += READS
             if not joined:
                 submitted.extend(ended or [view])
     return submitted
@@ -1179,6 +1198,7 @@ __all__ = [
     "PLAN_READ_IMAGES_TIMEOUT_S",
     "PlanImageTranscriber",
     "PlanReadImagesExecutor",
+    "SECOND_READ_FAILED",
     "parse_images_request",
     "plan_image_executors",
     "plan_image_reads",

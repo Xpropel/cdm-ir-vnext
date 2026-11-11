@@ -119,6 +119,7 @@ export function PlanPanel() {
                     <small>
                       {hit.section || hit.section_path}
                       {hit.images_after ? " · 后接未转写图片" : ""}
+                      {hit.uncertain ? " · ※ 看不清，需人工核对" : ""}
                     </small>
                     {hit.quote ? <blockquote className="cdm-plan-quote">{hit.quote}</blockquote> : null}
                   </div>

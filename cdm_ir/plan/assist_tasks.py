@@ -11,8 +11,9 @@ nothing to complete the picture from.
 ``verify`` checks the shape only (cells are strings, ``uncertain`` names cells and lines
 that exist) and drops the text of photos and logos; it cannot check content. A picture with
 text is read twice, the second time as a request of its own: ``cross_checked`` adds to
-``uncertain`` every cell and line the two reads do not give alike, and all of them when the
-reads mostly differ. Agreeing reads are not checked either: the same misreading twice stands.
+``uncertain`` every cell and line the two reads do not give alike and what the second read
+doubted itself, and all of them when the reads mostly differ or read the table in another
+shape. Agreeing reads are not checked either: the same misreading twice stands.
 
 The capability layer finds this module by its name (``assist_tasks.py``) and calls
 ``register(registry)``. The task has no ``scope``: ``assist.resolve`` and the shared
@@ -45,6 +46,9 @@ THINKING = "max"
 # Two reads that give alike fewer than this share of the cells and lines either wrote leave
 # the whole transcript uncertain (WP1-1 review M4: site plans' small text).
 MIN_AGREEMENT = 0.8
+# The rules ``cross_checked`` compares two reads by; a transcript compared by other rules is
+# compared again (both reads come from the runner's cache).
+CHECK_VERSION = "xc-2"
 IMAGE_ALIAS = "i1"
 IMAGE_KINDS = ("table", "drawing", "photo", "logo", "other")
 TEXTLESS_KINDS = frozenset({"photo", "logo"})
@@ -55,7 +59,16 @@ MAX_LINES = 200
 MAX_LINE_CHARS = 400
 _UNCERTAIN_RE = re.compile(r"^(?:r([1-9][0-9]{0,2})c([1-9][0-9]{0,1})|t([1-9][0-9]{0,2}))$")
 _BLANKS_RE = re.compile(r"[ \t\u3000]+")
-_NUMBER_MARKS = frozenset(".,:-/~")  # punctuation that counts between two digits
+# Comparison keys keep every mark that can change what a cell says (± % @ # / ~ ≥ …); only
+# separators are dropped, and these marks count only in the place they mean something.
+_MINUS = frozenset("-\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63")  # next to a digit
+_NUMBER_MARKS = frozenset(".,:")  # between two digits
+_COMPARISONS = frozenset("<>")  # before a digit, "=", "." or a minus; else book-title marks
+_SEPARATORS = frozenset(
+    ",;!?'\"()[]{}_"
+    "、。，；：！？…‥·•‧"
+    "‘’“”「」『』《》〈〉【】〔〕〖〗"
+)
 
 INSTRUCTIONS = (
     "附图 i1 是一份施工方案（Word 文档）里嵌入的一张图片。按图片上实际看得到的内容逐字转写；"
@@ -128,6 +141,7 @@ class PlanImageTranscribeTask(SchemaTask):
     answer_example = ANSWER_EXAMPLE
     enabled_by_default = False
     thinking = THINKING
+    check_version = CHECK_VERSION
 
     def __init__(self, *, thinking: str = THINKING) -> None:
         self.thinking = thinking
@@ -174,33 +188,59 @@ def needs_second_read(payload: Mapping[str, Any]) -> bool:
 
 
 def cross_checked(
-    first: Mapping[str, Any], second: Mapping[str, Any] | None,
+    first: Mapping[str, Any], second: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """``first`` (a ``transcript_payload``) with what a second read leaves in doubt added to
-    ``uncertain``, and the comparison ``{"reads", "places", "agreed", "all_uncertain"}``.
+    ``uncertain``, and the comparison ``{"reads", "places", "agreed", "all_uncertain",
+    "rule"}`` (``"shapes_differ": true`` when the tables do).
 
     A cell or line agrees when the second read gives the same text, width, case, blanks and
-    punctuation aside (a mark between two digits counts: 7.750 is not 7750). Tables of one
-    shape are compared cell by cell, anything else against all the second read's text. Cells
-    and lines that do not agree become uncertain; all of them do when the reads agree on
-    fewer than ``MIN_AGREEMENT`` of the places either wrote, or there is no second read.
+    separators aside (``_key``: signs, ``%``, ``@``, ``#``, ``±`` and a mark between two
+    digits count: -0.050 is not 0.050, 7.750 is not 7750). Tables are compared cell by cell
+    once trailing empty rows and columns are cut; tables of another shape agree nowhere and
+    leave every place uncertain. Lines are compared as a multiset. In doubt: the places that
+    do not agree, the cells only the second read wrote, and what the second read put in its
+    own ``uncertain``; every place when the reads agree on fewer than ``MIN_AGREEMENT`` of the
+    places either wrote. ``illegible`` when either read says so.
     """
 
+    rows, others = _trimmed(first.get("rows")), _trimmed(second.get("rows"))
+    tables = bool(rows or others)
+    same = tables and [len(row) for row in rows] == [len(row) for row in others]
+    agreed: set[str] = set()
+    if same:
+        agreed = {
+            cell_ref(r, c)
+            for r, (row, other) in enumerate(zip(rows, others), start=1)
+            for c, (cell, read) in enumerate(zip(row, other), start=1)
+            if _key(cell) and _key(cell) == _key(read)
+        }
+    pool = Counter(key for key in map(_key, second.get("free_text") or ()) if key)
+    for place, key in _written({"free_text": first.get("free_text")}):
+        if pool[key] > 0:
+            pool[key] -= 1
+            agreed.add(place)
     written = _written(first)
-    agreed = set() if second is None else _agreed(first, second)
-    places = max(len(written), len(_written(second)) if second is not None else 0)
-    whole = second is None or (places > 0 and len(agreed) < MIN_AGREEMENT * places)
-    doubtful = {place for place, _text in written if whole or place not in agreed}
-    if second is not None and _same_shape(first, second):
+    places = max(len(written), len(_written(second)))
+    whole = (tables and not same) or (places > 0 and len(agreed) < MIN_AGREEMENT * places)
+    doubtful = {place for place, _key_text in written if whole or place not in agreed}
+    if same:
         doubtful |= {
             cell_ref(r, c)
-            for r, (row, other) in enumerate(zip(first["rows"], second["rows"]), start=1)
+            for r, (row, other) in enumerate(zip(rows, others), start=1)
             for c, (cell, read) in enumerate(zip(row, other), start=1)
             if not _key(cell) and _key(read)
         }
+        doubtful |= {place for place in second.get("uncertain") or () if place in _cells(first.get("rows") or ())}
+    doubtful |= _lines_doubted(first, second)
     uncertain = sorted(set(first.get("uncertain") or ()) | doubtful, key=_place_order)
-    check = {"reads": 1 if second is None else 2, "places": places, "agreed": len(agreed), "all_uncertain": whole}
-    return {**first, "uncertain": uncertain}, check
+    check: dict[str, Any] = {
+        "reads": 2, "places": places, "agreed": len(agreed), "all_uncertain": whole, "rule": CHECK_VERSION,
+    }
+    if tables and not same:
+        check["shapes_differ"] = True
+    illegible = bool(first.get("illegible") or second.get("illegible"))
+    return {**first, "illegible": illegible, "uncertain": uncertain}, check
 
 
 def transcript_payload(answer: Mapping[str, Any]) -> tuple[dict[str, Any], tuple[str, ...]]:
@@ -310,50 +350,68 @@ def _written(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
     return [(place, key) for place, key in places if key]
 
 
-def _same_shape(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
-    rows, others = first.get("rows") or [], second.get("rows") or []
-    return bool(rows) and len(rows) == len(others) and all(len(a) == len(b) for a, b in zip(rows, others))
+def _trimmed(rows: Any) -> list[list[str]]:
+    """``rows`` without trailing rows and columns that hold no text, one width."""
+
+    table = [[str(cell) for cell in row] for row in rows or ()]
+    while table and not any(_key(cell) for cell in table[-1]):
+        table.pop()
+    width = max((len(row) for row in table), default=0)
+    while width and not any(len(row) >= width and _key(row[width - 1]) for row in table):
+        width -= 1
+    return [(row + [""] * width)[:width] for row in table]
 
 
-def _agreed(first: Mapping[str, Any], second: Mapping[str, Any]) -> set[str]:
-    agreed: set[str] = set()
-    tables = _same_shape(first, second)
-    if tables:
-        for r, (row, other) in enumerate(zip(first["rows"], second["rows"]), start=1):
-            agreed |= {
-                cell_ref(r, c)
-                for c, (cell, read) in enumerate(zip(row, other), start=1)
-                if _key(cell) and _key(cell) == _key(read)
-            }
-        pool = Counter(_key(line) for line in second.get("free_text") or ())
-    else:
-        pool = Counter(key for _place, key in _written(second))
-    for place, key in _written(first):
-        if place in agreed or (tables and place.startswith("r")):
+def _cells(rows: Any) -> set[str]:
+    return {cell_ref(r, c) for r, row in enumerate(rows, start=1) for c in range(1, len(row) + 1)}
+
+
+def _lines_doubted(first: Mapping[str, Any], second: Mapping[str, Any]) -> set[str]:
+    """The first read's lines that say what a line the second read put in ``uncertain`` says."""
+
+    spots: dict[str, list[str]] = {}
+    for place, key in _written({"free_text": first.get("free_text")}):
+        spots.setdefault(key, []).append(place)
+    lines = list(second.get("free_text") or ())
+    doubted: set[str] = set()
+    for place in second.get("uncertain") or ():
+        match = _UNCERTAIN_RE.match(str(place))
+        if match is None or match.group(3) is None or int(match.group(3)) > len(lines):
             continue
-        if pool[key] > 0:
-            pool[key] -= 1
-            agreed.add(place)
-    return agreed
+        found = spots.get(_key(lines[int(match.group(3)) - 1]))
+        if found:
+            doubted.add(found.pop(0))
+    return doubted
 
 
 def _key(text: Any) -> str:
-    text = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    """``text`` as two reads are compared: NFKC, case folded, no blanks or separators;
+    minus signs (any dash) next to a digit, ``.,:`` between digits and ``<>`` before a
+    number kept, every other mark kept as is."""
+
+    chars = [char for char in unicodedata.normalize("NFKC", str(text or "")).casefold() if not char.isspace()]
     kept = []
-    for index, char in enumerate(text):
-        if char.isspace():
-            continue
-        if unicodedata.category(char).startswith("P"):
-            between_digits = 0 < index < len(text) - 1 and text[index - 1].isdigit() and text[index + 1].isdigit()
-            if not (char in _NUMBER_MARKS and between_digits):
-                continue
-        kept.append(char)
+    for index, char in enumerate(chars):
+        before = chars[index - 1] if index else ""
+        after = chars[index + 1] if index + 1 < len(chars) else ""
+        if char in _MINUS:
+            if before.isdigit() or after.isdigit():
+                kept.append("-")
+        elif char in _NUMBER_MARKS:
+            if before.isdigit() and after.isdigit():
+                kept.append(char)
+        elif char in _COMPARISONS:
+            if after.isdigit() or (after and after in "=.-"):
+                kept.append(char)
+        elif char not in _SEPARATORS:
+            kept.append(char)
     return "".join(kept)
 
 
 __all__ = [
     "ANSWER_EXAMPLE",
     "ANSWER_SCHEMA",
+    "CHECK_VERSION",
     "IMAGE_ALIAS",
     "IMAGE_KINDS",
     "INSTRUCTIONS",

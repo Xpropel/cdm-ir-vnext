@@ -43,6 +43,7 @@ TRANSCRIPTS_WARNING = f"含模型读图的转写（{TRANSCRIPT_LABEL}），不�
 TRANSCRIPT_ORIGIN = "llm_transcription"
 PREDICATE = "plan.image_transcript"
 TASK_UNAVAILABLE = "task_unavailable"  # the task module did not load
+SECOND_READ_MISSING = "second_read_missing"  # flag of a transcript read once where two were due
 # transcript_status of an image block without a transcript (§3.9); skipped_decorative and
 # unsupported_format are the image's own status (cdm_ir.plan.images).
 NOT_RUN = "not_run"
@@ -69,7 +70,7 @@ class StoredTranscript:
     flags: tuple[str, ...]
     transcribed_at: str | None
     image_version: str | None = None  # how the picture was prepared (images.MODEL_IMAGE_VERSION)
-    # The second read's comparison: {"reads", "places", "agreed", "all_uncertain"}
+    # The second read's comparison: {"reads", "places", "agreed", "all_uncertain", "rule"}
     # (assist_tasks.cross_checked); None for a picture without text.
     read_check: Mapping[str, Any] | None = None
 
@@ -115,7 +116,7 @@ class StoredTranscript:
         if self.uncertain:
             block["uncertain"] = list(self.uncertain)
         if self.read_check:
-            block["read_check"] = {key: value for key, value in self.read_check.items() if key != "call_ref"}
+            block["read_check"] = {key: value for key, value in self.read_check.items() if key not in ("call_ref", "rule")}
         return block
 
     def content(self) -> dict[str, Any]:
@@ -149,15 +150,33 @@ class TranscriptReader:
         return self._index().get(sha256)
 
     def current(
-        self, sha256: str, prompt_version: str, image_version: str = MODEL_IMAGE_VERSION,
+        self,
+        sha256: str,
+        prompt_version: str,
+        image_version: str = MODEL_IMAGE_VERSION,
+        *,
+        check_version: str | None = None,
     ) -> StoredTranscript | None:
         """The image's last transcript when the current prompt version made it from the picture
-        prepared the current way."""
+        prepared the current way and, read twice, compared it by ``check_version``'s rules.
+        Never one whose second read did not come back (``second_read_missing``, stored by
+        WP1-1 before such a read was tried again)."""
 
         found = self.latest(sha256)
         if found is None or (found.prompt_version, found.image_version) != (prompt_version, image_version):
             return None
+        if SECOND_READ_MISSING in found.flags:
+            return None
+        check = found.read_check or {}
+        if check_version is not None and check.get("reads") == 2 and check.get("rule") != check_version:
+            return None
         return found
+
+    def current_for(self, entry: Any, sha256: str) -> StoredTranscript | None:
+        """``current`` for the task as registered (``entry``): its prompt version and the rules
+        it compares two reads by."""
+
+        return self.current(sha256, entry.prompt_version, check_version=getattr(entry.task, "check_version", None))
 
     def _index(self) -> dict[str, StoredTranscript]:
         version = self.version()
@@ -227,7 +246,8 @@ class TranscriptWriter:
                 latest = self.reader.latest(sha256)
                 if (
                     latest is not None and (latest.prompt_version, latest.image_version) == (prompt_version, image_version)
-                    and latest.content() == transcript
+                    and latest.content() == transcript and dict(latest.read_check or {}) == dict(read_check or {})
+                    and not set(latest.flags) ^ set(flags)
                 ):
                     return latest
                 value = {
@@ -309,10 +329,10 @@ class PlanImageReads:
         return None if reason is None else str(getattr(reason, "value", reason))
 
     def transcript(self, sha256: str) -> StoredTranscript | None:
-        """The image's transcript by the current prompt version, else None."""
+        """The image's current transcript (``TranscriptReader.current_for``), else None."""
 
         entry = self._entry()
-        return None if entry is None else self.transcripts.current(sha256, entry.prompt_version)
+        return None if entry is None else self.transcripts.current_for(entry, sha256)
 
     def _entry(self) -> Any:
         try:
@@ -360,6 +380,7 @@ __all__ = [
     "PlanImageReads",
     "READ_IMAGES_ID",
     "RUNNING",
+    "SECOND_READ_MISSING",
     "StoredTranscript",
     "TASK_UNAVAILABLE",
     "TRANSCRIBE_TASK_ID",

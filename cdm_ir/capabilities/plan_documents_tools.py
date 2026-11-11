@@ -31,6 +31,7 @@ from cdm_ir.capabilities.plan_tools import (
     _embedded_media_count,
     _latest_facts,
     _resolve_index,
+    _transcribed,
     _value,
 )
 from cdm_ir.capabilities.review_findings_tools import (
@@ -45,6 +46,7 @@ from cdm_ir.capabilities.review_tools import (
     _latest_many,
     _publication_is_active,
 )
+from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.review.evidence_boxes import (
     DrawingInfo,
@@ -154,12 +156,16 @@ def plan_documents_executors(
     plan_inbox: Any | None = None,
     compiler_outputs_dir: Any | None = None,
     index: Any | None = None,
+    image_reads: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
+    """``image_reads``: the stored image transcripts plan.read shows (``PlanImageReads``)."""
+
     return {
         DOCUMENTS_ID: make_catalog_documents_executor(
             plan_inbox=plan_inbox,
             compiler_outputs_dir=compiler_outputs_dir,
             bound_index=index,
+            image_reads=image_reads,
         ),
         LOCATE_ID: make_plan_locate_executor(
             plan_inbox=plan_inbox,
@@ -175,8 +181,11 @@ def documents_catalog(
     index: Any | None = None,
     scope: Any | None = None,
     compiler_outputs_dir: Any | None = None,
+    image_reads: Any | None = None,
 ) -> dict[str, Any]:
-    """Uploaded plans (deduplicated by entry id) with intake state, plus the drawing set size."""
+    """Uploaded plans (deduplicated by entry id) with intake state, plus the drawing set size.
+    With ``image_reads`` each plan also says how many of its pictures plan.read shows a
+    transcript of (``transcribed_image_count``); without, the count is unknown and left out."""
 
     unique: dict[str, Any] = {}
     for document in plan_inbox.list_documents():
@@ -209,7 +218,7 @@ def documents_catalog(
         else:
             intake_status, intake_error = "pending", None
         stats = document_stats(document)
-        plans.append({
+        row: dict[str, Any] = {
             "inbox_entry_id": document.entry_id,
             "original_name": document.original_name,
             "stored_name": document.stored_name,
@@ -226,7 +235,12 @@ def documents_catalog(
             "image_count": stats["image_count"],
             "images_transcribed": False,
             "fact_ref": _fact_ref(fact),
-        })
+        }
+        if image_reads is not None:
+            row["transcribed_image_count"] = (
+                _transcribed_image_count(document, image_reads) if stats["image_count"] else 0
+            )
+        plans.append(row)
     payload: dict[str, Any] = {
         "plans": plans,
         "drawing_set": {
@@ -279,11 +293,38 @@ def document_stats(document: Any) -> dict[str, Any]:
     return stats
 
 
+def _transcribed_image_count(document: Any, image_reads: Any) -> int:
+    """The plan's pictures plan.read shows a stored transcript of. Not cached with the
+    stats: transcripts arrive while the plan stays the same."""
+
+    try:
+        parsed = parse_inbox_document_cached(document)
+    except Exception:
+        return 0
+    return len(_transcribed(parsed, image_reads))
+
+
+def _pictures_said(plans: Sequence[Mapping[str, Any]]) -> str:
+    """The plans' pictures in the summary: those with a transcript under its label, the
+    rest not read."""
+
+    pictures = sum(int(row.get("image_count") or 0) for row in plans)
+    transcribed = sum(int(row.get("transcribed_image_count") or 0) for row in plans)
+    if not pictures:
+        return ""
+    if not transcribed:
+        return f"方案图片未转写（共 {pictures} 张），图片内容未核对。"
+    if transcribed >= pictures:
+        return f"方案图片 {pictures} 张都有转写（{TRANSCRIPT_LABEL}）。"
+    return f"方案图片 {pictures} 张，{transcribed} 张有转写（{TRANSCRIPT_LABEL}），其余未转写、内容未核对。"
+
+
 def make_catalog_documents_executor(
     *,
     plan_inbox: Any | None = None,
     compiler_outputs_dir: Any | None = None,
     bound_index: Any | None = None,
+    image_reads: Any | None = None,
 ):
     def execute_catalog_documents(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         if parameters:
@@ -301,6 +342,7 @@ def make_catalog_documents_executor(
             index=index,
             scope=_context_scope(context),
             compiler_outputs_dir=compiler_outputs_dir,
+            image_reads=image_reads,
         )
         warnings = list(data.pop("warnings", None) or ())
         if index is None:
@@ -319,7 +361,7 @@ def make_catalog_documents_executor(
         names = "、".join(str(item["original_name"]) for item in plans[:3])
         summary = (
             f"已上传方案 {len(plans)} 份（入库 {data['counts']['ingested']} 份）：{names}"
-            f"{' 等' if len(plans) > 3 else ''}；图纸集 {sheet_count} 张。方案图片未转写。"
+            f"{' 等' if len(plans) > 3 else ''}；图纸集 {sheet_count} 张。{_pictures_said(plans)}"
         )
         return wrap_ok(
             DOCUMENTS_ID, summary, data,

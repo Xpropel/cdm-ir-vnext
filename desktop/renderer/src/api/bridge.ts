@@ -1123,6 +1123,7 @@ export type PlanHitCard = {
   paragraph_id?: string | null;
   inbox_entry_id?: string | null;
   images_after?: boolean | null;
+  uncertain?: boolean | null;
   confidence?: number | null;
 };
 
