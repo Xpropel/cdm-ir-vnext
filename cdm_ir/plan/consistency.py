@@ -7,17 +7,30 @@ Every candidate carries the plan's own words and where they are; none is a verdi
   Only bounds of one kind are compared (a lower bound with a lower bound). A
   condition word anywhere in the value's clause counts (…不少于135s（冬期施工）),
   and so does a "…时" condition that gives a threshold or a method
-  (当气温高于25°C时, 采用综合蓄热法时): it picks one of several cases.
-  Values inside 当…时 / …时 conditions, relative values (…倍, 10d), table rows
-  and paragraphs naming no object are left alone.
+  (当气温高于25°C时, 采用综合蓄热法时): it picks one of several cases. So
+  does a qualifier (泵送/非泵送, 加密区, 三层及以下, ±0.000以上, 掺缓凝剂, Φ12)
+  in the value's clause, in an earlier "…时" clause of the sentence or the clause
+  giving the parameter's objects, or in the headings above. A short unnumbered
+  line naming a member (条形基础施工) heads the paragraphs below it like a
+  numbered sub-heading.
+  Values inside 当…时 / …时 conditions, values a clause quotes from a code
+  (规范规定…, 按《…》规定…), relative values (…倍, 10d), table rows and
+  paragraphs naming no object are left alone.
 * 表格合计与分项不符: a 合计/小计/总计 row the rows above do not add up to. With
   ranges (8～14人) a written range has to hold the summed range, and a single
   written total has to lie within it. A first row of numbered labels (2024年,
-  3月, 1层) is a header, and items in different units are not added.
-* 占位名称: 某工程, XX and the like.
+  3月, 1层) is a header, and items in different units are not added. Rows
+  starting 其中 detail the row above, per-item columns (单机功率, 单价) have no
+  total, and a 合计 after 小计 rows also adds the rows after the last 小计. A
+  table with no header row right after one with the same columns (a page break,
+  or a 续表 caption between) is added up with it; its total is only reported
+  when it does not add up on its own either.
+* 占位名称: 某工程, XX and the like; 某单位工程 is the codes' general term.
 * 与工程概况不符的用语: residential, school or hospital words, 高层 and places
   in another province, each judged against what the plan's own overview says;
-  words describing the surroundings (周边…, 已建高层) are not about this building.
+  words describing the surroundings (周边…, 已建高层), remarks on where a method
+  applies (适用于高层建筑) and where a material comes from (江西赣江中砂) are not
+  about this building.
 * 数值或单位存疑: a bar's exposed, anchorage or lap length over 100 diameters;
   tie and through bars (拉结筋, 通长筋) take their length from the wall or span.
 
@@ -30,21 +43,27 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .chapter_tree import ParsedPlan, PlanParagraph, PlanTable, section_trails
 from .consistency_terms import (
+    CODE_COMPLIANCE_PATTERN,
+    CODE_QUOTE_PATTERN,
     COMPANY_TAIL,
     CONDITIONS,
+    GENERAL_REMARK_PATTERN,
     GRADE_OBJECT_PATTERN,
     HIGH_RISE_HEIGHT_M,
     HIGH_RISE_PATTERN,
     HIGH_RISE_STOREYS,
+    MATERIAL_ORIGIN,
     MATERIALS,
     MEMBER_FAMILIES,
     MEMBERS,
     PLACE_PROVINCE,
+    QUALIFIER_PATTERN,
+    QUALIFIERS,
     QUANTITIES,
     SPACING_PATTERN,
     SURROUNDINGS_PATTERN,
@@ -102,13 +121,17 @@ _EITHER_OF = re.compile(r"较大值|较小值|取大值|取小值|较大者|较�
 _TITLE_SPAN = re.compile(r"《[^》]{0,80}》|<<[^>]{0,80}>>")
 _TOTAL_WORD = re.compile(r"合\s*计|小\s*计|总\s*计|共\s*计")
 _SUBTOTAL_WORD = re.compile(r"小\s*计")
+_BREAKDOWN_LABEL = re.compile(r"^(?:其中|内含)")
+_PER_ITEM_COLUMN = re.compile(r"单(?:机|台|件|根|套|个|价|重)|每(?:台|件|根|套|个|米|吨|延米|平方米|立方米)")
+_CONTINUED_CAPTION = re.compile(r"^\s*续表")
+_CAPTION = re.compile(r"^(?:续?表|附表|附图|图)\s*[\dA-Za-z一二三四五六七八九十]|图$")
 _CELL_VALUE = re.compile(
     rf"^(?P<a>{_NUMBER})\s*(?:(?:~|-|—|–|至)\s*(?P<b>{_NUMBER}))?\s*"
     r"(?P<unit>(?:[A-Za-z%°\u4e00-\u9fff/]{1,6}[23]?)?)$"
 )
 _INDEX_CELL = re.compile(r"^\d{1,3}\.?$")
 _PLACEHOLDER = re.compile(
-    r"某{1,2}(?:工程|项目|小区|公司|集团|单位|大厦|广场|学校|医院|市(?![场政])|县|镇)"
+    r"某{1,2}(?:工程|项目|小区|公司|集团|单位(?!(?:\(子单位\))?工程)|大厦|广场|学校|医院|市(?![场政])|县|镇)"
     r"|(?<![A-Za-z])(?:[Xx×]{2,}|○{2,}|□{2,})(?![A-Za-z])"
 )
 _REBAR_LENGTH = re.compile(
@@ -144,9 +167,18 @@ _OBJECT_RES = tuple(
 _MEMBER_RES = tuple((canonical, re.compile(pattern)) for canonical, pattern in MEMBERS)
 _GRADE_OBJECT_RE = re.compile(GRADE_OBJECT_PATTERN)
 _CONDITION_RES = tuple((canonical, re.compile(pattern)) for canonical, pattern in CONDITIONS)
+_QUALIFIER_RES = tuple((canonical, re.compile(pattern)) for canonical, pattern in QUALIFIERS)
+_QUALIFIER_RE = re.compile(QUALIFIER_PATTERN)
+_RELATION = {
+    "≥": "≥", "大于等于": "≥", "不小于": "≥", "≤": "≤", "小于等于": "≤", "不大于": "≤",
+    ">": ">", "大于": ">", "<": "<", "小于": "<",
+}
+_CODE_QUOTE_RE = re.compile(CODE_QUOTE_PATTERN)
+_CODE_COMPLIANCE_RE = re.compile(CODE_COMPLIANCE_PATTERN)
 _USE_WORD_RES = tuple((category, re.compile(pattern)) for category, pattern in USE_WORDS)
 _HIGH_RISE_RE = re.compile(HIGH_RISE_PATTERN)
 _SURROUNDINGS_RE = re.compile(SURROUNDINGS_PATTERN)
+_GENERAL_REMARK_RE = re.compile(GENERAL_REMARK_PATTERN)
 _PLACE_RE = place_pattern()
 _OBJECT_ORDER = {
     canonical: index for index, (canonical, _pattern) in enumerate((*MEMBERS, *MATERIALS))
@@ -187,6 +219,7 @@ class _Value:
 class _Context:
     members: frozenset[str]
     conditions: frozenset[str]
+    qualifiers: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,12 +228,14 @@ class _Mention:
     objects: tuple[str, ...]
     conditions: tuple[str, ...]
     cases: tuple[str, ...]
+    qualifiers: tuple[str, ...]
     bound: str
     numbers: tuple[Any, ...]
     label: str
     order: int
     paragraph: PlanParagraph
     quote: str
+    quoted: bool
 
 
 @dataclass(slots=True)
@@ -268,14 +303,16 @@ def _parameter_mentions(plan: ParsedPlan) -> list[_Mention]:
 
 
 def _paragraph_contexts(plan: ParsedPlan) -> dict[str, _Context]:
-    """Members and conditions a paragraph inherits from its section and in-text sub-headings.
+    """Members, conditions and qualifiers a paragraph inherits from its section and in-text sub-headings.
 
     A short numbered line ("1、条形基础", "7.7.1冬期施工") or a numbered line led by
-    a short title and a colon ("1、条形基础:浇筑前清理基槽") opens a sub-heading. Its
-    numbering style takes a level the first time a sub-heading in the section uses
-    it, and the next line numbered at that level or above closes it. A lead-in
-    ending in a colon applies until the next sub-heading, or until a paragraph
-    names another member of the same kind (筏板 after a lead-in on 条形基础).
+    a short title and a colon ("1、条形基础:浇筑前清理基槽") opens a sub-heading, and
+    so does a short unnumbered line naming a member ("条形基础施工"), which counts
+    as one more numbering style. Its numbering style takes a level the first time a
+    sub-heading in the section uses it, and the next line numbered at that level or
+    above closes it. A lead-in ending in a colon applies until the next sub-heading,
+    or until a paragraph names another member of the same kind (筏板 after a lead-in
+    on 条形基础).
     """
 
     trails = section_trails(plan)
@@ -290,6 +327,8 @@ def _paragraph_contexts(plan: ParsedPlan) -> dict[str, _Context]:
             path, stack, levels, lead, lead_members = paragraph.section_path, [], {}, "", frozenset()
         if paragraph.source == "body":
             numbered = _numbered_line(paragraph.text)
+            if numbered is None and _unnumbered_title(paragraph.text):
+                numbered = ("unnumbered", paragraph.text.strip())
             title = numbered[1] if numbered is not None else ""
             if numbered is not None:
                 level = levels.setdefault(numbered[0], len(levels)) if title else levels.get(numbered[0])
@@ -309,6 +348,7 @@ def _paragraph_contexts(plan: ParsedPlan) -> dict[str, _Context]:
         contexts[paragraph.paragraph_id] = _Context(
             members=frozenset(_terms(blob, _MEMBER_RES, grades=True)),
             conditions=frozenset(_terms(blob, _CONDITION_RES)),
+            qualifiers=frozenset(_qualifiers(blob)),
         )
     return contexts
 
@@ -332,6 +372,15 @@ def _is_title(text: str, limit: int) -> bool:
     if not text or len(text) > limit or re.search(r"[。;,!?]", text):
         return False
     return not any(value.group("ua") for value in _VALUE_RE.finditer(text))
+
+
+def _unnumbered_title(text: str) -> bool:
+    """A short line naming a member and no parameter (条形基础施工), not a caption (表1 …, …示意图)."""
+
+    text = text.strip()
+    if not _is_title(text, SUBHEADING_MAX) or ":" in text or _CAPTION.search(text):
+        return False
+    return bool(_terms(text, _MEMBER_RES)) and not _quantities(text, _Span(0, len(text)))
 
 
 def _names_another_kind(text: str, members: frozenset[str]) -> bool:
@@ -398,6 +447,7 @@ def _mention(
     if not object_set:
         return None
     conditions = set(_terms(text[quantity_sentence.start:reach], _CONDITION_RES)) | context.conditions
+    setting = _setting(text, quantity_sentence, quantity_clause, quantity, reach)
     connector = text[label_start:value.start]
     groups = value.match.groupdict()
     bound = "range" if groups.get("b") else _bound(connector, (groups.get("post") or "").strip())
@@ -410,13 +460,82 @@ def _mention(
         objects=_ordered_objects(object_set),
         conditions=tuple(sorted(conditions, key=lambda item: _CONDITION_ORDER.get(item, 99))),
         cases=_cases(text, quantity, quantity_clause, quantity_sentence),
+        qualifiers=tuple(sorted(set(_qualifiers(setting)) | context.qualifiers)),
         bound=bound,
         numbers=numbers,
         label=label,
         order=order,
         paragraph=paragraph,
         quote=quote,
+        quoted=_quotes_code(_lead_in(text, quantity_sentence, quantity_clause, reach)),
     )
+
+
+def _setting(text: str, sentence: _Span, clause: _Span, quantity: _Hit, reach: int) -> str:
+    """Where a value's qualifiers are read: the parameter's clause up to ``reach``, the
+    sentence's earlier "…时" clauses (掺缓凝剂时,), and the earlier clause giving the
+    parameter's objects when its own clause names none (泵送混凝土,坍落度宜为180mm)."""
+
+    earlier = [text[item.start:item.end].strip() for item in _clauses(text, sentence) if item.end <= clause.start]
+    pieces = [piece for piece in earlier if piece.endswith("时") and not piece.endswith("同时")]
+    if not _terms(text[clause.start:quantity.start], _OBJECT_RES, grades=True):
+        named = [piece for piece in earlier if _terms(piece, _OBJECT_RES, grades=True)]
+        if named:
+            pieces.append(named[-1])
+    return "\n".join([*pieces, text[clause.start:reach]])
+
+
+def _lead_in(text: str, sentence: _Span, clause: _Span, reach: int) -> str:
+    """The parameter's clause up to ``reach`` after the sentence's earlier clauses naming no
+    parameter, where a quoted code is introduced (规范规定,…; 按《…》规定,…)."""
+
+    earlier = [
+        text[item.start:item.end]
+        for item in _clauses(text, sentence)
+        if item.end <= clause.start and not _quantities(text, item)
+    ]
+    return "\n".join([*earlier, text[clause.start:reach]])
+
+
+def _qualifiers(text: str) -> list[str]:
+    """Qualifiers named in ``text``, each written one way (三层及以下 → 3层及以下, 直径12mm → Φ12)."""
+
+    found = [canonical for canonical, pattern in _QUALIFIER_RES if pattern.search(text)]
+    for match in _QUALIFIER_RE.finditer(text):
+        name = _qualifier_name(match)
+        if name not in found:
+            found.append(name)
+    return found
+
+
+def _qualifier_name(match: re.Match[str]) -> str:
+    groups = match.groupdict()
+    if groups["side"]:
+        return f"{_storey(groups['floor'])}层{groups['side']}"
+    if groups["high"]:
+        return f"{_storey(groups['low'])}~{_storey(groups['high'])}层"
+    if groups["zero"]:
+        return f"±0.000{groups['zero']}"
+    if groups["admixture"]:
+        return f"{'不' if groups['negated'] else ''}掺{groups['admixture']}"
+    if groups["op"]:
+        return f"直径{_RELATION[groups['op']]}{groups['bound']}"
+    return f"Φ{groups['bar'] or groups['size']}"
+
+
+def _storey(text: str) -> str:
+    number = chinese_number(text)
+    return str(number) if number else text
+
+
+def _quotes_code(text: str) -> bool:
+    """Whether the words quote a code (规范规定…, 按《…》规定…), not say the value meets it (符合规范要求)."""
+
+    for match in _CODE_QUOTE_RE.finditer(text):
+        start = max(text.rfind(",", 0, match.start()), text.rfind("\n", 0, match.start())) + 1
+        if _CODE_COMPLIANCE_RE.search(text, start, match.start()) is None:
+            return True
+    return False
 
 
 def _specific(objects: set[str]) -> set[str]:
@@ -655,12 +774,14 @@ def _quote(text: str, start: int, end: int, focus_start: int, focus_end: int) ->
 
 
 def _value_candidates(mentions: list[_Mention], labels: dict[str, str]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], list[_Mention]] = {}
+    groups: dict[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]], list[_Mention]] = {}
     for mention in mentions:
-        key = (mention.parameter, mention.objects, mention.conditions, mention.cases)
+        if mention.quoted:
+            continue
+        key = (mention.parameter, mention.objects, mention.conditions, mention.cases, mention.qualifiers)
         groups.setdefault(key, []).append(mention)
     candidates: list[dict[str, Any]] = []
-    for (parameter, objects, conditions, cases), rows in groups.items():
+    for (parameter, objects, conditions, cases, qualifiers), rows in groups.items():
         for bound in ("lower", "upper", "exact", "range"):
             same = [item for item in rows if item.bound == bound]
             if not any(
@@ -673,9 +794,12 @@ def _value_candidates(mentions: list[_Mention], labels: dict[str, str]) -> list[
             for item in sorted(same, key=lambda row: row.order):
                 values.setdefault(item.numbers, []).append(item)
             when = _clip("、".join(cases), LABEL_MAX)
+            qualifier = _clip("、".join(qualifiers), LABEL_MAX)
             scope = f"对象：{'、'.join(objects)}"
             if conditions:
                 scope += f"；工况：{'、'.join(conditions)}"
+            if qualifier:
+                scope += f"；限定：{qualifier}"
             if when:
                 scope += f"；条件：{when}"
             shown = [_value_entry(group, labels) for group in list(values.values())[:VALUES_PER_CANDIDATE]]
@@ -691,6 +815,8 @@ def _value_candidates(mentions: list[_Mention], labels: dict[str, str]) -> list[
             }
             if conditions:
                 candidate["condition"] = "、".join(conditions)
+            if qualifier:
+                candidate["qualifier"] = qualifier
             if when:
                 candidate["when"] = when
             candidate["values"] = shown
@@ -725,21 +851,61 @@ def _distinct(mentions: list[_Mention]) -> list[_Mention]:
 
 
 def _total_candidates(plan: ParsedPlan, labels: dict[str, str]) -> list[dict[str, Any]]:
+    """Totals table by table; a table going on from the one before it is added up with it,
+    and its total is reported only when it does not add up on its own either."""
+
+    row_texts: dict[str, dict[int, str]] = {}
+    for index, paragraph in enumerate(plan.paragraphs):
+        if paragraph.source == "table":
+            row_texts.setdefault(paragraph.section_path, {})[index] = _plain(compact_text(paragraph.text))
     candidates: list[dict[str, Any]] = []
-    for table in plan.tables:
-        candidates.extend(_table_totals(plan, table, labels))
+    whole: PlanTable | None = None
+    for at, table in enumerate(plan.tables):
+        if whole is not None and _continues(plan, plan.tables[at - 1], table, row_texts.get(table.section_path, {})):
+            shift = len(whole.rows)
+            whole = replace(table, rows=[*whole.rows, *table.rows])
+            alone = _table_totals(plan, table, labels, minimum=1)
+            joined = _table_totals(plan, whole, labels) if alone else {}
+            found = {
+                (row, column): joined[(row + shift, column)]
+                for row, column in alone if (row + shift, column) in joined
+            }
+        else:
+            whole = table
+            found = _table_totals(plan, table, labels)
+        whole = _since_last_total(whole)
+        candidates.extend(found.values())
     return candidates
 
 
-def _table_totals(plan: ParsedPlan, table: PlanTable, labels: dict[str, str]) -> list[dict[str, Any]]:
-    """A 小计 row sums the rows since the previous total; a 合计 row sums the 小计 rows if any."""
+def _since_last_total(table: PlanTable) -> PlanTable:
+    """The header and the rows after the last 合计 row: all a later total can still cover."""
+
+    rows = [[_plain(_cell(cell)) for cell in row] for row in table.rows]
+    header = _header(rows)
+    closing = [
+        index for index in range(header + 1, len(rows))
+        if any(_TOTAL_WORD.search(cell) and not _SUBTOTAL_WORD.search(cell) for cell in rows[index])
+    ]
+    if not closing:
+        return table
+    return replace(table, rows=[*table.rows[:header + 1], *table.rows[closing[-1] + 1:]])
+
+
+def _table_totals(
+    plan: ParsedPlan, table: PlanTable, labels: dict[str, str], *, minimum: int = 2,
+) -> dict[tuple[int, int], dict[str, Any]]:
+    """Candidates by (row, column) of the total cell, for totals over at least ``minimum`` rows.
+
+    A 小计 row sums the rows since the previous total; a 合计 row after 小计 rows sums
+    them and the rows after the last one. Rows starting 其中 are not items, and a
+    per-item column (单机功率, 单价) is not summed.
+    """
 
     shown = [[_cell(cell) for cell in row] for row in table.rows]
     rows = [[_plain(cell) for cell in row] for row in shown]
-    first = rows[0] if rows else []
-    labelled = not any(_cell_value(cell) or _TOTAL_WORD.search(cell) for cell in first)
-    header = 0 if first and (labelled or _numbered_labels(rows)) else -1
-    candidates: list[dict[str, Any]] = []
+    header = _header(rows)
+    candidates: dict[tuple[int, int], dict[str, Any]] = {}
     start = header + 1
     partials: list[int] = []
     for index in range(header + 1, len(rows)):
@@ -748,14 +914,67 @@ def _table_totals(plan: ParsedPlan, table: PlanTable, labels: dict[str, str]) ->
         if label_at is None:
             continue
         subtotal = bool(_SUBTOTAL_WORD.search(row[label_at]))
-        items = partials if partials and not subtotal else list(range(start, index))
-        for column in range(label_at + 1, len(row)):
+        items = [item for item in range(start, index) if not _breaks_down(rows[item])]
+        if partials and not subtotal:
+            items = [*partials, *items]
+        columns = range(label_at + 1, len(row)) if len(items) >= minimum else ()
+        for column in columns:
+            if header >= 0 and column < len(rows[header]) and _PER_ITEM_COLUMN.search(rows[header][column]):
+                continue
             candidate = _column_total(plan, table, labels, shown, header, index, label_at, column, items)
             if candidate is not None:
-                candidates.append(candidate)
+                candidates[(index, column)] = candidate
         partials = [*partials, index] if subtotal else []
         start = index + 1
     return candidates
+
+
+def _header(rows: list[list[str]]) -> int:
+    """0 when the first row labels the columns (工种 | 人数, or 3月 | 4月), else -1."""
+
+    first = rows[0] if rows else []
+    labelled = not any(_cell_value(cell) or _TOTAL_WORD.search(cell) for cell in first)
+    return 0 if first and (labelled or _numbered_labels(rows)) else -1
+
+
+def _breaks_down(row: list[str]) -> bool:
+    """A row like 其中:焊工 | 5 details the row above it."""
+
+    label = next((cell for cell in row if cell and not _INDEX_CELL.match(cell)), "")
+    return bool(_BREAKDOWN_LABEL.match(label))
+
+
+def _continues(plan: ParsedPlan, before: PlanTable, table: PlanTable, row_texts: dict[int, str]) -> bool:
+    """Whether ``table`` goes on from ``before`` past a page break: same section and columns,
+    no header row of its own, and nothing but a 续表 caption between the two.
+
+    ``row_texts`` holds the section's table-row paragraphs by index, compacted.
+    """
+
+    if before.section_path != table.section_path or not before.rows or not table.rows:
+        return False
+    if len(table.rows[0]) != len(before.rows[-1]):
+        return False
+    if _header([[_plain(_cell(cell)) for cell in row] for row in table.rows]) == 0:
+        return False
+    first, last = _compact_cells(table.rows[0]), _compact_cells(before.rows[-1])
+    for at, text in row_texts.items():
+        if not _holds(text, first):
+            continue
+        back = at - 1
+        if back >= 0 and back not in row_texts and _CONTINUED_CAPTION.match(plan.paragraphs[back].text):
+            back -= 1
+        if back in row_texts and _holds(row_texts[back], last):
+            return True
+    return False
+
+
+def _compact_cells(row: Sequence[str]) -> list[str]:
+    return [cell for cell in (_plain(compact_text(item)) for item in row) if cell]
+
+
+def _holds(text: str, cells: list[str]) -> bool:
+    return bool(cells) and all(cell in text for cell in cells)
 
 
 def _numbered_labels(rows: list[list[str]]) -> bool:
@@ -784,7 +1003,7 @@ def _column_total(
     row = shown[index]
     written = row[column]
     total = _cell_value(_plain(written))
-    if total is None or written == row[label_at] or len(items) < 2:
+    if total is None or written == row[label_at]:
         return None
     parsed = [_cell_value(_plain(shown[item][column])) if column < len(shown[item]) else None for item in items]
     if any(item is None for item in parsed):
@@ -1172,7 +1391,7 @@ def _foreign_places(
             name = match.group(0)
             if PLACE_PROVINCE[name] in overview.provinces or not is_place_mention(text, match.start(), name):
                 continue
-            if COMPANY_TAIL.match(text, match.end()):
+            if COMPANY_TAIL.match(text, match.end()) or MATERIAL_ORIGIN.match(text, match.end()):
                 continue
             found.setdefault(name, []).append((paragraph, match.start(), match.end()))
     return found
@@ -1181,7 +1400,7 @@ def _foreign_places(
 def _word_hits(
     paragraphs: list[PlanParagraph], pattern: re.Pattern[str], *, about_site: bool = False,
 ) -> dict[str, list[tuple[PlanParagraph, int, int]]]:
-    """Hits of ``pattern``; with ``about_site``, not those an attributive puts around the site."""
+    """Hits of ``pattern``; with ``about_site``, not those put around the site or in a general remark."""
 
     found: dict[str, list[tuple[PlanParagraph, int, int]]] = {}
     for paragraph in paragraphs:
@@ -1194,14 +1413,17 @@ def _word_hits(
 
 
 def _around_site(text: str, at: int) -> bool:
-    """Whether the clause before ``at`` has an attributive of the surroundings (周边住户, 已建高层, 东侧为…)."""
+    """Whether the clause before ``at`` puts the hit around the site (周边住户, 已建高层, 东侧为…)
+    or in a remark on where a method applies (施工电梯适用于高层建筑)."""
 
     start = 0
     for sentence in _sentences(text):
         for clause in _clauses(text, sentence):
             if clause.start <= at < clause.end:
                 start = clause.start
-    return _SURROUNDINGS_RE.search(text, start, at) is not None
+    if _SURROUNDINGS_RE.search(text, start, at) is not None:
+        return True
+    return _GENERAL_REMARK_RE.search(text, start, at) is not None
 
 
 def _mask_titles(text: str) -> str:

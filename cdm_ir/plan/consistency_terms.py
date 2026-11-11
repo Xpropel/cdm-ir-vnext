@@ -203,6 +203,36 @@ CONDITIONS: tuple[tuple[str, str], ...] = (
     ("抗震", r"抗震"),
     ("夜间", r"夜间"),
 )
+# Words that narrow a parameter to one case of its object. GB 50666 gives slump for
+# pumped and non-pumped concrete and stirrup spacing inside and outside the densified
+# zone; lap lengths go by bar diameter, and floors, the ±0.000 line and admixtures
+# split grades and curing times the same way. Values under different ones are not compared.
+# 泵送 qualifies only as a kind of concrete (泵送混凝土); 混凝土泵送 names the pumping step.
+QUALIFIERS: tuple[tuple[str, str], ...] = (
+    ("非泵送", r"非泵送"),
+    ("泵送", r"(?<!非)泵送(?=混凝土|砼)"),
+    ("非加密区", r"非加密区"),
+    ("加密区", r"(?<!非)加密区"),
+)
+_FLOOR = r"\d{1,3}|[一二三四五六七八九十两]{1,3}"
+# Written forms of the other qualifiers; consistency.py names a case from the groups
+# (三层及以下 and 3层及以下 are one case, Φ12 and 直径12mm are one bar).
+QUALIFIER_PATTERN = "|".join((
+    rf"(?P<floor>{_FLOOR})\s*层\s*(?P<side>及?以[上下])",
+    rf"(?P<low>{_FLOOR})\s*(?:~|～|-|—|–|至|到)\s*(?P<high>{_FLOOR})\s*层",
+    r"(?:±\s*0(?:\.0+)?|正负零)\s*m?\s*(?P<zero>及?以[上下])",
+    r"(?P<negated>[未不无])?掺(?:加|入|用|有)?(?P<admixture>[\u4e00-\u9fff]{1,6}?(?:剂|灰|粉))",
+    r"直径\s*(?P<op>≥|≤|>|<|大于等于|小于等于|不大于|不小于|大于|小于)\s*(?P<bound>\d{1,2})",
+    r"[ΦφфØ∅]\s*(?P<bar>\d{1,2})(?!\d)|直径\s*为?\s*(?P<size>\d{1,2})\s*mm",
+))
+# A clause quoting a code (规范规定…, 按《…》规定…, GB 50204 的规定) gives the code's value,
+# not this project's. Preceded by a word of compliance (符合规范要求, 满足规范规定) it
+# only says the project's value meets the code.
+CODE_QUOTE_PATTERN = (
+    r"(?:规范|规程|标准|《[^》]{1,60}》|(?:GB|JGJ|CJJ|CECS)\s*/?\s*T?\s*\d[\d.\-—]*)"
+    r"(?:中|里|上)?(?:第[\d.]+条)?的?(?:规定|要求|明确|指出)"
+)
+CODE_COMPLIANCE_PATTERN = r"符合|满足|达到|执行|遵守|遵照|不违反"
 
 # Use categories read from the overview, and the words that belong to only one of them.
 USE_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -220,6 +250,8 @@ USE_WORDS: tuple[tuple[str, str], ...] = (
 )
 # Attributives that put a building or its users around the site rather than in it.
 SURROUNDINGS_PATTERN = r"周边|周围|附近|邻近|临近|相邻|紧邻|毗邻|靠近|过往|已建|隔壁|对面|[东西南北](?:侧|面|边)(?:为|是|有)"
+# Remarks on where a method applies (施工电梯适用于高层建筑) say nothing about this building.
+GENERAL_REMARK_PATTERN = r"适用于|适合于?|多用于|常用于|一般用于|主要用于|可用于"
 # GB 50352-2019 §3.1.2 counts residential buildings over 27 m and other buildings
 # over 24 m as high-rise. The overview's building height is used when it gives one;
 # otherwise fewer than 10 storeys is read as not high-rise.
@@ -275,6 +307,11 @@ _NOT_PRECEDED_BY = {"成都": "完形达组构做促造生变合建改养分集�
 # Text after a place name that makes it a company or supplier rather than the
 # project's location (used with match(text, pos)).
 COMPANY_TAIL = re.compile(r"[^,;。:、()《》\s]{0,12}?(?:公司|集团|有限|股份|厂|商行|供应商|供货商|生产商|经销商)")
+# Text after a place name that makes it where a material comes from (江西赣江中砂, 河北产).
+MATERIAL_ORIGIN = re.compile(
+    r"(?:省|市|地区)?(?:产|出产)"
+    r"|[^,;。:、()《》\s]{0,6}?(?:砂|碎石|卵石|石子|石料|水泥|钢材|钢筋|木材|石灰|粉煤灰|矿粉)"
+)
 
 
 def place_pattern() -> re.Pattern[str]:
@@ -300,16 +337,22 @@ def is_place_mention(text: str, start: int, name: str) -> bool:
 
 
 __all__ = [
+    "CODE_COMPLIANCE_PATTERN",
+    "CODE_QUOTE_PATTERN",
     "COMPANY_TAIL",
     "CONDITIONS",
+    "GENERAL_REMARK_PATTERN",
     "GRADE_OBJECT_PATTERN",
     "HIGH_RISE_HEIGHT_M",
     "HIGH_RISE_PATTERN",
     "HIGH_RISE_STOREYS",
     "MATERIALS",
+    "MATERIAL_ORIGIN",
     "MEMBERS",
     "MEMBER_FAMILIES",
     "PLACE_PROVINCE",
+    "QUALIFIERS",
+    "QUALIFIER_PATTERN",
     "QUANTITIES",
     "SPACING_PATTERN",
     "SPACING_SUBJECTS",

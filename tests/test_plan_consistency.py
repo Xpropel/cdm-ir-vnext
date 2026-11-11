@@ -583,6 +583,179 @@ class ReviewedWordingTests(unittest.TestCase):
         self.assertEqual([[value["value"] for value in item["values"]] for item in joined], [["不高于35°C", "不高于30°C"]])
 
 
+class FollowUpWordingTests(unittest.TestCase):
+    """The review's follow-up items: qualifiers, unnumbered titles, quoted codes, table layouts,
+    material origins, general remarks and 某单位工程; each next to wordings that still count."""
+
+    def assertNothing(self, blocks: list[tuple]) -> None:
+        self.assertEqual(statements(blocks), [])
+
+    def test_qualifiers_tell_cases_of_one_parameter_apart(self) -> None:
+        for heading, first, second in (
+            ("一、混凝土", "三层及以下柱混凝土强度等级为C35。", "四层及以上柱混凝土强度等级为C30。"),
+            ("一、混凝土", "±0.000以下混凝土强度等级为C35。", "±0.000以上混凝土强度等级为C30。"),
+            ("一、混凝土", "泵送混凝土坍落度宜为180mm。", "非泵送混凝土坍落度宜为70mm。"),
+            ("一、混凝土养护", "混凝土养护时间不少于7d。", "掺缓凝剂的混凝土养护时间不少于14d。"),
+            ("一、钢筋绑扎", "柱加密区箍筋间距为100mm。", "柱非加密区箍筋间距为200mm。"),
+            ("一、钢筋连接", "Φ12钢筋搭接长度不小于420mm。", "Φ25钢筋搭接长度不小于1000mm。"),
+            ("一、混凝土养护", "混凝土养护时间不少于7d。", "掺缓凝剂时，混凝土养护时间不少于14d。"),
+            ("一、混凝土养护", "不掺缓凝剂的混凝土养护时间不少于7d。", "掺缓凝剂的混凝土养护时间不少于14d。"),
+            ("一、混凝土", "1~3层柱混凝土强度等级为C35。", "4~6层柱混凝土强度等级为C30。"),
+            ("一、混凝土", "泵送混凝土，坍落度宜为180mm。", "非泵送混凝土，坍落度宜为70mm。"),
+        ):
+            with self.subTest(first=first):
+                self.assertNothing([("h", 1, heading), ("p", first), ("p", second)])
+        self.assertNothing([
+            ("h", 1, "一、混凝土"),
+            ("p", "1、±0.000以下结构"),
+            ("p", "混凝土强度等级为C35。"),
+            ("p", "2、±0.000以上结构"),
+            ("p", "混凝土强度等级为C30。"),
+        ])
+        (lap,) = scan([
+            ("h", 1, "一、钢筋连接"),
+            ("p", "钢筋直径大于28mm时不宜采用绑扎搭接，受压钢筋搭接长度不小于300mm。"),
+            ("p", "受压钢筋搭接长度不小于200mm。"),
+        ]).candidates
+        self.assertNotIn("qualifier", lap)
+        (pumping,) = scan([
+            ("h", 1, "一、冬期施工"),
+            ("p", "混凝土入模温度不应低于10°C。"),
+            ("p", "1、混凝土泵送"),
+            ("p", "进行混凝土泵送前用热水润洗输送管，混凝土入模温度要求不低于5°C。"),
+        ]).candidates
+        self.assertEqual(len(pumping["values"]), 2)
+        for first, second, qualifier in (
+            ("泵送混凝土坍落度宜为180mm。", "泵送混凝土坍落度宜为160mm。", "泵送"),
+            ("非泵送混凝土坍落度宜为70mm。", "非泵送混凝土坍落度宜为50mm。", "非泵送"),
+            ("三层及以下柱混凝土强度等级为C35。", "3层及以下柱混凝土强度等级为C30。", "3层及以下"),
+            ("一至三层柱混凝土强度等级为C35。", "1~3层柱混凝土强度等级为C30。", "1~3层"),
+            ("柱加密区箍筋间距为100mm。", "柱加密区箍筋间距为150mm。", "加密区"),
+            ("柱非加密区箍筋间距为200mm。", "柱非加密区箍筋间距为150mm。", "非加密区"),
+            ("Φ12钢筋搭接长度不小于420mm。", "φ12钢筋搭接长度不小于500mm。", "Φ12"),
+            ("Φ12钢筋搭接长度不小于420mm。", "直径12mm的钢筋搭接长度不小于500mm。", "Φ12"),
+            ("直径大于25mm的钢筋搭接长度不小于1000mm。", "直径>25mm的钢筋搭接长度不小于900mm。", "直径>25"),
+            ("掺缓凝剂的混凝土养护时间不少于14d。", "掺加缓凝剂的混凝土养护时间不少于10d。", "掺缓凝剂"),
+        ):
+            with self.subTest(qualifier=qualifier):
+                (candidate,) = scan([("h", 1, "一、施工要求"), ("p", first), ("p", second)]).candidates
+                self.assertEqual(candidate["qualifier"], qualifier)
+                self.assertIn(f"限定：{qualifier}", candidate["statement"])
+        mixed = scan([
+            ("h", 1, "一、混凝土"),
+            ("p", "泵送混凝土坍落度宜为180mm，非泵送混凝土坍落度宜为70mm。"),
+            ("p", "泵送混凝土坍落度宜为160mm。"),
+        ]).candidates
+        self.assertEqual([[value["value"] for value in item["values"]] for item in mixed], [["宜为180mm", "宜为160mm"]])
+
+    def test_unnumbered_title_lines_scope_the_paragraphs_below(self) -> None:
+        self.assertNothing([
+            ("h", 1, "一、基础施工"),
+            ("p", "条形基础施工"),
+            ("p", "混凝土分层浇筑厚度不大于500mm。"),
+            ("p", "筏板基础施工"),
+            ("p", "混凝土分层浇筑厚度不大于300mm。"),
+        ])
+        (strip,) = scan([
+            ("h", 1, "一、基础施工"),
+            ("p", "条形基础施工"),
+            ("p", "混凝土分层浇筑厚度不大于500mm。"),
+            ("p", "表1 筏板基础混凝土配合比"),
+            ("p", "混凝土分层浇筑厚度不大于300mm。"),
+        ]).candidates
+        self.assertEqual(strip["object"], "条形基础、混凝土")
+        (inner,) = scan([
+            ("h", 1, "一、基础施工"),
+            ("p", "条形基础施工"),
+            ("p", "混凝土分层浇筑厚度不大于500mm。"),
+            ("p", "质量要求"),
+            ("p", "混凝土分层浇筑厚度不大于300mm。"),
+        ]).candidates
+        self.assertEqual(inner["object"], "条形基础、混凝土")
+        (slump,) = scan([
+            ("h", 1, "一、混凝土"),
+            ("p", "混凝土坍落度宜为180mm。"),
+            ("p", "柱混凝土强度等级C30"),
+            ("p", "混凝土坍落度宜为160mm。"),
+        ]).candidates
+        self.assertEqual(slump["object"], "混凝土")
+
+    def test_values_quoted_from_codes_are_not_this_projects(self) -> None:
+        own = ("p", "本工程混凝土入模温度不低于10°C。")
+        self.assertNothing([("h", 1, "一、混凝土"), ("p", "规范规定混凝土入模温度不得低于5°C。"), own])
+        self.assertNothing([
+            ("h", 1, "一、混凝土"), ("p", "按《混凝土结构工程施工规范》规定，混凝土入模温度不得低于5°C。"), own,
+        ])
+        self.assertNothing([("h", 1, "一、混凝土"), ("p", "按GB 50666-2011的规定，混凝土入模温度不得低于5°C。"), own])
+        meets = scan([("h", 1, "一、混凝土"), ("p", "混凝土入模温度不低于5°C（满足规范要求）。"), own]).candidates
+        self.assertEqual([item["parameter"] for item in meets], ["入模温度"])
+
+    def test_table_totals_follow_the_tables_layout(self) -> None:
+        def labour(*tables: list[list[str]], between: str = "") -> list[tuple]:
+            blocks: list[tuple] = [("h", 1, "一、劳动力"), ("t", tables[0])]
+            if between:
+                blocks.append(("p", between))
+            return [*blocks, *(("t", table) for table in tables[1:])]
+
+        breakdown = [["工种", "人数"], ["钢筋工", "20"], ["其中：焊工", "5"], ["木工", "30"]]
+        machines = [["设备名称", "数量", "单机功率(kW)"], ["塔吊", "1", "45"], ["输送泵", "2", "90"], ["振捣棒", "10", "1.5"]]
+        grouped = [["工种", "人数"], ["木工", "10"], ["钢筋工", "20"], ["小计", "30"], ["混凝土工", "5"], ["架子工", "5"],
+                   ["小计", "10"], ["管理人员", "3"]]
+        first_page = [["工种", "人数"], ["木工", "10"], ["钢筋工", "20"]]
+        second_page = [["混凝土工", "5"], ["架子工", "5"]]
+        self.assertNothing(labour([*breakdown, ["合计", "50"]]))
+        self.assertNothing(labour([*machines, ["合计", "", "240"]]))
+        self.assertNothing(labour([*grouped, ["合计", "43"]]))
+        self.assertNothing(labour(first_page, [*second_page, ["合计", "40"]]))
+        self.assertNothing(labour(first_page, [*second_page, ["合计", "40"]], between="续表1"))
+        self.assertNothing(labour(first_page, [*second_page, ["合计", "10"]]))
+
+        def totals(blocks: list[tuple]) -> list[tuple]:
+            return [(item["column"], item["written"], item["recomputed"], item["rows"]) for item in scan(blocks).candidates]
+
+        self.assertEqual(totals(labour([*breakdown, ["合计", "55"]])), [("人数", "55", "50", ["钢筋工 20", "木工 30"])])
+        self.assertEqual(totals(labour([*machines, ["合计", "12", "240"]])), [("数量", "12", "13", ["塔吊 1 45", "输送泵 2 90", "振捣棒 10 1.5"])])
+        self.assertEqual(totals(labour([*grouped, ["合计", "44"]])), [("人数", "44", "43", ["小计 30", "小计 10", "管理人员 3"])])
+        self.assertEqual(
+            totals(labour(first_page, [*second_page, ["合计", "45"]])),
+            [("人数", "45", "40", ["木工 10", "钢筋工 20", "混凝土工 5", "架子工 5"])],
+        )
+        self.assertEqual(
+            totals(labour([*first_page, ["合计", "30"]], second_page, [["管理人员", "3"], ["合计", "14"]])),
+            [("人数", "14", "13", ["混凝土工 5", "架子工 5", "管理人员 3"])],
+        )
+        self.assertEqual(
+            totals(labour(first_page, [*second_page, ["合计", "40"]], between="注：以下为主体阶段人员。")),
+            [("", "40", "10", ["混凝土工 5", "架子工 5"])],
+        )
+        self.assertEqual(
+            totals(labour(first_page, [["工种", "人数"], *second_page, ["合计", "12"]])),
+            [("人数", "12", "10", ["混凝土工 5", "架子工 5"])],
+        )
+        self.assertEqual(
+            totals(labour(first_page, [["混凝土工", "5", "白班"], ["架子工", "5", "夜班"], ["合计", "12", ""]])),
+            [("", "12", "10", ["混凝土工 5 白班", "架子工 5 夜班"])],
+        )
+
+    def test_material_origins_and_general_remarks_are_not_about_this_site(self) -> None:
+        self.assertNothing([*FACTORY, ("h", 1, "二、材料"), ("p", "细骨料采用江西赣江中砂，含泥量不大于3%。")])
+        self.assertNothing([*FACTORY, ("h", 1, "二、材料"), ("p", "钢筋采用河北产HRB400钢筋。")])
+        self.assertNothing([*FACTORY, ("h", 1, "二、垂直运输"), ("p", "施工电梯适用于高层建筑，本工程采用物料提升机。")])
+        named = scan([
+            *FACTORY, ("h", 1, "二、施工部署"), ("p", "参照江西地区经验组织施工。"), ("p", "本工程各高层同时浇筑。"),
+        ]).candidates
+        self.assertEqual({signature(item) for item in named}, {(KIND_OVERVIEW, "江西"), (KIND_OVERVIEW, "高层")})
+
+    def test_some_unit_project_is_a_general_term(self) -> None:
+        self.assertNothing([
+            *FACTORY, ("h", 1, "二、质量验收"),
+            ("p", "如某单位工程验收不合格，应返工处理后重新验收。"),
+            ("p", "某单位（子单位）工程完工后，由建设单位组织验收。"),
+        ])
+        named = scan([*FACTORY, ("h", 1, "二、质量验收"), ("p", "由某单位负责组织验收。")]).candidates
+        self.assertEqual([signature(item) for item in named], [(KIND_PLACEHOLDER, "某单位")])
+
+
 class CandidateVolumeTests(unittest.TestCase):
     FILLER = "，浇筑前应对模板、钢筋、预埋件进行检查，清除模板内杂物并浇水湿润，确保混凝土浇筑质量符合设计及规范要求"
 
