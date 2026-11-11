@@ -387,16 +387,14 @@ def invoke_openai_http(
 
     429, 5xx and timeouts are retried once, and only when ``RETRY_MIN_REMAINING_S`` of
     the budget (``THINKING_RETRY_MIN_REMAINING_S`` while thinking) is left after the
-    back-off. The key is resolved per call, after the kill switch. ``thinking`` and
-    ``max_tokens`` as in ``settings.resolve_http_call``, which caps ``max_tokens``.
+    back-off. The key is resolved per call, after the kill switch. ``thinking``,
+    ``max_tokens`` and ``timeout_s`` as in ``settings.resolve_http_call``, which caps
+    ``max_tokens``.
     """
 
     ensure_enabled()
-    timeout_s = float(timeout_s)
-    if not math.isfinite(timeout_s):
-        raise ValueError("timeout_s must be finite")
-    deadline = _Deadline(timeout_s)
-    call = resolve_http_call(thinking=thinking, max_tokens=max_tokens)
+    call = resolve_http_call(thinking=thinking, max_tokens=max_tokens, timeout_s=timeout_s)
+    deadline = _Deadline(call.timeout_s)
     thinks = call.thinking != "off"
     params = wire_parameters(json_mode=json_mode, thinking=call.thinking)
     texts = _message_texts(messages)
@@ -425,7 +423,7 @@ def invoke_openai_http(
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "Authorization": f"Bearer {key}",
+        "Authorization": _Secret(f"Bearer {key}"),
     }
     gate = _THINKING_GATE if thinks else _HTTP_GATE
     if not gate.acquire(timeout=max(0.0, deadline.remaining())):
@@ -757,13 +755,22 @@ def _resolve_key(key_resolver: Callable[[], str], backend: str) -> str:
         # Raised outside the except block: the resolver's exception may quote the key
         # and must not ride along as __context__.
         raise HttpBackendError("credentials", redact_secrets(failure))
-    key = str(key or "").strip()
+    key = _Secret(str(key or "").strip())
     if not key:
         raise HttpBackendError("credentials", f"{backend} API key is empty")
     if not key.isascii() or not key.isprintable() or any(char.isspace() for char in key):
         # http.client would echo an invalid header value, key included, in its ValueError.
         raise HttpBackendError("credentials", f"{backend} API key has invalid characters")
     return key
+
+
+class _Secret(str):
+    """A credential whose repr, which debuggers and traceback locals show, hides it."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "'***'"
 
 
 class _Deadline:

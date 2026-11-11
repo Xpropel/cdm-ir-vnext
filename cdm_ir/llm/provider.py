@@ -208,8 +208,8 @@ class LLMProvider:
         ``max``, or ``configured``), ``max_tokens`` and ``timeout_s`` (the whole call,
         counted from here; cache hits are served even when it is spent). What is not
         passed comes from ``settings.resolve_http_call``: a call that passes only a level
-        gets that level's budgets, and a call that passes no level runs at
-        ``CDM_IR_LLM_HTTP_THINKING``, else off. The level is reported as
+        gets that level's budgets, and a call that passes no level runs off; only
+        ``configured`` reads ``CDM_IR_LLM_HTTP_THINKING``. The level is reported as
         ``reasoning_effort`` (``none`` when off). Strict output checks: the whole text
         must be JSON matching ``output_schema``, else ``HttpBackendError``. Image sha256s
         and ``request_identity`` (wire, level, output budget, ...) are folded into the

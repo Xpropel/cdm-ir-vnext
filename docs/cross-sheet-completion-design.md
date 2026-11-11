@@ -406,7 +406,7 @@
 | 3.8 | 提案表加行。通读：选项和被选证据存 `Claim`（`predicate="assist.structure.whole_notes_read"`，`basis="closed_option"`）；代码取出的值存 `PropertyHypothesis`，`subject_ref` 为缺口主体的 Ground 引用。模型提的缺口：`Claim`，`predicate="assist.structure.gap_propose"`，`evidence_refs` 为触发句。指向通查、读适用范围：`Claim`，各自的任务名作 `predicate` |
 | 3.9 | 来源的闭集加一个值 `cross_sheet`（代码从别的图得出，范围已由代码核对）。读取类工具的 `data` 增加 `gaps[]`。`warnings` 增加 `contains_cross_sheet_items`、`contains_conflicts`。`data.assist.status` 增加 `running` |
 | 3.11 | 整张表按本文 3.6 重写：模型调用移到后台任务，超时、规模、限量都变了 |
-| 3.15 | 目标配置：DeepSeek V4.1 Flash（`deepseek-flash`），思考 MAX，输出上限 128K，上下文 1M。智能体会话和工具内部调用都用这一套；工具内部的默认值在集成时切换 |
+| 3.15 | 目标配置：DeepSeek V4.1 Flash（`deepseek-flash`），思考 MAX，输出上限 128K，上下文 1M。智能体会话用这一套（宿主设置）；工具内部调用不统一切换，档位由辅助层按任务声明、每次请求显式传入（见 3.6 表和架构文档 3.15 的 2026-11-11 更新），各任务的最终档位待业主确认 |
 | 3.18 | 成本和耗时按本文 3.1、3.6 重估 |
 | 6.3 WP0-3 | `assist.resolve` 增加输入 `{gap_ids}`，行为改为"读取或提交"；`assist_overlay.read` 支持按缺口编号读；返回值带 `gaps[]` |
 | 6.3 WP1-3 | D1、D2 的几何部分先做成共用的纯函数（本文 X1），编译期和证据索引都调用它。D2 的验收"强度表 8 行全对"不变，另加：P8 单元格的位置、斜线单元格、保护层表表头 |
@@ -437,7 +437,7 @@
 
 | 项 | 原来（关闭思考） | 现在（思考 MAX） | 依据 |
 |---|---|---|---|
-| 模型和档位 | `deepseek-flash`，关闭思考 | `deepseek-flash`（DeepSeek V4.1 Flash），`CDM_IR_LLM_HTTP_THINKING=max` | 业主决定 |
+| 模型和档位 | `deepseek-flash`，关闭思考 | `deepseek-flash`（DeepSeek V4.1 Flash）。档位由辅助层按任务声明，每次请求显式传 `thinking`、`max_tokens`、`timeout_s`：跨图通读和裁决用 `max`；封闭选择、条款拆分、表格转写用 `off`。不靠环境变量：`CDM_IR_LLM_HTTP_THINKING` 只影响显式传 `thinking="configured"` 的调用，桥接进程里不要设。智能体会话的思考 MAX 是宿主里的设置，与这里无关 | 模型：业主决定。档位：实测方向，各任务的最终档位待业主确认 |
 | 单次输出上限 | 4,096 | 131,072 | 单次最多用到 54,760 |
 | 模型调用在哪里跑 | `assist.resolve` 的工具调用内 | 后台任务。`assist.resolve` 只读取或提交 | 单次中位 115 秒，工具超时 60 秒 |
 | 单次 HTTP 超时 | `min(20 秒, 剩余时间)` | 600 秒；环境变量可调，硬上限 900 秒 | 最长 314.5 秒，留一倍余量 |

@@ -5,18 +5,17 @@ call may pass all three (``LLMProvider.complete(thinking=..., max_tokens=..., ti
 or the ``LLMRequest`` fields); ``resolve_http_call`` fills in the rest on every call:
 
 Level
-    ``off``, ``low``, ``high`` or ``max`` as passed. A call that passes none runs at
-    ``CDM_IR_LLM_HTTP_THINKING``, else ``off``. ``configured`` runs at that variable, else
-    ``DEFAULT_HTTP_THINKING``. Other values raise ``ValueError`` when the call is made; at
-    import an invalid variable only logs a warning.
-Budgets of a call that passes ``low``, ``high`` or ``max``
+    ``off``, ``low``, ``high`` or ``max`` as passed; a call that passes none runs ``off``.
+    ``configured`` runs at ``CDM_IR_LLM_HTTP_THINKING``, else ``DEFAULT_HTTP_THINKING``; no
+    other call reads that variable. Other values, and an invalid variable under
+    ``configured``, raise ``ValueError`` when the call is made.
+Budgets of a call that runs at ``low``, ``high`` or ``max``, passed or configured
     ``HTTP_THINKING_MAX_TOKENS[level]`` and ``HTTP_THINKING_TIMEOUT_S[level]``, overridden per
     level by ``CDM_IR_LLM_HTTP_MAX_TOKENS_<LEVEL>`` and ``CDM_IR_LLM_HTTP_TIMEOUT_S_<LEVEL>``
     (e.g. ``CDM_IR_LLM_HTTP_TIMEOUT_S_MAX=600``).
-Budgets of any other call (``off``, no level, ``configured``)
-    ``CDM_IR_LLM_HTTP_MAX_TOKENS`` and ``CDM_IR_LLM_HTTP_TIMEOUT_S``, else the defaults of the
-    level it runs at; for ``off`` those are ``DEFAULT_HTTP_MAX_TOKENS`` and
-    ``DEFAULT_HTTP_TIMEOUT_S``.
+Budgets of a call that runs ``off``
+    ``CDM_IR_LLM_HTTP_MAX_TOKENS`` and ``CDM_IR_LLM_HTTP_TIMEOUT_S``, else
+    ``DEFAULT_HTTP_MAX_TOKENS`` and ``DEFAULT_HTTP_TIMEOUT_S``.
 
 Output budgets are capped at ``HTTP_MAX_TOKENS_LIMIT``, timeouts from the environment at
 ``HTTP_TIMEOUT_LIMIT_S``. Reasoning tokens are spent from the output budget, and a call that
@@ -53,15 +52,13 @@ so the review's checklist for the switch stands as:
    apart from the cache.
 5. Callers that pass neither ``thinking`` nor ``timeout_s`` (eight in the compile pipeline,
    ``context/query.py`` among them) stay off with 4096 tokens and 20 s. Only
-   ``CDM_IR_LLM_HTTP_THINKING`` in their process environment changes them.
+   ``CDM_IR_LLM_HTTP_MAX_TOKENS`` and ``CDM_IR_LLM_HTTP_TIMEOUT_S`` change their budgets.
 6. Thinking calls have their own request slots and retry floor (``backends/openai_http.py``).
 7. This note.
 """
 
 from __future__ import annotations
 
-import functools
-import logging
 import math
 import operator
 import os
@@ -120,7 +117,6 @@ DEFAULT_HTTP_MAX_TOKENS = 4096
 DEFAULT_HTTP_TIMEOUT_S = 20.0
 DEFAULT_HTTP_THINKING_CONCURRENCY = 6
 _CONCURRENCY_CEILING = 32
-_LOGGER = logging.getLogger(__name__)
 
 
 def normalize_backend(value: str) -> str:
@@ -161,18 +157,8 @@ def default_reasoning(backend: str) -> str:
     if backend == "cursor":
         return CURSOR_REASONING_EFFORT
     if backend == DEEPSEEK_BACKEND:
-        try:
-            level = resolve_http_thinking()
-        except ValueError as error:
-            _warn_once(f"{error}; HTTP calls without an explicit level fail until it is fixed")
-            level = "off"
-        return http_reasoning_effort(level)
+        return DEEPSEEK_REASONING_EFFORT
     return CODEX_REASONING_EFFORT
-
-
-@functools.cache
-def _warn_once(message: str) -> None:
-    _LOGGER.warning("%s", message)
 
 
 def http_reasoning_effort(thinking: str) -> str:
@@ -299,16 +285,15 @@ def resolve_http_call(
     """Fill in what a call leaves out, as the module docstring describes."""
 
     level = resolve_http_thinking(thinking)
-    named = level != "off" and thinking is not None and not _asks_for_configured(thinking)
     return HttpCallSettings(
         thinking=level,
         max_tokens=(
-            _default_max_tokens(level, named=named)
+            _default_max_tokens(level)
             if max_tokens is None
             else _checked_max_tokens(max_tokens)
         ),
         timeout_s=(
-            _default_timeout(level, named=named)
+            _default_timeout(level)
             if timeout_s is None
             else _checked_timeout(timeout_s)
         ),
@@ -347,44 +332,41 @@ def normalize_http_thinking(value: str) -> str:
 
 
 def resolve_http_thinking(thinking: str | None = None) -> str:
-    """The level of a call that passes ``thinking`` (``None``: it passes none)."""
+    """The level of a call that passes ``thinking`` (``None``: it passes none and runs off)."""
 
-    configured = _asks_for_configured(thinking)
-    if thinking is not None and not configured:
+    if thinking is None:
+        return "off"
+    if not _asks_for_configured(thinking):
         return normalize_http_thinking(thinking)
+    # Only "configured" reads the variable: the desktop app hands its whole environment to
+    # the bridge, so a level set there for one caller would reach every call in the process.
     raw = os.environ.get(HTTP_THINKING_ENVIRONMENT_VARIABLE, "").strip()
-    if raw:
-        if raw.lower() not in HTTP_THINKING_LEVELS:
-            raise ValueError(
-                f"{HTTP_THINKING_ENVIRONMENT_VARIABLE}={raw!r} is not one of "
-                + ", ".join(HTTP_THINKING_LEVELS)
-            )
-        return raw.lower()
-    return normalize_http_thinking(DEFAULT_HTTP_THINKING) if configured else "off"
+    if not raw:
+        return normalize_http_thinking(DEFAULT_HTTP_THINKING)
+    if raw.lower() not in HTTP_THINKING_LEVELS:
+        raise ValueError(
+            f"{HTTP_THINKING_ENVIRONMENT_VARIABLE}={raw!r} is not one of "
+            + ", ".join(HTTP_THINKING_LEVELS)
+        )
+    return raw.lower()
 
 
 def _asks_for_configured(thinking: object) -> bool:
     return isinstance(thinking, str) and thinking.strip().lower() == HTTP_THINKING_CONFIGURED
 
 
-def _default_max_tokens(level: str, *, named: bool) -> int:
-    if not named:
-        value = _environment_max_tokens(HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE)
-        if value is not None:
-            return value
+def _default_max_tokens(level: str) -> int:
     if level == "off":
-        return DEFAULT_HTTP_MAX_TOKENS
+        value = _environment_max_tokens(HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE)
+        return DEFAULT_HTTP_MAX_TOKENS if value is None else value
     value = _environment_max_tokens(_level_variable(HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE, level))
     return HTTP_THINKING_MAX_TOKENS[level] if value is None else value
 
 
-def _default_timeout(level: str, *, named: bool) -> float:
-    if not named:
-        value = _environment_seconds(HTTP_TIMEOUT_ENVIRONMENT_VARIABLE)
-        if value is not None:
-            return value
+def _default_timeout(level: str) -> float:
     if level == "off":
-        return DEFAULT_HTTP_TIMEOUT_S
+        value = _environment_seconds(HTTP_TIMEOUT_ENVIRONMENT_VARIABLE)
+        return DEFAULT_HTTP_TIMEOUT_S if value is None else value
     value = _environment_seconds(_level_variable(HTTP_TIMEOUT_ENVIRONMENT_VARIABLE, level))
     return HTTP_THINKING_TIMEOUT_S[level] if value is None else value
 
@@ -421,6 +403,8 @@ def _checked_max_tokens(value: int) -> int:
 
 
 def _checked_timeout(value: float) -> float:
+    if isinstance(value, bool):
+        raise TypeError("timeout_s must be a number")
     seconds = float(value)
     if not math.isfinite(seconds):
         raise ValueError("timeout_s must be finite")
