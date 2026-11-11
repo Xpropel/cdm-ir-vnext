@@ -30,7 +30,11 @@ AXIS_EMPTY_RECOVERY = (
 def extract_executors(
     index: Any | None = None,
     intake_port: Any | None = None,
+    *,
+    compiler_outputs_dir: Any | None = None,
+    assist_overlay: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
+    from cdm_ir.capabilities.column_slab_tools import COLUMN_EXTRACTOR_ID
     from cdm_ir.capabilities.intake_tools import (
         NullIntakeCatalogPort,
         make_region_extractor_executor,
@@ -45,6 +49,7 @@ def extract_executors(
     from cdm_ir.capabilities.identity_tools import identity_executors
     from cdm_ir.capabilities.p1_extractors import p1_executors
 
+    column_slab = column_slab_executors(compiler_outputs_dir, assist_overlay=assist_overlay)
     return {
         "ground.search_text": make_search_text_executor(index),
         "extract.axis_grid": make_axis_grid_executor(index, intake_port=port),
@@ -53,7 +58,34 @@ def extract_executors(
         "extract.title_block_extractor": make_title_block_extractor_executor(port),
         "extract.structure_specialist_ground": make_structure_specialist_ground_executor(port),
         **identity_executors(port),
-        **p1_executors(port),
+        **p1_executors(port, section_rows=column_slab[COLUMN_EXTRACTOR_ID]),
+        **column_slab,
+    }
+
+
+def column_slab_executors(
+    compiler_outputs_dir: Any | None = None,
+    *,
+    assist_overlay: Any | None = None,
+) -> dict[str, Callable[..., Any]]:
+    """``extract.column_extractor`` and ``extract.slab_extractor`` on one sheet port.
+
+    Without compiler outputs both stay enabled and answer ``precondition_missing``.
+    ``assist_overlay`` is the read-only proposal reader, never a model runner.
+    """
+
+    from cdm_ir.capabilities.column_slab_tools import (
+        COLUMN_EXTRACTOR_ID,
+        SLAB_EXTRACTOR_ID,
+        make_column_extractor_executor,
+        make_slab_extractor_executor,
+    )
+    from cdm_ir.capabilities.sheet_entities import CompilerSheetEntityPort
+
+    port = CompilerSheetEntityPort(compiler_outputs_dir) if compiler_outputs_dir else None
+    return {
+        COLUMN_EXTRACTOR_ID: make_column_extractor_executor(port, assist_overlay=assist_overlay),
+        SLAB_EXTRACTOR_ID: make_slab_extractor_executor(port, assist_overlay=assist_overlay),
     }
 
 

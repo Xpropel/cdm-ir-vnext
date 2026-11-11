@@ -3128,21 +3128,63 @@
     },
     {
       "capability_id": "extract.column_extractor",
-      "purpose": "extract column outlines from Ground",
-      "enabled": false,
+      "purpose": "read structural columns from the column plans and column schedules: column instances (outline, mark, section in mm, axis position, level range, agreement with the schedule), schedule rows and column types; writes column_instance / schedule_row facts whose fact_ref evidence tools can box on the drawing; 每页 limit 默认 20 条、最多 40 条，超出按 40 返回，翻页用 page；fact_refs 每次最多 40 个，超出只展开前 40 个",
+      "enabled": true,
       "disposition": "llm",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "drawing_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "图号（如 08/33）或内部 id；不给 = 全部柱平面图和柱表图"
+          },
+          "mark": {
+            "type": "string",
+            "minLength": 1,
+            "description": "柱号，按规范化编号精确匹配（KZ-1 不匹配 KZ-10）"
+          },
+          "elevation_m": {
+            "type": "number",
+            "description": "只要标高范围包含该值（米，容差 1 mm）的柱实例、柱类型或柱表行"
+          },
+          "level": {
+            "type": "string",
+            "minLength": 1,
+            "description": "标高名称端点，如 基础顶面、主屋面；按名称精确比较，不合并写法不同的名称；查询范围内没有这个名称时，警告里列出已有的名称"
+          },
+          "result_kind": {
+            "type": "string",
+            "enum": [
+              "instances",
+              "types",
+              "schedule_rows"
+            ],
+            "description": "instances（默认，平面上的每根柱）| types（柱号 × 标高段）| schedule_rows（柱表行）"
+          },
+          "include_geometry": {
+            "type": "boolean",
+            "description": "默认 false；true 时附轮廓点串（bbox 与轴号总会给出）"
+          },
           "fact_refs": {
             "type": "array",
             "items": {
               "type": "string",
               "minLength": 1
             },
-            "uniqueItems": true
+            "uniqueItems": true,
+            "description": "只展开这些事实（本工具返回过的 fact_ref），最多 40 个；给了就忽略其余过滤条件"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "每页默认 20 条、最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -3342,6 +3384,42 @@
               },
               "discipline_counts": {
                 "type": "object"
+              },
+              "result_kind": {
+                "type": "string"
+              },
+              "counts": {
+                "type": "object"
+              },
+              "conflicts": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "assist": {
+                "type": "object"
+              },
+              "drawings": {
+                "type": "object"
+              },
+              "missing_refs": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "unexpanded_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "elevation_undetermined": {
+                "type": "object"
+              },
+              "write": {
+                "type": "object"
               }
             }
           },
@@ -3513,12 +3591,12 @@
           }
         }
       },
-      "l2_hint": "",
+      "l2_hint": "# when_to_use\n用户问平面上的柱（柱号、截面、在哪条轴线、标高段、和柱表是否一致）、柱表行或柱类型时调用；审查问题要把某根柱或某条柱表行框在图上时，先用它取 fact_ref。方案问答和审查里先用 plan.search / plan.read 取方案原文，再用本工具取图纸事实与 fact_ref，只作核对和证据。result_kind：instances（默认，平面上的每根柱）、types（柱号 × 标高段汇总）、schedule_rows（柱表行）。drawing_id 写图号如 08/33，不给就是全部柱平面图和柱表图；mark 按规范化柱号精确匹配（KZ-1 不匹配 KZ-10）；按数值查标高用 elevation_m，按名称查用 level（如 基础顶面）。每页 limit 默认 20、最多 40（传更大值按 40 返回），翻页用 page；fact_refs 每次最多 40 个，只展开本工具返回过的事实，给了就忽略其余过滤条件。本工具会把读到的事实写入 Ground，内容没变的复用原修订，第一次调用可能要等十几秒。引用：把卡片的 fact_ref（带 @修订号）写进 review.findings.record 的 evidence.fact_refs，drawing_id 用卡片的 drawing，构件出现在几张图上就每张图各写一项；柱表行框在它所在的柱表图上。结果说明：unresolved_levels 列出只写了名称的标高端点（如 楼梯屋面），规则没定出它对应的标高，数值可能写在别的图上；conflicts 和 mark_alias_conflict 列出两侧说法（如平面 LZ-36 对柱表 KZ-36）；卡片标 not_refreshed 表示那张图本次读不到，给的是 Ground 里的当前修订；warnings 里的 not_written 表示还有事实没写入也没列出；fact_refs 展开时 missing_refs 的 superseded_moved / superseded_unverified 表示该修订已指向别处的构件，要按图号和柱号重新查询取得新的 fact_ref，revision_not_found 表示没有这个修订，retired 表示已撤回。\n\n# do_not\n不要替名称标高（基础顶面、楼梯屋面等）填数值，也不要说图纸没给数值；照实说「柱表写的是〈名称〉，本工具未定出对应标高」。冲突照实报告两侧，不要合并、不要选一边。不要把柱表行抄到平面，不要给无号柱补号。not_refreshed、not_written 的内容不要说成本次读到的。superseded_moved 时不要改用该键的当前修订。不要为统计而逐页翻完全部结果，用 data.counts。不要把 provenance 为 llm_assisted 的字段当图纸事实。不要拿本工具的结果代替方案原文作答。",
       "timeout_seconds": 30,
-      "read_only": true,
-      "concurrency_safe": true,
+      "read_only": false,
+      "concurrency_safe": false,
       "idempotent": true,
-      "concurrency": "parallel"
+      "concurrency": "exclusive"
     },
     {
       "capability_id": "extract.column_schedule_table",
@@ -3920,7 +3998,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问 KZ 截面、柱表行、标高段、配筋原文时，直接调本能力。ok 信封含 mark / section / elevation_range。没有柱号就不是身份行。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止把表行抄到平面。禁止就近给 B01 无号柱补号。柱涂黑是院内方言，不升格身份。",
+      "l2_hint": "# when_to_use\n用户问 KZ 截面、柱表行、标高段、配筋原文时，直接调本能力。ok 信封含 mark / section / elevation_range。没有柱号就不是身份行。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。图上是截面大样式柱表（没有行列式柱表）时，返回的是 extract.column_extractor 读出的柱表行（data.source 为 section_detail），fact_ref 也是它写的；行上没有 fact_ref 时，要引用或画框先调 extract.column_extractor（result_kind=schedule_rows）。\n\n# do_not\n禁止把表行抄到平面。禁止就近给无号柱补号。柱涂黑是院内方言，不升格身份。名称标高（unresolved_levels）不要自行填数。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -9509,21 +9587,67 @@
     },
     {
       "capability_id": "extract.slab_extractor",
-      "purpose": "extract slabs",
-      "enabled": false,
+      "purpose": "read slabs from the slab plans and the foundation sheets: sheet-note defaults and exceptions (thickness, top elevation), slab panels between beams (slab / void / unresolved with cues, thickness, top elevation, rebar texts) and marked slabs such as rafts across sheets; writes slab_field / slab_panel / slab_instance facts whose fact_ref evidence tools can box on the drawing; 每页 limit 默认 20 条、最多 40 条，超出按 40 返回，翻页用 page；fact_refs 每次最多 40 个，超出只展开前 40 个",
+      "enabled": true,
       "disposition": "llm",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "drawing_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "图号（如 19/33）或内部 id；不给 = 全部板平面图和带编号板的基础图"
+          },
+          "mark": {
+            "type": "string",
+            "minLength": 1,
+            "description": "板号（如 BPB01），按规范化编号精确匹配"
+          },
+          "elevation_m": {
+            "type": "number",
+            "description": "只要板面标高为该值（米，容差 1 mm；区间则包含该值）的结果"
+          },
+          "result_kind": {
+            "type": "string",
+            "enum": [
+              "fields",
+              "panels",
+              "instances"
+            ],
+            "description": "fields（默认，每个板平面的说明默认值与例外）| panels（板区格）| instances（有编号的板）"
+          },
+          "classification": {
+            "type": "string",
+            "enum": [
+              "slab",
+              "void",
+              "unresolved"
+            ],
+            "description": "只用于 panels：slab | void | unresolved"
+          },
+          "include_geometry": {
+            "type": "boolean",
+            "description": "默认 false；true 时附轮廓点串（bbox 与轴线区间总会给出），此时板区格每页最多 30 条"
+          },
           "fact_refs": {
             "type": "array",
             "items": {
               "type": "string",
               "minLength": 1
             },
-            "uniqueItems": true
+            "uniqueItems": true,
+            "description": "只展开这些事实（本工具返回过的 fact_ref），最多 40 个；给了就忽略其余过滤条件"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "每页默认 20 条、最多 40 条，超出按 40 返回"
           }
         }
       },
@@ -9723,6 +9847,42 @@
               },
               "discipline_counts": {
                 "type": "object"
+              },
+              "result_kind": {
+                "type": "string"
+              },
+              "counts": {
+                "type": "object"
+              },
+              "conflicts": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "assist": {
+                "type": "object"
+              },
+              "drawings": {
+                "type": "object"
+              },
+              "missing_refs": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "unexpanded_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "elevation_undetermined": {
+                "type": "object"
+              },
+              "write": {
+                "type": "object"
               }
             }
           },
@@ -9894,12 +10054,12 @@
           }
         }
       },
-      "l2_hint": "",
+      "l2_hint": "# when_to_use\n用户问板厚、板面标高、哪里是洞口或楼梯间、某个区格的配筋，或问有编号的板（如筏板 BPB01 的厚度、板底和板面标高、混凝土、抗渗等级）时调用；审查问题要把板区格或编号板框在图上时，先用它取 fact_ref。方案问答和审查里先用 plan.search / plan.read 取方案原文，再用本工具取图纸事实与 fact_ref，只作核对和证据。result_kind：fields（默认，每张板图一条：说明里的默认板厚、默认板面标高、例外条款和区格计数）、panels（板区格，可用 classification 只看 slab / void / unresolved）、instances（有编号的板）。板图上没有板号时先看 fields；区格的 thickness_basis / top_basis 为 sheet_note_default 表示数值取自说明默认值（见 data.card_defaults），pending 表示有例外条款没在图上定位、数值仍按默认。问 BPB01 用 mark=BPB01、result_kind=instances，卡片的 occurrences 列出它出现的每张图。drawing_id 写图号如 19/33，不给就是全部板图和带编号板的基础图。每页 limit 默认 20、最多 40（传更大值按 40 返回；include_geometry 为 true 时区格每页最多 30），翻页用 page；fact_refs 每次最多 40 个，只展开本工具返回过的事实。本工具会把读到的事实写入 Ground，第一次调用可能要等十几秒。引用：fact_ref（带 @修订号）写进 review.findings.record 的 evidence.fact_refs；构件出现在几张图上就每张图各写一项（如 BPB01 在 05/33 和 06/33 各写一项，同一个 fact_ref）；编号板每张图只写它这一个 fact_ref，不要把 plan.locate 的说明文字候选叠进同一项。unit_unresolved、subview_grid_unresolved 表示那张图分不出区格，改看 fields。not_refreshed、not_written、superseded_moved、revision_not_found 的含义与 extract.column_extractor 相同。\n\n# do_not\nvalue_conflict（如 BPB01 抗渗等级 P6 与 P8）照实报告两种说法，不要选一边。不要把说明默认值说成图上逐格标注的值，不要替 pending 的例外条款猜范围。没有板号的区格不要编号。superseded_moved 时不要改用该键的当前修订，按图号重新查询。不要为统计逐页翻完全部区格，用 summary 和 data.counts。不要拿本工具的结果代替方案原文作答。",
       "timeout_seconds": 30,
-      "read_only": true,
-      "concurrency_safe": true,
+      "read_only": false,
+      "concurrency_safe": false,
       "idempotent": true,
-      "concurrency": "parallel"
+      "concurrency": "exclusive"
     },
     {
       "capability_id": "extract.storey_elevation_system",
@@ -16722,7 +16882,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、带单位尺寸等，≤200 字），二者至少一个；可选 drawing_ids、limit（默认 10，最多 20，传更大值按 20 返回）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]。只按具体字面量（C35、P6、BPB01、600mm、-3.100m 等）和专业术语对应，裸数字不算；同一图同一行文字只给一条（handles 已合并）。排序：有 handle 且术语/构件号命中的在前，其次有 handle 的字面量命中，再次无 handle 的术语命中；无 handle 的纯字面量命中只在别无候选时给出。match=term 为与方案段共享构件号或专业术语（可能同时命中数值），literal 为只命中编号/带单位数值。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选或 review.drawing_evidence_for_plan 返回的 handles / fact_refs 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
+      "l2_hint": "# when_to_use\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、带单位尺寸等，≤200 字），二者至少一个；可选 drawing_ids、limit（默认 10，最多 20，传更大值按 20 返回）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]。只按具体字面量（C35、P6、BPB01、600mm、-3.100m 等）和专业术语对应，裸数字不算；同一图同一行文字只给一条（handles 已合并）。排序：有 handle 且术语/构件号命中的在前，其次有 handle 的字面量命中，再次无 handle 的术语命中；无 handle 的纯字面量命中只在别无候选时给出。match=term 为与方案段共享构件号或专业术语（可能同时命中数值），literal 为只命中编号/带单位数值。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选、review.drawing_evidence_for_plan 返回的 handles / fact_refs，以及柱、板区格、编号板（如 BPB01）用 extract.column_extractor / extract.slab_extractor 取的 fact_ref 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,

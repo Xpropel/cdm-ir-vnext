@@ -6,7 +6,9 @@
     "Ask 轴网几乘几 → call extract.axis_grid then answer from envelope data.grid / labels; do not measure.",
     "Ask KL/WKL/L 梁与截面 → this turn MUST call extract.pingfa_beam_mark before any answer; then use envelope items (mark, section_mm, span_count). Snapshot plan_param is not drawing evidence; a source disclaimer is not an answer.",
     "Ask 各层层高 / 建筑和结构是否一致 → call extract.storey_elevation_system; 转述 sides 与 discrepancies，禁止取平均或取一侧当真值。",
-    "Ask KZ 截面 / 柱表 → call extract.column_schedule_table then answer from envelope items (mark, section, elevation_range); 不要抄到平面。"
+    "Ask KZ 截面 / 柱表 → call extract.column_schedule_table then answer from envelope items (mark, section, elevation_range); 不要抄到平面。",
+    "Ask 平面上的柱（位置、截面、标高段、与柱表是否一致）→ call extract.column_extractor (result_kind instances / types / schedule_rows); cite the card fact_ref; 名称标高规则没定出数值就保持未解，不要填数，也不要说图纸没给数值。",
+    "Ask 板厚 / 板面标高 / 洞口 / 编号板（如筏板 BPB01）→ call extract.slab_extractor (fields by default; panels; instances with mark); 说明默认值与逐格标注分开说，取值冲突两侧照实报告。"
   ],
   "required_evidence": ["plan region", "referenced geometry facts"],
   "allowed_capabilities": [
@@ -20,6 +22,7 @@
     "extract.column_schedule_table",
     "extract.section_index_reconcile",
     "extract.column_extractor",
+    "extract.slab_extractor",
     "compute.measure_distance",
     "workspace.compose",
     "governance.validate",

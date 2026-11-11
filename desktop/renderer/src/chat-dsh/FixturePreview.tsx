@@ -288,12 +288,12 @@ export const CHAT_TOOLS_FIXTURE_EVENTS: DshEvent[] = [
   {
     type: "user/message",
     seq: 16,
-    data: { turn: 3, content: [{ type: "text", text: "调用 extract.column_extractor" }], source: { kind: "user" } },
+    data: { turn: 3, content: [{ type: "text", text: "调用 extract.beam_extractor" }], source: { kind: "user" } },
   },
   {
     type: "tool/call",
     seq: 17,
-    data: { turn: 3, callId: "call-stub", name: "extract.column_extractor", arguments: "{}" },
+    data: { turn: 3, callId: "call-stub", name: "extract.beam_extractor", arguments: "{}" },
   },
   {
     type: "tool/result",
@@ -301,23 +301,23 @@ export const CHAT_TOOLS_FIXTURE_EVENTS: DshEvent[] = [
     data: {
       turn: 3,
       callId: "call-stub",
-      name: "extract.column_extractor",
+      name: "extract.beam_extractor",
       isError: false,
       content: [{
         type: "text",
         text: envelopeText({
           ok: false,
           status: "error",
-          capability_id: "extract.column_extractor",
-          summary: "extract.column_extractor 失败：本波未启用。",
+          capability_id: "extract.beam_extractor",
+          summary: "extract.beam_extractor 失败：本波未启用 extract.beam_extractor。",
           data: null,
           counts: { returned: 0, truncated: false },
           error: {
             code: "not_enabled",
-            message: "capability is not enabled: extract.column_extractor",
-            recovery_hint: "本波未启用 extract.column_extractor。轴网用 extract.axis_grid；页/区/图签用 extract.sheet_census / extract.region_extractor / extract.title_block_extractor。不要重试同一 stub。",
+            message: "本波未启用 extract.beam_extractor。",
+            recovery_hint: "extract.beam_extractor 本波未启用，梁抽取尚未点亮。梁网位置用 extract.axis_grid；所在区用 extract.region_extractor。",
           },
-        }, "本波未启用 extract.column_extractor。轴网用 extract.axis_grid；页/区/图签用 extract.sheet_census / extract.region_extractor / extract.title_block_extractor。不要重试同一 stub。"),
+        }, "extract.beam_extractor 本波未启用，梁抽取尚未点亮。梁网位置用 extract.axis_grid；所在区用 extract.region_extractor。"),
       }],
     },
   },

@@ -36,14 +36,18 @@ def build_ground_index(
 def update_ground_index(
     ground_jsonl: str | Path,
     database_path: str | Path,
+    *,
+    rebuild: bool = True,
 ) -> dict[str, Any]:
     """Index only the records appended since the index was last built or updated.
 
     Valid only while the stream still starts with exactly the bytes the index
     covers (checked against the stored SHA-256); a missing or older index, a
     schema/policy/resource change, or a shrunk or rewritten stream falls back
-    to the full rebuild. The tail is inserted in one transaction, so readers
-    see all of the appended facts or none of them.
+    to the full rebuild. With ``rebuild=False`` that rebuild is not run: the
+    index is left as it is and the mode is ``rebuild_required``. The tail is
+    inserted in one transaction, so readers see all of the appended facts or
+    none of them.
     """
 
     ground, database = _resolve_paths(ground_jsonl, database_path)
@@ -53,8 +57,29 @@ def update_ground_index(
             summary = _append_to_index(ground, database, end)
             if summary is not None:
                 return summary
+        if not rebuild:
+            return {"mode": "rebuild_required", "indexed_facts": 0}
         summary = _rebuild(ground, database, end)
         return {**summary, "mode": "full", "indexed_facts": summary["facts"]}
+
+
+def indexed_ground_bytes(database_path: str | Path) -> int | None:
+    """How many leading bytes of the Ground stream the index covers; None when it cannot tell."""
+
+    database = Path(database_path).expanduser().resolve()
+    if not database.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
+            row = connection.execute(
+                "SELECT value FROM metadata WHERE key = ?", (INDEXED_BYTES_KEY,)
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    try:
+        return int(row[0]) if row is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _resolve_paths(

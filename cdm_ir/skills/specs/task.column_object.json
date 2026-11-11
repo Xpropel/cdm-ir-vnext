@@ -6,7 +6,7 @@
   "applies_to": {"disciplines": ["structure"]},
   "instructions": [
     "Compose column drafts from imported Ground, measured distances, and object cards.",
-    "The column extractor may be granted but not enabled; do not invent outlines."
+    "Take column outlines, marks, sections and level ranges from extract.column_extractor and cite its fact_ref; when it returns nothing for a column, keep the column unknown and do not invent outlines."
   ],
   "required_evidence": ["column identity or explicit unresolved identity"],
   "allowed_capabilities": [

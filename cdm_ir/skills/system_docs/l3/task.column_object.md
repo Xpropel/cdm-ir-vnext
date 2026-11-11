@@ -6,7 +6,7 @@
 
 # typical_sequence
 1. ground.search_text / ground.query 钉柱号
-2. extract.column_extractor 未启用；失败则 unknown，不编轮廓
+2. extract.column_extractor 取柱轮廓、柱号、截面与标高段，引用卡片 fact_ref；查不到或失败则 unknown，不编轮廓
 3. compute.measure_distance；view.object.card
 4. workspace.compose
 5. 需要底图：ui.catalog.sheets → ui.show_sheet

@@ -42,6 +42,8 @@ LIVE_EXTRACT = frozenset({
     "extract.column_schedule_table",
     "extract.door_window_schedule_extractor",
     "extract.section_index_reconcile",
+    "extract.column_extractor",
+    "extract.slab_extractor",
 })
 
 ENVELOPE_SCHEMA: dict[str, Any] = {
@@ -290,10 +292,6 @@ _STUB_RECOVERY: dict[str, str] = {
     "extract.axis_extractor": (
         "extract.axis_extractor 本波未启用。轴网请用 extract.axis_grid，不要重试本 stub。"
     ),
-    "extract.column_extractor": (
-        "extract.column_extractor 本波未启用，柱轮廓尚未点亮。"
-        "先 extract.sheet_census 认页，再用 extract.axis_grid 钉位置。不要重试本 stub。"
-    ),
     "extract.table_extractor": (
         "extract.table_extractor 本波未启用。"
         "表格所在页/区用 extract.sheet_census / extract.region_extractor；"
@@ -343,10 +341,6 @@ _STUB_RECOVERY: dict[str, str] = {
         "竖向体系用 extract.storey_elevation_system；认页用 extract.sheet_census。"
         "冲突只转述 discrepancy。不要重试本 stub。"
     ),
-    "extract.slab_extractor": (
-        "extract.slab_extractor 本波未启用，板抽取尚未点亮。"
-        "板所在梁架用 extract.axis_grid；所在区用 extract.region_extractor。"
-    ),
     "extract.beam_extractor": (
         "extract.beam_extractor 本波未启用，梁抽取尚未点亮。"
         "梁网位置用 extract.axis_grid；所在区用 extract.region_extractor。"
@@ -357,7 +351,8 @@ _STUB_RECOVERY: dict[str, str] = {
     ),
     "extract.structure_schedule_row_extractor": (
         "extract.structure_schedule_row_extractor 本波未启用。"
-        "柱表身份行用 extract.column_schedule_table；表区用 extract.region_extractor。"
+        "柱表身份行用 extract.column_schedule_table 或 extract.column_extractor"
+        "（result_kind=schedule_rows）；表区用 extract.region_extractor。"
         "禁止抄到平面。不要重试本 stub。"
     ),
     "extract.wall_leaf_extractor": (
@@ -441,8 +436,8 @@ _RECOVERY = {
     "scope_denied": "换到当前会话页的 fact_ref，或先提取再引用新写出的 ref。",
     "precondition_missing": "先确认 Ground 索引、画布连接或编译目录等前置条件。",
     "not_enabled": (
-        "本波未启用该抽取。轴网用 extract.axis_grid；"
-        "页/区/图签用 extract.sheet_census / extract.region_extractor / "
+        "本波未启用该抽取。轴网用 extract.axis_grid；柱和板用 extract.column_extractor / "
+        "extract.slab_extractor；页/区/图签用 extract.sheet_census / extract.region_extractor / "
         "extract.title_block_extractor。不要重试同一 stub。"
     ),
     "not_authorized": "不要再调此工具。改用宪法内能力。",
@@ -897,7 +892,8 @@ def stub_recovery(capability_id: str) -> str:
     return (
         f"本波未启用 {ident or '该能力'}。"
         "轴网用 extract.axis_grid；页/区/图签用 extract.sheet_census / "
-        "extract.region_extractor / extract.title_block_extractor；构件抽取尚未点亮。"
+        "extract.region_extractor / extract.title_block_extractor；柱和板用 "
+        "extract.column_extractor / extract.slab_extractor，其余构件抽取尚未点亮。"
     )
 
 
@@ -2044,10 +2040,58 @@ def _refine_column_schedule_table(raw: dict[str, Any]) -> dict[str, Any]:
         )
     sample = next((item.get("mark") for item in items if item.get("mark")), "")
     extra = f"，例如 {sample}" if sample else ""
+    if raw.get("source") == "section_detail":
+        return _wrap_section_detail_schedule(data, raw, refs=refs, warnings=warnings, extra=extra)
     return _wrap_identity(
         "extract.column_schedule_table",
         f"柱表身份行 {parsed} 条{extra}。禁止抄到平面。",
         data, raw, refs=refs, warnings=warnings,
+    )
+
+
+def _wrap_section_detail_schedule(
+    data: dict[str, Any],
+    raw: Mapping[str, Any],
+    *,
+    refs: Mapping[str, Any],
+    warnings: list[str],
+    extra: str,
+) -> dict[str, Any]:
+    """Rows of section-detail column schedules, read and written by ``extract.column_extractor``
+    (the only producer of those ``schedule_row`` facts): its refs are cited, never re-stamped."""
+
+    capability_id = "extract.column_schedule_table"
+    producer = str(raw.get("producer") or "extract.column_extractor")
+    data["source"] = "section_detail"
+    page, truncated = _identity_page(raw, data)
+    returned = len(data["items"])
+    summary = f"柱表行 {data['count']} 条（截面大样式柱表，由 {producer} 读出{extra}）。禁止抄到平面。"
+    next_hints: list[Mapping[str, Any]] = []
+    uncited = sum(1 for item in data["items"] if not item.get("fact_ref"))
+    if uncited:
+        args: dict[str, Any] = {"result_kind": "schedule_rows"}
+        if raw.get("drawing_id"):
+            args["drawing_id"] = str(raw["drawing_id"])
+        warnings = [*warnings, (
+            f"uncited_rows：本页 {uncited} 条柱表行还没有被 {producer} 写入 Ground，没有 fact_ref；"
+            f"要引用或画框，先调 {producer}（result_kind=schedule_rows），再引用它返回的 fact_ref。"
+        )]
+        next_hints.append({"tool": producer, "why": "写入本页没有 fact_ref 的柱表行，之后才能引用或画框", "args": args})
+    next_hints.extend(_HINTS_OK[capability_id])
+    counts = empty_counts(total=data["count"], returned=returned, truncated=truncated)
+    provenance = {
+        "producer": producer, "producer_version": str(raw.get("producer_version") or "1.0.0"),
+    } if refs.get("facts") else None
+    if not truncated:
+        return wrap_ok(
+            capability_id, summary, data, counts=counts, refs=refs, page=page,
+            warnings=warnings, next_hints=next_hints, provenance=provenance,
+        )
+    if page is not None:
+        summary = f"{summary}本页 {returned}/{data['count']} 条，下一页用 page = {page['next']}。"
+    return wrap_truncated(
+        capability_id, summary, data, counts=counts, refs=refs, page=page,
+        warnings=warnings, next_hints=next_hints, provenance=provenance,
     )
 
 

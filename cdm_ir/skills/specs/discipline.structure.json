@@ -17,6 +17,7 @@
     "extract.column_schedule_table",
     "extract.section_index_reconcile",
     "extract.column_extractor",
+    "extract.slab_extractor",
     "compute.measure_distance",
     "workspace.compose",
     "governance.validate",

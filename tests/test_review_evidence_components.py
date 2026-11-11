@@ -196,19 +196,6 @@ PRODUCERS = {
     "index_link": "extract.section_index_reconcile",
 }
 COLUMN_SLAB_WRITERS = frozenset({"extract.column_extractor", "extract.slab_extractor"})
-_APPROVAL = mock.patch.object(
-    catalog, "APPROVED_GROUND_WRITERS", catalog.APPROVED_GROUND_WRITERS | COLUMN_SLAB_WRITERS,
-)
-
-
-def setUpModule() -> None:
-    """The column and slab extractors are not in ``APPROVED_GROUND_WRITERS`` yet; approve them here."""
-
-    _APPROVAL.start()
-
-
-def tearDownModule() -> None:
-    _APPROVAL.stop()
 
 
 def ground_fact(
@@ -1807,7 +1794,10 @@ class BridgeFactRefTests(ComponentFixture):
     def test_other_tools_keep_the_whole_call_check(self) -> None:
         from cdm_ir.vnext.desktop_bridge.tool_invoke import PER_REF_FACT_CHECK_CAPABILITIES
 
-        self.assertEqual(PER_REF_FACT_CHECK_CAPABILITIES, frozenset({RECORD_ID}))
+        self.assertEqual(
+            PER_REF_FACT_CHECK_CAPABILITIES,
+            frozenset({RECORD_ID, "extract.column_extractor", "extract.slab_extractor"}),
+        )
         value = self.invoke({"fact_refs": [FACT_MISSING]}, capability_id="ground.query")
         self.assertEqual(value["error"]["code"], "not_found", value)
 

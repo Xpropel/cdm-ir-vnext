@@ -34,7 +34,7 @@ from cdm_ir.capabilities.catalog import _catalog_specs
 from cdm_ir.capabilities.ground_writer import CapabilityGroundWriter
 from cdm_ir.capabilities.plan_tools import make_plan_intake_executor
 from cdm_ir.ground import DeterministicDerivation, GroundFact, GroundStore
-from cdm_ir.ground.index import GroundIndex, build_ground_index, update_ground_index
+from cdm_ir.ground.index import GroundIndex, build_ground_index, indexed_ground_bytes, update_ground_index
 from cdm_ir.kernel import RecordOrigin, RecordScope
 from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox
 
@@ -471,7 +471,19 @@ class IncrementalIndexTests(unittest.TestCase):
         self.assertEqual((summary["mode"], summary["indexed_facts"], summary["facts"]), ("current", 0, 6))
         self.assertEqual(dump(self.database), before)
 
-    def test_unsafe_increments_fall_back_to_full_rebuild(self) -> None:
+    def test_indexed_bytes_are_the_covered_stream_length(self) -> None:
+        self.assertIsNone(indexed_ground_bytes(self.database))
+        self.assertFalse(self.database.exists())
+        build_ground_index(self.ground, self.database)
+        self.assertEqual(indexed_ground_bytes(self.database), self.ground.stat().st_size)
+        self.append_more()
+        self.assertLess(indexed_ground_bytes(self.database), self.ground.stat().st_size)
+        update_ground_index(self.ground, self.database)
+        self.assertEqual(indexed_ground_bytes(self.database), self.ground.stat().st_size)
+        self.database.write_bytes(b"not a sqlite database" * 64)
+        self.assertIsNone(indexed_ground_bytes(self.database))
+
+    def test_unsafe_increments_rebuild_only_when_allowed(self) -> None:
         def execute(sql: str) -> None:
             with closing(sqlite3.connect(self.database)) as connection, connection:
                 connection.execute(sql)
@@ -501,6 +513,10 @@ class IncrementalIndexTests(unittest.TestCase):
                 self.ground.write_bytes(original)
                 build_ground_index(self.ground, self.database)
                 damage()
+                left = self.database.read_bytes() if self.database.is_file() else None
+                held = update_ground_index(self.ground, self.database, rebuild=False)
+                self.assertEqual(held["mode"], "rebuild_required")
+                self.assertEqual(self.database.read_bytes() if self.database.is_file() else None, left)
                 summary = update_ground_index(self.ground, self.database)
                 self.assertEqual(summary["mode"], "full")
                 build_ground_index(self.ground, self.reference)

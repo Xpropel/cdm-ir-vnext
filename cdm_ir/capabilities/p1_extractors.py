@@ -22,6 +22,8 @@ from cdm_ir.extractors.common.index_crossref import (
     SECTION_MARK_RE,
     parse_target_drawing,
 )
+from cdm_ir.ground.idempotency import same_write_payload
+from cdm_ir.ground.models import GroundFact
 from cdm_ir.kernel.contracts import stable_id
 from cdm_ir.observations.storey_elevation import RULE_ID as STOREY_ELEVATION_RULE
 
@@ -31,15 +33,29 @@ CHINESE_INT = {
     "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
 }
 VALUE_TOL = 1e-6
+SECTION_DETAIL_SOURCE = "section_detail"
+# Pages of extract.column_extractor read for one call; 100 x 40 rows is far above any project.
+SECTION_DETAIL_PAGES_MAX = 100
+_SECTION_DETAIL_FIELDS = {"section_mm": "section", "elevation": "elevation_range", "drawing": "drawing_id"}
+# Notes about the reading carry over; notes about its page, its limit or its own writes do not.
+_SECTION_DETAIL_DROPPED_WARNINGS = ("retracted：", "not_refreshed：本页", "page ", "limit ")
+SCHEDULE_ROW_HELD_WARNING = (
+    "schedule_row_held：{count} 行在 Ground 的当前修订由 extract.column_extractor 写入，本工具不改写，"
+    "这些行不带 fact_ref；要引用请调 extract.column_extractor（result_kind=schedule_rows）。"
+)
 
 
-def p1_executors(intake_port: Any | None = None) -> dict[str, Any]:
+def p1_executors(
+    intake_port: Any | None = None,
+    *,
+    section_rows: Any | None = None,
+) -> dict[str, Any]:
     from cdm_ir.capabilities.intake_tools import NullIntakeCatalogPort
 
     port = intake_port if intake_port is not None else NullIntakeCatalogPort()
     return {
         "extract.storey_elevation_system": make_storey_elevation_executor(port),
-        "extract.column_schedule_table": make_column_schedule_executor(port),
+        "extract.column_schedule_table": make_column_schedule_executor(port, section_rows=section_rows),
         "extract.door_window_schedule_extractor": make_door_window_schedule_executor(port),
         "extract.section_index_reconcile": make_section_index_executor(port),
     }
@@ -145,7 +161,16 @@ def make_storey_elevation_executor(intake_port: Any):
     return execute_storey_elevation_system
 
 
-def make_column_schedule_executor(intake_port: Any):
+def make_column_schedule_executor(intake_port: Any, *, section_rows: Any | None = None):
+    """Row-style column schedules (列表式柱表) from the compiler's table cells.
+
+    ``section_rows`` is the ``extract.column_extractor`` executor. When the row-style harvest
+    finds no row at all, the rows that tool reads from section-detail schedules (截面大样式)
+    are listed instead (``section_detail_schedule``); they share its ``schedule_row`` keys, so
+    this tool writes none of them and cites only that tool's own Ground revisions. A row-style
+    row whose key that tool already holds in Ground is not rewritten either.
+    """
+
     def execute_column_schedule_table(
         parameters: Mapping[str, Any], context: Any
     ) -> dict[str, Any]:
@@ -156,7 +181,11 @@ def make_column_schedule_executor(intake_port: Any):
             raise RuntimeError("Ground writer is absent for extract.column_schedule_table")
         drawing_filter = _normalize_drawing_id(parameters.get("drawing_id"))
         harvested = harvest_column_schedule_rows(intake_port, drawing_id=drawing_filter)
-        coverage = b01_mark_coverage(intake_port, harvested["rows"])
+        if section_rows is not None and not harvested["rows"] and not harvested["unresolved"]:
+            listed = section_detail_schedule(section_rows, parameters, context, writer)
+            if listed is not None:
+                return listed
+        coverage = column_mark_coverage(intake_port, harvested["rows"])
         scope = _context_scope(context)
         revision_hash = _port_revision_hash(intake_port)
         pending: list[dict[str, Any]] = []
@@ -227,9 +256,11 @@ def make_column_schedule_executor(intake_port: Any):
                 "drawing_id": row.get("drawing_id"),
                 "unit": "mm",
             })
-        written = _append_facts(writer, context, pending)
-        for item, (ref, _reused) in zip(items, written):
-            item["fact_ref"] = ref
+        held = _held_by_column_extractor(writer, pending)
+        written = iter(_append_facts(writer, context, [spec for index, spec in enumerate(pending) if index not in held]))
+        for index, item in enumerate(items):
+            if index not in held:
+                item["fact_ref"] = next(written)[0]
         items.sort(
             key=lambda item: (
                 item.get("state") != "parsed",
@@ -242,7 +273,7 @@ def make_column_schedule_executor(intake_port: Any):
         pager = paginate_items(items, page, limit)
         result = {
             "emitted_fact_refs": pager["emitted_fact_refs"],
-            "warnings": pager["warnings"],
+            "warnings": [*([SCHEDULE_ROW_HELD_WARNING.format(count=len(held))] if held else []), *pager["warnings"]],
             "count": len(items),
             "total_count": pager["total_count"],
             "page": pager["page"],
@@ -574,24 +605,36 @@ def _mm_text(value: Any) -> str:
     return str(value)
 
 
-def b01_mark_coverage(port: Any, schedule_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def column_mark_coverage(port: Any, schedule_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Plan column marks found in the schedule, over every page with column candidates.
+
+    ``schedule_drawings`` are the sheets the schedule rows came from; ``plan_drawings`` the
+    pages whose candidates were counted.
+    """
+
     schedule_marks = sorted({
         str(row.get("mark") or "")
         for row in schedule_rows
         if row.get("mark")
     })
-    pages = _column_page_rows(port)
+    schedule_drawings = sorted({
+        str(row.get("drawing_id") or "")
+        for row in schedule_rows
+        if row.get("drawing_id")
+    })
+    plan_drawings: list[str] = []
     plan_n = 0
     with_mark = 0
     unlabeled = 0
     plan_marks: Counter[str] = Counter()
-    for page in pages:
-        drawing = str(page.get("drawing_number") or page.get("drawing_id") or "")
-        if drawing != "B01":
+    for page in _column_page_rows(port):
+        candidates = [item for item in page.get("candidates") or () if isinstance(item, Mapping)]
+        if not candidates:
             continue
-        for candidate in page.get("candidates") or ():
-            if not isinstance(candidate, Mapping):
-                continue
+        drawing = str(page.get("drawing_number") or page.get("drawing_id") or "")
+        if drawing and drawing not in plan_drawings:
+            plan_drawings.append(drawing)
+        for candidate in candidates:
             plan_n += 1
             mark = _candidate_mark(candidate)
             if mark:
@@ -599,9 +642,10 @@ def b01_mark_coverage(port: Any, schedule_rows: Sequence[Mapping[str, Any]]) -> 
                 plan_marks[mark] += 1
             else:
                 unlabeled += 1
-    covered = sum(1 for mark, count in plan_marks.items() if mark in schedule_marks)
+    covered = sum(1 for mark in plan_marks if mark in schedule_marks)
     return {
-        "drawing_id": "B01",
+        "schedule_drawings": schedule_drawings,
+        "plan_drawings": plan_drawings,
         "plan_columns": plan_n,
         "with_mark": with_mark,
         "unlabeled": unlabeled,
@@ -609,6 +653,162 @@ def b01_mark_coverage(port: Any, schedule_rows: Sequence[Mapping[str, Any]]) -> 
         "plan_marks_in_schedule": covered,
         "copied_to_plan": False,
     }
+
+
+def _held_by_column_extractor(writer: Any, pending: Sequence[Mapping[str, Any]]) -> set[int]:
+    """Indexes of staged rows whose key's current Ground revision is extract.column_extractor's.
+
+    Both tools key a schedule row by drawing, mark and elevation text; writing such a key here
+    too would have the two tools take turns adding revisions of one row.
+    """
+
+    from cdm_ir.capabilities.column_slab_tools import COLUMN_EXTRACTOR_ID
+
+    latest = getattr(writer, "latest_fact", None)
+    if not callable(latest):
+        return set()
+    return {
+        index for index, spec in enumerate(pending)
+        if getattr(latest(str(spec["stable_key"])), "producer", None) == COLUMN_EXTRACTOR_ID
+    }
+
+
+def section_detail_schedule(
+    section_rows: Any,
+    parameters: Mapping[str, Any],
+    context: Any,
+    writer: Any,
+) -> dict[str, Any] | None:
+    """Every schedule row ``extract.column_extractor`` reads, served as one page of this tool;
+    None when it reads none or cannot run (no sheet port, unknown drawing).
+
+    Nothing is written. A row carries a fact_ref only when Ground already holds the column
+    extractor's revision of exactly what was read (``_CitingWriter``).
+    """
+
+    from cdm_ir.capabilities.column_slab_tools import CAPABILITY_VERSION, COLUMN_EXTRACTOR_ID
+
+    producer = str(getattr(section_rows, "capability_id", "") or COLUMN_EXTRACTOR_ID)
+    citing = _CitingContext(context, _CitingWriter(writer, producer))
+    query: dict[str, Any] = {"result_kind": "schedule_rows", "limit": ENVELOPE_ITEM_LIMIT}
+    drawing = str(parameters.get("drawing_id") or "").strip()
+    if drawing:
+        query["drawing_id"] = drawing
+    cards: list[Mapping[str, Any]] = []
+    notes: list[str] = []
+    for number in range(1, SECTION_DETAIL_PAGES_MAX + 1):
+        envelope = section_rows({**query, "page": number}, citing)
+        if not isinstance(envelope, Mapping) or envelope.get("status") not in ("ok", "truncated"):
+            break
+        cards.extend(card for card in (envelope.get("data") or {}).get("items") or () if isinstance(card, Mapping))
+        notes.extend(
+            str(text) for text in envelope.get("warnings") or ()
+            if not str(text).startswith(_SECTION_DETAIL_DROPPED_WARNINGS)
+        )
+        if not (envelope.get("page") or {}).get("next"):
+            break
+    if not cards:
+        return None
+    items = [_section_detail_item(card) for card in cards]
+    states = Counter(str(item.get("state") or "parsed") for item in items)
+    rows_by_drawing = Counter(str(item.get("drawing_id") or "") for item in items)
+    page, limit = page_args(parameters)
+    pager = paginate_items(items, page, limit)
+    result: dict[str, Any] = {
+        "source": SECTION_DETAIL_SOURCE,
+        "producer": producer,
+        "producer_version": CAPABILITY_VERSION,
+        "emitted_fact_refs": pager["emitted_fact_refs"],
+        "warnings": [*dict.fromkeys(notes), *pager["warnings"]],
+        "count": len(items),
+        "total_count": pager["total_count"],
+        "page": pager["page"],
+        "limit": pager["limit"],
+        "parsed_count": states["parsed"],
+        "unresolved_count": states["unresolved"],
+        "identity_row_count": len(items),
+        "labels": list(dict.fromkeys(str(item["mark"]) for item in items if item.get("mark")))[:40],
+        "items": pager["items"],
+        "reason_counts": {state: count for state, count in sorted(states.items()) if state != "parsed"},
+        "coverage": {
+            "source": SECTION_DETAIL_SOURCE,
+            "schedule_drawings": [drawing_id for drawing_id in rows_by_drawing if drawing_id],
+            "rows_by_drawing": {drawing_id: count for drawing_id, count in rows_by_drawing.items() if drawing_id},
+            "copied_to_plan": False,
+        },
+        "unit": "mm",
+    }
+    if drawing:
+        result["drawing_id"] = drawing
+    if "next_page" in pager:
+        result["next_page"] = pager["next_page"]
+    return result
+
+
+def _section_detail_item(card: Mapping[str, Any]) -> dict[str, Any]:
+    item = {_SECTION_DETAIL_FIELDS.get(key, key): value for key, value in card.items()}
+    item.setdefault("state", "parsed")
+    item["unit"] = "mm"
+    return item
+
+
+class _CitingWriter:
+    """The call's Ground writer, read-only.
+
+    A staged ``schedule_row`` gets the ref of its current Ground revision when that revision
+    is ``producer``'s and says exactly what was staged; any other staged fact gets no ref.
+    Nothing is appended.
+    """
+
+    def __init__(self, writer: Any, producer: str) -> None:
+        self._writer = writer
+        self._producer = producer
+
+    def latest_fact(self, stable_key: str) -> Any:
+        return self._writer.latest_fact(stable_key)
+
+    def facts_of_kind(self, fact_kind: str) -> list[Any]:
+        return self._writer.facts_of_kind(fact_kind)
+
+    def fact_batch(self, *, context: Any = None) -> "_CitingWriter":
+        del context
+        return self
+
+    def add(self, **payload: Any) -> tuple[str, bool]:
+        if payload.get("fact_kind") != "schedule_row":
+            return "", False
+        latest = self._writer.latest_fact(str(payload.get("stable_key") or ""))
+        if latest is None or latest.producer != self._producer:
+            return "", False
+        try:
+            staged = GroundFact(
+                **payload,
+                producer=latest.producer,
+                producer_version=latest.producer_version,
+                origin=latest.origin,
+                revision=latest.revision,
+                supersedes_refs=latest.supersedes_refs,
+            )
+        except (TypeError, ValueError):
+            return "", False
+        current = latest.to_record()
+        if not same_write_payload(current, staged.to_record()):
+            return "", False
+        return str(current["record_id"]), True
+
+    def commit(self) -> None:
+        return None
+
+
+class _CitingContext:
+    """The call's context with a ``_CitingWriter`` in place of its writer."""
+
+    def __init__(self, context: Any, writer: _CitingWriter) -> None:
+        self._context = context
+        self.writer = writer
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._context, name)
 
 
 def reconcile_section_index(port: Any, *, drawing_id: str = "") -> dict[str, Any]:
@@ -1296,8 +1496,9 @@ def infer_discipline(root: Path) -> str:
 
 
 __all__ = [
+    "SECTION_DETAIL_SOURCE",
     "assemble_storey_elevation",
-    "b01_mark_coverage",
+    "column_mark_coverage",
     "companion_compiler_roots",
     "harvest_column_schedule_rows",
     "harvest_door_window_schedule_rows",
@@ -1307,4 +1508,5 @@ __all__ = [
     "make_storey_elevation_executor",
     "p1_executors",
     "reconcile_section_index",
+    "section_detail_schedule",
 ]

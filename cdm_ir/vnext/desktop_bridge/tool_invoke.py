@@ -16,6 +16,7 @@ from cdm_ir.capabilities.context import CapabilityContext
 from cdm_ir.capabilities.envelope import from_executor_payload, from_runtime_denied, wrap_error
 from cdm_ir.capabilities.models import GroundedAction, ToolCallRequest
 from cdm_ir.capabilities.runtime import ToolRuntimeDenied
+from cdm_ir.ground.index import indexed_ground_bytes, update_ground_index
 from cdm_ir.harness.admission import (
     REPEATED_IDENTICAL_CALL_LIMIT,
     REPEATED_IDENTICAL_CALL_MESSAGE,
@@ -54,7 +55,19 @@ FORBIDDEN_INVOKE_SEGMENTS = frozenset({
 ADMIN_DISPOSITIONS = frozenset({"admin", "internal"})
 # These report a fact ref missing from Ground per ref in their own result, so
 # one bad ref must not fail the whole call here.
-PER_REF_FACT_CHECK_CAPABILITIES = frozenset({"review.findings.record"})
+PER_REF_FACT_CHECK_CAPABILITIES = frozenset({
+    "review.findings.record",
+    "extract.column_extractor",
+    "extract.slab_extractor",
+})
+INDEX_NOT_REFRESHED_WARNING = (
+    "index_not_refreshed：Ground 索引这次没有刷新成功，本次返回的 fact_ref 在之后的调用里"
+    "可能被判为不在 Ground；再调用任一写 Ground 的工具会重试刷新，之后再引用。"
+)
+INDEX_REBUILD_REQUIRED_WARNING = (
+    "index_rebuild_required：Ground 索引需要整库重建，工具调用里不做；重建前本次返回的 fact_ref "
+    "可能被判为不在 Ground，不要引用，如实告诉用户索引待重建。"
+)
 RUNTIME_HASH = canonical_hash({"runtime": "desktop-tool-invoke@1.0.0"})
 
 
@@ -410,7 +423,7 @@ def _invoke_capability_impl(
     try:
         record = port.runtime.execute(action, bound)
     except ToolRuntimeDenied as error:
-        return invoke_ok(from_runtime_denied(error, capability_id, input_schema=spec.input_schema))
+        result = from_runtime_denied(error, capability_id, input_schema=spec.input_schema)
     except Exception as error:
         # Unconditional full error chain: the envelope only carries the type,
         # so without this line a tool crash was undiagnosable from logs.
@@ -418,14 +431,55 @@ def _invoke_capability_impl(
             "tools/invoke %s execution raised (session=%s, action=%s)",
             capability_id, session.session_id, action_id,
         )
-        return invoke_ok(wrap_error(
+        result = wrap_error(
             capability_id, "internal",
             f"{capability_id} 失败：{type(error).__name__}",
             recovery_hint="换一条相关工具，或报告内部错误；不要根据猜测编造结果。",
             details={"exception_type": type(error).__name__},
-        ))
-    value = record.output if isinstance(record.output, Mapping) else {"result": record.output}
-    return invoke_ok(from_executor_payload(capability_id, value, arguments=arguments))
+        )
+    else:
+        value = record.output if isinstance(record.output, Mapping) else {"result": record.output}
+        result = from_executor_payload(capability_id, value, arguments=arguments)
+    if writer is not None:
+        warning = _refresh_ground_index(runtime, capability_id)
+        if warning:
+            result.setdefault("warnings", []).append(warning)
+    return invoke_ok(result)
+
+
+def _refresh_ground_index(runtime: Any, capability_id: str) -> str | None:
+    """Index what a Ground writer just appended (facts or retractions) before its refs are returned.
+
+    Every fact_ref argument is checked against the index (``_resolve_fact_refs``), so a ref
+    is citable in the next call only once indexed. Runs after failed and timed-out calls
+    too; a write still running when its call timed out is indexed by the next writer call.
+    Takes the index builder's own locks, not ``runtime.ground_lock()``, which a plan intake
+    holds for minutes. Without an index refs are not checked, so none is built here.
+    A stream exactly as long as the bytes the index covers counts as indexed without
+    hashing it again, and a full rebuild is never run here: it outlasts the tool timeout.
+    Returns the warning for the result, or None.
+    """
+
+    layout = getattr(runtime, "layout", None)
+    ground = getattr(layout, "ground", None)
+    database = getattr(layout, "ground_index", None)
+    if ground is None or database is None or not Path(ground).is_file() or not Path(database).is_file():
+        return None
+    try:
+        if indexed_ground_bytes(database) == Path(ground).stat().st_size:
+            return None
+        summary = update_ground_index(ground, database, rebuild=False)
+    except Exception:
+        logger.exception("tools/invoke %s: Ground index refresh failed", capability_id)
+        return INDEX_NOT_REFRESHED_WARNING
+    if summary.get("mode") == "rebuild_required":
+        logger.warning(
+            "tools/invoke %s: Ground index %s needs a full rebuild, which is not run inside a tool call; "
+            "rebuild it with `python -m cdm_ir.vnext index --project <project root>`",
+            capability_id, database,
+        )
+        return INDEX_REBUILD_REQUIRED_WARNING
+    return None
 
 
 def _forbidden_capability(capability_id: str) -> bool:

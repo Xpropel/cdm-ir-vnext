@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from cdm_ir.capabilities.column_slab_tools import column_extractor_spec, slab_extractor_spec
 from cdm_ir.capabilities.compute_tools import compute_executors
 from cdm_ir.capabilities.envelope import (
     EXTRACT_DATA_PROPERTIES,
@@ -66,6 +67,8 @@ APPROVED_GROUND_WRITERS = frozenset((
     "extract.door_window_schedule_extractor",
     "extract.section_index_reconcile",
     "extract.structure_specialist_ground",
+    "extract.column_extractor",
+    "extract.slab_extractor",
     "compute.measure_distance",
     "plan.intake",
 ))
@@ -497,7 +500,6 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
 
 _EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
     ("extract.axis_extractor", "common", "legacy axis extractor pipeline (not enabled)"),
-    ("extract.column_extractor", "structure", "extract column outlines from Ground"),
     ("extract.table_extractor", "common", "extract table cells"),
     ("extract.annotation_extractor", "common", "extract annotations"),
     ("extract.dimension_extractor", "common", "extract dimensions"),
@@ -509,7 +511,6 @@ _EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
     ("extract.storey_height", "common", "extract storey heights"),
     ("extract.level_elevation", "common", "extract level elevations"),
     ("extract.vertical_system", "common", "extract vertical systems"),
-    ("extract.slab_extractor", "structure", "extract slabs"),
     ("extract.beam_extractor", "structure", "extract beams"),
     ("extract.structure_wall_band_extractor", "structure", "extract structure wall bands"),
     ("extract.structure_schedule_row_extractor", "structure", "extract structure schedule rows"),
@@ -546,7 +547,9 @@ def build_full_catalog(
     del view_scope, view_renderer
     del validation_engine, validation_context_resolver
     bound = {
-        **extract_executors(index, intake_port=intake_port),
+        **extract_executors(
+            index, intake_port=intake_port, compiler_outputs_dir=compiler_outputs_dir,
+        ),
         **compute_executors(),
         **plan_executors(index, plan_inbox=plan_inbox),
         **review_executors(index),
@@ -611,6 +614,8 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
         "llm",
         True,
     ))
+    rows.append((column_extractor_spec(), "llm", True))
+    rows.append((slab_extractor_spec(), "llm", True))
     for capability_id, discipline, purpose in _EXTRACT_STUBS:
         rows.append((
             _extract_spec(capability_id, discipline, purpose, extract_policy),
