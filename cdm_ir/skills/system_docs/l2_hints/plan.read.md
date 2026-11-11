@@ -4,4 +4,4 @@
 Word 图形（文本框、组合图形，如带标注的示意图）既不是图片也不在正文里：data.figures 列出本页的图形（figure_id、章节、紧前段落）和其中文本框的逐字文字（label 为“图形内文本框文字”，是方案原文，但图形本身未读，引用时注明出自 Word 图形和 figure_id）；figure_kind 为 chart、diagram 的图表和 SmartArt，文字也未读。有图形时 reading_coverage.embedded_images 至多为 partially_transcribed。
 
 # do_not
-不要把方案原文写入图纸 Ground，不要从方案值推断图纸参数。引用图片转写时必须注明“图片转写·待核对”和 image_id，不得说成方案原文或“已核对”“校验通过”。reading_coverage.embedded_images 为 not_transcribed 或 partially_transcribed 时，若模型没有直接获得原始文档的视觉输入，必须声明未转写图片的内容未覆盖。
+不要把方案原文写入图纸 Ground，不要从方案值推断图纸参数。引用图片转写时必须注明“图片转写·待核对”和图片位置（章节和第几张图，如“1.3 节的表格图片”；不写 img: 开头的 image_id，它只用作 plan.read_images 的参数），不得说成方案原文或“已核对”“校验通过”。reading_coverage.embedded_images 为 not_transcribed 或 partially_transcribed 时，若模型没有直接获得原始文档的视觉输入，必须声明未转写图片的内容未覆盖。

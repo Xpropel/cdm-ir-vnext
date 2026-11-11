@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from cdm_ir.capabilities.envelope import (
+    SUMMARY_MAX,
     empty_counts,
     empty_refs,
     wrap_empty,
@@ -57,6 +58,40 @@ MAX_EVIDENCE_CARDS = 20
 MAX_COVERAGE_DETAILS = 20
 MAX_RELATED_PLAN_CLAIMS = 3
 RAW_TEXT_MAX = 240
+# General notes (note.general) carry no value and outnumber the decidable cards (564 of 1,283
+# on a real project), so a page serves only the notes related to the request: those of the
+# property group's topics, or all notes of the named drawings. At most this many a page, after
+# the decidable cards.
+RELATED_NOTES_PER_PAGE = 5
+# Review topics in review order. A note belongs to a topic when its clause holds one of the
+# words; within a topic the words take turns, so each word's first note comes early.
+NOTE_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("防水等级与抗渗", ("防水等级", "抗渗", "防水混凝土", "防水层")),
+    ("配合比与坍落度", (
+        "水胶比", "水灰比", "砂率", "坍落度", "灰砂比", "配合比", "水泥用量", "胶凝材料", "含气量", "入泵",
+    )),
+    ("保护层", ("保护层",)),
+    ("后浇带", ("后浇带",)),
+    ("施工缝", ("施工缝", "止水", "界面处理")),
+    ("大体积与温控", ("大体积", "温差", "测温", "温控", "水化热", "温升", "中心温度", "温度筋")),
+    ("外加剂与掺合料", ("膨胀剂", "外加剂", "掺合料", "减水剂", "粉煤灰", "矿渣粉", "硅粉", "缓凝剂", "引气剂")),
+    ("养护", ("养护", "保湿")),
+    ("冬期施工", ("冬期", "冬季", "负温", "防冻", "入模温度", "蓄热", "受冻")),
+)
+ALL_NOTE_TOPICS = tuple(name for name, _words in NOTE_TOPICS)
+PROPERTY_NOTE_TOPICS: dict[str, tuple[str, ...]] = {
+    "durability.impermeability_grade": ("防水等级与抗渗",),
+    "waterproof_concrete_required": ("防水等级与抗渗", "配合比与坍落度"),
+    "material.concrete_type": ("配合比与坍落度", "大体积与温控"),
+    "material.concrete.grade": ("大体积与温控",),
+    "concrete_admixture": ("外加剂与掺合料", "配合比与坍落度"),
+    "durability.concrete_cover": ("保护层",),
+    "post_cast_strip_type": ("后浇带",),
+    "post_cast_strip_earliest_closure_time": ("后浇带",),
+    "construction_joint_presence": ("施工缝",),
+    "detail_reference": ("施工缝",),
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 ALLOWED_PARAMETERS = frozenset({"inbox_entry_id", "filters", "coverage"})
 PRIORITIES = frozenset({"P0", "P1", "insufficient"})
 PLAN_COVERAGE_STATUSES = frozenset({"complete", "partial"})
@@ -239,34 +274,45 @@ def make_drawing_evidence_executor(
             str(item).strip() for item in (filters.get("review_routes") or ())
         }
         filtered: list[dict[str, Any]] = []
-        # General notes carry no value and outnumber the decidable facts; they would push those
-        # to the last pages, so they are served only when filters.properties names note.general.
-        withheld_general_notes = 0
+        notes: list[dict[str, Any]] = []
         for candidate in candidates:
             subject = candidate.get("subject") if isinstance(candidate.get("subject"), Mapping) else {}
             source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
             metadata = candidate.get("review_metadata") if isinstance(candidate.get("review_metadata"), Mapping) else {}
-            if properties and candidate.get("property") not in properties:
-                continue
             if object_classes and str(subject.get("object_class") or "") not in object_classes:
                 continue
             if drawings and _source_drawing(source).upper() not in drawings:
                 continue
             if review_routes and str(metadata.get("review_route") or "") not in review_routes:
                 continue
-            if not properties and candidate.get("property") == GENERAL_NOTE_PROPERTY:
-                withheld_general_notes += 1
-                continue
-            filtered.append(candidate)
-        filtered.sort(key=lambda item: (
-            str(item.get("property") or ""),
-            str((item.get("subject") or {}).get("object_class") or ""),
-            str(item.get("candidate_id") or ""),
-        ))
-        page_rows = filtered[offset:offset + limit]
+            if candidate.get("property") == GENERAL_NOTE_PROPERTY and GENERAL_NOTE_PROPERTY not in properties:
+                notes.append(candidate)
+            elif not properties or candidate.get("property") in properties:
+                filtered.append(candidate)
+        # Unnamed notes: with filters.properties those of the group's topics come along, with
+        # only filters.drawing_numbers all of those drawings'; with neither none do.
+        topics = _note_topics(properties)
+        if properties:
+            related = _ranked_notes(notes, topics, catalog)
+        elif drawings:
+            related = _ranked_notes(notes, ALL_NOTE_TOPICS, catalog, unmatched=True)
+        else:
+            related = []
+        named_notes = [item for item in filtered if item.get("property") == GENERAL_NOTE_PROPERTY]
+        note_rank = {
+            id(item): rank
+            for rank, item in enumerate(_ranked_notes(named_notes, ALL_NOTE_TOPICS, catalog, unmatched=True))
+        }
+        filtered.sort(key=lambda item: _evidence_order(item, note_rank))
+        sequence = _with_related_notes(filtered, related)
+        page_rows = sequence[offset:offset + limit]
         next_offset = offset + len(page_rows)
-        if next_offset >= len(filtered):
+        if next_offset >= len(sequence):
             next_offset = None
+        withheld_general_notes = len(notes) - len(related)
+        related_ids = {id(item) for item in related}
+        related_here = sum(id(item) in related_ids for item in page_rows)
+        related_later = sum(id(item) in related_ids for item in sequence[offset + len(page_rows):])
         warnings = [
             f"filters.drawing_numbers 里的 {'、'.join(unknown_drawings)} 不是本项目已知的图纸；"
             "请用正式图号（如 06/33）或卡片 source.drawing_number。"
@@ -287,10 +333,11 @@ def make_drawing_evidence_executor(
             "drawing_evidence": cards,
             "source_counts": {
                 "drawing_candidates_total": len(candidates),
-                "drawing_candidates_filtered": len(filtered),
+                "drawing_candidates_filtered": len(sequence),
                 "general_notes_total": sum(
                     1 for item in candidates if item.get("property") == GENERAL_NOTE_PROPERTY
                 ),
+                "general_notes_related": len(related),
                 "general_notes_withheld": withheld_general_notes,
             },
             "page": {
@@ -300,26 +347,37 @@ def make_drawing_evidence_executor(
                 "next_offset": next_offset,
             },
         }
+        if related:
+            data["related_general_notes"] = {
+                "selected_by": "property_topics" if properties else "drawing_numbers",
+                **({"topics": list(topics)} if properties else {}),
+                "per_page_max": RELATED_NOTES_PER_PAGE,
+                "on_this_page": related_here,
+                "on_later_pages": related_later,
+            }
+        notes_here = f"（含相关通则 {related_here} 条）" if related_here else ""
         summary = (
-            f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(filtered)} 条，"
-            f"本轮返回 {len(cards)} 条；未读取或结构化方案参数。"
+            f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(sequence)} 条，"
+            f"本轮返回 {len(cards)} 条{notes_here}；未读取或结构化方案参数。"
         )
+        if related_later:
+            summary += f"另有相关通则 {related_later} 条在后续页，按 data.page.next_offset 翻页取。"
         if withheld_general_notes:
-            summary += (
-                f"另有通则 {withheld_general_notes} 条未返回"
-                f"（filters.properties 写 {GENERAL_NOTE_PROPERTY} 才返回）。"
-            )
+            warnings.append(_withheld_notes_guide(withheld_general_notes, by_properties=bool(properties)))
+            pointer = f"另有通则 {withheld_general_notes} 条未返回（取法见 warnings）。"
+            if len(summary) + len(pointer) <= SUMMARY_MAX:
+                summary += pointer
         counts = empty_counts(
-            total=len(filtered), returned=len(cards), truncated=next_offset is not None,
+            total=len(sequence), returned=len(cards), truncated=next_offset is not None,
         )
         if not cards:
-            if filtered:
+            if sequence:
                 summary = (
-                    f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(filtered)} 条；"
+                    f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(sequence)} 条；"
                     f"filters.offset {offset} 已超出末尾，本轮没有内容。"
                 )
             return wrap_empty(
-                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, total=len(filtered),
+                DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, total=len(sequence),
                 refs=refs, warnings=warnings,
             )
         if next_offset is not None:
@@ -719,6 +777,126 @@ def _wanted_drawings(
 def _catalog_number(catalog: Mapping[str, DrawingInfo] | None, drawing: Any) -> str:
     resolved = resolve_drawing_id(catalog or {}, drawing)
     return catalog[resolved].number if catalog and resolved else ""
+
+
+def _note_topics(properties: set[str]) -> tuple[str, ...]:
+    """The topics of the requested properties, in NOTE_TOPICS order."""
+
+    wanted = {topic for item in properties for topic in PROPERTY_NOTE_TOPICS.get(item, ())}
+    return tuple(topic for topic in ALL_NOTE_TOPICS if topic in wanted)
+
+
+def _ranked_notes(
+    notes: Sequence[dict[str, Any]],
+    topics: Sequence[str],
+    catalog: Mapping[str, DrawingInfo] | None,
+    *,
+    unmatched: bool = False,
+) -> list[dict[str, Any]]:
+    """The notes of ``topics``, each once: the topics take turns, and within a topic its words
+    do; the notes naming a word come in sheet order (01/33 before 04/33), then CAD handle.
+    ``unmatched`` appends the notes of no topic, in the same order."""
+
+    ordered = sorted(notes, key=lambda item: _note_place(item, catalog))
+    texts = [_note_text(item) for item in ordered]
+    words = dict(NOTE_TOPICS)
+    picked = _take_turns([
+        _take_turns([[place for place, text in enumerate(texts) if word in text] for word in words[topic]])
+        for topic in topics
+    ])
+    if unmatched:
+        chosen = set(picked)
+        picked.extend(place for place in range(len(ordered)) if place not in chosen)
+    return [ordered[place] for place in picked]
+
+
+def _take_turns(queues: Sequence[Sequence[int]]) -> list[int]:
+    """The items of ``queues`` in turns, each queue giving its next item not yet taken."""
+
+    taken: list[int] = []
+    seen: set[int] = set()
+    heads = [0] * len(queues)
+    moved = True
+    while moved:
+        moved = False
+        for slot, queue in enumerate(queues):
+            while heads[slot] < len(queue) and queue[heads[slot]] in seen:
+                heads[slot] += 1
+            if heads[slot] < len(queue):
+                seen.add(queue[heads[slot]])
+                taken.append(queue[heads[slot]])
+                heads[slot] += 1
+                moved = True
+    return taken
+
+
+def _note_place(
+    candidate: Mapping[str, Any], catalog: Mapping[str, DrawingInfo] | None,
+) -> tuple[int, str, int, str]:
+    """Sheet number (drawings without one last), drawing, CAD handle."""
+
+    source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    number = formal_number_key(locator.get("title_block_drawing_number")) or formal_number_key(
+        _catalog_number(catalog, source.get("drawing_number")),
+    )
+    handle = str(source.get("handle") or "")
+    return (
+        int(number.split("/", 1)[0]) if number else 1 << 30,
+        _source_drawing(source).upper(),
+        int(handle, 16) if handle and set(handle) <= _HEX_DIGITS else 1 << 62,
+        str(candidate.get("candidate_id") or ""),
+    )
+
+
+def _note_text(candidate: Mapping[str, Any]) -> str:
+    source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    return f"{candidate.get('raw_text') or ''}\n{locator.get('clause_text') or ''}"
+
+
+def _evidence_order(item: Mapping[str, Any], note_rank: Mapping[int, int]) -> tuple[str, str, int, str]:
+    """Cards by property and object class; named general notes in ``note_rank`` order."""
+
+    if item.get("property") == GENERAL_NOTE_PROPERTY:
+        return GENERAL_NOTE_PROPERTY, "", note_rank.get(id(item), 0), ""
+    subject = item.get("subject") if isinstance(item.get("subject"), Mapping) else {}
+    return (
+        str(item.get("property") or ""), str(subject.get("object_class") or ""), 0,
+        str(item.get("candidate_id") or ""),
+    )
+
+
+def _with_related_notes(main: list[dict[str, Any]], notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pages of MAX_EVIDENCE_CARDS: ``main`` cards, then up to RELATED_NOTES_PER_PAGE of ``notes``
+    (a page with fewer notes takes more cards, so every page of the default size ends with its
+    notes); the notes left when ``main`` runs out follow it."""
+
+    merged: list[dict[str, Any]] = []
+    taken_main = taken_notes = 0
+    while taken_main < len(main):
+        page_notes = min(RELATED_NOTES_PER_PAGE, len(notes) - taken_notes)
+        page_main = MAX_EVIDENCE_CARDS - page_notes
+        merged.extend(main[taken_main:taken_main + page_main])
+        merged.extend(notes[taken_notes:taken_notes + page_notes])
+        taken_main += page_main
+        taken_notes += page_notes
+    merged.extend(notes[taken_notes:])
+    return merged
+
+
+def _withheld_notes_guide(count: int, *, by_properties: bool) -> str:
+    if by_properties:
+        head = (
+            f"另有通则 {count} 条与所选属性的主题无关，未返回：去掉 filters.properties、"
+            "只写 filters.drawing_numbers 时带上该图全部通则，"
+        )
+    else:
+        head = (
+            f"另有通则 {count} 条未返回：按属性组筛（filters.properties）时随页带上主题相关的通则，"
+            "filters.drawing_numbers 写图号时带上该图通则，"
+        )
+    return head + f"filters.properties 只写 {GENERAL_NOTE_PROPERTY} 时只看通则；也可用 ground.search_text 按原文检索。"
 
 
 def _latest_many(index: Any, kinds: Sequence[str], scope: Any) -> list[dict[str, Any]]:

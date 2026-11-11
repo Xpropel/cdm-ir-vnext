@@ -521,6 +521,18 @@ class AnchorTests(unittest.TestCase):
         self.assertTrue(table.after_paragraph_id)
         self.assertEqual(read_image_part(plan_docx(), table.part_name), TABLE)
 
+    def test_findings_name_a_picture_by_where_it_sits(self) -> None:
+        from cdm_ir.capabilities.review_findings_tools import image_places
+
+        self.assertEqual(image_places(parse_docx_bytes(plan_docx(), entry_id=ENTRY)), {
+            image_id(LOGO): "方案第 1 张图片",
+            image_id(TABLE): "1.3 节第 1 张图片",
+            image_id(TINY): "1.3 节第 2 张图片",
+            image_id(CHART): "3.1 节第 1 张图片",
+            image_id(DRAWN_SMALL): "3.1 节第 2 张图片",
+            image_id(PICTURE_GIF): "3.1 节第 3 张图片",
+        })
+
     def test_without_a_header_mark_the_logo_is_a_picture_like_any_other(self) -> None:
         anchors = parse_docx_bytes(plan_docx(header_logo=False), entry_id=ENTRY).image_anchors
         self.assertEqual((anchors[0].status, anchors[0].reason), (ELIGIBLE, None))
@@ -682,8 +694,11 @@ class TranscriptReadTests(unittest.TestCase):
         self.assertEqual(
             output["summary"],
             "施工方案侧：「电梯基坑」方案文字未命中，命中图片转写 1 条（待核对，非方案原文）。"
-            "引用须注明“图片转写·待核对”与 image_id，不得当图纸事实，不得说已核对。",
+            "引用须注明“图片转写·待核对”与图片位置，不得当图纸事实，不得说已核对。",
         )
+        [hint] = [hint for hint in output["next_hints"] if hint["tool"] == PLAN_READ_IMAGES_ID]
+        self.assertIn("引用时写图片位置（章节、第几张图），不写 img: 编号", hint["why"])
+        self.assertEqual(hint["args"]["image_ids"], [image_id(TABLE)])
         never_checked(self, output)
         # A hit on a cell in doubt says so, to the agent too.
         doubted = self.project.search("C35")

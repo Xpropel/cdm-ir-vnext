@@ -413,6 +413,31 @@ class FindingsRecordTests(ReviewFixture):
         self.assertEqual(evidence["handles"], ["6B8DC", "A8257"])
         self.assertEqual(evidence["boxes"], [[100.0, 199.0, 190.0, 212.0], [120.0, 180.0, 260.0, 190.0]])
 
+    def test_image_ids_in_the_wording_become_the_place_of_the_picture(self) -> None:
+        [anchor] = parse_inbox_document_cached(self.document).image_anchors
+        result = self.record_ok(slab_finding(
+            title=f"养护表格图片 {anchor.image_id} 与方案正文不一致",
+            reason=f"{anchor.image_id}（图片转写·待核对）写养护 7 天，另见 img:0123456789ABCDEF。",
+            suggestion=f"按图纸改正 {anchor.image_id} 里的养护时间。",
+        ))
+        recorded = result["data"]["recorded"][0]
+        stored = self.store.get(recorded["finding_id"])
+        self.assertEqual(stored["title"], "养护表格图片 3.2 节第 1 张图片 与方案正文不一致")
+        self.assertEqual(stored["reason"], "3.2 节第 1 张图片（图片转写·待核对）写养护 7 天，另见 方案嵌入图片。")
+        self.assertEqual(stored["suggestion"], "按图纸改正 3.2 节第 1 张图片 里的养护时间。")
+        self.assertEqual(stored["label"], "筏板厚度")
+        self.assertEqual(stored["plan_anchor"]["quote"], "基础筏板属大体积混凝土")
+        self.assertNotIn("img:", recorded["title"])
+        [note] = [item for item in result["warnings"] if "图片编号" in item]
+        self.assertEqual(note, (
+            "findings[0].title、findings[0].reason、findings[0].suggestion里的图片编号（img: 开头）"
+            "已换成图片位置“3.2 节第 1 张图片”、“方案嵌入图片”后记录；"
+            "标题、理由、建议和给用户的答复里直接写图片位置，不写 img: 编号。"
+        ))
+        again = self.record_ok(slab_finding(title="养护表格图片 3.2 节第 1 张图片 与方案正文不一致"))
+        self.assertEqual(again["data"]["recorded"][0]["finding_id"], recorded["finding_id"])
+        self.assertFalse([item for item in again["warnings"] if "图片编号" in item])
+
     def test_quote_matching_ignores_whitespace_and_quote_marks(self) -> None:
         self.record_ok(slab_finding(plan_anchor={"quote": "基础筏板 属 大体积混凝土，筏板"}))
         self.record_ok(slab_finding(title="另一问题", plan_anchor={"quote": "框架柱混凝土强度等级 C40"}))
@@ -999,13 +1024,20 @@ class RegistryAndRuntimeTests(ReviewFixture):
         self.assertIs(anchor["additionalProperties"], False)
         rule = load_l2_hint("review.findings.record").split("# do_not", 1)[1]
         self.assertIn("plan_anchor.quote 仍逐字抄 plan.read 的正文（如图片前那句“详见下表”）", rule)
-        self.assertIn(f"转写的文字写进 reason 并标“{TRANSCRIPT_LABEL}”和 image_id，不放进 quote", rule)
+        self.assertIn(f"转写的文字写进 reason 并标“{TRANSCRIPT_LABEL}”和图片位置，不放进 quote", rule)
+        self.assertIn("title、reason、suggestion 和给用户的答复里都不写 img: 开头的 image_id", rule)
         self.assertIn("转写文字会被判 quote_not_found", rule)
         self.assertIn("未转写的图片不能当已读内容引用", rule)
         self.assertIn("问题描述写“方案文字未写，图片内容未核对”", rule)
         flow = load_l2_hint("review.full_plan_against_drawings").split("# do_not", 1)[0]
         drawing_side = flow[flow.index("\n3) "):flow.index("\n4) ")]
-        self.assertIn(f"注明“{TRANSCRIPT_LABEL}”和 image_id，quote 仍抄图片前的正文", drawing_side)
+        self.assertIn(f"注明“{TRANSCRIPT_LABEL}”和图片位置，如“1.3 节的表格图片”，不写 img: 开头的编号", drawing_side)
+        self.assertIn("quote 仍抄图片前的正文", drawing_side)
+        for capability_id in (
+            "plan.read", "plan.read_images", "plan.search", "review.findings.record", "review.full_plan_against_drawings",
+        ):
+            with self.subTest(capability_id):
+                self.assertNotIn(f"{TRANSCRIPT_LABEL}”和 image_id", load_l2_hint(capability_id))
 
     def test_unbound_tools_fail_at_call_time(self) -> None:
         from cdm_ir.vnext.ports import build_capability_registry

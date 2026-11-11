@@ -1612,7 +1612,7 @@ def _search_envelope(
             ids = list(dict.fromkeys(card["image_id"] for card in pictures if card["inbox_entry_id"] == entry))
             hints = [*(hints or ()), {
                 "tool": READ_IMAGES_ID,
-                "why": f"读命中图片的整张转写（{TRANSCRIPT_LABEL}），引用时标注 image_id",
+                "why": f"读命中图片的整张转写（{TRANSCRIPT_LABEL}），引用时写图片位置（章节、第几张图），不写 img: 编号",
                 "args": {"inbox_entry_id": entry, "image_ids": ids[:MAX_IMAGE_IDS]},
             }]
         counts = empty_counts(total=total, returned=len(shown), truncated=truncated)
@@ -1730,9 +1730,9 @@ def _search_summary(
         transcripts = [card for card in shown if card.get("match") == "image_transcript"]
         cite = "引用 quote 与 section_path，不得当图纸事实。"
         if transcripts and len(transcripts) == len(shown):
-            cite = f"引用须注明“{TRANSCRIPT_LABEL}”与 image_id，不得当图纸事实，不得说已核对。"
+            cite = f"引用须注明“{TRANSCRIPT_LABEL}”与图片位置，不得当图纸事实，不得说已核对。"
         elif transcripts:
-            note += f"图片转写的命中引用时须标注“{TRANSCRIPT_LABEL}”与 image_id，不得说已核对。"
+            note += f"图片转写的命中引用时须标注“{TRANSCRIPT_LABEL}”与图片位置，不得说已核对。"
         return f"施工方案侧：{head}{kinds}。{cite}{note}"
     if not body.searched:
         if not body.unsearched:

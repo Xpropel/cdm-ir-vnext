@@ -9,6 +9,7 @@ presenter-view / Ground / Ledger.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -99,6 +100,14 @@ LIST_MAX_BYTES = 56000
 LIST_STATUSES = ("open", "withdrawn", "all")
 SIZE_VIOLATIONS_SHOWN = 8
 STORE_MISSING_MESSAGE = "审查问题库不可用：工程运行目录未就绪。"
+# A plan picture's id (plan.images.image_id_for) means nothing to the reader of a finding;
+# the wording names the picture by where it sits in the plan instead.
+IMAGE_ID_TEXT = re.compile(r"img:[0-9a-fA-F]{16}")
+IMAGE_PLACE_UNKNOWN = "方案嵌入图片"
+IMAGE_TEXT_FIELDS = (
+    ("title", TITLE_MAX), ("label", LABEL_MAX), ("reason", REASON_MAX), ("suggestion", SUGGESTION_MAX),
+)
+_NUMBERED_SECTION = re.compile(r"\d+(?:\.\d+)*")
 _QUOTE_FOLD = str.maketrans({
     **dict.fromkeys("“”„‟〝〞「」『』", '"'),
     **dict.fromkeys("‘’‚‛", "'"),
@@ -364,6 +373,9 @@ def make_findings_record_executor(
         session_ref = str(getattr(context, "session_ref", "") or "").strip() or None
         plan_title = (parsed.title if parsed is not None else "") or document.title
         paragraphs = plan_text_rows(parsed) if parsed is not None else []
+        findings, image_note = _with_image_places(findings, image_places(parsed) if parsed is not None else {})
+        if image_note:
+            list_notes.append(image_note)
         resolver = EvidenceResolver(compiler_outputs_dir, index=index, view_service=view_service)
         cited = [item for finding in findings for item in finding.get("evidence") or ()]
         resolver.prefetch(
@@ -687,6 +699,61 @@ def section_labels(parsed: Any) -> dict[str, str]:
             label = f"{path}{title}" if title and title != path else path
         labels.setdefault(path, label)
     return labels
+
+
+def image_places(parsed: Any) -> dict[str, str]:
+    """image_id → where the picture sits in the plan ("1.3 节第 2 张图片"); a picture shown in
+    several places is named by its first."""
+
+    labels = section_labels(parsed)
+    in_section: dict[str, int] = {}
+    places: dict[str, str] = {}
+    for anchor in getattr(parsed, "image_anchors", None) or ():
+        path = str(anchor.section_path or "")
+        in_section[path] = in_section.get(path, 0) + 1
+        if anchor.image_id in places:
+            continue
+        label = labels.get(path, "")
+        if _NUMBERED_SECTION.fullmatch(path):
+            places[anchor.image_id] = f"{path} 节第 {in_section[path]} 张图片"
+        elif path and label and len(label) <= 10:
+            places[anchor.image_id] = f"“{label}”一节第 {in_section[path]} 张图片"
+        else:
+            places[anchor.image_id] = f"方案第 {anchor.ordinal} 张图片"
+    return places
+
+
+def _with_image_places(
+    findings: Sequence[Mapping[str, Any]], places: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], str | None]:
+    """``findings`` with every image id in their wording replaced by the picture's place
+    (IMAGE_PLACE_UNKNOWN for an id the plan has not), and a note naming what was replaced."""
+
+    fields: list[str] = []
+    named: dict[str, None] = {}
+
+    def place(match: re.Match[str]) -> str:
+        found = places.get(match.group(0).lower(), IMAGE_PLACE_UNKNOWN)
+        named[found] = None
+        return found
+
+    rewritten: list[dict[str, Any]] = []
+    for position, raw in enumerate(findings):
+        item = dict(raw)
+        for key, limit in IMAGE_TEXT_FIELDS:
+            text = item.get(key)
+            if isinstance(text, str) and IMAGE_ID_TEXT.search(text):
+                item[key] = IMAGE_ID_TEXT.sub(place, text)[:limit]
+                fields.append(f"findings[{position}].{key}")
+        rewritten.append(item)
+    if not fields:
+        return rewritten, None
+    where = "、".join(fields[:5]) + (f" 等 {len(fields)} 处" if len(fields) > 5 else "")
+    shown = "、".join(f"“{text}”" for text in list(named)[:3])
+    return rewritten, (
+        f"{where}里的图片编号（img: 开头）已换成图片位置{shown}后记录；"
+        "标题、理由、建议和给用户的答复里直接写图片位置，不写 img: 编号。"
+    )
 
 
 def plan_text_rows(parsed: Any) -> list[tuple[Any, str, str]]:
