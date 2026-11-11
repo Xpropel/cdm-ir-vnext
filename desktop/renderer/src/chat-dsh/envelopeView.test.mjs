@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import {
   canonicalCapabilityId,
   emptyCopyFor,
+  errorCodeLabel,
   formatEnvelopeOut,
   formatPlanHitLines,
   formatReviewLines,
@@ -11,10 +12,17 @@ import {
   resolveCardSummary,
   resolveToolCardState,
   sheetNumbersFromEnvelope,
+  statusChipLabel,
   summarizeToolArgs,
   toolTitle,
   toolWireName,
+  warningText,
+  PLAN_CHECK_NOT_OPENED_COPY,
   PLAN_EMPTY_COPY,
+  PLAN_IMAGES_UNCHECKED_COPY,
+  PLAN_NO_PARAMS_COPY,
+  PLAN_NOT_RECONCILED_COPY,
+  PLAN_TEXT_UNSEARCHED_COPY,
   REVIEW_EMPTY_COPY,
 } from "./envelopeView.ts";
 
@@ -84,8 +92,8 @@ const searchLines = formatPlanHitLines("plan.search", {
   }],
 });
 assert.equal(searchLines.length, 1);
-assert.match(searchLines[0], /KL1/);
-assert.match(searchLines[0], /section_mm/);
+assert.match(searchLines[0], /^KL1 截面/);
+assert.doesNotMatch(searchLines[0], /section_mm/);
 assert.match(searchLines[0], /2\.1/);
 assert.match(searchLines[0], /截面 300×700/);
 assert.doesNotMatch(searchLines[0], /fact_ref/);
@@ -94,7 +102,12 @@ assert.doesNotMatch(searchLines[0], /ground\.plan-param/);
 const emptyQuote = formatPlanHitLines("plan.search", {
   hits: [{ member_id_norm: "KL9", param_type: "section_mm", quote: "", section_path: "9.9" }],
 });
-assert.equal(emptyQuote[0], "KL9 section_mm：方案未写该内容");
+assert.equal(emptyQuote[0], "KL9 截面：方案未写该内容");
+assert.equal(
+  formatPlanHitLines("plan.search", { hits: [{ member_id_norm: "KL9", param_type: "pour_sequence", quote: "" }] })[0],
+  "KL9 pour_sequence：方案未写该内容",
+  "an unknown param type stays as it is",
+);
 
 const emptySearch = parseToolEnvelope(JSON.stringify({
   status: "empty",
@@ -129,7 +142,7 @@ const searchOut = formatEnvelopeOut(searchParsed);
 assert.match(searchOut, /2\.1 「截面 300×700」/);
 assert.doesNotMatch(searchOut, /不得当图纸事实/);
 assert.doesNotMatch(searchOut, /fact_ref/);
-assert.match(resolveCardSummary(searchParsed, "fallback"), /KL1 section_mm/);
+assert.match(resolveCardSummary(searchParsed, "fallback"), /KL1 截面/);
 
 const checkLines = formatPlanHitLines("plan.cross_check", {
   findings: [{
@@ -141,7 +154,8 @@ const checkLines = formatPlanHitLines("plan.cross_check", {
     plan_ref: { fact_ref: "ground.plan-param:hide@1", section_path: "2.1", quote: "混凝土强度等级 C30" },
   }],
 });
-assert.match(checkLines[0], /KL1 concrete_grade/);
+assert.match(checkLines[0], /^KL1 强度 · 偏差 · 方案 C30/);
+assert.doesNotMatch(checkLines[0], /concrete_grade|deviation/);
 assert.match(checkLines[0], /2\.1 「混凝土强度等级 C30」/);
 assert.doesNotMatch(checkLines[0], /fact_ref/);
 assert.doesNotMatch(checkLines[0], /ground\.plan-param/);
@@ -165,6 +179,49 @@ assert.equal(prefixedEmpty.status, "empty");
 assert.equal(resolveCardSummary(prefixedEmpty, "fallback"), PLAN_EMPTY_COPY);
 assert.match(formatEnvelopeOut(prefixedEmpty), new RegExp(PLAN_EMPTY_COPY));
 assert.doesNotMatch(formatEnvelopeOut(prefixedEmpty), /\{/);
+
+// Body hits (match=body) carry no member or parameter: the line is section path and quote only.
+const bodyLines = formatPlanHitLines("plan.search", {
+  hits: [
+    {
+      match: "body", section_path: "3.1", section: "3.1混凝土质量要求",
+      quote: "基础筏板属大体积混凝土,需添加粉煤灰", paragraph_id: "p7", inbox_entry_id: "inbox:reference:a",
+    },
+    {
+      match: "body", section_path: "1.3", section: "1.3工程概况",
+      quote: "1)混凝土结构各部位砼强度等级详见下表:", paragraph_id: "p2", inbox_entry_id: "inbox:reference:a",
+      images_after: true,
+    },
+  ],
+});
+assert.deepEqual(bodyLines, [
+  "3.1 「基础筏板属大体积混凝土,需添加粉煤灰」",
+  "1.3 「1)混凝土结构各部位砼强度等级详见下表:」（后接未转写图片）",
+]);
+
+// An empty plan.search says "未写" only when reading_coverage shows the whole text was searched.
+function emptyPlanSearch(coverage) {
+  return parseToolEnvelope(JSON.stringify({
+    status: "empty",
+    summary: "施工方案侧：查过参数和正文，方案中没有「P8」。",
+    capability_id: "plan.search",
+    data: { hits: [], items: [], match_counts: { param: 0, body: 0 }, reading_coverage: coverage },
+    counts: { returned: 0, total: 0 },
+  }));
+}
+for (const [coverage, copy] of [
+  [{ body_text: "searched", documents: 1, paragraphs: 120 }, PLAN_EMPTY_COPY],
+  [{ body_text: "searched", documents: 1, paragraphs: 120, embedded_media_count: 7, embedded_images: "not_transcribed" },
+    PLAN_IMAGES_UNCHECKED_COPY],
+  [{ body_text: "partial", documents: 1, paragraphs: 80, incomplete_entries: ["inbox:reference:a"] }, PLAN_TEXT_UNSEARCHED_COPY],
+  [{ body_text: "not_searched", unsearched_entries: ["inbox:reference:a"], unsearched_count: 1 }, PLAN_TEXT_UNSEARCHED_COPY],
+]) {
+  const parsed = emptyPlanSearch(coverage);
+  assert.ok(parsed);
+  assert.equal(resolveCardSummary(parsed, "fallback"), copy, coverage.body_text);
+  assert.equal(formatEnvelopeOut(parsed).split("\n").at(-1), copy, coverage.body_text);
+}
+assert.equal(PLAN_IMAGES_UNCHECKED_COPY, "方案文字未写，图片内容未核对");
 
 function groundHit(label, role) {
   const hit = {
@@ -289,7 +346,52 @@ const wireSearch = wireEnvelope("plan_search", {
 assert.ok(wireSearch);
 assert.equal(wireSearch.capabilityId, "plan.search");
 assert.match(formatEnvelopeOut(wireSearch), /2\.1 「截面 300×700」/);
-assert.match(resolveCardSummary(wireSearch, "fallback"), /KL1 section_mm/);
+assert.match(resolveCardSummary(wireSearch, "fallback"), /KL1 截面/);
+
+// A plan check that reconciled nothing says "未做对账", never "方案未写"; param_count is the plan's parameter total.
+const ZERO_COUNTS = { consistent: 0, deviation: 0, missing_in_drawing: 0, missing_in_plan: 0, p0: 0, p1: 0, p2: 0, insufficient: 0 };
+for (const [extra, copy] of [
+  [{ param_count: 0 }, PLAN_NO_PARAMS_COPY],
+  [{ param_count: 12 }, "未做对账：所给构件/参数类型没有方案参数（方案共 12 条参数）"],
+  [{}, PLAN_NOT_RECONCILED_COPY],
+]) {
+  const parsed = wireEnvelope("plan_cross_check", { findings: [], summary_counts: ZERO_COUNTS, ...extra }, {
+    status: "empty",
+    summary: "施工方案侧：未做对账。",
+    counts: { returned: 0, total: 0, truncated: false },
+  });
+  assert.equal(resolveCardSummary(parsed, "fallback"), copy);
+  assert.equal(formatEnvelopeOut(parsed).split("\n").at(-1), copy);
+}
+const tallied = wireEnvelope("plan_cross_check", {
+  findings: [],
+  finding_ids: ["pc-1", "pc-2", "pc-3"],
+  summary_counts: { ...ZERO_COUNTS, consistent: 2, deviation: 1, p2: 1 },
+});
+assert.equal(resolveCardSummary(tallied, "fallback"), "对账 3 条 · 一致 2 · 偏差 1", "ran, but no P0/P1 cards");
+const refused = wireEnvelope("ui_show_plan_check", {
+  plan_filename: "混凝土工程施工方案.docx",
+  original_name: "混凝土工程施工方案.docx",
+  inbox_entry_id: "inbox:reference:a",
+  summary_counts: ZERO_COUNTS,
+}, { status: "empty" });
+assert.equal(resolveCardSummary(refused, "fallback"), PLAN_CHECK_NOT_OPENED_COPY);
+assert.equal(formatEnvelopeOut(refused), PLAN_CHECK_NOT_OPENED_COPY);
+const missingPlan = parseToolEnvelope(JSON.stringify({
+  ok: false,
+  status: "error",
+  capability_id: "ui_show_plan_check",
+  summary: "所选择的文档不存在",
+  data: {},
+  error: { code: "not_found", message: "所选择的文档不存在", recovery_hint: "先调用 plan.list 查看方案。" },
+}));
+assert.equal(formatEnvelopeOut(missingPlan), ["未找到", "先调用 plan.list 查看方案。", PLAN_NOT_RECONCILED_COPY].join("\n"));
+const opened = wireEnvelope("ui_show_plan_check", {
+  original_name: "混凝土工程施工方案.docx",
+  summary_counts: ZERO_COUNTS,
+  display_state: { queued: true, delivered: true, finding_count: 0 },
+}, { status: "empty" });
+assert.equal(resolveCardSummary(opened, "fallback"), "混凝土工程施工方案.docx · 0 条核对");
 
 // A brace in the summary line must not hide the envelope.
 const bracedRaw = [
@@ -305,6 +407,7 @@ const recorded = wireEnvelope("review_findings_record", {
       title: "方案未写明 BPB01 筏板厚度 600mm",
       severity: "high",
       drawing_ids: ["6D8D4"],
+      drawing_numbers: { "6D8D4": "06/33" },
       resolved_handles: ["6B8DC"],
       unresolved_handles: [],
     },
@@ -313,6 +416,7 @@ const recorded = wireEnvelope("review_findings_record", {
       title: "后浇带位置与图纸不符",
       severity: "critical",
       drawing_ids: ["6D8D4", "7A1"],
+      drawing_numbers: { "6D8D4": "06/33" },
       resolved_handles: ["A8257"],
       unresolved_handles: ["FFFF"],
     },
@@ -332,11 +436,12 @@ const recorded = wireEnvelope("review_findings_record", {
 assert.ok(recorded);
 const recordOut = formatEnvelopeOut(recorded).split("\n");
 assert.equal(resolveCardSummary(recorded, "fallback"), "记录 3 条 · 拒绝 2 条 · 严重 1 · 高 1 · 低 1 · 未关闭共 5 条");
-assert.ok(recordOut.includes("[高] 方案未写明 BPB01 筏板厚度 600mm · 6D8D4"));
-assert.ok(recordOut.includes("[严重] 后浇带位置与图纸不符 · 6D8D4、7A1 · 1 个引用未定位"));
+assert.ok(recordOut.includes("[高] 方案未写明 BPB01 筏板厚度 600mm · 06/33"));
+assert.ok(recordOut.includes("[严重] 后浇带位置与图纸不符 · 06/33、7A1 · 1 个引用未定位"), "a sheet without a number keeps its id");
 assert.ok(recordOut.includes("[低] 柱表与平面柱编号核对 · 57C41 · 3 个引用未定位"));
 assert.ok(recordOut.includes("第 4 条未记录：方案原文未找到"));
 assert.ok(recordOut.includes("第 5 条未记录：与本次调用中的另一条重复"));
+assert.deepEqual(new Map(sheetNumbersFromEnvelope(recorded)), new Map([["6D8D4", "06/33"]]));
 
 const listed = wireEnvelope("review_findings_list", {
   findings: [
@@ -392,11 +497,25 @@ assert.equal(revealed.status, "ok");
 assert.equal(resolveCardSummary(revealed, "fallback"), "图纸 6D8D4 水池处筏板基础底板配筋图 · 标出 1 处");
 const revealOut = formatEnvelopeOut(revealed).split("\n");
 assert.ok(revealOut.includes("[高] 筏板厚度 · 2 个框"));
-assert.ok(revealOut.includes("跳过 rf-9：图纸证据无法定位"));
-assert.ok(revealOut.includes("跳过 rf-10：问题库中没有这条问题"));
-assert.ok(revealOut.includes("跳过 rf-11：问题已撤回"));
-assert.ok(revealOut.includes("跳过 rf-12：这张图上没有它的证据"));
-assert.doesNotMatch(formatEnvelopeOut(revealed), /focus_bbox|boxes/);
+assert.ok(revealOut.includes("跳过 1 条问题：图纸证据无法定位"));
+assert.ok(revealOut.includes("跳过 1 条问题：问题库中没有这条问题"));
+assert.ok(revealOut.includes("跳过 1 条问题：问题已撤回"));
+assert.ok(revealOut.includes("跳过 1 条问题：这张图上没有它的证据"));
+assert.doesNotMatch(formatEnvelopeOut(revealed), /focus_bbox|boxes|rf-/);
+assert.deepEqual(
+  formatReviewLines("ui.reveal_findings", {
+    display_state: "accepted",
+    drawing_id: "6D8D4",
+    drawing_number: "06/33",
+    revealed: [],
+    skipped: [
+      { finding_id: "rf-20", reason: "no_evidence_on_drawing" },
+      { finding_id: "rf-21", reason: "no_evidence_on_drawing", label: "温控测温缺失" },
+      { finding_id: "rf-22", reason: "no_evidence_on_drawing" },
+    ],
+  }),
+  ["图纸 06/33 · 标出 0 处", "跳过 温控测温缺失、2 条问题：这张图上没有它的证据"],
+);
 
 const undelivered = wireEnvelope("ui_reveal_findings", {
   display_state: "blocked",
@@ -518,5 +637,94 @@ assert.equal(
 );
 assert.equal(summarizeToolArgs("plan_search", JSON.stringify({ query: "KL1" })), "");
 assert.equal(summarizeToolArgs("review_findings_record", "{not json"), "");
+
+// The chip reads in Chinese; a truncated page says what is left, not that something broke.
+for (const [status, label] of [
+  ["ok", "完成"], ["empty", "无结果"], ["error", "出错"], ["blocked", "受阻"],
+  ["unavailable", "不可用"], ["accepted", "已送达"], ["truncated", "还有更多"], ["stale", "stale"],
+]) assert.equal(statusChipLabel(status), label, status);
+const readPage = wireEnvelope("plan_read", {
+  inbox_entry_id: "inbox:reference:a",
+  blocks: [],
+  page: { offset: 0, limit: 40, returned: 40, total: 591, next_offset: 40 },
+}, {
+  status: "truncated",
+  counts: { returned: 40, total: 591, truncated: true },
+  warnings: ["embedded_images_not_transcribed_by_plan_read"],
+});
+assert.equal(readPage.nextPage, true);
+assert.equal(statusChipLabel("truncated", readPage), "还有下一页");
+assert.equal(readPage.countsLine, "40/591 · 还有下一页");
+const readOut = formatEnvelopeOut(readPage).split("\n");
+assert.deepEqual(readOut.slice(0, 2), ["方案中的图片未转写，本次只读了文字和表格", "40/591 · 还有下一页"]);
+const lastPage = wireEnvelope("plan_read", { page: { offset: 560, next_offset: null } }, { counts: { returned: 31, total: 591 } });
+assert.equal(lastPage.nextPage, false);
+assert.equal(lastPage.countsLine, "31/591");
+const slabPage = wireEnvelope("extract_slab_extractor", { items: [] }, {
+  status: "truncated",
+  page: { page: 1, limit: 20, next: 2 },
+  counts: { returned: 20, total: 57, truncated: true },
+});
+assert.equal(statusChipLabel("truncated", slabPage), "还有下一页");
+const nextPageRow = wireEnvelope("ground_browse", { items: [], next_page: 2 }, { status: "truncated" });
+assert.equal(statusChipLabel("truncated", nextPageRow), "还有下一页");
+const cutSearch = wireEnvelope("plan_search", { hits: [] }, {
+  status: "truncated",
+  counts: { returned: 12, total: 30, truncated: true },
+});
+assert.equal(statusChipLabel("truncated", cutSearch), "还有更多");
+assert.equal(cutSearch.countsLine, "12/30 · 还有更多");
+
+// Warnings: known codes in Chinese (bare or inside a sentence), a "code：说明" tag dropped, unknown codes kept.
+assert.equal(warningText("frontend_not_connected"), "界面未连接");
+assert.equal(warningText("部分问题被拒绝：#1 quote_not_found；#3 evidence_unresolved"), "部分问题被拒绝：#1 方案原文未找到；#3 图纸证据无法定位");
+assert.equal(warningText("index_rebuild_required：Ground 索引需要整库重建。"), "Ground 索引需要整库重建。");
+assert.equal(warningText("brand_new_code"), "brand_new_code");
+assert.equal(warningText("hint=handle_absent_from_sheet 所问句柄不在本图。"), "hint=handle_absent_from_sheet 所问句柄不在本图。");
+assert.equal(warningText("limit 40 超过每页上限 20，已按 20 返回。"), "limit 40 超过每页上限 20，已按 20 返回。");
+assert.equal(
+  warningText("focus_finding_id 不在本次标注中，改为聚焦全部框：rf-588fac38dfa2"),
+  "指定聚焦的问题不在本次标注中，已改为聚焦全部框",
+);
+const undeliveredOut = formatEnvelopeOut(wireEnvelope("ui_reveal_findings", {
+  display_state: "blocked",
+  reason_code: "frontend_not_connected",
+  drawing_id: "6D8D4",
+  drawing_number: "06/33",
+  revealed: [],
+  skipped: [],
+}, { status: "blocked", warnings: ["frontend_not_connected"] }));
+assert.equal(undeliveredOut, "图纸 06/33 · 未送达：界面未连接，问题已在库中", "the reason is said once");
+assert.equal(
+  formatEnvelopeOut(wireEnvelope("ground_query", { facts: [] }, { warnings: ["partial_not_found", "brand_new_code"] })).split("\n").slice(0, 2).join("\n"),
+  "部分引用在图纸事实中找不到\nbrand_new_code",
+);
+
+// Error codes read in Chinese on the card; the raw code stays on the envelope.
+const badArgs = parseToolEnvelope(JSON.stringify({
+  ok: false,
+  status: "error",
+  capability_id: "plan.read",
+  summary: "参数错误",
+  error: { code: "invalid_args", message: "offset 越界", recovery_hint: "offset 取 0–590。" },
+}));
+assert.equal(badArgs.errorCode, "invalid_args");
+assert.equal(formatEnvelopeOut(badArgs), "参数不合法\noffset 取 0–590。", "a failed read never says the plan lacks the content");
+assert.equal(errorCodeLabel("repeated_identical_call"), "重复的相同调用");
+assert.equal(errorCodeLabel("brand_new_code"), "brand_new_code");
+
+// plan.list parse status in Chinese.
+const planList = wireEnvelope("plan_list", {
+  documents: [
+    { original_name: "混凝土工程施工方案.docx", parse_status: "partial", param_count: 18 },
+    { original_name: "模板方案.docx", parse_status: "ok", param_count: 0 },
+    { original_name: "脚手架方案.docx", parse_status: "failed" },
+  ],
+});
+assert.deepEqual(formatEnvelopeOut(planList).split("\n"), [
+  "混凝土工程施工方案.docx · 部分解析 · 18 条参数",
+  "模板方案.docx · 已解析 · 0 条参数",
+  "脚手架方案.docx · 解析失败",
+]);
 
 

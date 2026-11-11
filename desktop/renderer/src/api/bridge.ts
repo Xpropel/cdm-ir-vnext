@@ -1113,11 +1113,16 @@ export type PlanSectionCard = {
 };
 
 export type PlanHitCard = {
+  match?: "param" | "body" | string | null;
   fact_ref?: string | null;
   member_id_norm?: string | null;
   param_type?: string | null;
   quote?: string | null;
   section_path?: string | null;
+  section?: string | null;
+  paragraph_id?: string | null;
+  inbox_entry_id?: string | null;
+  images_after?: boolean | null;
   confidence?: number | null;
 };
 

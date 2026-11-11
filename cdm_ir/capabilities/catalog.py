@@ -1232,7 +1232,7 @@ def _plan_sections_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 def _plan_search_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "plan.search",
-        "search construction-plan parameters (plan-side); limit 最多 20，超出按 20 返回，不分页",
+        "检索方案参数和正文（正文命中带逐字原文和章节路径）；limit 最多 20，超出按 20 返回，不分页",
         PLAN_SEARCH_INPUT,
         policy,
     )

@@ -98,11 +98,19 @@ export function PlanPanel() {
               <section className="cdm-plan-block" aria-label="点图反查">
                 <header className="cdm-panel-head">点图命中</header>
                 {planMentions.map((hit) => (
-                  <div key={`${hit.fact_ref}-${hit.param_type}`} className="cdm-plan-mention">
+                  <div
+                    key={hit.match === "body"
+                      ? `${hit.inbox_entry_id}#${hit.paragraph_id}`
+                      : `${hit.fact_ref}-${hit.param_type}`}
+                    className="cdm-plan-mention"
+                  >
                     <strong>
-                      {hit.member_id_norm} · {hit.param_type}
+                      {hit.match === "body" ? "正文原文" : <>{hit.member_id_norm} · {hit.param_type}</>}
                     </strong>
-                    <small>{hit.section_path}</small>
+                    <small>
+                      {hit.section || hit.section_path}
+                      {hit.images_after ? " · 后接未转写图片" : ""}
+                    </small>
                     {hit.quote ? <blockquote className="cdm-plan-quote">{hit.quote}</blockquote> : null}
                   </div>
                 ))}

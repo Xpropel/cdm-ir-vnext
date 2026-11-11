@@ -3,9 +3,11 @@ import {
   canonicalCapabilityId,
   compactArgs,
   emptyCopyFor,
+  errorCodeLabel,
   formatEnvelopeOut,
   parseToolEnvelope,
   resolveCardSummary,
+  statusChipLabel,
   summarizeToolArgs,
   toolTitle,
   toolWireName,
@@ -142,7 +144,8 @@ export const GenericToolCard = memo(function GenericToolCard({
     ? (resolveCardSummary(envelope, emptyCopy) || emptyCopy)
     : resolveCardSummary(envelope, argSummary);
   const errorSummary = resolved === "error"
-    ? [envelope?.errorCode, envelope?.recoveryHint].filter(Boolean).join(" · ") || firstLine(output ?? "")
+    ? [errorCodeLabel(envelope?.errorCode ?? ""), envelope?.recoveryHint].filter(Boolean).join(" · ")
+      || firstLine(output ?? "")
     : null;
   const body = compactArgs(argsRaw);
   const outText = envelope
@@ -164,6 +167,7 @@ export const GenericToolCard = memo(function GenericToolCard({
       output={outText}
       errorSummary={errorSummary}
       statusChip={chip}
+      statusLabel={chip ? statusChipLabel(chip, envelope) : null}
       state={resolved}
     />
   );

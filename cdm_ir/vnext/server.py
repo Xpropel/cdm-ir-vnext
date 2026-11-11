@@ -612,8 +612,10 @@ class BridgeApp:
     def _plan_search(self, project_id: str, body: Any) -> dict[str, Any]:
         from cdm_ir.capabilities.plan_tools import invoke_plan_tool
 
-        _runtime, index, scope = self._plan_index_scope(project_id)
-        return invoke_plan_tool("plan.search", _object(body), index=index, scope=scope)
+        runtime, index, scope = self._plan_index_scope(project_id)
+        return invoke_plan_tool(
+            "plan.search", _object(body), index=index, scope=scope, plan_inbox=runtime.plan_inbox(),
+        )
 
     def _plan_cross_check(self, project_id: str, body: Any) -> dict[str, Any]:
         from cdm_ir.capabilities.plan_tools import invoke_plan_tool

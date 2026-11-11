@@ -397,6 +397,7 @@ class FindingsRecordTests(ReviewFixture):
         result = self.record_ok(slab_finding())
         recorded = result["data"]["recorded"][0]
         self.assertEqual(recorded["drawing_ids"], ["6D8D4"])
+        self.assertEqual(recorded["drawing_numbers"], {"6D8D4": "06/33"})
         self.assertEqual(recorded["resolved_handles"], ["6B8DC", "A8257"])
         self.assertEqual(recorded["unresolved_handles"], ["FFFF"])
         self.assertEqual(result["data"]["open_count"], 1)
@@ -440,6 +441,7 @@ class FindingsRecordTests(ReviewFixture):
         self.assertEqual(unknown["dropped_evidence"][0]["reason"], "unknown_drawing")
         self.assertEqual(len(result["data"]["recorded"]), 1)
         self.assertEqual(result["data"]["recorded"][0]["drawing_ids"], [])
+        self.assertNotIn("drawing_numbers", result["data"]["recorded"][0])
 
     def test_all_rejected_is_an_error_with_reasons(self) -> None:
         result = self.record({
@@ -578,6 +580,17 @@ class RevealFindingsTests(ReviewFixture):
         self.assertIsNone(command["focus_finding_id"])
         self.assertEqual(len(command["items"]), 2)
 
+    def test_summary_names_findings_by_label_and_chinese_severity(self) -> None:
+        self.hub.bus.subscribe(PROJECT_ID, "client-1")
+        for number in range(7):
+            self.record_ok(slab_finding(title=f"第{number}条", label=f"问题{number}", severity="medium"))
+        result = self.reveal({"drawing_id": "06/33"}, tool_context())
+        names = "、".join(f"问题{number}（中）" for number in range(6))
+        self.assertEqual(
+            result["summary"],
+            f"已在 06/33《{TITLES['6D8D4']}》 标出 7 条问题：{names}等 7 条。只改界面，不改数据。",
+        )
+
     def test_blocked_without_frontend(self) -> None:
         finding_id = self.record_ok(slab_finding())["data"]["recorded"][0]["finding_id"]
         result = self.reveal({"finding_ids": [finding_id]}, tool_context())
@@ -601,6 +614,11 @@ class RevealFindingsTests(ReviewFixture):
         self.assertEqual(skipped, {
             column: "no_evidence_on_drawing", gone: "withdrawn", "rf-000000000000": "not_found",
         })
+        labels = {row["finding_id"]: row.get("label") for row in result["data"]["skipped"]}
+        self.assertEqual(labels, {
+            column: "框架柱强度等级需与总说明核对", gone: "筏板厚度", "rf-000000000000": None,
+        })
+        self.assertIn("标出 1 条问题（跳过 3 条）：筏板厚度（高）。", result["summary"])
         self.assertEqual(len(commands.get_nowait()["items"]), 1)
         empty = self.reveal({"finding_ids": [column], "drawing_id": "6D8D4"}, tool_context())
         self.assertEqual(empty["status"], "empty")
@@ -837,6 +855,17 @@ class RegistryAndRuntimeTests(ReviewFixture):
             (REPO_ROOT / "cdm_ir" / "skills" / "specs" / "constitution.grounded.json").read_text(encoding="utf-8")
         )["allowed_capabilities"]
         self.assertEqual(list(CONSTITUTION_CAPABILITY_IDS), constitution)
+
+    def test_hints_name_findings_by_label_not_id(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
+
+        for capability_id in ("review.findings.record", "review.findings.list", "ui.reveal_findings"):
+            do_not = load_l2_hint(capability_id).split("# do_not", 1)[1]
+            self.assertIn("答复用户时不列 finding_id（rf-…）", do_not, capability_id)
+            self.assertIn("严重度写严重/高/中/低", do_not, capability_id)
+        record = load_l2_hint("review.findings.record")
+        self.assertIn("不得记为“方案缺项”（category 不用 missing_in_plan，改用 needs_confirmation）", record)
+        self.assertIn("问题描述写“方案文字未写，图片内容未核对”", record)
 
     def test_unbound_tools_fail_at_call_time(self) -> None:
         from cdm_ir.vnext.ports import build_capability_registry
@@ -1124,6 +1153,37 @@ class HttpRouteTests(unittest.TestCase):
         self.assertEqual(plan["intake_error"], "ValueError: plan.docx broken")
         self.assertFalse(plan["images_transcribed"])
         self.assertEqual(result["drawing_set"]["sheet_count"], 2)
+
+    def test_plan_search_route_reads_the_plan_text(self) -> None:
+        from cdm_ir.capabilities.plan_tools import LayoutPlanInbox
+        from cdm_ir.ground.index import GroundIndex, update_ground_index
+
+        with tempfile.TemporaryDirectory(prefix="cdm-ir-plan-search-route-") as tmp:
+            ground, database = Path(tmp) / "facts.jsonl", Path(tmp) / "index.sqlite"
+            ground.write_text("", encoding="utf-8")
+            update_ground_index(ground, database)
+            runtime = SimpleNamespace(
+                layout=SimpleNamespace(ground_index=database),
+                project_ref=PROJECT_REF,
+                ground_index=lambda: GroundIndex(database),
+                plan_inbox=lambda: LayoutPlanInbox(self.layout),
+            )
+            original = self.app.hub.runtime
+            self.app.hub.runtime = lambda project_id, **_kwargs: runtime
+            try:
+                status, payload, _content_type = self.app.dispatch(
+                    "POST", f"/api/v1/projects/{PROJECT_ID}/plans/search", {},
+                    {"text": "抗渗等级", "inbox_entry_id": self.entry_id},
+                )
+            finally:
+                self.app.hub.runtime = original
+        self.assertEqual(status, 200)
+        result = payload["result"]
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["data"]["match_counts"], {"param": 0, "body": 1})
+        hit = result["data"]["hits"][0]
+        self.assertEqual((hit["match"], hit["section_path"]), ("body", "3.1"))
+        self.assertIn("抗渗等级P6", hit["quote"])
 
     def test_capabilities_without_project_id(self) -> None:
         rows = self.get("/api/v1/capabilities")

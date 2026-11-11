@@ -162,6 +162,16 @@ describe('cad persona sections', () => {
     assert.doesNotMatch(planRoute.text, /BPB\d/, 'no project-specific slab marks in the persona')
   })
 
+  it('answers content behind untranscribed plan pictures as unchecked, not unwritten', () => {
+    const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
+    assert.ok(planRoute, 'cdm:plan-route section missing')
+    const qa = planRoute.text.slice(planRoute.text.indexOf('问答：'), planRoute.text.indexOf('【方案审查】'))
+    const emptyAt = qa.indexOf('仍 empty 说「方案未写」或「方案中未找到」')
+    const picturesAt = qa.indexOf('结果提到图片未转写时答「方案文字未写，图片内容未核对」')
+    assert.ok(emptyAt >= 0 && picturesAt > emptyAt, 'the picture answer refines the empty-result answer')
+    assert.ok(picturesAt < qa.indexOf('此后才许回图纸'), 'it is settled before turning to the drawings')
+  })
+
   it('lets the pick carve-out win over the plan hard rule', () => {
     const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
     assert.ok(planRoute, 'cdm:plan-route section missing')

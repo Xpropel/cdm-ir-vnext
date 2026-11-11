@@ -34,6 +34,8 @@ MAX_REVEAL_IDS = 20
 MAX_DRAWING_ITEMS = 50
 OVERLAY_MODES = ("replace", "append")
 DISPLAY_STATES = ("accepted", "blocked")
+SUMMARY_NAMES_MAX = 6
+SEVERITY_WORDS = {"critical": "严重", "high": "高", "medium": "中", "low": "低"}
 
 REVEAL_FINDINGS_INPUT_SCHEMA = {
     "$schema": JSON_SCHEMA,
@@ -122,7 +124,7 @@ def make_reveal_findings_executor(
                 if record is None:
                     skipped.append({"finding_id": finding_id, "reason": "not_found"})
                 elif record.get("status") != "open":
-                    skipped.append({"finding_id": finding_id, "reason": "withdrawn"})
+                    skipped.append(_skipped_row(finding_id, "withdrawn", record))
                 else:
                     records.append(record)
             if drawing_id is None:
@@ -142,7 +144,7 @@ def make_reveal_findings_executor(
         for record in records:
             item = finding_display_item(record, drawing_id=drawing_id)
             if not item["boxes"]:
-                skipped.append({"finding_id": str(record.get("finding_id")), "reason": "no_evidence_on_drawing"})
+                skipped.append(_skipped_row(str(record.get("finding_id")), "no_evidence_on_drawing", record))
                 continue
             items.append(item)
         info = catalog.get(drawing_id)
@@ -219,13 +221,12 @@ def make_reveal_findings_executor(
             for item in items
         ]
         label = f"{info.number}《{title}》" if info is not None and info.number and title else drawing_id
+        skip_note = f"（跳过 {len(skipped)} 条）" if skipped else ""
         if accepted:
-            summary = f"已在 {label} 标出 {len(items)} 条问题"
+            summary = f"已在 {label} 标出 {len(items)} 条问题{skip_note}：{_finding_names(items)}"
         else:
-            summary = f"界面未连接，未能标出；{len(items)} 条问题已在库中，待界面连接后再标"
+            summary = f"界面未连接，未能标出；{len(items)} 条问题已在库中，待界面连接后再标{skip_note}"
             warnings.append(reason_code or "frontend_not_connected")
-        if skipped:
-            summary += f"（跳过 {len(skipped)} 条）"
         return wrap_ok(
             CAPABILITY_ID, summary + "。只改界面，不改数据。", data,
             counts=empty_counts(total=len(records), returned=len(items)),
@@ -236,6 +237,24 @@ def make_reveal_findings_executor(
     execute_reveal_findings.capability_id = CAPABILITY_ID
     execute_reveal_findings.enabled = True
     return execute_reveal_findings
+
+
+def _skipped_row(finding_id: str, reason: str, record: Mapping[str, Any]) -> dict[str, str]:
+    row = {"finding_id": finding_id, "reason": reason}
+    if record.get("label"):
+        row["label"] = str(record["label"])
+    return row
+
+
+def _finding_names(items: list[dict[str, Any]]) -> str:
+    """``温控测温缺失（高）、筏板浇筑缺项（中）``: label and Chinese severity, never finding_id."""
+
+    names = []
+    for item in items[:SUMMARY_NAMES_MAX]:
+        severity = SEVERITY_WORDS.get(str(item.get("severity") or ""))
+        names.append(f"{item['label']}（{severity}）" if severity else str(item["label"]))
+    more = f"等 {len(items)} 条" if len(items) > SUMMARY_NAMES_MAX else ""
+    return "、".join(names) + more
 
 
 __all__ = [

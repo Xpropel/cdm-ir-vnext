@@ -14,6 +14,8 @@ export type ParsedEnvelope = {
   countsLine: string;
   /** Envelope-level warnings. Not under data: _ui_data drops the key. */
   warnings: string[];
+  /** The result names a next page to read. */
+  nextPage: boolean;
 };
 
 const GROUND_PREVIEW_KEYS = [
@@ -158,6 +160,19 @@ export function compactArgs(argsRaw: string): string | null {
   }
 }
 
+/** page.next (column / slab extractors), data.page.next_offset (plan.read) or data.next_page. */
+function hasNextPage(row: Record<string, unknown>): boolean {
+  const data = asRecord(row.data);
+  const page = asRecord(data.page);
+  return [asRecord(row.page).next, page.next_offset, page.next_page, data.next_page]
+    .some((value) => value != null && value !== "" && value !== false);
+}
+
+/** What a truncated result left out: a page still to read, or more than was listed. */
+function truncatedLabel(nextPage: boolean): string {
+  return nextPage ? "还有下一页" : "还有更多";
+}
+
 export function parseToolEnvelope(output: string | null): ParsedEnvelope | null {
   if (!output || !output.trim()) return null;
   const row = extractJsonObject(output);
@@ -167,6 +182,7 @@ export function parseToolEnvelope(output: string | null): ParsedEnvelope | null 
   const status = mapEnvelopeStatus(row);
   const hasCounts = typeof counts.returned === "number" || typeof counts.total === "number";
   const data = row.data == null ? null : asRecord(row.data);
+  const nextPage = hasNextPage(row);
   return {
     status,
     rawStatus: String(row.status ?? status),
@@ -177,11 +193,14 @@ export function parseToolEnvelope(output: string | null): ParsedEnvelope | null 
     data,
     dataPreview: row.data == null ? null : compactJson(row.data),
     countsLine: hasCounts
-      ? `${String(counts.returned ?? "–")}/${String(counts.total ?? "–")}${counts.truncated === true ? " truncated" : ""}`
+      ? `${String(counts.returned ?? "–")}/${String(counts.total ?? "–")}${
+        counts.truncated === true ? ` · ${truncatedLabel(nextPage)}` : ""
+      }`
       : "",
     warnings: (Array.isArray(row.warnings) ? row.warnings : [])
       .map((item) => String(item).trim())
       .filter(Boolean),
+    nextPage,
   };
 }
 
@@ -198,6 +217,33 @@ const PLAN_CAPABILITIES = new Set([
 ]);
 
 export const PLAN_EMPTY_COPY = "方案未写该内容";
+export const PLAN_IMAGES_UNCHECKED_COPY = "方案文字未写，图片内容未核对";
+export const PLAN_TEXT_UNSEARCHED_COPY = "方案正文未查全，不能据此说方案未写";
+export const PLAN_NOT_RECONCILED_COPY = "未做对账";
+export const PLAN_NO_PARAMS_COPY = "未做对账：方案没有抽出可对账的参数，请改用审查流程";
+export const PLAN_CHECK_NOT_OPENED_COPY = "未做对账：方案没有抽出可核对的参数，核对区未打开";
+
+/**
+ * An empty plan.search says "未写" only after the whole plan text was searched; embedded pictures stay unchecked.
+ * A cross-check that reconciled nothing says so: param_count is the plan's parameter total, and a plan-check
+ * refusal carries summary_counts but no display_state (no pane was opened).
+ */
+function planEmptyCopy(capabilityId: string, data: Record<string, unknown> | null | undefined): string {
+  if (capabilityId === "plan.cross_check") {
+    const params = data?.param_count;
+    if (typeof params !== "number") return PLAN_NOT_RECONCILED_COPY;
+    return params > 0 ? `未做对账：所给构件/参数类型没有方案参数（方案共 ${params} 条参数）` : PLAN_NO_PARAMS_COPY;
+  }
+  if (capabilityId === "ui.show_plan_check") {
+    return data && "summary_counts" in data && !("display_state" in data)
+      ? PLAN_CHECK_NOT_OPENED_COPY
+      : PLAN_NOT_RECONCILED_COPY;
+  }
+  const coverage = asRecord(data?.reading_coverage);
+  if (capabilityId !== "plan.search" || !Object.keys(coverage).length) return PLAN_EMPTY_COPY;
+  if (coverage.body_text !== "searched") return PLAN_TEXT_UNSEARCHED_COPY;
+  return coverage.embedded_media_count ? PLAN_IMAGES_UNCHECKED_COPY : PLAN_EMPTY_COPY;
+}
 
 function asObjectList(data: Record<string, unknown> | null | undefined, keys: string[]): Record<string, unknown>[] {
   if (!data) return [];
@@ -238,8 +284,50 @@ function formatPlanAnchor(sectionPath: unknown, quote: unknown): string {
   return "";
 }
 
+/** Same words as the plan-check panel (display/PlanFindingList.tsx), so card and panel agree. */
+const PARAM_LABELS: Readonly<Record<string, string>> = {
+  member_mark: "编号",
+  concrete_grade: "强度",
+  section_mm: "截面",
+  slab_thickness: "板厚",
+  stirrup: "箍筋",
+  bar_grade: "钢筋",
+  top_elevation: "梁顶标高",
+  span: "跨度",
+  axis_ref: "轴线",
+  storey_height: "层高",
+  formwork_height: "支模高度",
+  prop_spacing: "立杆间距",
+  prop_step: "立杆步距",
+  design_load: "设计荷载",
+  monitor_threshold: "监测阈值",
+};
+
+const CHECK_STATUS_LABELS: Readonly<Record<string, string>> = {
+  consistent: "一致",
+  deviation: "偏差",
+  missing_in_drawing: "图缺",
+  missing_in_plan: "方案缺",
+};
+
+const PARSE_STATUS_LABELS: Readonly<Record<string, string>> = {
+  ok: "已解析",
+  partial: "部分解析",
+  failed: "解析失败",
+};
+
 function planClause(row: Record<string, unknown>): string {
-  return [String(row.member_id_norm || "").trim(), String(row.param_type || "").trim()].filter(Boolean).join(" ");
+  return [String(row.member_id_norm || "").trim(), labelOf(PARAM_LABELS, row.param_type)].filter(Boolean).join(" ");
+}
+
+/** A cross-check that ran but returned no cards (no P0/P1, or all filtered out) shows its tally. */
+function crossCheckTally(counts: unknown): string {
+  const rec = asRecord(counts);
+  const parts = Object.entries(CHECK_STATUS_LABELS)
+    .map(([key, label]) => [label, Number(rec[key] ?? 0)] as const)
+    .filter(([, count]) => count > 0);
+  const total = parts.reduce((sum, [, count]) => sum + count, 0);
+  return [`对账 ${total} 条`, ...parts.map(([label, count]) => `${label} ${count}`)].join(" · ");
 }
 
 /** Structured plan.* lines: clause + quote + section_path. Never emit fact_ref. */
@@ -254,7 +342,8 @@ export function formatPlanHitLines(
       const quote = String(hit.quote || "").trim();
       const anchor = formatPlanAnchor(hit.section_path, quote);
       if (!quote) return clause ? `${clause}：${PLAN_EMPTY_COPY}` : PLAN_EMPTY_COPY;
-      return clause ? `${clause} · ${anchor}` : anchor;
+      const line = clause ? `${clause} · ${anchor}` : anchor;
+      return hit.images_after === true ? `${line}（后接未转写图片）` : line;
     });
   }
   if (capabilityId === "plan.sections") {
@@ -277,13 +366,13 @@ export function formatPlanHitLines(
   if (capabilityId === "plan.list") {
     return asObjectList(data, ["documents", "items"]).map((doc) => {
       const name = String(doc.original_name || doc.title || doc.stored_name || doc.inbox_entry_id || "").trim();
-      const status = String(doc.parse_status || "").trim();
+      const status = labelOf(PARSE_STATUS_LABELS, doc.parse_status);
       const count = doc.param_count != null && doc.param_count !== "" ? `${doc.param_count} 条参数` : "";
       return [name, status, count].filter(Boolean).join(" · ");
     });
   }
   if (capabilityId === "plan.cross_check") {
-    return asObjectList(data, ["findings", "items"]).map((finding) => {
+    const lines = asObjectList(data, ["findings", "items"]).map((finding) => {
       const clause = planClause(finding);
       const status = String(finding.status || "").trim();
       const planVal = formatPlanValue(finding.plan_value);
@@ -292,11 +381,12 @@ export function formatPlanHitLines(
         : {};
       const quote = String(planRef.quote || "").trim();
       const anchor = formatPlanAnchor(planRef.section_path, quote);
-      const bits = [clause, status, planVal ? `方案 ${planVal}` : ""].filter(Boolean);
+      const bits = [clause, labelOf(CHECK_STATUS_LABELS, status), planVal ? `方案 ${planVal}` : ""].filter(Boolean);
       if (!quote && (status === "missing_in_plan" || !planVal)) bits.push(PLAN_EMPTY_COPY);
       else if (anchor) bits.push(anchor);
       return bits.join(" · ") || PLAN_EMPTY_COPY;
     });
+    return lines.length || !Array.isArray(data.finding_ids) ? lines : [crossCheckTally(data.summary_counts)];
   }
   if (capabilityId === "review.full_plan_against_drawings") {
     return asObjectList(data, ["findings", "items"]).map((finding) => {
@@ -325,7 +415,7 @@ export function formatPlanHitLines(
   }
   if (capabilityId === "ui.show_plan_check") {
     const findings = formatPlanHitLines("plan.cross_check", data);
-    if (findings.length) return findings;
+    if (findings.length || !("display_state" in data)) return findings;
     const display = data.display_state && typeof data.display_state === "object" && !Array.isArray(data.display_state)
       ? data.display_state as Record<string, unknown>
       : {};
@@ -377,6 +467,35 @@ const REASON_LABELS: Readonly<Record<string, string>> = {
   no_evidence_on_drawing: "这张图上没有它的证据",
   frontend_not_connected: "界面未连接",
 };
+
+const WARNING_LABELS: Readonly<Record<string, string>> = {
+  frontend_not_connected: REASON_LABELS.frontend_not_connected,
+  quote_not_found: REASON_LABELS.quote_not_found,
+  evidence_unresolved: REASON_LABELS.evidence_unresolved,
+  duplicate_in_call: REASON_LABELS.duplicate_in_call,
+  renderer_unavailable: "界面无法显示这张图",
+  unknown_region: "图纸区域未知",
+  embedded_images_not_transcribed_by_plan_read: "方案中的图片未转写，本次只读了文字和表格",
+  some_annotations_unmatched: "部分批注没对上方案原文",
+  parse_failed: "方案解析失败",
+  partial_not_found: "部分引用在图纸事实中找不到",
+  result_size_truncated: "结果超出返回上限，已截短",
+};
+
+const WARNING_TAG = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+：/;
+const CODE_TOKEN = /(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])/g;
+const FOCUS_FALLBACK = /^focus_finding_id 不在本次标注中，改为聚焦全部框/;
+
+/**
+ * Card text of a warning. A `code：说明` warning already explains itself after its tag; other known
+ * codes read in Chinese wherever they appear; unknown codes stay as they are.
+ */
+export function warningText(warning: string): string {
+  if (FOCUS_FALLBACK.test(warning)) return "指定聚焦的问题不在本次标注中，已改为聚焦全部框";
+  const explained = warning.replace(WARNING_TAG, "").trim();
+  if (explained !== warning && explained) return explained;
+  return warning.replace(CODE_TOKEN, (code) => WARNING_LABELS[code] ?? code);
+}
 
 const INTAKE_LABELS: Readonly<Record<string, string>> = {
   ingested: "已入库",
@@ -470,7 +589,10 @@ function formatRecordLines(data: Record<string, unknown>): string[] {
   if (typeof data.open_count === "number") head.push(`未关闭共 ${data.open_count} 条`);
   const lines = [head.join(" · ")];
   for (const row of recorded) {
-    const drawings = (Array.isArray(row.drawing_ids) ? row.drawing_ids : []).map(String).join("、");
+    const numbers = asRecord(row.drawing_numbers);
+    const drawings = (Array.isArray(row.drawing_ids) ? row.drawing_ids : [])
+      .map((id) => String(numbers[String(id)] ?? "").trim() || String(id))
+      .join("、");
     const unresolved = typeof row.unresolved_count === "number"
       ? row.unresolved_count
       : listLength(row.unresolved_handles);
@@ -514,10 +636,24 @@ function formatRevealLines(data: Record<string, unknown>, warnings: readonly str
     const boxes = Number(row.box_count ?? 0);
     lines.push([findingHead(row), boxes > 0 ? `${boxes} 个框` : ""].filter(Boolean).join(" · "));
   }
-  for (const row of skipped) {
-    lines.push(`跳过 ${textOf(row.finding_id) || "一条"}：${labelOf(REASON_LABELS, row.reason) || "原因未说明"}`);
-  }
+  lines.push(...skippedLines(skipped));
   return lines;
+}
+
+/** "跳过 2 条问题：这张图上没有它的证据": one line per reason, labels when a row has one, never a finding_id. */
+function skippedLines(rows: Record<string, unknown>[]): string[] {
+  const byReason = new Map<string, { labels: string[]; unnamed: number }>();
+  for (const row of rows) {
+    const reason = labelOf(REASON_LABELS, row.reason) || "原因未说明";
+    const group = byReason.get(reason) ?? { labels: [], unnamed: 0 };
+    const label = String(row.label ?? "").trim();
+    if (label) group.labels.push(label);
+    else group.unnamed += 1;
+    byReason.set(reason, group);
+  }
+  return [...byReason].map(([reason, { labels, unnamed }]) => (
+    `跳过 ${[...labels, unnamed ? `${unnamed} 条问题` : ""].filter(Boolean).join("、")}：${reason}`
+  ));
 }
 
 function formatDocumentLines(data: Record<string, unknown>): string[] {
@@ -580,12 +716,19 @@ export function formatReviewLines(
 
 /**
  * drawing_id → formal sheet number pairs a review result states. Only these
- * three capabilities fill drawing_number from the sheet catalog; elsewhere the
- * field often holds the drawing id itself.
+ * four capabilities fill drawing_number(s) from the sheet catalog; elsewhere
+ * the field often holds the drawing id itself.
  */
 export function sheetNumbersFromEnvelope(parsed: ParsedEnvelope | null): Array<[string, string]> {
   const data = parsed?.data;
   if (!data) return [];
+  if (parsed.capabilityId === "review.findings.record") {
+    return asObjectList(data, ["recorded"]).flatMap((row) =>
+      Object.entries(asRecord(row.drawing_numbers)).flatMap(([id, value]): Array<[string, string]> => {
+        const number = String(value ?? "").trim();
+        return id && number && number !== id ? [[id, number]] : [];
+      }));
+  }
   const rows =
     parsed.capabilityId === "ui.reveal_findings"
       ? [data]
@@ -791,14 +934,24 @@ export function summarizeToolArgs(name: string, argsRaw: string): string {
   return "";
 }
 
+const ERROR_CODE_LABELS: Readonly<Record<string, string>> = {
+  invalid_args: "参数不合法",
+  not_found: "未找到",
+  scope_denied: "超出可用范围",
+  precondition_missing: "前置条件未就绪",
+  not_enabled: "工具未启用",
+  not_authorized: "未获授权",
+  repeated_identical_call: "重复的相同调用",
+  result_size_exceeded: "结果超出大小上限",
+  timeout: "超时",
+  internal: "内部错误",
+};
+
+export function errorCodeLabel(code: string): string {
+  return labelOf(ERROR_CODE_LABELS, code);
+}
+
 export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
-  const lines: string[] = [];
-  if (parsed.errorCode) lines.push(parsed.errorCode);
-  if (parsed.recoveryHint) lines.push(parsed.recoveryHint);
-  // An ok envelope carries its caveat here, not in error.recovery_hint. Without
-  // this the resolve branch below prints hits and nothing says they are stand-ins.
-  lines.push(...parsed.warnings);
-  if (parsed.countsLine) lines.push(parsed.countsLine);
   const resolveLines = parsed.capabilityId === "ui.selection.resolve"
     ? formatSelectionHitLines(parsed.data)
     : [];
@@ -808,13 +961,27 @@ export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
   const reviewLines = REVIEW_CAPABILITIES.has(parsed.capabilityId)
     ? formatReviewLines(parsed.capabilityId, parsed.data, parsed.warnings)
     : [];
+  const body = [...resolveLines, ...planLines, ...reviewLines].join("\n");
+  const lines: string[] = [];
+  if (parsed.errorCode) lines.push(errorCodeLabel(parsed.errorCode));
+  if (parsed.recoveryHint) lines.push(parsed.recoveryHint);
+  // An ok envelope carries its caveat here, not in error.recovery_hint. Without
+  // this the resolve branch below prints hits and nothing says they are stand-ins.
+  // A warning the body already says in words (reveal's undelivered reason) is not repeated.
+  lines.push(...parsed.warnings.map(warningText).filter((text) => !body.includes(text)));
+  if (parsed.countsLine) lines.push(parsed.countsLine);
   const reviewEmpty = REVIEW_CAPABILITIES.has(parsed.capabilityId) && parsed.status !== "error"
     ? REVIEW_EMPTY_COPY[parsed.capabilityId]
     : "";
+  // A failed search or read looked at nothing, so "方案未写" would be false; a failed check still did not reconcile.
+  const planEmpty = PLAN_CAPABILITIES.has(parsed.capabilityId)
+    && (parsed.status !== "error" || parsed.capabilityId === "plan.cross_check" || parsed.capabilityId === "ui.show_plan_check")
+    ? [planEmptyCopy(parsed.capabilityId, parsed.data)]
+    : [];
   if (resolveLines.length) lines.push(...resolveLines);
   else if (planLines.length) lines.push(...planLines);
   else if (reviewLines.length) lines.push(...reviewLines);
-  else if (PLAN_CAPABILITIES.has(parsed.capabilityId)) lines.push(PLAN_EMPTY_COPY);
+  else if (PLAN_CAPABILITIES.has(parsed.capabilityId)) lines.push(...planEmpty);
   else if (reviewEmpty) lines.push(reviewEmpty);
   else if (parsed.dataPreview) lines.push(parsed.dataPreview);
   else if (parsed.status === "empty") lines.push("（空）");
@@ -846,7 +1013,7 @@ export function resolveCardSummary(parsed: ParsedEnvelope | null, fallback = "")
   if (parsed && PLAN_CAPABILITIES.has(parsed.capabilityId)) {
     const line = formatPlanHitLines(parsed.capabilityId, parsed.data)[0];
     if (line) return line;
-    return PLAN_EMPTY_COPY;
+    return planEmptyCopy(parsed.capabilityId, parsed.data);
   }
   if (REVIEW_CAPABILITIES.has(parsed.capabilityId)) {
     const line = formatReviewLines(parsed.capabilityId, parsed.data, parsed.warnings)[0];
@@ -863,4 +1030,20 @@ export function resolveToolCardState(
   const parsed = parseToolEnvelope(output);
   if (parsed) return parsed.status;
   return eventError ? "error" : "ok";
+}
+
+const STATUS_CHIP_LABELS: Readonly<Record<string, string>> = {
+  ok: "完成",
+  accepted: "已送达",
+  empty: "无结果",
+  blocked: "受阻",
+  unavailable: "不可用",
+  error: "出错",
+};
+
+/** Chip text for a raw envelope / card status; a truncated page is not a failure. */
+export function statusChipLabel(status: string, parsed: ParsedEnvelope | null = null): string {
+  const key = status.trim().toLowerCase();
+  if (key === "truncated") return truncatedLabel(parsed?.nextPage === true);
+  return STATUS_CHIP_LABELS[key] ?? status;
 }

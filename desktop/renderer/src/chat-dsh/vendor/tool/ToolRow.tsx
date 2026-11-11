@@ -20,6 +20,8 @@ export interface ToolRowProps {
   output?: string | null;
   errorSummary?: string | null;
   statusChip?: string | null;
+  /** Text shown in the chip; statusChip stays the data-envelope-status value. */
+  statusLabel?: string | null;
   state: ToolRowState;
 }
 
@@ -66,6 +68,7 @@ export function ToolRow({
   output,
   errorSummary,
   statusChip,
+  statusLabel,
   state,
 }: ToolRowProps) {
   const [expanded, setExpanded] = useState(false);
@@ -96,7 +99,7 @@ export function ToolRow({
           <>
             {chip ? (
               <span className={css.statusChip} data-envelope-status={chip}>
-                {chip}
+                {statusLabel ?? chip}
               </span>
             ) : null}
             {summaryText !== "" && (

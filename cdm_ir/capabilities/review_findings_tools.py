@@ -369,7 +369,9 @@ def make_findings_record_executor(
         )
         listing = _Listing()
         rejected = [listing.rejected_row(row) for row in rejected]
-        recorded = [listing.recorded_row(record, outcome) for record, outcome in zip(written, outcomes)]
+        recorded = [
+            listing.recorded_row(record, outcome, catalog) for record, outcome in zip(written, outcomes)
+        ]
         open_count = len(findings_store.query(inbox_entry_id=entry_id, status="open"))
         data = {
             "inbox_entry_id": entry_id,
@@ -878,7 +880,12 @@ class _Listing:
         }
         return fields, ([f"unresolved_refs 另有 {hidden} 条未列出"] if hidden else [])
 
-    def recorded_row(self, record: Mapping[str, Any], outcome: Mapping[str, Any]) -> dict[str, Any]:
+    def recorded_row(
+        self,
+        record: Mapping[str, Any],
+        outcome: Mapping[str, Any],
+        catalog: Mapping[str, DrawingInfo],
+    ) -> dict[str, Any]:
         handles, hidden_handles = self.take(
             "resolved_handles", outcome["resolved_handles"], RESOLVED_REFS_MAX,
         )
@@ -890,12 +897,19 @@ class _Listing:
             notes.append(f"resolved_handles 另有 {hidden_handles} 个未列出")
         if hidden_objects:
             notes.append(f"resolved_object_refs 另有 {hidden_objects} 个未列出")
+        drawing_ids = finding_drawing_ids(record)
+        numbers = {
+            drawing: catalog[drawing].number
+            for drawing in drawing_ids
+            if drawing in catalog and catalog[drawing].number
+        }
         row = {
             "finding_id": record["finding_id"],
             "revision": record["revision"],
             "title": record["title"],
             "severity": record["severity"],
-            "drawing_ids": finding_drawing_ids(record),
+            "drawing_ids": drawing_ids,
+            **({"drawing_numbers": numbers} if numbers else {}),
             "resolved_handles": handles,
             "unresolved_handles": unresolved["unresolved_handles"],
             "resolved_object_refs": objects,
