@@ -446,10 +446,8 @@ def make_findings_list_executor(
             return wrap_error(LIST_ID, "precondition_missing", STORE_MISSING_MESSAGE)
         catalog = drawing_catalog(compiler_outputs_dir)
         drawing_token = str(parameters.get("drawing_id") or "").strip()
-        drawing_id = (
-            resolve_drawing_id(catalog, drawing_token) or drawing_token
-            if drawing_token else None
-        )
+        resolved = resolve_drawing_id(catalog, drawing_token) if drawing_token else None
+        drawing_id = resolved or drawing_token or None
         status = str(parameters.get("status") or "open")
         requested_limit = int(parameters.get("limit") or LIST_LIMIT_DEFAULT)
         limit = min(requested_limit, LIST_LIMIT_MAX)
@@ -496,10 +494,18 @@ def make_findings_list_executor(
             f"中 {by_severity['medium']}、低 {by_severity['low']}），本次返回 {len(cards)} 条。"
         )
         if not rows:
+            unknown_drawing = bool(drawing_token) and resolved is None and not findings_store.query(
+                drawing_id=drawing_token, status="all",
+            )
             return wrap_empty(
                 LIST_ID, "没有符合条件的审查问题。", data,
-                warnings=limit_warnings,
-                next_hints=[{"tool": "review.findings.record", "why": "先记录审查问题"}],
+                warnings=[
+                    f"drawing_id {drawing_token} 不是本项目已知的图纸，也没有问题的证据在这个 id 上；"
+                    "请用正式图号（如 06/33），或用 ui.catalog.sheets 查图号。",
+                    *limit_warnings,
+                ] if unknown_drawing else limit_warnings,
+                next_hints=[{"tool": "ui.catalog.sheets", "why": "查图纸的正式图号"}] if unknown_drawing
+                else [{"tool": "review.findings.record", "why": "先记录审查问题"}],
             )
         if len(cards) < len(rows):
             return wrap_truncated(

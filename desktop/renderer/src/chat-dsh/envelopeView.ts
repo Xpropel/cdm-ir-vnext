@@ -61,6 +61,11 @@ export function formatSelectionHitLines(data: Record<string, unknown> | null | u
         lines.push(`Ground ${kind} 命中，但 preview 为空，无法展示轴号/参数`);
         continue;
       }
+      const factKind = String(preview.fact_kind ?? "");
+      if (Object.hasOwn(MEMBER_LINES, factKind)) {
+        lines.push(...MEMBER_LINES[factKind](preview));
+        continue;
+      }
       const fields: string[] = [];
       for (const key of GROUND_PREVIEW_KEYS) {
         const value = preview[key];
@@ -85,6 +90,507 @@ function formatPreviewValue(value: unknown): string {
   if (Array.isArray(value)) return value.map((item) => String(item)).join(",");
   if (value && typeof value === "object") return JSON.stringify(value);
   return String(value);
+}
+
+/**
+ * Column and slab facts a click lands on (ui.selection.resolve previews) as Chinese
+ * lines: a head line, then indented detail lines. Other Ground hits keep the generic
+ * key=value line. The extractor cards below share the label tables and helpers.
+ */
+const MEMBER_LINES: Readonly<Record<string, (preview: Record<string, unknown>) => string[]>> = {
+  column_instance: columnHitLines,
+  schedule_row: scheduleRowHitLines,
+  slab_panel: panelHitLines,
+  slab_instance: markedSlabHitLines,
+  slab_field: slabNotesHitLines,
+};
+
+const SCHEDULE_AGREEMENT_LABELS: Readonly<Record<string, string>> = {
+  agree: "柱表一致",
+  conflict: "与柱表不一致",
+  partial: "与柱表部分一致",
+  no_schedule: "柱表无对应行",
+  mark_alias_conflict: "柱表里柱号写法不同",
+  not_compared: "未与柱表比对",
+};
+
+const SECTION_STATUS_LABELS: Readonly<Record<string, string>> = {
+  detail_scale_outline: "按大样比例量取",
+  unit_unresolved: "图纸比例未定",
+  size_out_of_range: "尺寸超出常见范围",
+};
+
+const GRID_STATUS_LABELS: Readonly<Record<string, string>> = {
+  no_axes: "本图没有轴网",
+  axes_unlabeled: "轴线没有轴号",
+  off_grid: "不在轴线交点上",
+  partial: "只对上一个方向的轴线",
+};
+
+const COLUMN_FLAG_LABELS: Readonly<Record<string, string>> = {
+  enlarged_section_detail: "截面取自放大大样",
+  enlarged_section_rotated: "大样与平面方向不同",
+  outline_size_out_of_range: "轮廓尺寸超出常见范围",
+  outline_from_line_loop: "轮廓由散线围成",
+  elevation_range_unparsed: "标高段未解析",
+};
+
+/** Where a slab value was read. */
+const SLAB_BASIS_LABELS: Readonly<Record<string, string>> = {
+  sheet_note_default: "图纸默认说明",
+  sheet_note_exception: "图纸例外条款",
+  sheet_exception: "图纸例外条款",
+  local_text: "区格内标注",
+  conflict: "说法冲突",
+  missing: "未取值",
+};
+
+/** Why a slab value is missing. */
+const SLAB_VALUE_REASONS: Readonly<Record<string, string>> = {
+  classification_unresolved: "区格未定，未套用说明",
+  only_scoped_clauses: "说明只给了分区的值",
+  no_clause: "说明未写",
+  local_texts_disagree: "区格内标注不一致",
+  exceptions_disagree: "例外条款说法不一",
+  not_stated: "图上未写",
+  bottom_or_thickness_missing: "缺板底标高或板厚，推算不出",
+};
+
+const SLAB_QUANTITY_LABELS: Readonly<Record<string, string>> = {
+  thickness_mm: "板厚",
+  top_elevation_m: "板面标高",
+};
+
+const VOID_REASON_LABELS: Readonly<Record<string, string>> = {
+  h_zero: "标注 h=0",
+  hole_symbol: "洞口符号",
+  stair: "楼梯",
+  shaft_label: "井道标注",
+};
+
+const UNRESOLVED_PANEL_LABELS: Readonly<Record<string, string>> = {
+  no_cues: "没有板筋、板厚标注或洞口迹象",
+  conflicting_cues: "既有洞口迹象又有底筋或板厚标注",
+  top_bar_only: "只有面筋穿过",
+  near_strip_width: "宽 600–700 mm，可能是宽梁",
+  oblique_piece: "边上有短斜线，区格划分不确定",
+};
+
+/** Marked-slab value statuses worth a note; "stated" needs none. */
+const MARKED_STATUS_LABELS: Readonly<Record<string, string>> = {
+  corroborated: "多处一致",
+  derived: "推算",
+};
+
+const EXCEPTION_BINDING_LABELS: Readonly<Record<string, string>> = {
+  scope_unlocated: "范围未在本图标出",
+  axis_range_unlocated: "轴线范围在本图定位不到",
+};
+
+const PANEL_CLASSES = [["slab", "板"], ["void", "无板"], ["unresolved", "未定"]] as const;
+
+/** " · " between the parts that say something. */
+function joined(...parts: unknown[]): string {
+  return parts
+    .filter((part) => part != null && part !== false)
+    .map((part) => String(part).trim())
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function detailLine(text: string): string {
+  return text ? `  ${text}` : "";
+}
+
+function present(value: unknown): boolean {
+  return value != null && value !== "" && !(Array.isArray(value) && value.length === 0);
+}
+
+function textList(value: unknown): string[] {
+  return (Array.isArray(value) ? value : []).map((item) => String(item ?? "").trim()).filter(Boolean);
+}
+
+function quoted(texts: string[]): string {
+  return texts.map((text) => `「${text}」`).join("");
+}
+
+function ownLabel(labels: Readonly<Record<string, string>>, value: unknown): string {
+  const key = String(value ?? "");
+  return Object.hasOwn(labels, key) ? labels[key] : "";
+}
+
+/** 120.0 → "120"; a range [22.5, 23] → "22.5～23". */
+function numText(value: unknown): string {
+  if (Array.isArray(value)) return value.map(numText).filter(Boolean).join("～");
+  if (typeof value === "number" && Number.isFinite(value)) return String(Number(value.toFixed(3)));
+  return String(value ?? "").trim();
+}
+
+/** Elevations in metres to three decimals, as drawings write them (4.150, -3.100). */
+function levelText(value: unknown): string {
+  if (Array.isArray(value)) return value.map(levelText).filter(Boolean).join("～");
+  if (typeof value === "number" && Number.isFinite(value)) return value.toFixed(3);
+  return String(value ?? "").trim();
+}
+
+/** [8085, 3000] or "8085x3000" → "8085×3000"; "D600" as it stands. */
+function sizeText(value: unknown): string {
+  if (Array.isArray(value)) return value.map(numText).filter(Boolean).join("×");
+  return String(value ?? "").trim().replace(/(\d)\s*[xX]\s*(?=\d)/g, "$1×");
+}
+
+const CAD_CODE = /%%(\d{3}|[cdpuo%])/gi;
+const CAD_SYMBOLS: Readonly<Record<string, string>> = { c: "Φ", d: "°", p: "±", u: "", o: "", "%": "%" };
+
+/** AutoCAD %% control codes as the symbols they draw, the way plan.locate reads them ("16%%13925" → "16Φ25"). */
+function cadText(value: unknown): string {
+  return String(value ?? "").replace(CAD_CODE, (_match, code: string) => (
+    /\d/.test(code) ? "Φ" : CAD_SYMBOLS[code.toLowerCase()] ?? ""
+  ));
+}
+
+function sheetOf(row: Record<string, unknown>): string {
+  return String(row.formal_number || row.drawing_id || "").trim();
+}
+
+function lowConfidence(value: unknown): string {
+  return value === "low" ? "低置信度" : "";
+}
+
+function sectionText(section: unknown, status: unknown): string {
+  const size = sizeText(section);
+  const note = ownLabel(SECTION_STATUS_LABELS, status);
+  if (size) return `截面 ${size}${note ? `（${note}）` : ""}`;
+  return note ? `截面未读出（${note}）` : "";
+}
+
+function gridText(grid: unknown, offset: unknown, status: unknown): string {
+  if (!grid) {
+    const note = ownLabel(GRID_STATUS_LABELS, status);
+    return note ? `轴网未定位（${note}）` : "";
+  }
+  const [dx, dy] = Array.isArray(offset) ? offset.map(Number) : [0, 0];
+  return `轴网 ${String(grid)}${dx || dy ? `（偏心 x ${numText(dx)}、y ${numText(dy)}）` : ""}`;
+}
+
+function voidText(reasons: string[]): string {
+  return `无板：${reasons.map((reason) => ownLabel(VOID_REASON_LABELS, reason) || reason).join("、") || "原因未说明"}`;
+}
+
+function unresolvedText(reason: unknown): string {
+  return `未定：${ownLabel(UNRESOLVED_PANEL_LABELS, reason) || String(reason || "原因未说明")}`;
+}
+
+function panelTally(counts: unknown): string {
+  const record = asRecord(counts);
+  const parts = PANEL_CLASSES
+    .filter(([key]) => Number(record[key] ?? 0) > 0)
+    .map(([key, label]) => `${label} ${String(record[key])}`);
+  return parts.length ? `区格 ${parts.join("、")}` : "";
+}
+
+/** "top_elevation_m: only_scoped_clauses" → "板面标高（说明只给了分区的值）". */
+function missingDefault(text: string): string {
+  const [quantity, reason = ""] = text.split(/\s*[:：]\s*/, 2);
+  const why = ownLabel(SLAB_VALUE_REASONS, reason) || reason;
+  return `${ownLabel(SLAB_QUANTITY_LABELS, quantity) || quantity}${why ? `（${why}）` : ""}`;
+}
+
+/** "P6：外墙…抗渗等级P6" → "P6「外墙…抗渗等级P6」". */
+function conflictSide(text: string): string {
+  const at = text.indexOf("：");
+  return at > 0 ? `${text.slice(0, at)}「${text.slice(at + 1)}」` : text;
+}
+
+function columnHitLines(preview: Record<string, unknown>): string[] {
+  const notes = textList(preview.notes);
+  const flags = textList(preview.flags).map((flag) => ownLabel(COLUMN_FLAG_LABELS, flag) || flag);
+  return [
+    joined(
+      preview.label || "柱",
+      sheetOf(preview),
+      sectionText(preview.section, preview.section_status),
+      gridText(preview.grid, preview.grid_offset_mm, preview.grid_status),
+      preview.elevation_range && `标高段 ${String(preview.elevation_range)}`,
+      ownLabel(SCHEDULE_AGREEMENT_LABELS, preview.schedule_agreement),
+      preview.mark_state === "ambiguous" && "柱号归属有歧义",
+      lowConfidence(preview.confidence_class),
+    ),
+    detailLine(notes.length ? `附注：${notes.join("；")}` : ""),
+    detailLine(flags.length ? `读图提示：${flags.join("、")}` : ""),
+  ].filter(Boolean);
+}
+
+function scheduleRowHitLines(preview: Record<string, unknown>): string[] {
+  const relation = preview.linked_via === "member_mark"
+    ? "同柱号的其他标高段"
+    : preview.linked_via === "column_instance"
+      ? preview.relation === "undetermined" ? "所点柱的柱表行（标高关系未定）" : "所点柱所在标高段"
+      : "";
+  return [joined(
+    String(preview.label || `柱表 ${String(preview.mark ?? "")}`),
+    sheetOf(preview),
+    preview.elevation_range && `标高 ${String(preview.elevation_range)}`,
+    sectionText(preview.section, ""),
+    preview.rebar_text && `配筋 ${cadText(preview.rebar_text)}`,
+    relation,
+  )];
+}
+
+function panelQuantity(preview: Record<string, unknown>, name: string, format: (value: unknown) => string): string {
+  const label = SLAB_QUANTITY_LABELS[name];
+  const basis = preview[`${name}_basis`];
+  if (present(preview[name])) {
+    const source = ownLabel(SLAB_BASIS_LABELS, basis);
+    return `${label} ${format(preview[name])}${source ? `（${source}）` : ""}`;
+  }
+  const reason = String(preview[`${name}_reason`] ?? "");
+  if (!basis || basis === "not_applicable" || reason === "classification_unresolved") return "";
+  const why = ownLabel(SLAB_VALUE_REASONS, reason) || ownLabel(SLAB_BASIS_LABELS, basis);
+  const range = preview[`${name}_range`];
+  return present(range) ? `${label} ${format(range)}（${why}）` : `${label}未取（${why}）`;
+}
+
+function panelHitLines(preview: Record<string, unknown>): string[] {
+  const state = preview.classification;
+  const quantities: [string, (value: unknown) => string][] = [["thickness_mm", numText], ["top_elevation_m", levelText]];
+  const lines = [joined(
+    preview.label || "板区格",
+    sheetOf(preview),
+    state === "void" && voidText(textList(preview.void_reasons)),
+    state === "unresolved" && unresolvedText(preview.unresolved_reason),
+    ...quantities.map(([name, format]) => panelQuantity(preview, name, format)),
+    state !== "unresolved" && lowConfidence(preview.confidence_class),
+  )];
+  for (const [name] of quantities) {
+    const raw = String(preview[`${name}_raw`] ?? "").trim();
+    if (raw) lines.push(detailLine(`${SLAB_QUANTITY_LABELS[name]}原文「${raw}」`));
+    const pending = textList(preview[`${name}_pending`]);
+    if (pending.length) lines.push(detailLine(`${SLAB_QUANTITY_LABELS[name]}待定例外：${pending.join("；")}`));
+  }
+  const bottom = textList(preview.rebar_bottom);
+  const top = textList(preview.rebar_top);
+  lines.push(detailLine(joined(
+    sizeText(preview.size_mm) && `尺寸 ${sizeText(preview.size_mm)}`,
+    present(preview.area_m2) && `面积 ${numText(preview.area_m2)} m²`,
+    bottom.length > 0 && `底筋 ${bottom.join("、")}`,
+    top.length > 0 && `面筋 ${top.join("、")}`,
+  )));
+  const texts = textList(preview.local_texts);
+  if (texts.length) lines.push(detailLine(`区格内文字${quoted(texts)}`));
+  return lines.filter(Boolean);
+}
+
+const MARKED_QUANTITIES: [string, string, (value: unknown) => string][] = [
+  ["thickness_mm", "板厚", numText],
+  ["bottom_elevation_m", "板底标高", levelText],
+  ["top_elevation_m", "板面标高", levelText],
+  ["concrete", "混凝土等级", numText],
+  ["impermeability", "抗渗等级", numText],
+];
+
+function markedSlabHitLines(preview: Record<string, unknown>): string[] {
+  const values: string[] = [];
+  const conflicts: string[] = [];
+  const missing: string[] = [];
+  for (const [name, label, format] of MARKED_QUANTITIES) {
+    const status = preview[`${name}_status`];
+    if (status === "conflict") {
+      values.push(`${label} 冲突`);
+      const sides = textList(preview[`${name}_conflicts`]).map(conflictSide);
+      if (sides.length) conflicts.push(detailLine(`${label}冲突：${sides.join("／")}`));
+    } else if (status === "missing") {
+      missing.push(label);
+    } else if (present(preview[name])) {
+      const note = ownLabel(MARKED_STATUS_LABELS, status);
+      values.push(`${label} ${format(preview[name])}${note ? `（${note}）` : ""}`);
+    }
+  }
+  const markedOn = String(preview.source_formal_number || preview.source_drawing_id || "").trim();
+  const occurrences = textList(preview.occurrences);
+  const recognised = preview.matched_by === "same_axis_relative_outline" ? "（本图按同轴网位置的同形轮廓认出）" : "";
+  return [
+    joined(
+      preview.label || "编号板",
+      `${sheetOf(preview)}${markedOn ? `（编号注在 ${markedOn}）` : ""}`,
+      ...values,
+      missing.length > 0 && `未读到${missing.join("、")}`,
+      lowConfidence(preview.confidence_class),
+    ),
+    ...conflicts,
+    detailLine(joined(
+      occurrences.length > 0 && `出现在 ${occurrences.join("、")}${recognised}`,
+      preview.grid && `轴网 ${String(preview.grid)}`,
+      sizeText(preview.size_mm) && `尺寸 ${sizeText(preview.size_mm)}`,
+    )),
+  ].filter(Boolean);
+}
+
+function slabNotesHitLines(preview: Record<string, unknown>): string[] {
+  const lines = [joined(
+    preview.label || "板说明",
+    [sheetOf(preview), String(preview.view_title ?? "").trim()].filter(Boolean).join(" "),
+    present(preview.default_thickness_mm) && `默认板厚 ${numText(preview.default_thickness_mm)}`,
+    present(preview.default_top_elevation_m) && `默认板面标高 ${levelText(preview.default_top_elevation_m)}`,
+    panelTally(preview.panel_counts),
+  )];
+  for (const [name, label] of [["default_thickness_mm", "板厚"], ["default_top_elevation_m", "板面标高"]]) {
+    const raw = String(preview[`${name}_raw`] ?? "").trim();
+    if (raw) lines.push(detailLine(`${label}原文「${raw}」`));
+  }
+  const exceptions = textList(preview.exceptions);
+  if (exceptions.length) lines.push(detailLine(`例外：${exceptions.join("；")}`));
+  const missing = textList(preview.missing).map(missingDefault);
+  if (missing.length) lines.push(detailLine(`未给默认值：${missing.join("；")}`));
+  return lines;
+}
+
+/** The extractors' item cards, by fact_ref prefix; type rows carry no fact_ref. */
+const EXTRACT_LINES: Readonly<Record<string, (data: Record<string, unknown>) => string[]>> = {
+  "extract.slab_extractor": (data) => {
+    const defaults = asRecord(data.card_defaults);
+    return asObjectList(data, ["items"]).flatMap((item) => {
+      const ref = String(item.fact_ref ?? "");
+      if (ref.startsWith("ground.slab-field:")) return slabFieldItemLines(item);
+      if (ref.startsWith("ground.slab-panel:")) return slabPanelItemLines(item, defaults);
+      if (ref.startsWith("ground.slab-instance:")) return markedSlabItemLines(item);
+      return [];
+    });
+  },
+  "extract.column_extractor": (data) => asObjectList(data, ["items"]).flatMap((item) => {
+    const ref = String(item.fact_ref ?? "");
+    if (ref.startsWith("ground.column-instance:")) return columnItemLines(item);
+    if (ref.startsWith("ground.schedule-row:")) return [scheduleItemLine(item, "柱表")];
+    if (!ref && data.result_kind === "types") return [scheduleItemLine(item, "柱")];
+    return [];
+  }),
+};
+
+const DETAIL_CHECK_LABELS: Readonly<Record<string, string>> = {
+  conflict: "截面与大样不一致",
+  rotated: "大样与表方向不同",
+};
+
+/**
+ * Column and slab extractor items as Chinese lines in place of the JSON
+ * preview; an empty result says what to try instead (data.recovery_hint).
+ */
+export function formatExtractLines(capabilityId: string, data: Record<string, unknown> | null | undefined): string[] {
+  if (!data || !Object.hasOwn(EXTRACT_LINES, capabilityId)) return [];
+  const lines = EXTRACT_LINES[capabilityId](data);
+  const hint = String(data.recovery_hint ?? "").trim();
+  return lines.length || !hint ? lines : [hint];
+}
+
+function slabFieldItemLines(item: Record<string, unknown>): string[] {
+  const lines = [joined(
+    [String(item.drawing ?? ""), String(item.title ?? "")].join(" ").trim(),
+    item.view && item.view !== item.title && `视图 ${String(item.view)}`,
+    present(item.default_thickness_mm) && `默认板厚 ${numText(item.default_thickness_mm)}`,
+    present(item.default_top_elevation_m) && `默认板面标高 ${levelText(item.default_top_elevation_m)}`,
+    panelTally(item.panel_counts),
+    item.panel_status && "区格未划分",
+  )];
+  const exceptions = asObjectList(item, ["exceptions"]).map((exception) => {
+    const notes = [
+      ownLabel(EXCEPTION_BINDING_LABELS, exception.binding),
+      exception.applies === false ? "非结构板面标高，未套用" : "",
+    ].filter(Boolean);
+    return `${String(exception.text || exception.scope || "").trim()}${notes.length ? `（${notes.join("，")}）` : ""}`;
+  });
+  if (exceptions.length) lines.push(detailLine(`例外：${exceptions.join("；")}`));
+  const missing = textList(item.missing).map(missingDefault);
+  if (missing.length) lines.push(detailLine(`未给默认值：${missing.join("；")}`));
+  for (const conflict of asObjectList(item, ["conflicts"])) {
+    const label = ownLabel(SLAB_QUANTITY_LABELS, conflict.quantity) || String(conflict.quantity ?? "");
+    lines.push(detailLine(`${label}说法冲突：${textList(conflict.values).join("／")}`));
+  }
+  const statements = textList(item.statements).map((text) => text.replace(/^[a-z_]+[:：]/, ""));
+  if (statements.length) lines.push(detailLine(`另注：${statements.join("；")}`));
+  const unparsed = textList(item.unparsed_clauses);
+  if (unparsed.length) lines.push(detailLine(`未解析条款：${unparsed.join("；")}`));
+  return lines;
+}
+
+function slabPanelItemLines(item: Record<string, unknown>, defaults: Record<string, unknown>): string[] {
+  const state = item.classification;
+  const quantity = (label: string, value: unknown, basis: unknown, format: (value: unknown) => string) => {
+    if (!present(value)) return "";
+    const source = ownLabel(SLAB_BASIS_LABELS, basis);
+    return `${label} ${format(value)}${source ? `（${source}）` : ""}`;
+  };
+  const texts = textList(item.texts);
+  const lines = [joined(
+    `${[item.drawing, item.view].filter(Boolean).join(" ")} 区格 ${String(item.bay || "（无轴号）")}`.trim(),
+    state === "void" && voidText(String(item.void_reasons ?? "").split("+").filter(Boolean)),
+    state === "unresolved" && unresolvedText(item.reason),
+    quantity("板厚", item.thickness_mm, item.thickness_basis ?? defaults.thickness_basis, numText),
+    quantity("板面标高", item.top_elevation_m, item.top_basis ?? defaults.top_basis, levelText),
+    sizeText(item.size_mm) && `尺寸 ${sizeText(item.size_mm)}`,
+    item.bottom_rebar && `底筋 ${String(item.bottom_rebar)}`,
+    item.top_rebar && `面筋 ${String(item.top_rebar)}`,
+    texts.length > 0 && `文字${quoted(texts)}`,
+    lowConfidence(item.confidence),
+  )];
+  if (item.pending) lines.push(detailLine(`待定例外：${String(item.pending)}`));
+  const candidates = textList(item.candidates).map((text) => text.replace(
+    /（([a-z_]+)）/g, (match, code: string) => (ownLabel(SLAB_BASIS_LABELS, code) ? `（${SLAB_BASIS_LABELS[code]}）` : match),
+  ));
+  if (candidates.length) lines.push(detailLine(`未取定，候选：${candidates.join("、")}`));
+  return lines;
+}
+
+function markedSlabItemLines(item: Record<string, unknown>): string[] {
+  const sheets = textList(item.occurrences).map((text) => text.split(/\s+/)[0]);
+  const also = textList(item.also_marked_on);
+  return [
+    joined(
+      `${item.slab_kind === "raft" ? "筏板" : "板"} ${String(item.mark ?? "")}`.trim(),
+      item.drawing,
+      ...MARKED_QUANTITIES.map(([name, label, format]) => present(item[name]) && `${label} ${format(item[name])}`),
+      lowConfidence(item.confidence),
+    ),
+    ...textList(item.evidence).map(detailLine),
+    detailLine(joined(
+      sheets.length > 0 && `出现在 ${[...new Set(sheets)].join("、")}`,
+      also.length > 0 && `另有同号标注在 ${also.join("、")}`,
+      item.grid && `轴网 ${String(item.grid)}`,
+      sizeText(item.size_mm) && `尺寸 ${sizeText(item.size_mm)}`,
+      item.rebar && `配筋 ${String(item.rebar)}`,
+    )),
+  ].filter(Boolean);
+}
+
+function columnItemLines(item: Record<string, unknown>): string[] {
+  const notes = textList(item.notes);
+  const aliases = textList(item.alias_conflict);
+  return [
+    joined(
+      `${String(item.drawing ?? "")} 柱 ${String(item.mark || "（无柱号）")}`.trim(),
+      sectionText(item.section_mm, item.section_status),
+      gridText(item.grid, item.offset_mm, item.grid_status),
+      item.elevation && `标高段 ${String(item.elevation)}`,
+      ownLabel(SCHEDULE_AGREEMENT_LABELS, item.schedule),
+      item.mark_state === "ambiguous" && "柱号归属有歧义",
+      lowConfidence(item.confidence),
+    ),
+    detailLine(notes.length ? `附注：${notes.join("；")}` : ""),
+    detailLine(aliases.length ? `柱号写法不同：${aliases.join("；")}` : ""),
+  ].filter(Boolean);
+}
+
+function scheduleItemLine(item: Record<string, unknown>, noun: string): string {
+  const sections = item.section_mm ? [item.section_mm] : textList(item.sections);
+  const drawings = textList(item.drawings);
+  return joined(
+    `${String(item.drawing ?? "")} ${noun} ${String(item.mark ?? "")}`.trim(),
+    item.elevation && `标高 ${String(item.elevation)}`,
+    sections.length > 0 && `截面 ${sections.map(sizeText).join("、")}`,
+    item.longitudinal && `纵筋 ${cadText(item.longitudinal)}`,
+    item.stirrup && `箍筋 ${cadText(item.stirrup)}`,
+    ownLabel(DETAIL_CHECK_LABELS, item.detail_check),
+    drawings.length > 0 && `柱表在 ${drawings.join("、")}`,
+  );
 }
 
 const DATA_PREVIEW_MAX = 1200;
@@ -288,7 +794,10 @@ function formatPlanValue(value: unknown): string {
       if (joined) return `${joined}${unit}`.trim();
     }
     if (norm != null && norm !== "") return `${String(norm)}${unit}`.trim();
-    if (rec.raw != null && rec.raw !== "") return `${String(rec.raw)}${unit}`.trim();
+    if (rec.raw != null && rec.raw !== "") {
+      const raw = String(rec.raw).trim();
+      return unit && raw.endsWith(unit.trim()) ? raw : `${raw}${unit}`.trim();
+    }
   }
   if (Array.isArray(value)) return value.map((item) => String(item)).join(",");
   return String(value);
@@ -409,20 +918,28 @@ export function formatPlanHitLines(
   }
   if (capabilityId === "review.full_plan_against_drawings") {
     return asObjectList(data, ["findings", "items"]).map((finding) => {
-      const property = String(finding.property || "").trim();
-      const classification = String(
-        finding.provisional_classification || finding.classification || "",
-      ).trim();
-      const priority = String(finding.priority || "").trim();
-      return [priority, property, classification, "模型终审"].filter(Boolean).join(" · ");
+      const classification = finding.provisional_classification || finding.classification;
+      const sheet = cardSheet(asRecord(finding.drawing_fact).source);
+      return [
+        labelOf(PRIORITY_LABELS, finding.priority),
+        labelOf(PROPERTY_LABELS, finding.property),
+        labelOf(FINDING_CLASS_LABELS, classification),
+        sheet ? `图纸 ${sheet}` : "",
+        "模型终审",
+      ].filter(Boolean).join(" · ");
     });
   }
   if (capabilityId === "review.drawing_evidence_for_plan") {
     return asObjectList(data, ["drawing_evidence", "items"]).map((fact) => {
-      const property = String(fact.property || "").trim();
+      const property = labelOf(PROPERTY_LABELS, fact.property);
       const value = formatPlanValue(fact.value);
       const raw = String(fact.raw_text || "").trim();
-      return [property, value, raw ? `图纸「${raw}」` : ""].filter(Boolean).join(" · ");
+      const sheet = cardSheet(fact.source);
+      return [
+        property,
+        value === property ? "" : value,
+        raw ? `图纸${sheet ? ` ${sheet}` : ""}「${raw}」` : "",
+      ].filter(Boolean).join(" · ");
     });
   }
   if (capabilityId === "plan.annotate_review") {
@@ -444,6 +961,95 @@ export function formatPlanHitLines(
     return bits.length ? [bits.join(" · ")] : [];
   }
   return [];
+}
+
+/**
+ * Property names on drawing facts and plan claims, in the words of the backend's
+ * evidence labels (cdm_ir/review/evidence_boxes.py); unknown names stay as they are.
+ */
+const PROPERTY_LABELS: Readonly<Record<string, string>> = {
+  basic_snow_pressure: "基本雪压",
+  basic_wind_pressure: "基本风压",
+  concrete_admixture: "混凝土外加剂",
+  construction_joint_presence: "施工缝",
+  design_earthquake_group: "设计地震分组",
+  detail_reference: "详图索引",
+  "durability.concrete_cover": "保护层厚度",
+  "durability.impermeability_grade": "抗渗等级",
+  embedded_item_type: "预埋件",
+  floor_live_load: "楼面活荷载",
+  foundation_dimensions: "基础尺寸",
+  foundation_elevation: "基础标高",
+  foundation_height: "基础高度",
+  foundation_reinforcement_count: "基础钢筋根数",
+  foundation_reinforcement_spacing: "基础钢筋间距",
+  foundation_type: "基础形式",
+  "material.concrete.grade": "混凝土强度等级",
+  "material.concrete_type": "混凝土类别",
+  "material.reinforcement_grade": "钢筋牌号",
+  "material.structural_steel_grade": "钢材牌号",
+  opening_edge_reinforcement: "洞边加筋",
+  opening_presence: "洞口",
+  plate_thickness: "板厚",
+  post_cast_strip_earliest_closure_time: "后浇带封闭时间",
+  post_cast_strip_type: "后浇带做法",
+  quantity: "数量",
+  "reinforcement.anchorage": "钢筋锚固",
+  "reinforcement.connection.method": "钢筋连接方式",
+  "reinforcement.lap": "钢筋搭接",
+  "reinforcement.longitudinal": "纵筋",
+  "reinforcement.splice_percentage": "钢筋接头百分率",
+  "reinforcement.stirrup": "箍筋",
+  roof_live_load: "屋面活荷载",
+  "seismic.detailing": "抗震构造",
+  "seismic.grade": "抗震等级",
+  seismic_fortification_category: "抗震设防类别",
+  seismic_fortification_intensity: "抗震设防烈度",
+  seismic_grade: "抗震等级",
+  site_category: "场地类别",
+  waterproof_concrete_required: "防水混凝土",
+  seismic_construction_grade: "抗震构造措施等级",
+  "rule.raw": "未归类条文",
+  "construction.curing": "养护",
+  "construction.joint": "施工缝",
+  "construction.postcast_strip": "后浇带",
+  "material.strength_grade": "强度等级",
+  "reinforcement.joint": "钢筋接头",
+  "reinforcement.dense_zone": "箍筋加密区",
+  "reinforcement.seismic_grade_scope": "抗震钢筋",
+  "identity.mark": "编号",
+  "geometry.section": "截面",
+  "geometry.thickness": "板厚",
+  "geometry.top_elevation": "梁顶标高",
+  "geometry.span": "跨度",
+  "reinforcement.grade": "钢筋牌号",
+  "scope.axis": "轴线",
+  "vertical.storey_height": "层高",
+  "temporary.formwork_height": "支模高度",
+  "temporary.prop_spacing": "立杆间距",
+  "temporary.prop_step": "立杆步距",
+  "load.design": "设计荷载",
+  "monitor.threshold": "监测阈值",
+};
+
+const FINDING_CLASS_LABELS: Readonly<Record<string, string>> = {
+  consistent: "一致",
+  direct_conflict: "直接冲突",
+  missing_in_plan: "方案缺失",
+  missing_in_drawing: "图纸缺失",
+  scope_mismatch: "范围待核",
+  scheme_internal_conflict: "方案内部矛盾",
+  unresolved: "未定",
+};
+
+const PRIORITY_LABELS: Readonly<Record<string, string>> = {
+  insufficient: "证据不足",
+};
+
+/** Formal number of a review card's drawing source, else its drawing id. */
+function cardSheet(source: unknown): string {
+  const record = asRecord(source);
+  return String(record.formal_drawing_number || record.drawing_number || "").trim();
 }
 
 const REVIEW_CAPABILITIES = new Set([
@@ -505,12 +1111,45 @@ const WARNING_TAG = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+：/;
 const CODE_TOKEN = /(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])/g;
 const FOCUS_FALLBACK = /^focus_finding_id 不在本次标注中，改为聚焦全部框/;
 
+/** Selection hints (`hint=<code>` and an English note) the card says in Chinese. */
+const HINT_TEXTS: Readonly<Record<string, string>> = {
+  ground_fact_hits_have_no_object_card: "以下是从图纸读出的事实，还没有对应的构件卡片",
+  requested_handle_not_found_answer_is_the_member_under_the_click:
+    "所点图元没有对应的图纸事实，给出的是点击位置所在的构件",
+  requested_handle_not_found_answer_adopted_from_click_position:
+    "所点图元没有对应的图纸事实，给出的是点击位置所在的轴线",
+  requested_handle_not_found_hits_are_region_neighbours: "所点图元没有对应的图纸事实，下列是附近的命中",
+  handle_matches_several_drawings_and_nothing_says_which:
+    "这个图元在多张图上都有，调用没说是哪张，排在前面的不一定是所点的那张",
+  point_requires_handle_or_bbox: "只给了点击坐标，还需要图元或框选范围",
+};
+/** Selection hints whose note is already Chinese: the note is the text. */
+const HINTS_IN_CHINESE = new Set(["column_slab_facts_not_extracted_for_this_drawing"]);
+const HINT_SEGMENT = /^hint=([a-z0-9_]+)\s*([\s\S]*)$/;
+
+function hintText(segment: string): string | null {
+  const match = HINT_SEGMENT.exec(segment);
+  if (!match) return null;
+  const [, code, note] = match;
+  if (HINTS_IN_CHINESE.has(code) && note.trim()) return note.trim();
+  return Object.hasOwn(HINT_TEXTS, code) ? HINT_TEXTS[code] : null;
+}
+
 /**
- * Card text of a warning. A `code：说明` warning already explains itself after its tag; other known
- * codes read in Chinese wherever they appear; unknown codes stay as they are.
+ * Card text of a warning. Known selection hints read as Chinese sentences; a `code：说明` warning
+ * already explains itself after its tag; other known codes read in Chinese wherever they appear;
+ * unknown codes stay as they are.
  */
 export function warningText(warning: string): string {
   if (FOCUS_FALLBACK.test(warning)) return "指定聚焦的问题不在本次标注中，已改为聚焦全部框";
+  const segments = warning.split(/\s+(?=hint=)/);
+  const hints = segments.map(hintText);
+  if (!hints.some((text) => text !== null)) return codeText(warning);
+  const texts = segments.map((segment, index) => hints[index] ?? codeText(segment));
+  return texts.length > 1 ? texts.map((text) => text.replace(/。$/, "")).join("；") : texts[0];
+}
+
+function codeText(warning: string): string {
   const explained = warning.replace(WARNING_TAG, "").trim();
   if (explained !== warning && explained) return explained;
   return warning.replace(CODE_TOKEN, (code) => WARNING_LABELS[code] ?? code);
@@ -531,7 +1170,7 @@ const PLAN_TEXT_MAX = 40;
 
 function labelOf(labels: Readonly<Record<string, string>>, value: unknown): string {
   const key = String(value ?? "").trim();
-  return labels[key] ?? key;
+  return Object.hasOwn(labels, key) ? labels[key] : key;
 }
 
 function textOf(...values: unknown[]): string {
@@ -709,7 +1348,7 @@ function formatLocateLines(data: Record<string, unknown>): string[] {
     const raw = String(row.raw_text ?? "").trim();
     lines.push([
       sheetLabel(row),
-      String(row.property ?? "").trim(),
+      labelOf(PROPERTY_LABELS, row.property),
       formatPlanValue(row.value),
       raw ? `图纸「${raw}」` : "",
       labelOf(MATCH_LABELS, row.match),
@@ -980,7 +1619,8 @@ export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
   const reviewLines = REVIEW_CAPABILITIES.has(parsed.capabilityId)
     ? formatReviewLines(parsed.capabilityId, parsed.data, parsed.warnings)
     : [];
-  const body = [...resolveLines, ...planLines, ...reviewLines].join("\n");
+  const extractLines = formatExtractLines(parsed.capabilityId, parsed.data);
+  const body = [...resolveLines, ...planLines, ...reviewLines, ...extractLines].join("\n");
   const lines: string[] = [];
   if (parsed.errorCode) lines.push(errorCodeLabel(parsed.errorCode));
   if (parsed.recoveryHint) lines.push(parsed.recoveryHint);
@@ -1000,6 +1640,7 @@ export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
   if (resolveLines.length) lines.push(...resolveLines);
   else if (planLines.length) lines.push(...planLines);
   else if (reviewLines.length) lines.push(...reviewLines);
+  else if (extractLines.length) lines.push(...extractLines);
   else if (PLAN_CAPABILITIES.has(parsed.capabilityId)) lines.push(...planEmpty);
   else if (reviewEmpty) lines.push(reviewEmpty);
   else if (parsed.dataPreview) lines.push(parsed.dataPreview);

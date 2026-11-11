@@ -102,7 +102,7 @@ def review_executors(
     """Return the executor mapping used by the central capability registry."""
 
     return {
-        CAPABILITY_ID: make_full_plan_review_executor(index),
+        CAPABILITY_ID: make_full_plan_review_executor(index, compiler_outputs_dir=compiler_outputs_dir),
         DRAWING_EVIDENCE_CAPABILITY_ID: make_drawing_evidence_executor(
             index, compiler_outputs_dir=compiler_outputs_dir,
         ),
@@ -329,8 +329,15 @@ def make_drawing_evidence_executor(
     return execute_drawing_evidence
 
 
-def make_full_plan_review_executor(bound_index: Any | None = None):
-    """Build the deterministic, read-only full-plan-review executor."""
+def make_full_plan_review_executor(
+    bound_index: Any | None = None, *, compiler_outputs_dir: Any | None = None,
+):
+    """Build the deterministic, read-only full-plan-review executor.
+
+    A finding's drawing_fact card takes the formal number from the drawing
+    catalog of ``compiler_outputs_dir`` when the title block gives none, as
+    the drawing-evidence cards do.
+    """
 
     def execute_full_plan_review(
         parameters: Mapping[str, Any], context: Any,
@@ -431,7 +438,8 @@ def make_full_plan_review_executor(bound_index: Any | None = None):
         limit = min(requested_limit, MAX_FINDING_CARDS)
         offset = _finding_offset(parameters.get("filters"))
         page_findings = findings[offset:offset + limit]
-        cards = [_finding_card(item) for item in page_findings]
+        catalog = drawing_catalog(compiler_outputs_dir)
+        cards = [_finding_card(item, catalog) for item in page_findings]
         next_offset = offset + len(page_findings)
         if next_offset >= len(findings):
             next_offset = None
@@ -869,7 +877,9 @@ def _finding_offset(raw_filters: Any) -> int:
     return int(filters.get("offset") or 0)
 
 
-def _finding_card(finding: Mapping[str, Any]) -> dict[str, Any]:
+def _finding_card(
+    finding: Mapping[str, Any], catalog: Mapping[str, DrawingInfo] | None = None,
+) -> dict[str, Any]:
     card = {
         key: finding.get(key)
         for key in (
@@ -892,7 +902,7 @@ def _finding_card(finding: Mapping[str, Any]) -> dict[str, Any]:
     # which deterministic comparison found an exact value conflict.
     card["model_verdict_required"] = True
     card["plan_claim"] = _claim_card(finding.get("plan_claim"))
-    card["drawing_fact"] = _drawing_card(finding.get("drawing_fact"))
+    card["drawing_fact"] = _drawing_card(finding.get("drawing_fact"), catalog)
     related = finding.get("related_plan_claims")
     if isinstance(related, Sequence) and not isinstance(related, (str, bytes)):
         own = (card["plan_claim"] or {}).get("fact_ref")

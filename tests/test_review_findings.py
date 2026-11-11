@@ -528,6 +528,26 @@ class FindingsListTests(ReviewFixture):
         listing = make_findings_list_executor()
         self.assertEqual(listing({}, tool_context())["error"]["code"], "precondition_missing")
 
+    def test_unknown_drawing_says_so_instead_of_an_empty_list(self) -> None:
+        self.record_ok(slab_finding())
+        listing = make_findings_list_executor(findings_store=self.store, compiler_outputs_dir=self.outputs)
+        unknown = listing({"drawing_id": "99/33"}, tool_context())
+        self.assertEqual(unknown["status"], "empty")
+        self.assertEqual(unknown["warnings"], [
+            "drawing_id 99/33 不是本项目已知的图纸，也没有问题的证据在这个 id 上；"
+            "请用正式图号（如 06/33），或用 ui.catalog.sheets 查图号。",
+        ])
+        self.assertEqual([hint["tool"] for hint in unknown["next_hints"]], ["ui.catalog.sheets"])
+        # A known sheet without open findings is a plain empty list.
+        known = listing({"drawing_id": "01/33"}, tool_context())
+        self.assertEqual((known["status"], known["warnings"]), ("empty", []))
+        self.assertEqual(listing({"drawing_id": "06/33", "status": "withdrawn"}, tool_context())["warnings"], [])
+        # Without compiler outputs an id the recorded evidence carries is still known.
+        bare = make_findings_list_executor(findings_store=self.store)
+        self.assertEqual(bare({"drawing_id": "6D8D4"}, tool_context())["counts"]["total"], 1)
+        self.assertEqual(bare({"drawing_id": "6D8D4", "severities": ["low"]}, tool_context())["warnings"], [])
+        self.assertTrue(bare({"drawing_id": "06/33"}, tool_context())["warnings"])
+
 
 class RevealFindingsTests(ReviewFixture):
     def setUp(self) -> None:
@@ -702,6 +722,30 @@ class DocumentsAndLocateTests(ReviewFixture):
             "inbox_entry_id": ENTRY_ID, "paragraph_id": paragraph.paragraph_id, "drawing_ids": ["84944"],
         }, tool_context())
         self.assertTrue(all(item["drawing_id"] == "84944" for item in only["data"]["candidates"]))
+        self.assertEqual(only["warnings"], [])
+
+    def test_locate_warns_on_drawing_ids_it_cannot_resolve(self) -> None:
+        def locate(outputs, *drawing_ids: str) -> dict:
+            executor = make_plan_locate_executor(
+                plan_inbox=self.inbox, compiler_outputs_dir=outputs, bound_index=self.index,
+            )
+            return executor({"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "drawing_ids": list(drawing_ids)}, tool_context())
+
+        mixed = locate(self.outputs, "99/33", "06/33")
+        self.assertEqual(mixed["status"], "ok")
+        self.assertEqual({item["drawing_id"] for item in mixed["data"]["candidates"]}, {"6D8D4"})
+        self.assertEqual(mixed["warnings"], [
+            "drawing_ids 里的 99/33 不是本项目已知的图纸，没有按它筛到候选；请用正式图号（如 06/33）或候选卡片的 drawing_id。",
+        ])
+        only_unknown = locate(self.outputs, "7A1B2")
+        self.assertEqual(only_unknown["status"], "empty")
+        self.assertIn("drawing_ids 里的 7A1B2 不是本项目已知的图纸", only_unknown["warnings"][0])
+        for tokens in (["06/33"], ["6/33"], ["6d8d4"], ["drawing:6D8D4"]):
+            with self.subTest(tokens):
+                self.assertEqual(locate(self.outputs, *tokens)["warnings"], [])
+        # Without compiler outputs a candidate's own drawing id still filters; a formal number cannot.
+        self.assertEqual(locate(None, "6D8D4")["warnings"], [])
+        self.assertIn("06/33", locate(None, "06/33")["warnings"][0])
 
     def test_locate_query_term_and_generic_only(self) -> None:
         locate = make_plan_locate_executor(
@@ -1051,6 +1095,55 @@ class PlanReadAndEvidenceFixTests(ReviewFixture):
         self.assertEqual(unknown["warnings"], [
             "filters.drawing_numbers 里的 06/33 不是本项目已知的图纸；请用正式图号（如 06/33）或卡片 source.drawing_number。",
         ])
+
+    def test_full_review_drawing_fact_takes_the_catalog_number(self) -> None:
+        from cdm_ir.capabilities.review_tools import review_executors
+        from cdm_ir.disciplines.structure.extractors.contracts import make_candidate, make_source, make_subject
+
+        def published(record_id: str, kind: str, value: dict, drawing: str | None = None) -> dict:
+            scope = {"project_ref": PROJECT_REF, **({"drawing_ref": drawing} if drawing else {})}
+            return {
+                "record_id": record_id, "stable_key": record_id.rsplit("@", 1)[0], "revision": 1,
+                "fact_kind": kind, "scope": scope, "value": value,
+            }
+
+        def drawing_fact(i: int, drawing: str, title_block: str | None = None) -> dict:
+            record_id = f"ground.structure-extraction-candidate:{i:032d}@1"
+            value = make_candidate(
+                "structure_test", record_kind="property", subject=make_subject("slab", object_mark=f"B{i}"),
+                property_name="material.concrete.grade", value="C35", raw_text=f"筏板B{i}混凝土等级C35",
+                source=make_source(
+                    drawing_id=f"sheet:{drawing}", drawing_number=drawing, source_refs=[record_id],
+                    handle=f"{0xA000 + i:X}",
+                    locator={"title_block_drawing_number": title_block} if title_block else None,
+                ),
+            )
+            return published(record_id, "structure_extraction_candidate",
+                             {"candidate": value, "publication_status": "active"}, drawing)
+
+        def plan_claim(i: int) -> dict:
+            record_id = f"ground.plan-structure-claim:{i:032d}@1"
+            value = make_candidate(
+                "plan_structure_claims", record_kind="claim", subject=make_subject("slab", object_mark=f"B{i}"),
+                property_name="material.concrete.grade", value="C40", raw_text=f"筏板B{i}混凝土强度等级C40",
+                source=make_source(section="3", source_refs=[record_id]),
+            )
+            return published(record_id, "plan_structure_claim", {"inbox_entry_id": ENTRY_ID, "candidate": value})
+
+        # B1 sits on a catalogued sheet whose title block gave no number, B2 on one the catalog lacks.
+        index = FakeGroundIndex([row for row in ground_records() if row["fact_kind"] == "plan_doc"] + [
+            drawing_fact(1, "6D8D4"), plan_claim(1), drawing_fact(2, "7A1B2", "7/33"), plan_claim(2),
+        ])
+
+        def numbers(outputs) -> dict[str, str]:
+            review = review_executors(index, compiler_outputs_dir=outputs)["review.full_plan_against_drawings"]
+            result = review({"inbox_entry_id": ENTRY_ID}, tool_context(index))
+            self.assertEqual(result["status"], "ok", result)
+            sources = [card["drawing_fact"]["source"] for card in result["data"]["findings"] if card.get("drawing_fact")]
+            return {source["drawing_number"]: source.get("formal_drawing_number", "") for source in sources}
+
+        self.assertEqual(numbers(self.outputs), {"6D8D4": "06/33", "7A1B2": "07/33"})
+        self.assertEqual(numbers(None), {"6D8D4": "", "7A1B2": "07/33"})
 
 
 class UiStateTests(unittest.TestCase):

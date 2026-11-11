@@ -5,6 +5,7 @@ import {
   emptyCopyFor,
   errorCodeLabel,
   formatEnvelopeOut,
+  formatExtractLines,
   formatPlanHitLines,
   formatReviewLines,
   formatSelectionHitLines,
@@ -770,5 +771,297 @@ assert.deepEqual(formatEnvelopeOut(planList).split("\n"), [
   "模板方案.docx · 已解析 · 0 条参数",
   "脚手架方案.docx · 解析失败",
 ]);
+
+// Picked columns and slabs (WP-G Ground facts) read in Chinese; previews as the real project returns them.
+function memberHit(preview, role = "primary") {
+  return { object_revision_ref: "", source: "ground_fact", mapped_type: preview.object_type, role, preview };
+}
+function scheduleRowHit(elevation, rebar, linkedVia, relation) {
+  return memberHit({
+    object_type: "schedule_row", fact_kind: "schedule_row", fact_ref: "ground.schedule-row:a1196a89@1",
+    kind: "column_schedule_row", mark: "KZ-1", section: "700x700", elevation_range: elevation, rebar_text: rebar,
+    drawing_id: "38616", formal_number: "12/33", style: "section_detail", state: "parsed",
+    linked_via: linkedVia, ...(relation ? { relation } : {}),
+  }, "related");
+}
+const NO_CARD = "hint=ground_fact_hits_have_no_object_card";
+const kz1Pick = resolveEnvelope([
+  memberHit({
+    object_type: "column", fact_kind: "column_instance", fact_ref: "ground.column-instance:f34b9cf2@1",
+    label: "柱 KZ-1", drawing_id: "57C41", formal_number: "08/33", view_title: "基础顶面至标高7.750m柱平面定位图",
+    mark: "KZ-1", mark_key: "KZ1", mark_state: "bound_adjacent", section: "700x700", section_status: "measured",
+    grid: "1/A", grid_offset_mm: [110.0, 110.0], elevation_range: "基础顶面至标高7.750m",
+    schedule_agreement: "agree", notes: ["此柱箍筋全高加密(楼梯四角处)"], flags: [], confidence_class: "high",
+  }),
+  scheduleRowHit("基础顶面 - (-0.050)", "16%%13925 φ10@100", "column_instance", "overlap"),
+  scheduleRowHit("7.750 - 22.450", "16%%13920 φ10@100", "member_mark"),
+], [NO_CARD]);
+const kz1Line = "柱 KZ-1 · 08/33 · 截面 700×700 · 轴网 1/A（偏心 x 110、y 110） · 标高段 基础顶面至标高7.750m · 柱表一致";
+assert.equal(resolveCardSummary(kz1Pick, "fallback"), kz1Line);
+assert.deepEqual(formatEnvelopeOut(kz1Pick).split("\n"), [
+  "以下是从图纸读出的事实，还没有对应的构件卡片",
+  "3/3",
+  kz1Line,
+  "  附注：此柱箍筋全高加密(楼梯四角处)",
+  "柱表 KZ-1 · 12/33 · 标高 基础顶面 - (-0.050) · 截面 700×700 · 配筋 16Φ25 φ10@100 · 所点柱所在标高段",
+  "柱表 KZ-1 · 12/33 · 标高 7.750 - 22.450 · 截面 700×700 · 配筋 16Φ20 φ10@100 · 同柱号的其他标高段",
+]);
+const offGrid = formatSelectionHitLines({ hits: [memberHit({
+  object_type: "column", fact_kind: "column_instance", label: "柱（无柱号）", formal_number: "33/33",
+  mark_state: "ambiguous", section: "", section_status: "unit_unresolved", grid_status: "axes_unlabeled",
+  flags: ["outline_from_line_loop", "brand_new_flag"], confidence_class: "low",
+})] });
+assert.deepEqual(offGrid, [
+  "柱（无柱号） · 33/33 · 截面未读出（图纸比例未定） · 轴网未定位（轴线没有轴号） · 柱号归属有歧义 · 低置信度",
+  "  读图提示：轮廓由散线围成、brand_new_flag",
+]);
+
+const panelPick = resolveEnvelope([memberHit({
+  object_type: "slab", fact_kind: "slab_panel", fact_ref: "ground.slab-panel:8decc530@1",
+  label: "板区格 9-10/D-E", drawing_id: "170A6", formal_number: "16/33", panel_key: "g:9-10/D-E#2",
+  classification: "slab", thickness_mm: 120.0, thickness_mm_basis: "sheet_note_default",
+  thickness_mm_raw: "平面图中未特殊注明的现浇板厚均为120", thickness_mm_pending: [],
+  top_elevation_m: 4.15, top_elevation_m_basis: "sheet_note_default", top_elevation_m_raw: "现浇板面结构标高4.150",
+  top_elevation_m_pending: ["卫生间:4.100（范围未在本图标出）"],
+  size_mm: [8085.0, 3000.0], area_m2: 24.255, grid_bay: "9-10/D-E",
+  rebar_bottom: ["φ8@200 x", "φ8@150 y"], rebar_top: ["φ8@180 x", "φ10@100 y"], local_texts: [],
+  confidence_class: "medium", adopted_via: "click_inside",
+})], [
+  "hint=requested_handle_not_found_answer_is_the_member_under_the_click handle FFFFF was not found on drawing 170A6; "
+    + "the answer is the member the click landed inside. " + NO_CARD,
+]);
+const panelLine = "板区格 9-10/D-E · 16/33 · 板厚 120（图纸默认说明） · 板面标高 4.150（图纸默认说明）";
+assert.equal(resolveCardSummary(panelPick, "fallback"), panelLine);
+assert.deepEqual(formatEnvelopeOut(panelPick).split("\n"), [
+  "所点图元没有对应的图纸事实，给出的是点击位置所在的构件；以下是从图纸读出的事实，还没有对应的构件卡片",
+  "1/1",
+  panelLine,
+  "  板厚原文「平面图中未特殊注明的现浇板厚均为120」",
+  "  板面标高原文「现浇板面结构标高4.150」",
+  "  板面标高待定例外：卫生间:4.100（范围未在本图标出）",
+  "  尺寸 8085×3000 · 面积 24.255 m² · 底筋 φ8@200 x、φ8@150 y · 面筋 φ8@180 x、φ10@100 y",
+]);
+const hallPick = resolveEnvelope([memberHit({
+  object_type: "slab", fact_kind: "slab_panel", label: "板区格 1-9/A-G（无板）", drawing_id: "170A6",
+  formal_number: "16/33", classification: "void", void_reasons: ["h_zero", "hole_symbol"],
+  size_mm: [78785.0, 55880.0], area_m2: 4277.115, grid_bay: "1-9/A-G", rebar_bottom: [], rebar_top: [],
+  local_texts: ["h=0"], confidence_class: "high",
+})], [NO_CARD]);
+assert.equal(resolveCardSummary(hallPick, "fallback"), "板区格 1-9/A-G（无板） · 16/33 · 无板：标注 h=0、洞口符号");
+assert.deepEqual(formatEnvelopeOut(hallPick).split("\n").slice(2), [
+  "板区格 1-9/A-G（无板） · 16/33 · 无板：标注 h=0、洞口符号",
+  "  尺寸 78785×55880 · 面积 4277.115 m²",
+  "  区格内文字「h=0」",
+]);
+// An unresolved panel says why and skips the quantities it did not apply.
+assert.deepEqual(formatSelectionHitLines({ hits: [memberHit({
+  object_type: "slab", fact_kind: "slab_panel", label: "板区格 9-10/B-C（未定）", formal_number: "16/33",
+  classification: "unresolved", unresolved_reason: "near_strip_width",
+  thickness_mm: null, thickness_mm_basis: "missing", thickness_mm_reason: "classification_unresolved",
+  top_elevation_m: null, top_elevation_m_basis: "missing", top_elevation_m_reason: "classification_unresolved",
+  size_mm: [980.0, 650.0], area_m2: 0.637, rebar_bottom: ["φ8@200 x"], rebar_top: ["φ8@180 x"], confidence_class: "low",
+})] }), [
+  "板区格 9-10/B-C（未定） · 16/33 · 未定：宽 600–700 mm，可能是宽梁",
+  "  尺寸 980×650 · 面积 0.637 m² · 底筋 φ8@200 x · 面筋 φ8@180 x",
+]);
+// A slab whose value is missing says so, with the range the sheet allows.
+assert.equal(formatSelectionHitLines({ hits: [memberHit({
+  object_type: "slab", fact_kind: "slab_panel", label: "板区格 2-3/A-B", formal_number: "29/33", classification: "slab",
+  thickness_mm: 120, thickness_mm_basis: "sheet_note_default",
+  top_elevation_m: null, top_elevation_m_basis: "missing", top_elevation_m_reason: "only_scoped_clauses",
+  top_elevation_m_range: [26.2, 28.25],
+})] })[0], "板区格 2-3/A-B · 29/33 · 板厚 120（图纸默认说明） · 板面标高 26.200～28.250（说明只给了分区的值）");
+
+const raftPreview = {
+  object_type: "slab", fact_kind: "slab_instance", fact_ref: "ground.slab-instance:81c035df@1",
+  label: "筏板 BPB01", mark: "BPB01", slab_kind: "raft", drawing_id: "6D8D4", formal_number: "06/33",
+  source_drawing_id: "6DC25", source_formal_number: "05/33", occurrences: ["05/33", "06/33"],
+  matched_by: "same_axis_relative_outline",
+  thickness_mm: 600.0, thickness_mm_status: "corroborated", thickness_mm_conflicts: [],
+  bottom_elevation_m: -3.1, bottom_elevation_m_status: "corroborated",
+  top_elevation_m: -2.5, top_elevation_m_status: "derived",
+  concrete: "C35", concrete_status: "corroborated",
+  impermeability: null, impermeability_status: "conflict",
+  impermeability_conflicts: ["P6：外墙(外围柱)等与土壤接触处混凝土抗渗等级P6", "P8：混凝土:C35;抗渗等级:P8"],
+  size_mm: [52400.0, 27900.0], grid: "3-8/C-E", confidence_class: "medium", adopted_via: "click_inside",
+};
+const raftLine = "筏板 BPB01 · 06/33（编号注在 05/33） · 板厚 600（多处一致） · 板底标高 -3.100（多处一致） · "
+  + "板面标高 -2.500（推算） · 混凝土等级 C35（多处一致） · 抗渗等级 冲突";
+const raftPick = resolveEnvelope([memberHit(raftPreview)], [NO_CARD]);
+assert.equal(resolveCardSummary(raftPick, "fallback"), raftLine);
+assert.deepEqual(formatEnvelopeOut(raftPick).split("\n").slice(2), [
+  raftLine,
+  "  抗渗等级冲突：P6「外墙(外围柱)等与土壤接触处混凝土抗渗等级P6」／P8「混凝土:C35;抗渗等级:P8」",
+  "  出现在 05/33、06/33（本图按同轴网位置的同形轮廓认出） · 轴网 3-8/C-E · 尺寸 52400×27900",
+]);
+const { source_drawing_id: _source, source_formal_number: _number, ...onOwnSheet } = raftPreview;
+assert.match(
+  formatSelectionHitLines({ hits: [memberHit({ ...onOwnSheet, formal_number: "05/33", matched_by: "mark_leader", concrete_status: "missing", concrete: null })] })[0],
+  /^筏板 BPB01 · 05\/33 · 板厚 600（多处一致） · .* · 抗渗等级 冲突 · 未读到混凝土等级$/,
+);
+
+assert.deepEqual(formatSelectionHitLines({ hits: [memberHit({
+  object_type: "slab_field", fact_kind: "slab_field", label: "板说明", formal_number: "29/33",
+  view_title: "楼梯、电梯机房屋面现浇板配筋图", default_thickness_mm: 120.0,
+  default_thickness_mm_raw: "平面图中未特殊注明的现浇板厚均为120",
+  exceptions: ["9-10轴楼梯电梯楼面结构标高28.250"], missing: ["top_elevation_m: only_scoped_clauses"],
+  status: "defaults_found", panel_counts: { slab: 17, void: 2, unresolved: 1, total: 20 },
+})] }), [
+  "板说明 · 29/33 楼梯、电梯机房屋面现浇板配筋图 · 默认板厚 120 · 区格 板 17、无板 2、未定 1",
+  "  板厚原文「平面图中未特殊注明的现浇板厚均为120」",
+  "  例外：9-10轴楼梯电梯楼面结构标高28.250",
+  "  未给默认值：板面标高（说明只给了分区的值）",
+]);
+// Axis picks keep the generic line the axis tests above pin.
+assert.match(formatSelectionHitLines({ hits: [groundHit("3", "primary")] })[0], /^Ground axis（无参数卡）：label=3/);
+
+// Selection hints: known ones in Chinese, the not-yet-extracted one keeps its Chinese note, unknown ones as they are.
+assert.equal(warningText(NO_CARD), "以下是从图纸读出的事实，还没有对应的构件卡片");
+assert.equal(
+  warningText("hint=column_slab_facts_not_extracted_for_this_drawing 16/33（170A6）的板还没提取进 Ground。 " + NO_CARD),
+  "16/33（170A6）的板还没提取进 Ground；以下是从图纸读出的事实，还没有对应的构件卡片",
+);
+assert.equal(
+  warningText("hint=handle_absent_from_sheet 所问句柄不在本图。 " + NO_CARD),
+  "hint=handle_absent_from_sheet 所问句柄不在本图；以下是从图纸读出的事实，还没有对应的构件卡片",
+);
+
+// Property names read in Chinese on drawing-evidence, full-review and locate lines; unknown names stay.
+const evidence = wireEnvelope("review_drawing_evidence_for_plan", { drawing_evidence: [
+  {
+    property: "concrete_admixture", value: { raw: "掺入微膨胀剂", normalized: { name: "微膨胀剂" } },
+    raw_text: "7.为提高防水混凝土的抗渗防裂性能,应掺入微膨胀剂.",
+    source: { drawing_number: "6D8D4", formal_drawing_number: "06/33", drawing_title: "水池处筏板基础底板配筋图" },
+  },
+  { property: "construction_joint_presence", value: { raw: "施工缝" }, raw_text: "外墙墙体施工缝做法详施工总说明.", source: { drawing_number: "6D8D4" } },
+  { property: "durability.concrete_cover", value: { raw: "25mm", normalized: 25, unit: "mm" }, raw_text: "保护层厚度为25mm." },
+  { property: "brand_new_property", value: "X", raw_text: "原文" },
+] });
+assert.deepEqual(formatEnvelopeOut(evidence).split("\n"), [
+  "混凝土外加剂 · 掺入微膨胀剂 · 图纸 06/33「7.为提高防水混凝土的抗渗防裂性能,应掺入微膨胀剂.」",
+  "施工缝 · 图纸 6D8D4「外墙墙体施工缝做法详施工总说明.」",
+  "保护层厚度 · 25mm · 图纸「保护层厚度为25mm.」",
+  "brand_new_property · X · 图纸「原文」",
+]);
+const fullReview = wireEnvelope("review_full_plan_against_drawings", { findings: [
+  { priority: "P1", property: "construction.curing", classification: "scheme_internal_conflict" },
+  {
+    priority: "insufficient", property: "durability.impermeability_grade", provisional_classification: "unresolved",
+    drawing_fact: { source: { drawing_number: "8456C", formal_drawing_number: "02/33" } },
+  },
+  { priority: "P0", property: "rule.raw", classification: "direct_conflict" },
+] });
+assert.deepEqual(formatEnvelopeOut(fullReview).split("\n"), [
+  "P1 · 养护 · 方案内部矛盾 · 模型终审",
+  "证据不足 · 抗渗等级 · 未定 · 图纸 02/33 · 模型终审",
+  "P0 · 未归类条文 · 直接冲突 · 模型终审",
+]);
+assert.ok(formatEnvelopeOut(wireEnvelope("plan_locate", { plan: {}, candidates: [{
+  drawing_id: "6D8D4", formal_number: "06/33", property: "material.concrete.grade", value: "C35", raw_text: "筏板混凝土等级C35", match: "term",
+}] })).includes(" · 混凝土强度等级 · C35 · 图纸「筏板混凝土等级C35」 · 术语命中"));
+
+// Extractor cards: Chinese item lines instead of the JSON preview (result_kind, counts…).
+const slabFields = wireEnvelope("extract_slab_extractor", {
+  result_kind: "fields",
+  counts: { fields: 2 },
+  items: [
+    {
+      fact_ref: "ground.slab-field:2ecf3cd3@1", drawing: "16/33", title: "标高4.150m处现浇板配筋图", status: "defaults_found",
+      default_thickness_mm: 120.0, thickness_text: "平面图中未特殊注明的现浇板厚均为120", default_top_elevation_m: 4.15,
+      elevation_kind: "structural", panel_counts: { slab: 15, void: 10, unresolved: 1, total: 26 }, confidence: "high",
+    },
+    {
+      fact_ref: "ground.slab-field:aa11@1", drawing: "29/33", view: "楼梯、电梯机房屋面现浇板配筋图", title: "楼梯、电梯机房屋面现浇板配筋图",
+      default_thickness_mm: 120.0, default_top_elevation_m: null,
+      exceptions: [
+        { quantity: "top_elevation_m", value: 26.2, binding: "axis_range_located", applies: false, text: "1-2轴楼梯电梯屋面为建筑找坡标高26.200" },
+        { quantity: "top_elevation_m", value: 7.7, binding: "scope_unlocated", text: "卫生间:7.700" },
+      ],
+      missing: ["top_elevation_m：only_scoped_clauses"],
+      statements: ["slope_method：屋面采用结构找坡"],
+      conflicts: [{ quantity: "thickness_mm", values: ["120（板厚120）", "150（板厚150）"] }],
+      panel_counts: { slab: 17, void: 2, unresolved: 1, total: 20 },
+    },
+  ],
+});
+const slabFieldsOut = formatEnvelopeOut(slabFields);
+assert.deepEqual(slabFieldsOut.split("\n"), [
+  "16/33 标高4.150m处现浇板配筋图 · 默认板厚 120 · 默认板面标高 4.150 · 区格 板 15、无板 10、未定 1",
+  "29/33 楼梯、电梯机房屋面现浇板配筋图 · 默认板厚 120 · 区格 板 17、无板 2、未定 1",
+  "  例外：1-2轴楼梯电梯屋面为建筑找坡标高26.200（非结构板面标高，未套用）；卫生间:7.700（范围未在本图标出）",
+  "  未给默认值：板面标高（说明只给了分区的值）",
+  "  板厚说法冲突：120（板厚120）／150（板厚150）",
+  "  另注：屋面采用结构找坡",
+]);
+assert.doesNotMatch(slabFieldsOut, /result_kind|fact_ref|"counts"/);
+assert.equal(resolveCardSummary(slabFields, "fallback"), "完成。", "the title stays the backend summary");
+assert.deepEqual(formatExtractLines("extract.slab_extractor", {
+  result_kind: "panels",
+  card_defaults: { thickness_basis: "sheet_note_default", top_basis: "sheet_note_default" },
+  items: [
+    {
+      fact_ref: "ground.slab-panel:748ea1a7@1", drawing: "16/33", bay: "1~9/A~G", classification: "void",
+      cues: "h_zero+hole_symbol", void_reasons: "h_zero+hole_symbol", thickness_basis: "not_applicable",
+      top_basis: "not_applicable", size_mm: "78785x55880", area_m2: 4277.115, texts: ["h=0"], confidence: "high",
+    },
+    {
+      fact_ref: "ground.slab-panel:0e4b@1", drawing: "16/33", bay: "9~10/F~G", classification: "slab",
+      thickness_mm: 120.0, top_elevation_m: 4.15, size_mm: "3115x4250",
+      bottom_rebar: "x: φ8@150；y: φ8@150", top_rebar: "x: φ8@180；y: φ10@100", confidence: "medium",
+    },
+    {
+      fact_ref: "ground.slab-panel:3c3a@1", drawing: "16/33", bay: "9~10/B~C", classification: "unresolved",
+      reason: "near_strip_width", thickness_basis: "missing", top_basis: "missing",
+      candidates: ["120（sheet_note_default）", "4.15（sheet_note_default）"], size_mm: "980x650", confidence: "low",
+    },
+  ],
+}), [
+  "16/33 区格 1~9/A~G · 无板：标注 h=0、洞口符号 · 尺寸 78785×55880 · 文字「h=0」",
+  "16/33 区格 9~10/F~G · 板厚 120（图纸默认说明） · 板面标高 4.150（图纸默认说明） · 尺寸 3115×4250 · "
+    + "底筋 x: φ8@150；y: φ8@150 · 面筋 x: φ8@180；y: φ10@100",
+  "16/33 区格 9~10/B~C · 未定：宽 600–700 mm，可能是宽梁 · 尺寸 980×650 · 低置信度",
+  "  未取定，候选：120（图纸默认说明）、4.15（图纸默认说明）",
+]);
+assert.deepEqual(formatExtractLines("extract.slab_extractor", { result_kind: "instances", items: [{
+  fact_ref: "ground.slab-instance:81c035df@1", mark: "BPB01", slab_kind: "raft", drawing: "05/33",
+  thickness_mm: 600.0, bottom_elevation_m: -3.1, top_elevation_m: -2.5, concrete: "C35",
+  evidence: ["板厚 600：BPB01 h=600（另 1 处一致：06/33）", "抗渗等级 冲突：P6（06/33 …）／P8（06/33 …）"],
+  size_mm: "52400x27900", grid: "3~8/C~E",
+  occurrences: ["05/33 mark_leader：80B46、80B47", "06/33 same_axis_relative_outline：81432"],
+  rebar: "φ18@100、φ14@100", confidence: "medium", mark_handle: "6EE95",
+}] }), [
+  "筏板 BPB01 · 05/33 · 板厚 600 · 板底标高 -3.100 · 板面标高 -2.500 · 混凝土等级 C35",
+  "  板厚 600：BPB01 h=600（另 1 处一致：06/33）",
+  "  抗渗等级 冲突：P6（06/33 …）／P8（06/33 …）",
+  "  出现在 05/33、06/33 · 轴网 3~8/C~E · 尺寸 52400×27900 · 配筋 φ18@100、φ14@100",
+]);
+assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "instances", items: [{
+  fact_ref: "ground.column-instance:f34b9cf2@1", drawing: "08/33", mark: "KZ-1", mark_state: "bound_adjacent",
+  grid: "1/A", offset_mm: [110.0, 110.0], section_mm: "700x700", elevation: "基础顶面至标高7.750m",
+  schedule: "agree", schedule_rows: "12/33:4DDBC、12/33:4DE05", notes: ["此柱箍筋全高加密(楼梯四角处)"], confidence: "high",
+}, {
+  fact_ref: "ground.column-instance:9a@1", drawing: "11/33", mark: "LZ-36", grid: "2/C", offset_mm: [0, 0],
+  section_mm: "400x400", schedule: "mark_alias_conflict", alias_conflict: ["平面 LZ-36 / 柱表 KZ-36"], confidence: "medium",
+}] }), [
+  "08/33 柱 KZ-1 · 截面 700×700 · 轴网 1/A（偏心 x 110、y 110） · 标高段 基础顶面至标高7.750m · 柱表一致",
+  "  附注：此柱箍筋全高加密(楼梯四角处)",
+  "11/33 柱 LZ-36 · 截面 400×400 · 轴网 2/C · 柱表里柱号写法不同",
+  "  柱号写法不同：平面 LZ-36 / 柱表 KZ-36",
+]);
+assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "schedule_rows", items: [{
+  fact_ref: "ground.schedule-row:a1196a89@1", drawing: "12/33", mark: "KZ-1", elevation: "基础顶面 - (-0.050)",
+  section_mm: "700x700", longitudinal: "16%%13925（16 根 d25）", stirrup: "φ10@100", detail_check: "conflict",
+}] }), ["12/33 柱表 KZ-1 · 标高 基础顶面 - (-0.050) · 截面 700×700 · 纵筋 16Φ25（16 根 d25） · 箍筋 φ10@100 · 截面与大样不一致"]);
+assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "types", items: [{
+  mark: "KZ-1", source: "table", elevation: "7.750 - 22.450", section_mm: "700x700",
+  longitudinal: "16%%13920", stirrup: "%%13210@100", drawings: ["12/33"], instances: 2,
+}] }), ["柱 KZ-1 · 标高 7.750 - 22.450 · 截面 700×700 · 纵筋 16Φ20 · 箍筋 Φ10@100 · 柱表在 12/33"]);
+// An empty extractor result says what to try instead; an unknown item shape keeps the JSON preview.
+const emptySlab = wireEnvelope("extract_slab_extractor", {
+  result_kind: "panels", items: [], recovery_hint: "这张图没有板区格；换 result_kind=fields 看板说明。",
+}, { status: "empty" });
+assert.equal(formatEnvelopeOut(emptySlab), "这张图没有板区格；换 result_kind=fields 看板说明。");
+const refsOnly = wireEnvelope("extract_slab_extractor", { result_kind: "fact_refs", items: [{ fact_ref: "ground.other:1@1" }] });
+assert.match(formatEnvelopeOut(refsOnly), /"result_kind": "fact_refs"/);
 
 

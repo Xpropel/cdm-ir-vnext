@@ -382,11 +382,12 @@ def make_plan_locate_executor(
         full_text = str(plan.pop("full_text", "") or "")
         basis = query or full_text
         catalog = drawing_catalog(compiler_outputs_dir)
-        wanted = {
-            resolve_drawing_id(catalog, item) or str(item).strip().upper()
+        requested = {
+            str(item).strip(): resolve_drawing_id(catalog, item)
             for item in parameters.get("drawing_ids") or ()
             if str(item).strip()
         }
+        wanted = {resolved or item.upper() for item, resolved in requested.items()}
         tokens = match_tokens(basis)
         records: list[dict[str, Any]] = []
         if not tokens.empty:
@@ -408,10 +409,16 @@ def make_plan_locate_executor(
         ranked = rank_candidates(records, tokens, catalog=catalog, drawing_ids=wanted)
         candidates = [card for _score, card in ranked[:limit]]
         truncated = len(ranked) > len(candidates)
-        warnings = limit_warnings(
+        drawn = {_record_drawing(row).upper() for row in records}
+        unknown = [item for item, resolved in requested.items() if resolved is None and item.upper() not in drawn]
+        warnings = [
+            f"drawing_ids 里的 {'、'.join(unknown)} 不是本项目已知的图纸，没有按它筛到候选；"
+            "请用正式图号（如 06/33）或候选卡片的 drawing_id。"
+        ] if unknown else []
+        warnings.extend(limit_warnings(
             requested_limit, LOCATE_LIMIT_MAX, paged=False,
             more="还有候选未返回，请换更具体的 query 或加 drawing_ids。" if truncated else "",
-        )
+        ))
         data = {"inbox_entry_id": entry_id, "plan": plan, "candidates": candidates}
         refs = empty_refs()
         refs["facts"] = [str(item["fact_ref"]) for item in candidates if item.get("fact_ref")]
@@ -619,6 +626,11 @@ def _candidate_payload(record: Mapping[str, Any]) -> dict[str, Any]:
     value = _value(record)
     nested = value.get("candidate")
     return dict(nested) if isinstance(nested, Mapping) else value
+
+
+def _record_drawing(record: Mapping[str, Any]) -> str:
+    source = _candidate_payload(record).get("source")
+    return _candidate_drawing(record, source if isinstance(source, Mapping) else {})
 
 
 def _candidate_drawing(record: Mapping[str, Any], source: Mapping[str, Any]) -> str:

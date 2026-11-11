@@ -16888,7 +16888,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、带单位尺寸等，≤200 字），二者至少一个；可选 drawing_ids、limit（默认 10，最多 20，传更大值按 20 返回）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]。只按具体字面量（C35、P6、BPB01、600mm、-3.100m 等）和专业术语对应，裸数字不算；同一图同一行文字只给一条（handles 已合并）。排序：有 handle 且术语/构件号命中的在前，其次有 handle 的字面量命中，再次无 handle 的术语命中；无 handle 的纯字面量命中只在别无候选时给出。match=term 为与方案段共享构件号或专业术语（可能同时命中数值），literal 为只命中编号/带单位数值。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选、review.drawing_evidence_for_plan 返回的 handles / fact_refs，以及柱、板区格、编号板（如 BPB01）用 extract.column_extractor / extract.slab_extractor 取的 fact_ref 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
+      "l2_hint": "# when_to_use\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、带单位尺寸等，≤200 字），二者至少一个；可选 drawing_ids（正式图号如 06/33，或候选的 drawing_id；认不出的在 warnings 里列出）、limit（默认 10，最多 20，传更大值按 20 返回）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]。只按具体字面量（C35、P6、BPB01、600mm、-3.100m 等）和专业术语对应，裸数字不算；同一图同一行文字只给一条（handles 已合并）。排序：有 handle 且术语/构件号命中的在前，其次有 handle 的字面量命中，再次无 handle 的术语命中；无 handle 的纯字面量命中只在别无候选时给出。match=term 为与方案段共享构件号或专业术语（可能同时命中数值），literal 为只命中编号/带单位数值。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选、review.drawing_evidence_for_plan 返回的 handles / fact_refs，以及柱、板区格、编号板（如 BPB01）用 extract.column_extractor / extract.slab_extractor 取的 fact_ref 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -18707,7 +18707,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n回顾已记录的审查问题时调用。可按 inbox_entry_id、drawing_id（或正式图号）、severities、status（open/withdrawn/all，默认 open）过滤；limit 默认 20，最多 50（传更大值按 50 返回）。卡片含 finding_id、标题、严重度、类别、理由、方案引用和证据图纸，不含坐标；counts 给按严重度、按图纸的计数。只读可同轮并行。\n\n# do_not\n不要把卡片当图纸事实再写回。要在图上显示用 ui.reveal_findings，不要自己拼坐标；修改或撤回用 review.findings.record。答复用户时不列 finding_id（rf-…）：用标签（label）和图号指代问题，严重度写严重/高/中/低，状态说未撤回/已撤回，不写 open/withdrawn。",
+      "l2_hint": "# when_to_use\n回顾已记录的审查问题时调用。可按 inbox_entry_id、drawing_id（或正式图号；认不出的在 warnings 里说明）、severities、status（open/withdrawn/all，默认 open）过滤；limit 默认 20，最多 50（传更大值按 50 返回）。卡片含 finding_id、标题、严重度、类别、理由、方案引用和证据图纸，不含坐标；counts 给按严重度、按图纸的计数。只读可同轮并行。\n\n# do_not\n不要把卡片当图纸事实再写回。要在图上显示用 ui.reveal_findings，不要自己拼坐标；修改或撤回用 review.findings.record。答复用户时不列 finding_id（rf-…）：用标签（label）和图号指代问题，严重度写严重/高/中/低，状态说未撤回/已撤回，不写 open/withdrawn。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
