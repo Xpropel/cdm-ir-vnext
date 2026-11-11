@@ -27,12 +27,14 @@ from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
 from cdm_ir.review.evidence_boxes import (
+    CROSS_DRAWING_FACT_KINDS,
     MAX_BOXES_PER_EVIDENCE,
     MAX_REF_CHARS,
     REF_OVER_LIST_CAP,
     UNKNOWN_DRAWING,
     UNRESOLVED_REASON_LABELS,
     DrawingInfo,
+    EvidenceBoxes,
     EvidenceResolver,
     box_list,
     drawing_catalog,
@@ -44,6 +46,7 @@ from cdm_ir.review.findings_store import (
     FINDING_CATEGORIES,
     FINDING_SEVERITIES,
     component_labels,
+    evidence_components,
     finding_drawing_ids,
     finding_id_for,
 )
@@ -59,6 +62,12 @@ MAX_REFS_PER_LIST = 12
 MAX_HANDLES_PER_EVIDENCE = MAX_REFS_PER_LIST
 MAX_FACT_REFS_PER_EVIDENCE = MAX_REFS_PER_LIST
 MAX_OBJECT_REFS_PER_EVIDENCE = MAX_REFS_PER_LIST
+# Evidence added for the other drawings of a cited component (see _spread_components):
+# per finding at most as many items as the model may cite, each under the usual ref and
+# box caps.
+SPREAD_ITEMS_MAX = MAX_EVIDENCE_PER_FINDING
+SPREAD_DRAWINGS_SHOWN = 6
+SPREAD_LABELS_SHOWN = 3
 REF_LISTS = ("handles", "fact_refs", "object_refs")
 # Echoed ref lists are capped per recorded / rejected row and per call so a
 # call full of bad refs stays inside the 48 000-byte inline result budget.
@@ -407,7 +416,8 @@ def make_findings_record_executor(
         }
         summary = (
             f"记录 {len(recorded)} 条问题，拒绝 {len(rejected)} 条，撤回 {len(withdrawn)} 条；"
-            f"该方案未撤回问题共 {open_count} 条。只写审查问题库，不写 Ground。"
+            f"该方案未撤回问题共 {open_count} 条。{_spread_note(written, catalog)}"
+            "只写审查问题库，不写 Ground。"
         )
         if not recorded and not withdrawn:
             return wrap_error(
@@ -565,6 +575,8 @@ def finding_card(record: Mapping[str, Any], catalog: Mapping[str, DrawingInfo]) 
         }
         if info is not None and info.number:
             row["drawing_number"] = info.number
+        if item.get("auto_added") is True:
+            row["auto_added"] = True
         evidence.append(row)
     return {
         "finding_id": record.get("finding_id"),
@@ -756,6 +768,8 @@ def _prepare_finding(
         if resolved.dropped:
             rejection["dropped_evidence"] = resolved.dropped[:MAX_EVIDENCE_PER_FINDING]
         return {}, {}, rejection
+    spread = _spread_components(resolved, catalog=catalog, resolver=resolver)
+    evidence = [*evidence, *spread]
     record = {
         "finding_id": finding_id_for(project_ref, inbox_entry_id, title, evidence, quote),
         "status": "open",
@@ -783,6 +797,7 @@ def _prepare_finding(
         "resolved_object_refs": resolved.object_refs,
         "unresolved_refs": resolved.unresolved,
         "capped_boxes": [(position, slot, count) for slot, count in resolved.capped],
+        "also_boxed_on": [item["drawing_id"] for item in spread],
     }, None
 
 
@@ -806,6 +821,8 @@ class _ResolvedEvidence:
     unresolved: list[dict[str, Any]] = field(default_factory=list)
     dropped: list[dict[str, Any]] = field(default_factory=list)
     capped: list[tuple[int, int]] = field(default_factory=list)
+    # (drawing_id, fact_ref) of each fact ref the model cited that drew a box there.
+    cited_facts: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _resolve_evidence(
@@ -847,20 +864,67 @@ def _resolve_evidence(
         if not boxes.boxes:
             found.dropped.append({"drawing_id": drawing_id, "reason": "no_box_resolved"})
             continue
-        info = catalog.get(drawing_id)
         found.handles.extend(boxes.handles)
         found.object_refs.extend(ref for ref in boxes.object_refs if ref not in found.object_refs)
-        found.evidence.append({
-            "drawing_id": drawing_id,
-            "drawing_title": (info.title if info else "") or None,
-            "handles": list(boxes.handles),
-            "fact_refs": list(boxes.fact_refs),
-            "object_refs": list(boxes.object_refs),
-            "components": [component.as_dict() for component in boxes.components],
-            "note": str(item.get("note") or "").strip() or None,
-            "boxes": [box_list(box) for box in boxes.boxes],
-        })
+        found.cited_facts.extend((drawing_id, ref) for ref in boxes.fact_refs if ref in fact_refs)
+        found.evidence.append(
+            _evidence_row(drawing_id, boxes, catalog, str(item.get("note") or "").strip() or None)
+        )
     return found
+
+
+def _evidence_row(
+    drawing_id: str, boxes: EvidenceBoxes, catalog: Mapping[str, DrawingInfo], note: str | None,
+) -> dict[str, Any]:
+    info = catalog.get(drawing_id)
+    return {
+        "drawing_id": drawing_id,
+        "drawing_title": (info.title if info else "") or None,
+        "handles": list(boxes.handles),
+        "fact_refs": list(boxes.fact_refs),
+        "object_refs": list(boxes.object_refs),
+        "components": [component.as_dict() for component in boxes.components],
+        "note": note,
+        "boxes": [box_list(box) for box in boxes.boxes],
+    }
+
+
+def _spread_components(
+    found: _ResolvedEvidence,
+    *,
+    catalog: Mapping[str, DrawingInfo],
+    resolver: EvidenceResolver,
+) -> list[dict[str, Any]]:
+    """``auto_added`` evidence on the other drawings of the component facts the model cited.
+
+    A cited fact ref of ``CROSS_DRAWING_FACT_KINDS`` that drew a box spreads to the drawings
+    its own fact places it on (``occurrences[]``), the same fact_ref and never another fact
+    with the same mark, unless the finding already boxes it there. One item per drawing, at
+    most ``SPREAD_ITEMS_MAX`` items and ``MAX_REFS_PER_LIST`` refs each; a drawing where it
+    draws no box is left out without a note, the model did not cite it there.
+    """
+
+    boxed = {(drawing.upper(), ref) for drawing, ref in found.cited_facts}
+    wanted: dict[str, list[str]] = {}
+    for _drawing, ref in found.cited_facts:
+        fact = resolver.fact(ref)
+        if fact is None or fact.kind not in CROSS_DRAWING_FACT_KINDS:
+            continue
+        for token in fact.drawings:
+            drawing_id = resolve_drawing_id(catalog, token)
+            if drawing_id is None or (drawing_id.upper(), ref) in boxed:
+                continue
+            refs = wanted.setdefault(drawing_id, [])
+            if ref not in refs and len(refs) < MAX_REFS_PER_LIST:
+                refs.append(ref)
+    added: list[dict[str, Any]] = []
+    for drawing_id, refs in wanted.items():
+        if len(added) >= SPREAD_ITEMS_MAX:
+            break
+        boxes = resolver.resolve(drawing_id, fact_refs=refs)
+        if boxes.boxes:
+            added.append({**_evidence_row(drawing_id, boxes, catalog, None), "auto_added": True})
+    return added
 
 
 def _unresolved_row(
@@ -988,6 +1052,7 @@ class _Listing:
             "severity": record["severity"],
             "drawing_ids": drawing_ids,
             **({"drawing_numbers": numbers} if numbers else {}),
+            **({"also_boxed_on": list(outcome["also_boxed_on"])} if outcome.get("also_boxed_on") else {}),
             "resolved_handles": handles,
             "unresolved_handles": unresolved["unresolved_handles"],
             "resolved_object_refs": objects,
@@ -1009,6 +1074,28 @@ class _Listing:
         if rejection.get("dropped_evidence"):
             row["dropped_evidence"] = rejection["dropped_evidence"]
         return row
+
+
+def _spread_note(records: Sequence[Mapping[str, Any]], catalog: Mapping[str, DrawingInfo]) -> str:
+    """``另在 03/12 框出同一构件（筏板 FB1，自动补框）。`` for this call's ``auto_added`` evidence."""
+
+    drawings: dict[str, None] = {}
+    labels: dict[str, None] = {}
+    for record in records:
+        for item in record.get("evidence") or ():
+            if item.get("auto_added") is not True:
+                continue
+            drawing = str(item.get("drawing_id") or "")
+            info = catalog.get(drawing)
+            drawings.setdefault((info.number if info else "") or drawing, None)
+            labels.update(dict.fromkeys(row["label"] for row in evidence_components(item.get("components"))))
+    if not drawings:
+        return ""
+    shown = list(drawings)[:SPREAD_DRAWINGS_SHOWN]
+    where = "、".join(shown) + (f" 等 {len(drawings)} 张图" if len(drawings) > len(shown) else "")
+    names = list(labels)[:SPREAD_LABELS_SHOWN]
+    what = "、".join(names) + ("等" if len(labels) > len(names) else "")
+    return f"另在 {where} 框出同一构件（{what + '，' if what else ''}自动补框）。"
 
 
 def _box_cap_warning(capped: Sequence[tuple[int, int, int]]) -> str:

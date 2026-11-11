@@ -108,6 +108,12 @@ DRAWING_FACT_KINDS = frozenset({
     "slab_panel",
     "slab_instance",
 })
+# Component facts of the column / slab extractors. One that its extractor places on several
+# drawings through occurrences[] (a numbered slab on its plan and its reinforcement drawing)
+# is boxed by review.findings.record on each of them once it is cited on one; a fact written
+# per drawing (each plan's column instance) has no other drawing. Drawing notes, schedule
+# rows and handle facts are never spread.
+CROSS_DRAWING_FACT_KINDS = frozenset({"column_instance", "slab_instance", "slab_panel"})
 # ground_fact hits of ui.selection.resolve: placed only through the CAD handles
 # they name on their own drawing, never through the bbox they carry (axis
 # envelopes span the sheet). axis_grid is a whole-grid summary and is not boxed.
@@ -1730,6 +1736,7 @@ __all__ = [
     "BOX_TOO_LARGE",
     "Box",
     "CLUSTER_GAP_RATIO",
+    "CROSS_DRAWING_FACT_KINDS",
     "Component",
     "DRAWING_FACT_KINDS",
     "DRAWING_SIDE_WRITERS",

@@ -646,7 +646,8 @@ class WrongDrawingTests(ComponentFixture):
             {"drawing_id": "06/33", "fact_refs": [FACT_BPB01]},
         ]))
         recorded = result["data"]["recorded"][0]
-        self.assertEqual(recorded["drawing_ids"], ["6D8D4"])
+        self.assertEqual(recorded["drawing_ids"], ["6D8D4", "6DC25"])
+        self.assertEqual(recorded["also_boxed_on"], ["6DC25"])
         self.assertEqual(recorded["unresolved_handles"], [FACT_BPB01])
         self.assertEqual(recorded["unresolved_refs"], [{
             "drawing_id": "57C41", "ref": FACT_BPB01, "reason": "fact_not_on_drawing",
@@ -688,6 +689,125 @@ class WrongDrawingTests(ComponentFixture):
             "FFFF": ("6DC25", "handle_not_on_drawing"),
             FACT_MISSING: ("6DC25", "fact_not_found"),
         })
+
+
+class CrossDrawingSpreadTests(ComponentFixture):
+    """A component fact cited on one of its drawings is boxed by the server on the others."""
+
+    def spread(self, result: dict) -> list[dict]:
+        return [item for item in self.stored_evidence(result) if item.get("auto_added")]
+
+    def test_a_numbered_slab_cited_on_one_drawing_is_boxed_on_the_other(self) -> None:
+        result = self.record_ok(finding([{"drawing_id": "05/33", "fact_refs": [FACT_BPB01], "note": "BPB01 h=600"}]))
+        recorded = result["data"]["recorded"][0]
+        self.assertEqual(recorded["drawing_ids"], ["6DC25", "6D8D4"])
+        self.assertEqual(recorded["also_boxed_on"], ["6D8D4"])
+        self.assertEqual(recorded["unresolved_refs"], [])
+        cited, added = self.stored_evidence(result)
+        self.assertNotIn("auto_added", cited)
+        self.assertEqual(cited["boxes"], [RAFT_ON_6DC25])
+        self.assertEqual(added, {
+            "drawing_id": "6D8D4", "drawing_title": "水池处筏板基础底板配筋图", "handles": [],
+            "fact_refs": [FACT_BPB01], "object_refs": [],
+            "components": [{"ref": FACT_BPB01, "label": "筏板 BPB01"}],
+            "note": None, "boxes": [RAFT_ON_6D8D4], "auto_added": True,
+        })
+        self.assertIn("另在 06/33 框出同一构件（筏板 BPB01，自动补框）。", result["summary"])
+        self.assertEqual(recorded["finding_id"], finding_id_for(
+            PROJECT_REF, ENTRY_ID, "筏板 BPB01 厚度与图纸核对",
+            [{"drawing_id": "6DC25", "fact_refs": [FACT_BPB01]}], "基础筏板BPB01属大体积混凝土",
+        ))
+        stored = self.store.get(recorded["finding_id"])
+        card = finding_card(stored, drawing_catalog(self.outputs))
+        self.assertEqual([row.get("auto_added") for row in card["evidence"]], [None, True])
+        self.assertEqual([row.get("auto_added") for row in finding_http_row(stored)["evidence"]], [None, True])
+        self.assertEqual(finding_http_row(stored, drawing_id="6D8D4")["boxes"], [RAFT_ON_6D8D4])
+
+    def test_the_added_box_is_revealed_on_the_other_drawing(self) -> None:
+        hub = DisplayHub(outputs_dir=self.outputs.parent, cache_root=self.root / "cache", projects_root=self.root)
+        commands = hub.bus.subscribe(PROJECT_ID, "client-1")
+        reveal = make_reveal_findings_executor(
+            hub.port(), findings_store=self.store, compiler_outputs_dir=self.outputs,
+        )
+        self.record_ok(finding([{"drawing_id": "05/33", "fact_refs": [FACT_BPB01]}]))
+        result = reveal({"drawing_id": "06/33"}, tool_context())
+        self.assertEqual(result["data"]["display_state"], "accepted", result)
+        self.assertEqual(commands.get_nowait()["items"][0]["boxes"], [RAFT_ON_6D8D4])
+
+    def test_citing_every_drawing_or_a_one_drawing_component_adds_nothing(self) -> None:
+        both = self.record_ok(finding([
+            {"drawing_id": "05/33", "fact_refs": [FACT_BPB01]},
+            {"drawing_id": "06/33", "fact_refs": [FACT_BPB01]},
+        ]))
+        one_drawing = self.record_ok(finding(
+            [{"drawing_id": "08/33", "fact_refs": [FACT_KZ1]}, {"drawing_id": "19/33", "fact_refs": [FACT_PANEL]}],
+            title="KZ-1 与 7.750 板核对", plan_anchor={"quote": "框架柱KZ-1截面700×700"},
+        ))
+        single = bpb01_fact()
+        single["value"]["occurrences"] = single["value"]["occurrences"][:1]
+        self.index.records[FACT_BPB01] = single
+        one_slab = self.record_ok(finding([{"drawing_id": "05/33", "fact_refs": [FACT_BPB01]}], title="单图编号板核对"))
+        for result in (both, one_drawing, one_slab):
+            self.assertEqual(self.spread(result), [])
+            self.assertNotIn("also_boxed_on", result["data"]["recorded"][0])
+            self.assertNotIn("自动补框", result["summary"])
+
+    def test_notes_handles_and_ledger_objects_are_not_spread(self) -> None:
+        note = "ground.structure-extraction-candidate:" + "a" * 32 + "@1"
+        self.index.records[note] = ground_fact(note, "structure_extraction_candidate", "6DC25", {"candidate": {
+            "property": "durability.impermeability_grade",
+            "source": source("6DC25", "80C08", [43600.0, 149300.0, 43660.0, 149303.0]),
+            "occurrences": [
+                {"drawing_id": "6DC25", "bbox": [43600.0, 149300.0, 43660.0, 149303.0]},
+                {"drawing_id": "6D8D4", "bbox": [44600.0, 149100.0, 44700.0, 149104.0]},
+            ],
+        }})
+        self.assertEqual(self.resolve("6D8D4", fact_refs=[note]).fact_refs, (note,))
+        record = self.make_record(view_service=fake_views())
+        for position, evidence in enumerate((
+            {"drawing_id": "05/33", "fact_refs": [note]},
+            {"drawing_id": "05/33", "handles": ["6EE95"]},
+            {"drawing_id": "05/33", "object_refs": [OBJ_BPB01]},
+        )):
+            result = self.record_ok(finding([evidence], title=f"非构件证据 {position}"), record=record)
+            self.assertEqual(result["data"]["recorded"][0]["drawing_ids"], ["6DC25"], evidence)
+            self.assertEqual(self.spread(result), [], evidence)
+
+    def test_a_component_cited_twice_is_added_once_and_revisions_do_not_pile_up(self) -> None:
+        evidence = [
+            {"drawing_id": "05/33", "fact_refs": [FACT_BPB01], "note": "h=600"},
+            {"drawing_id": "05/33", "fact_refs": [FACT_BPB01], "handles": ["6EE95"]},
+            {"drawing_id": "06/33", "handles": ["6B8DC"]},
+        ]
+        first = self.record_ok(finding(evidence))
+        second = self.record_ok(finding(evidence))
+        self.assertEqual(second["data"]["recorded"][0]["finding_id"], first["data"]["recorded"][0]["finding_id"])
+        self.assertEqual(second["data"]["recorded"][0]["revision"], 2)
+        self.assertEqual(len(self.stored_evidence(second)), 4)
+        self.assertEqual(
+            [(item["drawing_id"], item["boxes"]) for item in self.spread(second)], [("6D8D4", [RAFT_ON_6D8D4])],
+        )
+
+    def test_spread_stops_at_the_cap_and_skips_a_drawing_without_a_box_quietly(self) -> None:
+        from cdm_ir.capabilities import review_findings_tools
+
+        wide = bpb01_fact()
+        wide["value"]["occurrences"].extend([
+            {"drawing_id": "57C41", "bbox": rounded(KZ1_OUTLINE)},
+            {"drawing_id": "239FD", "bbox": PANEL_BBOX},
+        ])
+        self.index.records[FACT_BPB01] = wide
+        with mock.patch.object(review_findings_tools, "SPREAD_ITEMS_MAX", 2):
+            capped = self.record_ok(finding([{"drawing_id": "05/33", "fact_refs": [FACT_BPB01]}]))
+        self.assertEqual(capped["data"]["recorded"][0]["also_boxed_on"], ["6D8D4", "57C41"])
+        wide["value"]["occurrences"][1] = {"drawing_id": "6D8D4", "bbox": [0.0, 0.0, 1.0, 1.0]}
+        self.index.records[FACT_BPB01] = wide
+        result = self.record_ok(finding([{"drawing_id": "05/33", "fact_refs": [FACT_BPB01]}], title="筏板厚度另一条"))
+        recorded = result["data"]["recorded"][0]
+        self.assertEqual(recorded["also_boxed_on"], ["57C41", "239FD"])
+        self.assertEqual(recorded["unresolved_refs"], [])
+        self.assertIn("另在 08/33、19/33 框出同一构件（筏板 BPB01，自动补框）。", result["summary"])
+        self.assertFalse(any("未解析" in note for note in result["warnings"]), result["warnings"])
 
 
 class LegacyRegressionTests(ComponentFixture):
@@ -1605,7 +1725,7 @@ class RoutingAndHintTests(ComponentFixture):
 
     def test_drawing_prefix_is_accepted(self) -> None:
         result = self.record_ok(finding([{"drawing_id": "drawing:6DC25", "fact_refs": [FACT_BPB01]}]))
-        self.assertEqual(result["data"]["recorded"][0]["drawing_ids"], ["6DC25"])
+        self.assertEqual(result["data"]["recorded"][0]["drawing_ids"][0], "6DC25")
 
     def test_fact_refs_written_as_object_refs_resolve_as_fact_refs(self) -> None:
         result = self.record_ok(finding([{"drawing_id": "05/33", "object_refs": [FACT_BPB01]}]))

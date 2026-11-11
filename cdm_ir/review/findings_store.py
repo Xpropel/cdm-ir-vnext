@@ -74,6 +74,7 @@ EVIDENCE_FIELDS = (
     "components",
     "note",
     "boxes",
+    "auto_added",
 )
 ANCHOR_FIELDS = ("paragraph_id", "section", "quote")
 COMPONENT_LABEL_MAX = 40
@@ -96,13 +97,13 @@ def finding_id_for(
     handles cites ``drawing:<stable key>`` of each fact_ref and object_ref, the
     ``@revision`` dropped so a re-extracted fact keeps the finding's id.
     Handle citations must hash exactly as before: stored revisions are keyed
-    by these ids.
+    by these ids. Items the server added (``auto_added``) are not citations.
     """
 
     pairs = sorted({
         f"{item.get('drawing_id')}:{ref}"
         for item in evidence
-        if str(item.get("drawing_id") or "").strip()
+        if str(item.get("drawing_id") or "").strip() and item.get("auto_added") is not True
         for ref in _citation_refs(item)
     })
     material = "|".join((
@@ -366,7 +367,7 @@ def normalize_finding_record(
     for item in raw.get("evidence") or ():
         if not isinstance(item, Mapping) or not str(item.get("drawing_id") or "").strip():
             raise ValueError("evidence items need a drawing_id")
-        evidence.append({
+        row = {
             "drawing_id": str(item.get("drawing_id")).strip(),
             "drawing_title": _text_or_none(item.get("drawing_title")),
             "handles": [str(value) for value in item.get("handles") or ()],
@@ -379,7 +380,10 @@ def normalize_finding_record(
                 for box in item.get("boxes") or ()
                 if isinstance(box, (list, tuple)) and len(box) == 4
             ],
-        })
+        }
+        if item.get("auto_added") is True:
+            row["auto_added"] = True
+        evidence.append(row)
     record = {
         "schema_version": FINDING_SCHEMA_VERSION,
         "record_type": FINDING_RECORD_TYPE,
@@ -465,6 +469,7 @@ def finding_http_row(
             "components": evidence_components(item.get("components")),
             "note": item.get("note"),
             "boxes": [[float(number) for number in box] for box in item.get("boxes") or ()],
+            **({"auto_added": True} if item.get("auto_added") is True else {}),
         }
         for item in _evidence_on(record, drawing_id)
     ]
