@@ -154,9 +154,21 @@ describe('cad persona sections', () => {
     const hard = planRoute.text.slice(planRoute.text.indexOf('【方案问句硬规则】'), planRoute.text.indexOf('问答：'))
     const allowAt = hard.indexOf('plan_* 后可用 extract_column_extractor/extract_slab_extractor')
     assert.ok(allowAt > hard.indexOf('只许 plan_*/review_*'), 'the two extractors are allowed after the plan_* whitelist')
-    assert.match(hard, /取柱\/板图纸事实与 fact_ref（其提示要求时可调 assist_resolve），仅作核对和证据/)
+    assert.match(hard, /取柱\/板图纸事实与 fact_ref（其提示要求时可调 assist_resolve）、extract_project_skeleton 取整套标高体系，仅作核对和证据/)
     assert.ok(hard.indexOf('禁止其余 extract_*、ground_*、view_object_*') > allowAt, 'every other extractor stays banned')
     assert.doesNotMatch(planRoute.text, /BPB\d/, 'no project-specific slab marks in the persona')
+  })
+
+  it('lets plan turns take the project level system after plan_*, only as checks and evidence', () => {
+    const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
+    assert.ok(planRoute, 'cdm:plan-route section missing')
+    const hard = planRoute.text.slice(planRoute.text.indexOf('【方案问句硬规则】'), planRoute.text.indexOf('问答：'))
+    const whitelist = hard.slice(hard.indexOf('只许'), hard.indexOf('；plan_* 后可用'))
+    assert.doesNotMatch(whitelist, /extract_project_skeleton/, 'not on the unconditional whitelist')
+    const skeletonAt = hard.indexOf('extract_project_skeleton 取整套标高体系')
+    assert.ok(skeletonAt > hard.indexOf('；plan_* 后可用'), 'allowed only after plan_*')
+    assert.ok(skeletonAt < hard.indexOf('仅作核对和证据'), 'only as checks and evidence')
+    assert.ok(skeletonAt < hard.indexOf('禁止其余 extract_*'), 'named before every other extractor is banned')
   })
 
   it('lets plan turns call assist_resolve only when an extractor hint asks for it', () => {

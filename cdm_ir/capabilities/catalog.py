@@ -51,6 +51,7 @@ from cdm_ir.capabilities.review_tools import (
     MAX_FINDING_CARDS,
     review_executors,
 )
+from cdm_ir.capabilities.skeleton_tools import executors as skeleton_executors, project_skeleton_spec
 from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.capabilities.stubs import not_enabled_executor
@@ -467,6 +468,7 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "extract.column_schedule_table",
     "extract.section_index_reconcile",
     "extract.structure_specialist_ground",
+    "extract.project_skeleton",
     "compute.measure_distance",
     "workspace.compose",
     "governance.validate",
@@ -586,6 +588,7 @@ def build_full_catalog(
         **plan_consistency_executors(plan_inbox=plan_inbox),
         **assist_executors(assist),
         **plan_image_executors(assist, plan_inbox=plan_inbox),
+        **skeleton_executors(compiler_outputs_dir=compiler_outputs_dir),
         **dict(executors or {}),
     }
     for spec, disposition, enabled_hint in _catalog_specs():
@@ -637,6 +640,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     ))
     rows.append((column_extractor_spec(), "llm", True))
     rows.append((slab_extractor_spec(), "llm", True))
+    rows.append((project_skeleton_spec(), "llm", True))
     for capability_id, discipline, purpose in _EXTRACT_STUBS:
         rows.append((
             _extract_spec(capability_id, discipline, purpose, extract_policy),

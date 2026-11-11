@@ -1500,6 +1500,7 @@ const EXTRACT_NAMES: Readonly<Record<string, string>> = {
   "extract.opening_symbol_extractor": "洞口符号",
   "extract.parser_pack_ground": "解析包入库",
   "extract.pingfa_beam_mark": "平法梁标注",
+  "extract.project_skeleton": "整套图标高体系",
   "extract.region_extractor": "图框区域",
   "extract.section_index_reconcile": "剖切索引对图",
   "extract.sheet_census": "图纸目录",

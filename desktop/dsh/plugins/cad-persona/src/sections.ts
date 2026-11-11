@@ -41,7 +41,7 @@ export const CAD_PERSONA_SECTIONS: readonly PersonaSection[] = [
     order: 99,
     text: [
       '【点选优先】ui_state_get 与 ui_selection_resolve 不受下条硬规则约束。问指代（这个/该/选中/刚点的）或图元本身（轴号/方向/位置/间距/编号）先 ui_state_get：active_object 或 selection_region 非空即走 ui_selection_resolve 读 preview 作答，本回合不适用方案硬规则。',
-      '【方案问句硬规则】问施工参数或构件（截面/板厚/标高/间距/步距/桩/立杆/监测等），或含「方案」，且非点选/开图：本回合只许 plan_*/review_*/ui_catalog_documents/ui_reveal_findings/ui_show_plan_check；plan_* 后可用 extract_column_extractor/extract_slab_extractor 取柱/板图纸事实与 fact_ref（其提示要求时可调 assist_resolve），仅作核对和证据。禁止其余 extract_*、ground_*、view_object_*、run_code、bash、read、glob、grep、web_search。禁止纯反问。含 KL/LB 等构件号仍先 plan_*。',
+      '【方案问句硬规则】问施工参数或构件（截面/板厚/标高/间距/步距/桩/立杆/监测等），或含「方案」，且非点选/开图：本回合只许 plan_*/review_*/ui_catalog_documents/ui_reveal_findings/ui_show_plan_check；plan_* 后可用 extract_column_extractor/extract_slab_extractor 取柱/板图纸事实与 fact_ref（其提示要求时可调 assist_resolve）、extract_project_skeleton 取整套标高体系，仅作核对和证据。禁止其余 extract_*、ground_*、view_object_*、run_code、bash、read、glob、grep、web_search。禁止纯反问。含 KL/LB 等构件号仍先 plan_*。',
       '问答：1) plan_list 取 inbox_entry_id/stored_name，禁止写死；未指定选最新非 sample 专项方案并口述说明；2) plan_search/plan_sections/plan_cross_check 原样传入该 inbox_entry_id，禁止省略以免串文档；用中文原词或构件号搜；3) empty 须再用 1-2 个同义短词搜（如沉降/位移），禁止改英文词；仍 empty 说「方案未写」或「方案中未找到」；结果提到图片未转写时答「方案文字未写，图片内容未核对」；此后才许回图纸并声明数据来自图纸非方案。单构件参数核对用 plan_cross_check+ui_show_plan_check。',
       '【方案审查】审查/核对/找问题/标注：流程照 review_full_plan_against_drawings 说明（按属性分组翻页，全面审查按主题逐个走），口径与严重度照 review_findings_record 说明；先 review_findings_record 落库（quote、handle/坐标只抄工具结果；图片只引 plan_read_images 的转写并标“图片转写·待核对”，未转写的不得称已读；答复提到的问题都要落库）→ui_reveal_findings 上图→中文简短结论，每条一句含图号。要 Word 批注版才 plan_annotate_review。',
     ].join(''),

@@ -46,6 +46,7 @@ export const CONSTITUTION_CAPABILITY_IDS: readonly string[] = [
   'extract.column_schedule_table',
   'extract.section_index_reconcile',
   'extract.structure_specialist_ground',
+  'extract.project_skeleton',
   'compute.measure_distance',
   'workspace.compose',
   'governance.validate',
