@@ -84,7 +84,7 @@
 - Workspace：`cdm_ir/workspace/models.py` 的 `Claim / PropertyHypothesis / RelationDraft / UnresolvedSlot / ObjectDraft` 接受 `origin=llm`，但要求 `evidence_refs` 非空、状态固定为 `proposed`。`cdm_ir/commit/policy.py` 规定 LLM 草案永不自动接受。`cdm_ir/views/service.py` 已把 LLM 来源的属性标成 `llm_inference`。
 - 审查问题库 `review/findings.jsonl` 是"模型结论"的先例：非 Ground、`origin "llm"`、追加写。
 - 宪法 `forbidden_inferences` 含 "image input or output"；L0 铁律 `no_media` 写的是"不接收、不产出图像"。两者约束的都是**智能体回合**。
-- DSH 侧：工具超时 = `timeout_seconds × 1000`；`maxParallelToolCalls: 4`；会话 600 秒；persona 上限 4096 字节，现为 4094（2026-11-11 方案检索修复后补“图片未转写”的答法）。
+- DSH 侧：工具超时 = `timeout_seconds × 1000`；`maxParallelToolCalls: 4`；会话 600 秒；persona 上限 4096 字节，现为 3976（2026-11-11 INT-1：图片句改为只引 plan_read_images 的转写，方案问句里 assist_resolve 限于提取器提示要求时调用）。
 
 ### 1.4 能复用什么，缺什么
 
@@ -832,10 +832,10 @@ class AssistOutcome:
 - 图片锚点的校验：`plan_anchor.quote` 仍然必须逐字出自方案正文（用图片前的引导句，如"1）混凝土结构各部位砼强度等级详见下表："）；新增可选的 `image_id`（必须是该方案的图片）和 `transcript_quote`（必须逐字出自**已存的转写**）。现在的实现会把出自图片的引文判为 `quote_not_found`，不改这里 U1 就走不通。
 - 结果里的 `warnings` 和 `next_hints` 随工具返回，不占 persona。
 
-**persona（现 4094 / 4096 字节，2026-11-11）**：只做一处等量替换，不加新句子。
+**persona（现 3976 / 4096 字节，2026-11-11 INT-1 后）**：提示层一轮把它压到 3866 字节后，INT-1 做了两处改动，不加别的句子。
 
-- 现文："嵌入图片未转写，不得称已读"（39 字节）。
-- 改为："图片转写与辅助项须注明"（33 字节）。
+- 原文："嵌入图片未转写，不得称已读"（39 字节）；改为："图片只引 plan_read_images 的转写并标“图片转写·待核对”，未转写的不得称已读"（104 字节）。
+- 【方案问句硬规则】提取器那半句后加"（其提示要求时可调 assist_resolve）"（45 字节）：提取器 not_run 时的 next_hints 指向它，预热完成后它读已存结果、不发请求。
 - 其余细则全部放 L2 提示：新增 `assist.resolve.md`、`plan.read_images.md`，修改 `plan.read.md`、`review.findings.record.md`。
 
 L2 提示要点：

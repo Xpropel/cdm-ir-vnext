@@ -1286,7 +1286,8 @@ def _plan_cross_check_spec(policy: ResultSizePolicy) -> CapabilitySpec:
 def _full_plan_review_spec(policy: ResultSizePolicy) -> CapabilitySpec:
     return _plan_query_spec(
         "review.full_plan_against_drawings",
-        "run a complete drawing-governed review of one ingested construction plan; "
+        "export the full plan-vs-drawings comparison of one ingested construction plan: "
+        "覆盖概览（方案参数与图纸候选对账，多数条目待复核），不等于审查完成；"
         f"每页 filters.limit 最多 {MAX_FINDING_CARDS}，超出按 {MAX_FINDING_CARDS} 返回，翻页用 filters.offset",
         FULL_PLAN_REVIEW_INPUT,
         policy,

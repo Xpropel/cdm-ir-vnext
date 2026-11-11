@@ -52,7 +52,7 @@ REVEAL_FINDINGS_INPUT_SCHEMA = {
         },
         "drawing_id": {
             "type": "string", "minLength": 1, "maxLength": 40,
-            "description": "目标图纸 drawing_id 或正式图号（如 06/33）；只给它时显示该图全部 open 问题",
+            "description": "目标图纸 drawing_id 或正式图号（如 03/12）；只给它时显示该图全部 open 问题",
         },
         "focus_finding_id": {
             "type": "string", "minLength": 1, "maxLength": 80,
@@ -112,7 +112,7 @@ def make_reveal_findings_executor(
             if drawing_id is None and catalog:
                 return wrap_error(
                     CAPABILITY_ID, "not_found", f"未知图纸：{drawing_token}。",
-                    recovery_hint="用 ui.catalog.sheets 取得 drawing_id，或传正式图号如 06/33。",
+                    recovery_hint="用 ui.catalog.sheets 取得 drawing_id，或传正式图号如 03/12。",
                 )
             drawing_id = drawing_id or drawing_token
         skipped: list[dict[str, str]] = []

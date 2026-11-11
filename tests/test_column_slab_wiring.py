@@ -164,7 +164,7 @@ class CatalogTests(unittest.TestCase):
                 for needle in ("review.findings.record", "fact_ref", "not_refreshed", "not_written",
                                "superseded_moved", "revision_not_found"):
                     self.assertIn(needle, hint)
-        self.assertIn("BPB01", load_l2_hint(SLAB_EXTRACTOR_ID))
+        self.assertIn("问编号板用 mark=板号、result_kind=instances", load_l2_hint(SLAB_EXTRACTOR_ID))
         self.assertIn(COLUMN_EXTRACTOR_ID, load_l2_hint(SCHEDULE_TABLE_ID))
 
     def test_no_document_calls_them_disabled(self) -> None:
@@ -182,7 +182,7 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotIn("未启用", (SKILLS / "system_docs" / "l3" / name).read_text(encoding="utf-8"))
         plan = (SKILLS / "system_docs" / "l3" / "drawing.structure_plan.md").read_text(encoding="utf-8")
-        self.assertIn("BPB01 → extract.slab_extractor", plan)
+        self.assertIn("问编号板（如某编号筏板）→ extract.slab_extractor（mark=板号，result_kind=instances）", plan)
 
 
 # --------------------------------------------------------------------------- bridge

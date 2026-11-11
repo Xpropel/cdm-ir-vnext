@@ -535,7 +535,7 @@ class FindingsListTests(ReviewFixture):
         self.assertEqual(unknown["status"], "empty")
         self.assertEqual(unknown["warnings"], [
             "drawing_id 99/33 不是本项目已知的图纸，也没有问题的证据在这个 id 上；"
-            "请用正式图号（如 06/33），或用 ui.catalog.sheets 查图号。",
+            "请用正式图号（如 03/12），或用 ui.catalog.sheets 查图号。",
         ])
         self.assertEqual([hint["tool"] for hint in unknown["next_hints"]], ["ui.catalog.sheets"])
         # A known sheet without open findings is a plain empty list.
@@ -933,6 +933,13 @@ class RegistryAndRuntimeTests(ReviewFixture):
         head = flow.split("\n1) ", 1)[0]
         for phrase in ("含“全面审查”", "不要用本工具代替", "只在用户明确要导出全量比对表或覆盖概览时调用", "不等于审查完成"):
             self.assertIn(phrase, head)
+        from cdm_ir.vnext.desktop_bridge.capabilities_dump import catalog_dump_rows
+
+        (purpose,) = [row["purpose"] for row in catalog_dump_rows()
+                      if row["capability_id"] == "review.full_plan_against_drawings"]
+        for phrase in ("覆盖概览", "不等于审查完成", "翻页用 filters.offset"):
+            self.assertIn(phrase, purpose)
+        self.assertNotIn("complete", purpose)
         group_properties = (
             "material.concrete.grade", "durability.impermeability_grade", "waterproof_concrete_required",
             "material.concrete_type", "durability.concrete_cover", "post_cast_strip_type",
@@ -981,6 +988,24 @@ class RegistryAndRuntimeTests(ReviewFixture):
         self.assertIn("可能在未转写图片里的照 3) 的图片例外记", members)
         record = load_l2_hint("review.findings.record")
         self.assertIn("不得记为“方案缺项”（category 不用 missing_in_plan，改用 needs_confirmation）", record)
+
+    def test_transcripts_go_into_reason_while_quotes_stay_plan_text(self) -> None:
+        from cdm_ir.capabilities.review_findings_tools import _RECORD_INPUT_WITH_LIMITS
+        from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL
+        from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
+
+        anchor = _RECORD_INPUT_WITH_LIMITS["properties"]["findings"]["items"]["properties"]["plan_anchor"]
+        self.assertEqual(sorted(anchor["properties"]), ["paragraph_id", "quote", "section"])
+        self.assertIs(anchor["additionalProperties"], False)
+        rule = load_l2_hint("review.findings.record").split("# do_not", 1)[1]
+        self.assertIn("plan_anchor.quote 仍逐字抄 plan.read 的正文（如图片前那句“详见下表”）", rule)
+        self.assertIn(f"转写的文字写进 reason 并标“{TRANSCRIPT_LABEL}”和 image_id，不放进 quote", rule)
+        self.assertIn("转写文字会被判 quote_not_found", rule)
+        self.assertIn("未转写的图片不能当已读内容引用", rule)
+        self.assertIn("问题描述写“方案文字未写，图片内容未核对”", rule)
+        flow = load_l2_hint("review.full_plan_against_drawings").split("# do_not", 1)[0]
+        drawing_side = flow[flow.index("\n3) "):flow.index("\n4) ")]
+        self.assertIn(f"注明“{TRANSCRIPT_LABEL}”和 image_id，quote 仍抄图片前的正文", drawing_side)
 
     def test_unbound_tools_fail_at_call_time(self) -> None:
         from cdm_ir.vnext.ports import build_capability_registry

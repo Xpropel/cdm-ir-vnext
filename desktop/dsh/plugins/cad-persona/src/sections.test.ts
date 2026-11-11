@@ -123,7 +123,7 @@ describe('cad persona sections', () => {
     assert.match(review, /口径与严重度照 review_findings_record 说明/)
     assert.match(review, /quote/)
     assert.match(review, /handle\/坐标只抄工具结果/)
-    assert.match(review, /嵌入图片未转写，不得称已读/)
+    assert.match(review, /图片只引 plan_read_images 的转写并标“图片转写·待核对”，未转写的不得称已读/)
     assert.match(review, /要 Word 批注版才 plan_annotate_review/)
     const recordAt = review.indexOf('先 review_findings_record 落库')
     const mentionedAt = review.indexOf('答复提到的问题都要落库')
@@ -154,9 +154,23 @@ describe('cad persona sections', () => {
     const hard = planRoute.text.slice(planRoute.text.indexOf('【方案问句硬规则】'), planRoute.text.indexOf('问答：'))
     const allowAt = hard.indexOf('plan_* 后可用 extract_column_extractor/extract_slab_extractor')
     assert.ok(allowAt > hard.indexOf('只许 plan_*/review_*'), 'the two extractors are allowed after the plan_* whitelist')
-    assert.match(hard, /取柱\/板图纸事实与 fact_ref，仅作核对和证据/)
+    assert.match(hard, /取柱\/板图纸事实与 fact_ref（其提示要求时可调 assist_resolve），仅作核对和证据/)
     assert.ok(hard.indexOf('禁止其余 extract_*、ground_*、view_object_*') > allowAt, 'every other extractor stays banned')
     assert.doesNotMatch(planRoute.text, /BPB\d/, 'no project-specific slab marks in the persona')
+  })
+
+  it('lets plan turns call assist_resolve only when an extractor hint asks for it', () => {
+    const blob = CAD_PERSONA_SECTIONS.map((row) => row.text).join('\n')
+    assert.equal(blob.split('assist_resolve').length - 1, 1, 'assist_resolve is named once, inside the extractor allowance')
+    const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
+    assert.ok(planRoute, 'cdm:plan-route section missing')
+    const hard = planRoute.text.slice(planRoute.text.indexOf('【方案问句硬规则】'), planRoute.text.indexOf('问答：'))
+    const whitelist = hard.slice(hard.indexOf('只许'), hard.indexOf('；plan_* 后可用'))
+    assert.doesNotMatch(whitelist, /assist_resolve/, 'not on the unconditional whitelist')
+    const extractorsAt = hard.indexOf('extract_column_extractor/extract_slab_extractor')
+    const assistAt = hard.indexOf('（其提示要求时可调 assist_resolve）')
+    assert.ok(extractorsAt >= 0 && assistAt > extractorsAt, 'allowed only behind the two extractors')
+    assert.ok(assistAt < hard.indexOf('仅作核对和证据'), 'and only as part of taking their facts')
   })
 
   it('keeps run_code and bash out of plan turns and offers them elsewhere', () => {

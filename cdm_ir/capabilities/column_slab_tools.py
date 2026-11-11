@@ -230,7 +230,7 @@ SLAB_EXTRACTOR_INPUT_SCHEMA: dict[str, Any] = {
             "type": "string", "minLength": 1,
             "description": "图号（如 19/33）或内部 id；不给 = 全部板平面图和带编号板的基础图",
         },
-        "mark": {"type": "string", "minLength": 1, "description": "板号（如 BPB01），按规范化编号精确匹配"},
+        "mark": {"type": "string", "minLength": 1, "description": "板号（图上标注的板编号），按规范化编号精确匹配"},
         "elevation_m": {"type": "number", "description": "只要板面标高为该值（米，容差 1 mm；区间则包含该值）的结果"},
         "result_kind": {
             "type": "string", "enum": list(SLAB_RESULT_KINDS),

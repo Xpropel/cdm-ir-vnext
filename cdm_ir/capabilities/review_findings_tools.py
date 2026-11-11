@@ -112,7 +112,7 @@ EVIDENCE_INPUT = {
     "additionalProperties": False,
     "required": ["drawing_id"],
     "properties": {
-        "drawing_id": _text(40, "图纸 drawing_id 或正式图号（如 06/33）", min_length=1),
+        "drawing_id": _text(40, "图纸 drawing_id 或正式图号（如 03/12）", min_length=1),
         "handles": {
             "type": "array",
             "items": {"type": "string"},
@@ -525,7 +525,7 @@ def make_findings_list_executor(
                 LIST_ID, "没有符合条件的审查问题。", data,
                 warnings=[
                     f"drawing_id {drawing_token} 不是本项目已知的图纸，也没有问题的证据在这个 id 上；"
-                    "请用正式图号（如 06/33），或用 ui.catalog.sheets 查图号。",
+                    "请用正式图号（如 03/12），或用 ui.catalog.sheets 查图号。",
                     *limit_warnings,
                 ] if unknown_drawing else limit_warnings,
                 next_hints=[{"tool": "ui.catalog.sheets", "why": "查图纸的正式图号"}] if unknown_drawing

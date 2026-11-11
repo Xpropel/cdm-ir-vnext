@@ -333,7 +333,7 @@ class SearchExecutorTests(GroundFixture):
         hint = load_l2_hint("ground.search_text")
         self.assertTrue(hint.startswith("# when_to_use"))
         self.assertIn("# do_not", hint)
-        for phrase in ("画布当前", "drawing_id", "06/33", "all", "formal_number", "最多 20", "不分页", "ui.show_sheet"):
+        for phrase in ("画布当前", "drawing_id", "正式图号（如 03/12）", "all", "formal_number", "最多 20", "不分页", "ui.show_sheet"):
             self.assertIn(phrase, hint)
 
 

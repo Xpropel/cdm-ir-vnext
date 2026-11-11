@@ -139,7 +139,7 @@ def make_search_text_executor(
             if drawing is None and catalog:
                 return wrap_error(
                     "ground.search_text", "not_found", f"未知图纸：{token}。",
-                    recovery_hint=f"drawing_id 传正式图号（如 06/33）或图纸 id；查全项目传 {SEARCH_ALL_DRAWINGS}。",
+                    recovery_hint=f"drawing_id 传正式图号（如 03/12）或图纸 id；查全项目传 {SEARCH_ALL_DRAWINGS}。",
                 )
             drawing = drawing or token
         rows = index.search(

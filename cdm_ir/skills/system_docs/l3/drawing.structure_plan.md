@@ -7,9 +7,9 @@
 # typical_sequence
 1. 问 KL/WKL/L 梁与截面 → 本回合必须先调 extract.pingfa_beam_mark，再按信封 mark/section_mm 作答
 2. 问轴网 → extract.axis_grid
-3. 问柱的位置、截面、标高段 → extract.column_extractor；问板厚、板面标高、洞口 → extract.slab_extractor（默认 fields）；问筏板 BPB01 → extract.slab_extractor（mark=BPB01，result_kind=instances）
+3. 问柱的位置、截面、标高段 → extract.column_extractor；问板厚、板面标高、洞口 → extract.slab_extractor（默认 fields）；问编号板（如某编号筏板）→ extract.slab_extractor（mark=板号，result_kind=instances）
 4. 不要用快照 plan_param 当图纸截面
-5. 问或审查施工方案 → 先 plan.search / plan.read，作答引方案原文；柱、板区格、编号板（如 BPB01）再用 extract.column_extractor / extract.slab_extractor 取图纸事实与 fact_ref，只作核对和证据，fact_ref 写进 review.findings.record 的 evidence，构件出现在几张图上就每张图各写一项
+5. 问或审查施工方案 → 先 plan.search / plan.read，作答引方案原文；柱、板区格、编号板再用 extract.column_extractor / extract.slab_extractor 取图纸事实与 fact_ref，只作核对和证据，fact_ref 写进 review.findings.record 的 evidence，构件出现在几张图上就每张图各写一项
 独立只读查询应同轮一起发出以减少往返。写类/展示独占并形成顺序栅栏；有前后依赖时分轮或走 playbook，勿现场编排 DAG，勿发明批量调用。
 
 # stop_when
