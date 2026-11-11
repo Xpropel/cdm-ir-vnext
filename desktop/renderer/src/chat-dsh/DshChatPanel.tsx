@@ -29,7 +29,8 @@ function withOptimisticUser(items: TranscriptItem[], chatItems: ChatItem[]): Tra
 }
 
 export function DshChatPanel() {
-  const { sessionId, sessionStatus, theme, skillPreset, loadError, dshEvents, chatItems, sending } = useApp();
+  const { sessionId, sessionStatus, theme, skillPreset, chatError, loadError, dshEvents, chatItems, sending } = useApp();
+  const banner = chatError || loadError;
 
   useEffect(() => {
     syncDshTheme(theme);
@@ -62,7 +63,7 @@ export function DshChatPanel() {
             </select>
           </div>
         </header>
-        {loadError ? <div className="dsh-chat-error">{loadError}</div> : null}
+        {banner ? <div className="dsh-chat-error">{banner}</div> : null}
         <div className={`${rootCss.scrollBody} dsh-chat-scroll`} data-conversation-scroll="">
           {hero && items.length === 0 ? (
             <div className="dsh-chat-hero">{t("placeholder.hero")}</div>

@@ -95,6 +95,7 @@ import { hitIndexAlignedWithRender, isHitIndexReady, pickPadWorldForZoom, queryP
 import { activeObjectFromHit, withPickContext } from "../display/pickPayload";
 import { createReportRetry, describeUiStateError, isUiStateSchemaRejection } from "./reportRetry";
 import { createSessionPoll } from "./sessionPoll";
+import { conversationEffect, type ConversationAction } from "./sessionPolicy";
 import {
   bootstrapSheetView,
   canClosePane,
@@ -384,6 +385,8 @@ export type AppState = {
   composer: string;
   sending: boolean;
   loadError: string | null;
+  /** Send / cancel / open / new-chat failures; kept apart from loadError, which every sheet switch clears. */
+  chatError: string | null;
   clientId: string;
   viewport: UiViewport;
   lastCommand: UiLastCommand | null;
@@ -502,6 +505,7 @@ let state: AppState = {
   composer: "",
   sending: false,
   loadError: null,
+  chatError: null,
   clientId: readClientId(),
   viewport: { zoom: 1, pan_x: 0, pan_y: 0 },
   lastCommand: null,
@@ -1283,8 +1287,12 @@ export function setComposer(composer: string): void {
 }
 
 export function setSkillPreset(skillPreset: SkillPresetId): void {
-  discardLiveSession();
+  applyConversationPolicy({ kind: "skill_preset" });
   set({ skillPreset });
+}
+
+function applyConversationPolicy(action: ConversationAction): void {
+  if (conversationEffect(action) === "reset") discardLiveSession();
 }
 
 function discardLiveSession(): void {
@@ -1295,6 +1303,7 @@ function discardLiveSession(): void {
     chatItems: [],
     dshEvents: [],
     sending: false,
+    chatError: null,
   });
 }
 
@@ -1976,7 +1985,7 @@ export async function selectSheet(drawingId: string): Promise<void> {
   const targetId = state.activePaneId;
   const generation = paneGeneration(targetId);
   const viewToken = generation.next();
-  discardLiveSession();
+  applyConversationPolicy({ kind: "view" });
   releasePaneFinding(targetId);
   try {
     const regionsResult = await listRegions(state.projectId, drawingId);
@@ -2011,7 +2020,7 @@ export async function selectWorkingSet(regionId: string): Promise<void> {
   const targetId = state.activePaneId;
   const generation = paneGeneration(targetId);
   const viewToken = generation.next();
-  discardLiveSession();
+  applyConversationPolicy({ kind: "view" });
   releasePaneFinding(targetId);
   applyPanePatch(targetId, {
     activeObject: null,
@@ -2038,7 +2047,7 @@ export async function selectFullSheet(): Promise<void> {
   const targetId = state.activePaneId;
   const generation = paneGeneration(targetId);
   const viewToken = generation.next();
-  discardLiveSession();
+  applyConversationPolicy({ kind: "view" });
   releasePaneFinding(targetId);
   applyPanePatch(targetId, {
     activeObject: null,
@@ -2135,7 +2144,7 @@ export async function cancelChat(): Promise<void> {
     set({ sending: false, sessionStatus: "idle" });
   } catch (error) {
     set({
-      loadError: error instanceof Error ? error.message : "cancel failed",
+      chatError: error instanceof Error ? error.message : "cancel failed",
       sending: false,
     });
   }
@@ -2151,6 +2160,7 @@ export async function sendMessage(): Promise<void> {
   set({
     sending: true,
     loadError: null,
+    chatError: null,
     composer: "",
     chatItems: [...state.chatItems, pending],
   });
@@ -2183,7 +2193,7 @@ export async function sendMessage(): Promise<void> {
       error instanceof BridgeError ? error.message : error instanceof Error ? error.message : "send failed";
     set({
       sending: false,
-      loadError: message,
+      chatError: message,
       composer: state.composer.trim() ? state.composer : typed,
       chatItems: [
         ...state.chatItems.filter((item) => item !== pending),
@@ -2213,12 +2223,13 @@ export function hydrateTheme(): void {
   });
 }
 
-async function adoptProject(projectId: string): Promise<void> {
+async function adoptProject(projectId: string, { restoringHistory = false } = {}): Promise<void> {
   if (projectId === state.projectId) return;
   set({ ...idlePlanCheckPatch(null), ...idleFindingsPatch() });
   await reportUiState();
   const sheetsResult = await listSheets(projectId);
   const readiness = await getReadiness3d(projectId).catch(() => null);
+  applyConversationPolicy({ kind: "project", from: state.projectId, to: projectId, restoringHistory });
   set({ projectId, sheets: sheetsResult.sheets, readiness });
   ensureUiEvents();
 }
@@ -2259,7 +2270,7 @@ async function restoreDrawing(args: {
 }): Promise<void> {
   const projectChanged = args.projectId !== state.projectId;
   const drawingChanged = args.drawingId !== state.drawingId;
-  await adoptProject(args.projectId);
+  await adoptProject(args.projectId, { restoringHistory: true });
   const sheets = state.sheets;
   const sheet = sheets.find((item) => item.drawing_id === args.drawingId);
   const regionsResult =
@@ -2289,6 +2300,7 @@ export async function openHistorySession(summary: SessionSummary): Promise<void>
   const pollGen = sessionPoll.generation;
   set({
     loadError: null,
+    chatError: null,
     sessionId: summary.session_id,
     provider: normalizeProvider(summary.provider),
     chatItems: [],
@@ -2315,13 +2327,13 @@ export async function openHistorySession(summary: SessionSummary): Promise<void>
     void reportUiState();
   } catch (error) {
     if (sessionPoll.generation !== pollGen) return;
-    set({ loadError: error instanceof Error ? error.message : "无法打开会话" });
+    set({ chatError: error instanceof Error ? error.message : "无法打开会话" });
   }
 }
 
 export async function startNewChat(): Promise<void> {
   stopPolling();
-  set({ sending: true, loadError: null, chatItems: [], dshEvents: [] });
+  set({ sending: true, loadError: null, chatError: null, chatItems: [], dshEvents: [] });
   try {
     const preset = SKILL_PRESETS[state.skillPreset];
     const created = await createSession({
@@ -2348,7 +2360,7 @@ export async function startNewChat(): Promise<void> {
   } catch (error) {
     set({
       sending: false,
-      loadError: error instanceof Error ? error.message : "无法创建会话",
+      chatError: error instanceof Error ? error.message : "无法创建会话",
     });
   }
 }
