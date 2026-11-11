@@ -1297,6 +1297,8 @@ function applyConversationPolicy(action: ConversationAction): void {
 
 function discardLiveSession(): void {
   stopPolling();
+  abandonPendingSend();
+  conversationProjectId = null;
   set({
     sessionId: null,
     sessionStatus: "idle",
@@ -2095,9 +2097,11 @@ function reportedEffort(reply: unknown, provider: SessionProvider): AppState["re
   return typeof effort === "string" && effort ? { provider, effort } : null;
 }
 
-async function ensureSession(): Promise<string> {
+/** Null when the send was abandoned while its session was being created; that session is not adopted. */
+async function ensureSession(generation: number): Promise<string | null> {
   if (state.sessionId) return state.sessionId;
   const preset = SKILL_PRESETS[state.skillPreset];
+  conversationProjectId = state.projectId;
   const created = await createSession({
     project_id: state.projectId,
     drawing_id: state.drawingId,
@@ -2108,6 +2112,7 @@ async function ensureSession(): Promise<string> {
     timeout_seconds: state.timeoutSeconds,
     import_ground: false,
   });
+  if (generation !== sendGeneration) return null;
   const provider = normalizeProvider(created.provider);
   set({
     sessionId: created.session_id,
@@ -2120,9 +2125,20 @@ async function ensureSession(): Promise<string> {
 
 // Session creation can stall for tens of seconds on a cold runtime (e.g. the
 // building-model re-import runs inside POST /sessions after an upgrade). Track
-// in-flight sends so cancelChat can abandon one before a session id exists.
+// in-flight sends so cancelChat, or anything that replaces the conversation,
+// can abandon one before a session id exists.
 let sendGeneration = 0;
 let pendingSendItem: ChatItem | null = null;
+/** Project the live conversation belongs to (its session's, or the one being created); null when there is none. */
+let conversationProjectId: string | null = null;
+
+/** Nothing the replaced conversation still has in flight may land in the next one; an unsent message goes back to the composer. */
+function abandonPendingSend(): void {
+  sendGeneration += 1;
+  const pending = pendingSendItem;
+  pendingSendItem = null;
+  if (pending?.kind === "user" && !state.composer.trim()) set({ composer: pending.text });
+}
 
 export async function cancelChat(): Promise<void> {
   if (state.sending && !state.sessionId) {
@@ -2141,7 +2157,7 @@ export async function cancelChat(): Promise<void> {
   if (!state.sessionId) return;
   try {
     await cancelSession(state.sessionId);
-    set({ sending: false, sessionStatus: "idle" });
+    set({ sending: false, sessionStatus: "idle", chatError: null });
   } catch (error) {
     set({
       chatError: error instanceof Error ? error.message : "cancel failed",
@@ -2165,8 +2181,8 @@ export async function sendMessage(): Promise<void> {
     chatItems: [...state.chatItems, pending],
   });
   try {
-    const sessionId = await ensureSession();
-    if (generation !== sendGeneration) return;
+    const sessionId = await ensureSession(generation);
+    if (sessionId === null || generation !== sendGeneration) return;
     const provider = normalizeProvider(state.provider);
     const posted = await postMessage(sessionId, {
       text,
@@ -2195,10 +2211,7 @@ export async function sendMessage(): Promise<void> {
       sending: false,
       chatError: message,
       composer: state.composer.trim() ? state.composer : typed,
-      chatItems: [
-        ...state.chatItems.filter((item) => item !== pending),
-        { kind: "system", text: message },
-      ],
+      chatItems: state.chatItems.filter((item) => item !== pending),
     });
   }
 }
@@ -2223,13 +2236,13 @@ export function hydrateTheme(): void {
   });
 }
 
-async function adoptProject(projectId: string, { restoringHistory = false } = {}): Promise<void> {
+async function adoptProject(projectId: string): Promise<void> {
   if (projectId === state.projectId) return;
   set({ ...idlePlanCheckPatch(null), ...idleFindingsPatch() });
   await reportUiState();
   const sheetsResult = await listSheets(projectId);
   const readiness = await getReadiness3d(projectId).catch(() => null);
-  applyConversationPolicy({ kind: "project", from: state.projectId, to: projectId, restoringHistory });
+  applyConversationPolicy({ kind: "project", conversation: conversationProjectId, to: projectId });
   set({ projectId, sheets: sheetsResult.sheets, readiness });
   ensureUiEvents();
 }
@@ -2270,7 +2283,7 @@ async function restoreDrawing(args: {
 }): Promise<void> {
   const projectChanged = args.projectId !== state.projectId;
   const drawingChanged = args.drawingId !== state.drawingId;
-  await adoptProject(args.projectId, { restoringHistory: true });
+  await adoptProject(args.projectId);
   const sheets = state.sheets;
   const sheet = sheets.find((item) => item.drawing_id === args.drawingId);
   const regionsResult =
@@ -2296,6 +2309,8 @@ async function restoreDrawing(args: {
 
 export async function openHistorySession(summary: SessionSummary): Promise<void> {
   stopPolling();
+  abandonPendingSend();
+  conversationProjectId = summary.project_id;
   clearInteraction();
   const pollGen = sessionPoll.generation;
   set({
@@ -2306,6 +2321,7 @@ export async function openHistorySession(summary: SessionSummary): Promise<void>
     chatItems: [],
     dshEvents: [],
     sessionStatus: "idle",
+    sending: false,
   });
   try {
     await restoreDrawing({
@@ -2333,6 +2349,9 @@ export async function openHistorySession(summary: SessionSummary): Promise<void>
 
 export async function startNewChat(): Promise<void> {
   stopPolling();
+  abandonPendingSend();
+  const generation = sendGeneration;
+  conversationProjectId = state.projectId;
   set({ sending: true, loadError: null, chatError: null, chatItems: [], dshEvents: [] });
   try {
     const preset = SKILL_PRESETS[state.skillPreset];
@@ -2346,6 +2365,7 @@ export async function startNewChat(): Promise<void> {
     timeout_seconds: state.timeoutSeconds,
     import_ground: false,
   });
+  if (generation !== sendGeneration) return;
   const provider = normalizeProvider(created.provider);
   set({
     sessionId: created.session_id,
@@ -2358,6 +2378,7 @@ export async function startNewChat(): Promise<void> {
     });
     void loadSessions();
   } catch (error) {
+    if (generation !== sendGeneration) return;
     set({
       sending: false,
       chatError: error instanceof Error ? error.message : "无法创建会话",
