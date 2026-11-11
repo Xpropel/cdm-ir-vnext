@@ -470,6 +470,14 @@ class BridgeApp:
         thread.start()
 
     def _run_plan_intake_safe(self, project_id: str, entry_id: str) -> None:
+        self._run_plan_intake_and_record(project_id, entry_id)
+        try:
+            runtime = self.hub.runtime(project_id)
+        except Exception:
+            return
+        self.hub._prebuild_tool_registry(project_id, runtime)
+
+    def _run_plan_intake_and_record(self, project_id: str, entry_id: str) -> None:
         from cdm_ir.harness.contracts import StopReason
 
         layout = None

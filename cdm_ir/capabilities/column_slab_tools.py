@@ -5337,6 +5337,9 @@ def _revision_reader(context: Any, writer: Any) -> Callable[[str], Mapping[str, 
 
 def _executor(tool: _Tool, name: str, entity_port: Any, assist_overlay: Any, ground_writer: Any) -> Callable[..., dict[str, Any]]:
     def execute(arguments: Mapping[str, Any], context: Any) -> dict[str, Any]:
+        errors = getattr(assist_overlay, "errors", None)
+        if isinstance(errors, list):
+            errors.clear()  # the overlay lives as long as the tools/invoke registry, call after call
         return _execute(
             tool, arguments, context,
             entity_port=entity_port, ground_writer=ground_writer, assist_overlay=assist_overlay,

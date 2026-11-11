@@ -1292,8 +1292,11 @@ class SessionHub:
 
     def _prebuild_tool_registry(self, project_id: str, runtime: ProjectRuntime) -> None:
         """Build the tools/invoke registry before a tool call needs it: the first call after boot,
-        an import swap or an intake is often ``ui.state.get``, whose host timeout is 5 s."""
+        an import swap, an intake or a plan intake is often ``ui.state.get``, whose host timeout is
+        5 s. Only a ``ProjectRuntime`` keeps one (``_capability_registry``)."""
 
+        if not isinstance(runtime, ProjectRuntime):
+            return
         try:
             runtime.tool_registry(self.display.port())
         except Exception:

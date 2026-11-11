@@ -273,6 +273,42 @@ class RegistryCacheTests(unittest.TestCase):
         self.assertEqual(self.invoke("ground.search_text", {"text": "砂率"})["refs"]["facts"], written)
         self.assertEqual(self.builds.count, 2)
 
+    def test_a_background_plan_intake_rebuilds_before_its_thread_ends(self) -> None:
+        from cdm_ir.vnext.server import BridgeApp
+
+        self.invoke("plan.list", {})
+        record = register_inbox_bytes(
+            self.runtime.layout, "第一章 工程概况\n本工程采用 C35 混凝土。\n".encode(),
+            filename="施工方案.txt", kind="reference",
+        )
+        hub = SimpleNamespace(runtime=lambda _project_id: self.runtime, display=self.hub.display)
+        hub._prebuild_tool_registry = lambda project_id, runtime: SessionHub._prebuild_tool_registry(
+            hub, project_id, runtime,
+        )
+        app = SimpleNamespace(hub=hub)
+        app._record_plan_intake = lambda *args, **kwargs: BridgeApp._record_plan_intake(app, *args, **kwargs)
+        app._run_plan_intake_and_record = lambda *args: BridgeApp._run_plan_intake_and_record(app, *args)
+        BridgeApp._run_plan_intake_safe(app, "registry-cache", record["entry_id"])
+        built = self.builds.count
+        self.assertIn(record["entry_id"], json.dumps(self.invoke("plan.list", {}), ensure_ascii=False))
+        self.assertEqual(self.builds.count, built)
+
+    def test_overlay_errors_of_one_extractor_call_are_gone_at_the_next(self) -> None:
+        services = self.runtime.assist_services()
+        overlays: list = []
+        build_overlay = type(services).overlay
+
+        def overlay(this, **kwargs):
+            overlays.append(build_overlay(this, **kwargs))
+            return overlays[-1]
+
+        with mock.patch.object(type(services), "overlay", overlay):
+            self.invoke("ground.search_text", {"text": "C30"})
+        self.assertEqual(len(overlays), 1)
+        overlays[0].errors.append("structure.level_alias: RuntimeError: an earlier call")
+        self.invoke("extract.slab_extractor", {})
+        self.assertEqual(overlays[0].errors, [])
+
     def test_capability_registry_and_test_doubles_are_not_cached(self) -> None:
         self.assertIsNot(self.runtime.capability_registry(), self.runtime.capability_registry())
         registry = object()

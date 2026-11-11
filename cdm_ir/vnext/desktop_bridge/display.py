@@ -924,6 +924,8 @@ class BridgeDisplayPort:
 
     def __init__(self, hub: DisplayHub) -> None:
         self._hub = hub
+        self._source_hashes: dict[Path, tuple[tuple[int, int, int] | None, str]] = {}
+        self._source_hashes_lock = threading.Lock()
 
     def get_state(self, project_id: str) -> Mapping[str, Any] | None:
         try:
@@ -957,15 +959,29 @@ class BridgeDisplayPort:
         if not isinstance(payload, Mapping):
             return None
         try:
-            from cdm_ir.ground.store import GroundStore
-            from cdm_ir.vnext.digest import digest_source_hash
-            if str(payload.get("source_revision_hash") or "") != digest_source_hash(
-                GroundStore(ground_path)
-            ):
+            if str(payload.get("source_revision_hash") or "") != self._source_hash(ground_path):
                 return None
         except Exception:
             return None
         return dict(payload)
+
+    def _source_hash(self, ground_path: Path) -> str:
+        """``digest_source_hash`` of the Ground at ``ground_path``, kept while ``facts.jsonl`` keeps
+        its size, mtime and inode (a Ground write appends to it). It parses every record: about a
+        second on a real project, asked by ``ui.show_sheet`` (5 s host timeout) on every call."""
+
+        from cdm_ir.ground.store import GroundStore
+        from cdm_ir.vnext.digest import digest_source_hash
+
+        stamp = _file_stamp(ground_path)
+        with self._source_hashes_lock:
+            cached = self._source_hashes.get(ground_path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        value = digest_source_hash(GroundStore(ground_path))
+        with self._source_hashes_lock:
+            self._source_hashes[ground_path] = (stamp, value)
+        return value
 
     def list_sheet_rows(self, project_id: str) -> Sequence[Mapping[str, Any]] | None:
         compiler = self._compiler_sheet_rows(project_id)
@@ -1183,6 +1199,14 @@ class NullDisplayPort:
     def enqueue_show(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
         del command
         return {"status": "blocked", "reason_code": "frontend_not_connected"}
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return (status.st_size, status.st_mtime_ns, status.st_ino)
 
 
 def _merge_digest_sheets(
