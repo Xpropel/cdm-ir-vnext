@@ -145,7 +145,7 @@ describe('cad persona sections', () => {
     const summaryAt = review.indexOf('中文简短结论，每条一句含图号')
     assert.ok(summaryAt > review.indexOf('ui_reveal_findings'), 'the summary follows the reveal')
     const identity = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:drawing-identity')
-    assert.match(identity?.text ?? '', /思考与回答一律用中文/)
+    assert.match(identity?.text ?? '', /思考与回答一律用简体中文/)
   })
 
   it('lets plan turns take column and slab facts after plan_*, only as checks and evidence', () => {
