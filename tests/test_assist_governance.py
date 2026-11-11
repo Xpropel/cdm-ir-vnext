@@ -473,7 +473,7 @@ class SubjectSideTests(unittest.TestCase):
             refs = ["ground.test:p1@1"]
             output = run_tool(catalog, ASSIST_RESOLVE_ID, {"fact_refs": refs}, runtime=runtime, allowed=refs)
             self.assertEqual(output["status"], "empty")
-            self.assertTrue(any(warning.startswith("assist_subject_side") for warning in output["warnings"]))
+            self.assertIn("1 条提案的主体不属于本任务这一侧（方案/图纸），未存储。", output["warnings"])
             self.assertFalse(runtime.layout.workspace_assist.exists())
 
 

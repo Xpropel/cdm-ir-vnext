@@ -68,10 +68,10 @@ from cdm_ir.llm.assist import (
     resolve_assist_config,
     resolve_refs,
     sample_path,
+    scrub_secrets,
 )
 from cdm_ir.llm.assist.budget import LEVEL_BUDGETS, BudgetTracker, level_budget
 from cdm_ir.llm.assist.runner import (
-    NEGATIVE_CACHE_TTL_S,
     VERIFY_MIN_S,
     VISION_PROBE_CALL_S,
     VISION_PROBE_TASK_ID,
@@ -1755,6 +1755,30 @@ class ThinkingLevelTests(AssistTestCase):
                     openai_http.wire_parameters(json_mode=True, thinking=level),
                 )
 
+    def audited_call(self, provider: Any, task: Any) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = AssistAuditLog(Path(tmp) / "calls.jsonl")
+            AssistRunner(provider, config=ON, audit=audit).run(task, make_cases(task), AssistBudget(timeout_s=900))
+            [call] = [record for record in audit.read() if record["record_type"] == "AssistCall"]
+        return call
+
+    def test_call_lines_say_the_level_and_budget_each_request_ran_at(self) -> None:
+        for level in llm_settings.HTTP_THINKING_LEVELS:
+            with self.subTest(level=level):
+                call = self.audited_call(LLMProviderAdapter(FakeLLMProvider([answer_prompt])), resolve_task(thinking=level))
+                self.assertEqual((call["thinking"], call["max_tokens"]), (level, level_budget(level).max_tokens))
+
+    def test_call_lines_say_the_budget_after_the_backend_cap(self) -> None:
+        fake = FakeLLMProvider([answer_prompt])
+        with mock.patch.object(llm_settings, "HTTP_MAX_TOKENS_LIMIT", 50_000):
+            call = self.audited_call(LLMProviderAdapter(fake), resolve_task(thinking="max"))
+        self.assertEqual(fake.calls[0]["max_tokens"], level_budget("max").max_tokens)  # asked of the backend
+        self.assertEqual((call["thinking"], call["max_tokens"]), ("max", 50_000))  # what it sends
+
+    def test_a_provider_at_its_own_settings_leaves_them_null(self) -> None:
+        call = self.audited_call(ScriptedProvider(accept_all), resolve_task(thinking="high"))
+        self.assertEqual((call["thinking"], call["max_tokens"]), (None, None))
+
     def test_the_level_is_part_of_the_request_hash(self) -> None:
         for provider in (ScriptedProvider([]), LLMProviderAdapter(FakeLLMProvider([]))):
             with self.subTest(provider=type(provider).__name__):
@@ -2557,6 +2581,7 @@ class AuditTests(AssistTestCase):
             "schema_version", "call_id", "at", "project_ref", "session_ref", "action_id", "capability_id", "task",
             "prompt_version", "rules_version", "backend", "model", "request_hash", "cache", "latency_ms", "usage",
             "finish_reason", "status", "cases", "accepted", "abstained", "dropped", "image_sha256",
+            "timeout_s", "thinking", "max_tokens",
         ):
             self.assertIn(key, call)
         self.assertEqual(call["call_id"], outcome.meta["call_ref"])
@@ -2580,6 +2605,43 @@ class AuditTests(AssistTestCase):
         for secret in ("sk-abcdefghijklmnop1234", "SECRET-XYZ"):
             self.assertNotIn(secret, text)
             self.assertNotIn(secret, json.dumps(outcome.meta))
+
+    def test_credentials_never_reach_a_record_or_a_trace(self) -> None:
+        notes = [
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            '{"authorization": "Token tok-0123456789"}',
+            "{'api_key': 'plainkey0123'}",
+            "x-api-key: plainkey0123",
+            "DEEPSEEK_API_KEY=plainkey0123 rejected",
+            "https://user:pw0123@llm.example/v1?key=plainkey0123",
+            "access_token=acc0123&scope=read",
+            "password: pass0123",
+        ]
+        nested = {
+            "error": {"headers": {"Authorization": "Bearer hdr0123456789"}, "X-Api-Key": "plainkey0123", "code": 401},
+            "Cookie": "session=ck0123",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = AssistAuditLog(Path(tmp) / "calls.jsonl")
+            audit.append({"record_type": "x", "notes": notes, **nested})
+            trace = audit.write_trace("sha256:abc", {"prompt": "p", "response": "r", "notes": notes, **nested})
+            text = audit.path.read_text(encoding="utf-8") + trace.read_text(encoding="utf-8")
+            [record] = audit.read()
+            traced = json.loads(trace.read_text(encoding="utf-8"))
+        for secret in (
+            "dXNlcjpwYXNzd29yZA", "tok-0123456789", "plainkey0123", "pw0123", "hdr0123456789", "ck0123", "acc0123",
+            "pass0123",
+        ):
+            self.assertNotIn(secret, text)
+        for body in (record, traced):
+            self.assertEqual(body["error"], {"code": 401})
+            self.assertNotIn("Cookie", body)
+        self.assertEqual(record["notes"][4], "DEEPSEEK_API_KEY=*** rejected")
+        self.assertEqual((traced["prompt"], traced["response"]), ("p", "r"))
+
+    def test_settings_named_like_keys_are_not_mistaken_for_them(self) -> None:
+        text = "max_tokens=4096 reasoning_tokens: 12 api_key_env: CDM_IR_LLM_API_KEY; authorization header missing"
+        self.assertEqual(scrub_secrets(text), text)
 
     def test_record_keys_and_glued_keys_are_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -342,6 +342,18 @@ def _request_identity(
     return plain(dict(found))
 
 
+def _sent_settings(request: AssistRequest) -> tuple[str | None, int | None]:
+    """The thinking level and output budget a request runs at: the level it carries and
+    the budget in its provider identity, after the backend's cap. (None, None) when the
+    provider identifies no request, as it then runs at its own settings and sends neither."""
+
+    identity = request.identity
+    if not isinstance(identity, Mapping):
+        return None, None
+    budget = identity.get("max_tokens")
+    return request.thinking, budget if isinstance(budget, int) and not isinstance(budget, bool) else None
+
+
 @functools.lru_cache(maxsize=64)
 def _validator(schema_canonical: str) -> Any:
     schema = json.loads(schema_canonical)
@@ -1701,6 +1713,7 @@ class AssistRunner:
         split: bool = False,
         cached_error: bool = False,
     ) -> None:
+        thinking, max_tokens = _sent_settings(batch.request)
         self._append(
             state,
             {
@@ -1719,6 +1732,8 @@ class AssistRunner:
                 "cache": "hit" if cache_hit else "miss",
                 "cached_error": cached_error,
                 "timeout_s": None if timeout_s is None else round(timeout_s, 3),
+                "thinking": thinking,
+                "max_tokens": max_tokens,
                 "latency_ms": reply.latency_ms if reply is not None else None,
                 "usage": dict(reply.usage) if reply is not None else {},
                 "finish_reason": reply.finish_reason[:32] if reply is not None else None,

@@ -45,6 +45,7 @@ from cdm_ir.capabilities.assist_tools import (
     POLL_MAX_S,
     POLL_MIN_S,
     RESPONSE_BUDGET,
+    STOP,
     assist_resolve_spec,
     executors,
 )
@@ -631,7 +632,7 @@ class ResolveFactsTests(unittest.TestCase):
         self.assertEqual(subjects(output)[missing]["state"], "not_found")
         self.assertEqual(subjects(output)[stray["record_id"]]["state"], "no_assist_task")
         self.assertEqual(harness.provider.calls, [])
-        self.assertIn("找不到或没有对应的辅助任务", output["data"]["recovery_hint"])
+        self.assertIn("不在图纸事实里，或没有对应的辅助任务", output["data"]["recovery_hint"])
         self.assertEqual(output["data"]["assist"]["reason"], "nothing_to_ask")
 
     def test_abstentions_and_drops_store_nothing_and_are_not_asked_again(self) -> None:
@@ -810,6 +811,49 @@ class ScopedRunTests(unittest.TestCase):
         self.assertIn("没有可读的图纸数据", output["data"]["recovery_hint"])
 
 
+class AgentTextTests(unittest.TestCase):
+    """What the agent reads and may repeat (summary, warnings, hints) is Chinese: tasks by
+    their ``task_label``, reasons in words; the codes stay in ``data``."""
+
+    def assert_in_words(self, output: dict) -> None:
+        texts = [output["summary"], *(output.get("warnings") or [])]
+        texts += [hint["why"] for hint in output.get("next_hints") or []]
+        texts += [output["data"]["recovery_hint"]] if output["data"].get("recovery_hint") else []
+        for text in texts:
+            self.assertNotRegex(text, r"[A-Za-z]")
+
+    def test_results_name_tasks_and_reasons_in_words(self) -> None:
+        records = [candidate(1)]
+        quota = {"assist": {"enabled": True, "max_calls_per_session": 0}}
+        outputs = {
+            "sheets": Harness(self, sheets=sheets_of(2)).call({"task": "drawing.note_value"}),
+            "facts": Harness(self, records=records).call({"fact_refs": [records[0]["record_id"]]}),
+            "off": Harness(self, sheets=sheets_of(1), settings={"assist": {"enabled": False}}).call(
+                {"task": "drawing.note_value"}
+            ),
+            "quota": Harness(self, sheets=sheets_of(3), settings=quota).call({"task": "drawing.note_value"}),
+            "running": held(self, sheets=sheets_of(1))[0].call({"task": "drawing.note_value"}),
+            "missing": Harness(self).call({"fact_refs": [f"ground.drawing-candidate:{'f' * 32}@1"]}),
+        }
+        for name, output in outputs.items():
+            with self.subTest(name):
+                self.assertNotEqual(output["status"], "error", output)
+                self.assert_in_words(output)
+        self.assertEqual(outputs["sheets"]["summary"], "说明取值：2 条模型提案已逐字核对并存入工作区（不是图纸事实）。")
+        self.assertTrue(outputs["facts"]["summary"].startswith("候选消歧："))
+        self.assertEqual(outputs["off"]["summary"], "说明取值：没有新的已核对提案（本项目未开启模型辅助）。")
+        self.assertEqual(outputs["off"]["data"]["assist"]["reason"], "project_disabled")
+        self.assertEqual(outputs["running"]["summary"], "说明取值：模型判读正在后台进行。")
+        self.assertEqual(outputs["missing"]["summary"], "模型辅助判读：没有新的已核对提案。")
+
+    def test_a_refused_call_names_the_task_in_words(self) -> None:
+        harness = Harness(self, registry=task_registry())
+        output = harness.call({"task": "structure.test_clause", "drawing_id": "84200"})
+        self.assertEqual(output["error"]["code"], "invalid_args")
+        self.assertEqual(output["summary"], "模型辅助判读失败：说明数值按项目运行，不接受 drawing_id")
+        self.assertEqual(output["error"]["recovery_hint"], "去掉 drawing_id，task 不变。")
+
+
 class SwitchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.records = [candidate(1)]
@@ -821,8 +865,10 @@ class SwitchTests(unittest.TestCase):
             self.assertEqual(output["status"], "empty", parameters)
             self.assertEqual(output["data"]["assist"]["status"], "disabled")
             self.assertEqual(output["data"]["assist"]["reason"], reason)
-            self.assertIn("模型辅助未开启", output["data"]["recovery_hint"])
+            self.assertIn("未开启", output["data"]["recovery_hint"])
             self.assertIn("继续使用确定性结果", output["data"]["recovery_hint"])
+            for text in (output["summary"], output["data"]["recovery_hint"]):
+                self.assertNotIn(reason, text)
         self.assertEqual(harness.provider.calls, [])
         self.assertEqual(harness.stream(), [])
 
@@ -890,7 +936,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(output["status"], "empty")
         self.assertEqual(output["data"]["pending"]["reason"], "session_quota")
         self.assertEqual(output["next_hints"], [])
-        self.assertTrue(any(warning.startswith("assist_stopped") for warning in output["warnings"]))
+        self.assertIn(f"还有 2 张图本次未处理：本会话的模型辅助额度已用完；{STOP}", output["warnings"])
         self.assertEqual(harness.provider.calls, [])
 
     def test_without_a_background_levels_above_off_are_refused_before_anything_is_built(self) -> None:
@@ -955,8 +1001,8 @@ class SizeTests(unittest.TestCase):
         self.assertEqual(output["counts"]["total"], 80)
         self.assertEqual(output["counts"]["returned"], len(output["data"]["proposals"]))
         self.assertTrue(output["counts"]["truncated"])
-        cut = next(warning for warning in output["warnings"] if warning.startswith("result_size_truncated"))
-        self.assertIn("按单张图（drawing_id）调用", cut)
+        cut = next(warning for warning in output["warnings"] if warning.startswith("本次 80 条提案只返回前"))
+        self.assertIn("按单张图调用", cut)
         self.assertEqual(len(harness.stream()), 80)
         evidence_text = output["data"]["proposals"][0]["evidence"][0]["text"]
         self.assertLessEqual(len(evidence_text), 160)
@@ -1304,7 +1350,7 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual({row["drawing_id"] for row in output["data"]["proposals"]}, {"84200", "84202"})
         running = [row for row in output["data"]["runs"] if row["status"] == "running"]
         self.assertEqual([row["drawing_id"] for row in running], ["84201"])
-        self.assertTrue(any(warning.startswith("assist_running") for warning in output["warnings"]))
+        self.assertTrue(any(warning.startswith("模型判读正在后台进行（") for warning in output["warnings"]))
         self.assertEqual(output["next_hints"][0]["args"], {"task": "drawing.note_value"})
         self.assertEqual(len(harness.provider.calls), 3)
 
@@ -1546,7 +1592,7 @@ class UnitLifecycleTests(unittest.TestCase):
         harness = Harness(self, records=[record], wall_clock=lambda: wall[0])
         with mock.patch.object(ProposalBook, "write", side_effect=OSError("disk full")):
             first = harness.call({"fact_refs": [ref]})
-        self.assertTrue(any(warning.startswith("assist_store_failed") for warning in first["warnings"]))
+        self.assertIn("提案已核对但未能存入工作区，本次未返回。", first["warnings"])
         self.assertEqual(harness.stream(), [])
         ended = harness.journal()[-1]
         self.assertEqual((ended["state"], ended["detail"]["status"]), ("failed", "completed"))
@@ -1653,46 +1699,27 @@ def sheet_registry(**overrides: Any) -> AssistRegistry:
     return registry
 
 
-def poll_guard():
-    """The bridge's repeat guard as INT-0 (b) changes it (``tool_invoke.py`` is not edited
-    here): a result that asks for the same call again (``poll_after_s``) does not count
-    that call toward the limit."""
-
-    from cdm_ir.harness.admission import tool_call_signature
-    from cdm_ir.vnext.desktop_bridge.tool_invoke import InvokeRepeatGuard
-
-    class PollGuard(InvokeRepeatGuard):
-        def note_result(self, session_id: str, capability_id: str, arguments: dict, result: dict) -> None:
-            assist = (result.get("data") or {}).get("assist") or {}
-            poll = assist.get("poll_after_s")
-            if not isinstance(poll, int) or isinstance(poll, bool) or poll < 0:
-                return
-            signature = tool_call_signature(capability_id, arguments)
-            with self._lock:
-                if self._last.get(session_id, ("", 0))[0] == signature:
-                    self._last[session_id] = (signature, 0)
-
-    return PollGuard()
-
-
 class SessionWaitTests(unittest.TestCase):
     """Polling is free only while the session may still wait; after that no result asks
-    for the same call again, so the bridge's repeat guard ends the loop."""
+    for the same call again, so the bridge's repeat guard ends the loop. The waits here
+    are real (``tests/test_assist_poll_guard.py`` spends the quota by hand)."""
 
     def test_once_the_wait_quota_is_spent_the_third_identical_call_is_refused(self) -> None:
         from cdm_ir.capabilities.envelope import from_executor_payload
+        from cdm_ir.vnext.desktop_bridge.tool_invoke import InvokeRepeatGuard, signature
 
-        guard = poll_guard()
+        guard = InvokeRepeatGuard()
         arguments = {"task": "drawing.note_value"}
+        key = signature(ASSIST_RESOLVE_ID, arguments, drawing="84200")
         results: list[dict | None] = []
         with mock.patch("cdm_ir.capabilities.assist_support.SESSION_MAX_WAIT_S", 0.3):
             harness, _hold = held(self, sheets=sheets_of(1), wait_cap_s=0.1)
             for _ in range(6):
-                if guard.is_repeated("desktop:s1", ASSIST_RESOLVE_ID, arguments):
+                if guard.is_repeated("desktop:s1", key):
                     results.append(None)
                     continue
                 result = from_executor_payload(ASSIST_RESOLVE_ID, harness.call(arguments), arguments=arguments)
-                guard.note_result("desktop:s1", ASSIST_RESOLVE_ID, arguments, result)
+                guard.note_result("desktop:s1", key, result)
                 results.append(result)
         self.assertEqual([result is None for result in results], [False] * 4 + [True] * 2)
         self.assertEqual([result["data"]["assist"].get("poll_after_s") for result in results[:4]], [115, 115, None, None])
@@ -1712,7 +1739,9 @@ class SessionWaitTests(unittest.TestCase):
         self.assertEqual(output["data"]["pending"]["reason"], "max_calls")
         self.assertNotIn("poll_after_s", output["data"]["assist"])
         self.assertEqual(output.get("next_hints") or [], [])
-        self.assertTrue(any(warning.startswith("assist_stopped：max_calls") for warning in output["warnings"]))
+        self.assertIn(
+            f"还有 2 张图本次未处理：本次调用可发的模型请求已用完；{STOP}", output["warnings"],
+        )
 
     def test_poll_after_s_rounds_the_eta_up(self) -> None:
         with mock.patch.dict("cdm_ir.capabilities.assist_background.TYPICAL_CALL_S", {"max": 74.5}):
@@ -1976,7 +2005,10 @@ class ProjectBudgetTests(unittest.TestCase):
         self.assertTrue(harness.services.session_waits("desktop:s1").admit_request())  # the session could still wait
         self.assertNotIn("poll_after_s", output["data"]["assist"])
         self.assertEqual(output.get("next_hints") or [], [])
-        self.assertTrue(any(warning.startswith("assist_stopped：project_budget") for warning in output["warnings"]))
+        self.assertTrue(any(
+            warning.startswith("还有 1 张图本次未处理：本项目这一版图纸的后台模型判读已用满项目预算")
+            for warning in output["warnings"]
+        ))
         self.assertEqual(len(harness.provider.calls), 3)
 
     def test_jobs_running_at_once_share_the_budget(self) -> None:

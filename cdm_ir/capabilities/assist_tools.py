@@ -96,10 +96,17 @@ TASK_ID_PATTERN = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$"
 SCOPED_TASKS = ("project", "drawing")
 
 STOP = "继续使用确定性结果，不要重试。"
-SWITCH_REASONS = frozenset({
-    "real_llm_disabled", "assist_off", "config_missing", "project_disabled",
-    "project_settings_invalid", "task_disabled", "vision_disabled",
-})
+ASSIST_RESOLVE_TITLE = "模型辅助判读"
+_SWITCH_TEXTS = {
+    "real_llm_disabled": "真实模型调用未开启",
+    "assist_off": "模型辅助总开关未开启",
+    "config_missing": "缺少模型辅助配置，模型辅助未开启",
+    "project_disabled": "本项目未开启模型辅助",
+    "project_settings_invalid": "本项目的模型辅助设置无法读取，按未开启处理",
+    "task_disabled": "这项辅助任务未开启",
+    "vision_disabled": "图片类模型辅助未开启",
+}
+SWITCH_REASONS = frozenset(_SWITCH_TEXTS)
 PROVIDER_REASONS = frozenset({
     "no_provider", "provider_not_ready", "provider_error", "rate_limited", "server_error",
     "concurrency_limit", "vision_model_not_allowed", "vision_self_check_failed",
@@ -302,7 +309,7 @@ class AssistResolveExecutor:
         try:
             args = parse_request(parameters)
         except InvalidRequest as error:
-            return wrap_error(ASSIST_RESOLVE_ID, "invalid_args", str(error), recovery_hint=error.hint)
+            return _refused("invalid_args", str(error), error.hint)
         if self.assist is None:
             hint = "本项目未接入模型辅助；" + STOP
             return wrap_empty(
@@ -494,11 +501,9 @@ class _Call:
 
     def from_unit_run(self, unit: AssistUnit, run: UnitRun, job: JobView | None = None) -> _Run:
         if run.refused:
-            self.warnings.append(
-                f"assist_subject_side：{run.refused} 条提案的主体不属于本任务这一侧（方案/图纸），未存储。"
-            )
+            self.warnings.append(f"{run.refused} 条提案的主体不属于本任务这一侧（方案/图纸），未存储。")
         if run.note and run.note.startswith("store_failed"):
-            self.warnings.append("assist_store_failed：提案已核对但未能存入工作区，本次未返回。")
+            self.warnings.append("提案已核对但未能存入工作区，本次未返回。")
         return _Run(
             unit.task_id, run.status, run.reason, drawing_id=unit.drawing_id, outcome=run.outcome,
             stored=run.stored, evidence=run.evidence, calls=run.calls, note=run.note, job=job,
@@ -678,18 +683,17 @@ class _Call:
         if entry is None or entry.scope not in SCOPED_TASKS:
             runnable = sorted(item.task_id for item in self.registry if item.scope in SCOPED_TASKS)
             if self.services.task_errors:
-                self.warnings.append("assist_tasks_unavailable：部分辅助任务模块未能加载。")
-            return wrap_error(
-                ASSIST_RESOLVE_ID, "invalid_args", f"没有按范围运行的辅助任务 {self.args.task}",
-                recovery_hint=(
-                    f"可用的 task：{'、'.join(runnable)}；" if runnable else "目前没有按范围运行的辅助任务；"
-                ) + "判读候选改传 fact_refs。",
+                self.warnings.append("部分辅助任务模块未能加载。")
+            listed = [f"{task_id}（{self.label(task_id)}）" if self.label(task_id) else task_id for task_id in runnable]
+            return _refused(
+                "invalid_args", f"没有按范围运行的辅助任务 {self.args.task}",
+                (f"可用的 task：{'、'.join(listed)}；" if listed else "目前没有按范围运行的辅助任务；")
+                + "判读候选改传 fact_refs。",
                 warnings=self.warnings or None,
             )
         if entry.scope == "project" and self.args.drawing_id:
-            return wrap_error(
-                ASSIST_RESOLVE_ID, "invalid_args", f"{entry.task_id} 按项目运行，不接受 drawing_id",
-                recovery_hint=f"去掉 drawing_id，只传 task={entry.task_id}。",
+            return _refused(
+                "invalid_args", f"{self.what()}按项目运行，不接受 drawing_id", "去掉 drawing_id，task 不变。",
             )
         drawings: list[str] = []
         if entry.scope == "drawing":
@@ -697,9 +701,9 @@ class _Call:
             if entities is not None and self.args.drawing_id:
                 drawing = entities.resolve_drawing_id(self.args.drawing_id)
                 if drawing is None:
-                    return wrap_error(
-                        ASSIST_RESOLVE_ID, "not_found", f"找不到图 {self.args.drawing_id}",
-                        recovery_hint="drawing_id 用 ui.catalog.sheets 返回的图号或 drawing_id。",
+                    return _refused(
+                        "not_found", f"找不到图 {self.args.drawing_id}",
+                        "drawing_id 用 ui.catalog.sheets 返回的图号或 drawing_id。",
                     )
                 drawings = [drawing]
             elif entities is not None:
@@ -800,9 +804,9 @@ class _Call:
             data["pending"] = _pending_block(self.pending, self.pending_reason)
         hints = self._hints()
         if self.pending and not hints:
-            self.warnings.append(
-                f"assist_stopped：{self.pending_reason}，其余 {len(self.pending)} 张图本次未处理；" + STOP
-            )
+            # A drawing is left for its run's reason or, without one, its run's status.
+            why = _reason_text(self.pending_reason, self.pending_reason) or "本次不再继续"
+            self.warnings.append(f"还有 {len(self.pending)} 张图本次未处理：{why}；" + STOP)
         if not proposals:
             hint = self._running_hint() or (None if hints else _recovery_hint(self.runs, form=self.args.form))
             return wrap_empty(
@@ -827,11 +831,10 @@ class _Call:
         summary = self._summary(len(proposals), len(shown))
         warnings = list(self.warnings)
         if self.running():
-            warnings.append("assist_running：" + self._running_hint())
+            warnings.append(self._running_hint())
         if len(shown) < len(proposals):
             warnings.append(
-                f"result_size_truncated：本次 {len(proposals)} 条提案只返回前 {len(shown)} 条，全部已存入工作区；"
-                + self._rest_hint()
+                f"本次 {len(proposals)} 条提案只返回前 {len(shown)} 条，全部已存入工作区；" + self._rest_hint()
             )
             return wrap_truncated(
                 ASSIST_RESOLVE_ID, summary, payload, counts=counts, refs=refs,
@@ -861,10 +864,10 @@ class _Call:
         """How to see the proposals a truncated result left out."""
 
         if self.args.form == "facts":
-            return "要看其余的请减少 fact_refs，已答过的直接读取，不再请求模型。"
+            return "要看其余的请分批少传几个候选，已答过的直接读取，不再请求模型。"
         entry = self.registry.find(self.args.task or "")
         if entry is not None and entry.scope == "drawing" and not self.args.drawing_id:
-            return "要看其余的请按单张图（drawing_id）调用，已答过的直接读取，不再请求模型。"
+            return "要看其余的请按单张图调用，已答过的直接读取，不再请求模型。"
         return "提取器会经叠加层读到全部已存提案，不必为此再调本工具。"
 
     def _running_hint(self) -> str | None:
@@ -881,8 +884,22 @@ class _Call:
             "稍后用同样的参数再调取回结果，期间可以先做别的。"
         )
 
+    def label(self, task_id: str | None) -> str | None:
+        entry = self.registry.find(task_id or "")
+        label = getattr(entry.task, "task_label", None) if entry is not None else None
+        if not isinstance(label, str) or not label.strip():
+            return None
+        return label.strip()
+
+    def what(self) -> str:
+        """The tasks of this call by their Chinese names (``task_label``), never by id."""
+
+        ids = list(dict.fromkeys(run.task_id for run in self.runs)) or [self.args.task]
+        labels = [label for label in (self.label(task_id) for task_id in ids) if label]
+        return "、".join(dict.fromkeys(labels)) or ASSIST_RESOLVE_TITLE
+
     def _summary(self, total: int, shown: int) -> str:
-        what = "、".join(dict.fromkeys(run.task_id for run in self.runs)) or (self.args.task or "模型辅助")
+        what = self.what()
         if total:
             text = f"{what}：{total} 条模型提案已逐字核对并存入工作区（不是图纸事实）"
             if shown < total:
@@ -890,8 +907,11 @@ class _Call:
         elif self.running():
             text = f"{what}：模型判读正在后台进行"
         else:
-            reason = next((run.reason for run in self.runs if run.reason), None)
-            text = f"{what}：没有新的已核对提案" + (f"（{reason}）" if reason else "")
+            head = next((run for run in self.runs if run.reason), None) or next(
+                (run for run in self.runs if run.status != "completed"), None
+            )
+            why = _reason_text(head.status, head.reason) if head is not None else ""
+            text = f"{what}：没有新的已核对提案" + (f"（{why}）" if why else "")
         if self.running() and total:
             text += f"；{len(self.running())} 个任务仍在后台进行"
         if self.pending:
@@ -1109,37 +1129,65 @@ def _pending_block(pending: Sequence[str], reason: str | None) -> dict[str, Any]
 def _recovery_hint(runs: Sequence[_Run], *, form: str) -> str:
     if not runs:
         if form == "facts":
-            return "这些候选在 Ground 里找不到或没有对应的辅助任务（见 subjects）；" + STOP
+            return "这些候选不在图纸事实里，或没有对应的辅助任务；" + STOP
         return "没有需要模型判读的内容；" + STOP
     head = next((run for run in runs if run.status != "completed"), runs[0])
-    status, reason = head.status, head.reason
-    if reason in SWITCH_REASONS:
-        return f"模型辅助未开启（{reason}）；" + STOP
-    if reason == "session_quota":
-        return "本会话的模型辅助额度已用完；" + STOP
-    if reason == PROJECT_BUDGET:
-        return f"本项目这一版图纸的后台模型判读已用满 {PROJECT_MAX_CALLS} 次请求（项目预算），图纸重新入库后才重置；" + STOP
-    if reason == DRAWINGS_CHANGED:
-        return "图纸已重新入库，按旧图纸进行的判读已停止；" + STOP
-    if reason == "budget_too_small_for_level":
-        return "后台任务不可用，而该任务的思考档位放不进一次同步工具调用，本轮不运行；" + STOP
-    if reason == "vision_not_synchronous":
-        return "图片类辅助任务不在本工具里运行；" + STOP
-    if reason == "no_drawings":
-        return "本项目还没有可读的图纸数据，不能按图运行；" + STOP
-    if reason == "store_failed":
-        return "提案已核对，但未能存入工作区；" + STOP
-    if reason in ("builder_failed", "task_error", "job_error"):
-        return "辅助任务的候选构建失败；" + STOP
-    if reason in PROVIDER_REASONS or status == "unavailable":
-        return "模型服务暂不可用；" + STOP
-    if status == "timeout" or reason in ("deadline", "call_timeout", "stopped"):
-        return "模型辅助超时或被中断；" + STOP
-    if status == "invalid_output":
-        return "模型的回答没有通过代码核对，已丢弃；" + STOP
-    if reason == "answered_before" and status == "completed":
+    if head.reason == "answered_before" and head.status == "completed":
         return "这些内容之前已判读过，没有可采纳的提案；" + STOP
-    return "模型没有给出能通过核对的结论（弃权、无可问或被丢弃）；" + STOP
+    why = _reason_text(head.status, head.reason) or "模型没有给出能通过核对的结论（弃权、无可问或被丢弃）"
+    return why + "；" + STOP
+
+
+def _reason_text(status: str | None, reason: str | None) -> str:
+    """Why a run gave nothing, in the words the agent may pass on ("": nothing to say).
+    Summaries, warnings and hints say this; the codes stay in ``data``."""
+
+    if reason in _SWITCH_TEXTS:
+        return _SWITCH_TEXTS[reason]
+    if reason == "session_quota":
+        return "本会话的模型辅助额度已用完"
+    if reason == PROJECT_BUDGET:
+        return f"本项目这一版图纸的后台模型判读已用满项目预算 {PROJECT_MAX_CALLS} 次请求，图纸重新入库后才重置"
+    if reason == DRAWINGS_CHANGED:
+        return "图纸已重新入库，按旧图纸进行的判读已停止"
+    if reason == "max_calls":
+        return "本次调用可发的模型请求已用完"
+    if reason == "deadline":
+        return "本次调用的时间已用完"
+    if reason == "budget_too_small_for_level":
+        return "后台任务不可用，而该任务的思考档位放不进一次同步工具调用，本轮不运行"
+    if reason == "vision_not_synchronous":
+        return "图片类辅助任务不在本工具里运行"
+    if reason == "no_drawings":
+        return "本项目还没有可读的图纸数据，不能按图运行"
+    if reason == "nothing_to_ask":
+        return "没有需要模型判读的内容"
+    if reason == "answered_before":
+        return "之前已判读过"
+    if reason == "store_failed":
+        return "提案已核对，但未能存入工作区"
+    if reason in ("builder_failed", "task_error", "job_error"):
+        return "辅助任务的候选构建失败"
+    if reason in PROVIDER_REASONS or status == "unavailable":
+        return "模型服务暂不可用"
+    if status == "timeout" or reason in ("call_timeout", "stopped"):
+        return "模型辅助超时或被中断"
+    if status == "invalid_output":
+        return "模型的回答没有通过代码核对，已丢弃"
+    if status == "budget_exhausted":
+        return "模型辅助额度已用完"
+    if status == "disabled":
+        return "模型辅助未开启"
+    if status == "error":
+        return "辅助任务出错"
+    return ""
+
+
+def _refused(code: str, message: str, hint: str, *, warnings: list[str] | None = None) -> dict[str, Any]:
+    return wrap_error(
+        ASSIST_RESOLVE_ID, code, message, recovery_hint=hint, warnings=warnings,
+        summary=f"{ASSIST_RESOLVE_TITLE}失败：{message}",
+    )
 
 
 def _note(error: BaseException) -> str:

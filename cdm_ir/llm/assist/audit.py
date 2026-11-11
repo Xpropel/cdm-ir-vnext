@@ -1,11 +1,15 @@
 """Assist audit log (§3.13): append-only JSONL at a path chosen by the caller.
 
 One ``AssistCall`` line per model request or cache read, one ``AssistRun``
-line per run, one ``AssistVisionCheck`` line per image self-check. Records
+line per run, one ``AssistVisionCheck`` line per image self-check. A call line
+says the thinking level and output budget (``thinking``, ``max_tokens``) the
+request ran at, null for a provider that runs at its own settings. Records
 never contain prompt text, raw responses or keys: the raw response stays in
-the cache under ``request_hash``. Every string goes through the redactor.
-With ``CDM_IR_ASSIST_TRACE=1`` the runner also writes the full prompt and
-response to ``<trace_dir>/<hash>.json`` for debugging.
+the cache under ``request_hash``. Credential fields (API keys, Authorization,
+headers, cookies, tokens) are dropped at any depth, and every string goes
+through the redactor. With ``CDM_IR_ASSIST_TRACE=1`` the runner also writes the
+full prompt and response to ``<trace_dir>/<hash>.json`` for debugging, under
+the same rules.
 """
 
 from __future__ import annotations
@@ -25,13 +29,30 @@ RECORD_CALL = "AssistCall"
 RECORD_RUN = "AssistRun"
 RECORD_VISION_CHECK = "AssistVisionCheck"
 AUDIT_SCHEMA_VERSION = "1.0.0"
-_EXCLUDED_KEYS = frozenset(
-    {"prompt", "messages", "response", "response_text", "api_key", "authorization", "headers"}
-)
+_EXCLUDED_KEYS = frozenset({"prompt", "messages", "response", "response_text"})
+# Matched case-blind with "-" read as "_"; dropped at any depth of a record or trace.
+_SECRET_KEYS = frozenset({
+    "api_key", "apikey", "x_api_key", "authorization", "proxy_authorization", "headers",
+    "cookie", "set_cookie", "secret", "client_secret", "token", "access_token", "refresh_token", "password",
+})
+_ASSIGNED = r"""["']?\s*[:=]\s*["']?"""  # a key's ":" or "=", in a header, a query, JSON or a repr
+_VALUE = r"""[^\s"',;}&]+"""
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer ***"),
     (re.compile(r"sk-[A-Za-z0-9_-]{8,}"), "sk-***"),
-    (re.compile(r"(?i)\b(api[_-]?key\s*[:=]\s*)\S+"), r"\1***"),
+    (
+        re.compile(rf"(?i)(?<![a-z0-9])((?:proxy-)?authorization{_ASSIGNED})(?:(?:Bearer|Basic|Token|Digest)\s+)?{_VALUE}"),
+        r"\1***",
+    ),
+    (
+        re.compile(
+            rf"(?i)(?<![a-z0-9])((?:(?:x-)?api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password)"
+            rf"{_ASSIGNED}){_VALUE}"
+        ),
+        r"\1***",
+    ),
+    (re.compile(rf"(?i)([?&](?:key|token){_ASSIGNED}){_VALUE}"), r"\1***"),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1***@"),
 )
 _WRITE_LOCK = threading.Lock()
 
@@ -123,7 +144,11 @@ class AssistAuditLog:
         if isinstance(value, str):
             return self.redact(value)
         if isinstance(value, dict):
-            return {self.redact(str(key)): self._redact_strings(item) for key, item in value.items()}
+            return {
+                self.redact(str(key)): self._redact_strings(item)
+                for key, item in value.items()
+                if str(key).strip().casefold().replace("-", "_") not in _SECRET_KEYS
+            }
         if isinstance(value, list):
             return [self._redact_strings(item) for item in value]
         return value
