@@ -21,7 +21,7 @@ REPEATED_IDENTICAL_CALL_CODE = "repeated_identical_call"
 REPEATED_IDENTICAL_CALL_MESSAGE = "结果已在上下文，请引用收口"
 EMPTY_CITATION_REWRITE = "模型未提供可核查引用，无法形成事实性回答。"
 STACK_OUTSIDE_CAPABILITY_MESSAGE = "当前任务栈未授权该能力，请换栈。"
-EMPTY_CLOSURE_MESSAGE = "当前闭合范围内没有足够的解析事实，无法形成有依据的回答。"
+EMPTY_CLOSURE_MESSAGE = "当前闭合范围内没有足够的图纸事实，无法形成有依据的回答。"
 SUMMARY_PAIR_LIMIT = 24
 FACT_ASSERTION_KEYS = (
     "fact_assertions",

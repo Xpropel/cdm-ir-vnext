@@ -76,7 +76,7 @@ UNRESOLVED_REASON_LABELS: Mapping[str, str] = MappingProxyType({
     UNKNOWN_DRAWING: "图纸不存在",
     HANDLE_NOT_ON_DRAWING: "handle 不在该图上",
     HANDLE_AMBIGUOUS: "handle 在该图上有多处（块内图元），位置不唯一",
-    FACT_NOT_FOUND: "Ground 中没有该事实",
+    FACT_NOT_FOUND: "图纸事实里没有该事实",
     FACT_REF_WITHOUT_REVISION: "fact_ref 缺少 @修订号（应抄 preview.fact_ref）",
     FACT_NOT_DRAWING_EVIDENCE: "不是已批准的图纸提取工具写的事实（如方案、资料、推断或审查记录），不能画框",
     FACT_KIND_NOT_BOXED: "这类图纸事实不画框（如整套轴网），请改引用具体轴线、构件或它们的 handle",

@@ -994,7 +994,12 @@ _OPENING_NOISE = re.compile(
     r"后凿|敲凿|过梁"
 )
 _COUNT_DIA = re.compile(r"(?<![\d.])(\d{1,2})\s*(?:根\s*)?[ΦφфФ]\s*(\d{1,2})(?![\d@])")
-_COUNT_DIA_WORDS = re.compile(r"(\d{1,2})\s*根\s*直径\s*(不小于|≥)?\s*(\d{1,2})\s*(?:mm|毫米)?")
+_AT_LEAST = r"不[应宜得]?小于|大于等于|≥|>="
+# 每边配置2根直径不小于12mm, 各2根≥12mm, 2根不小于Φ14, 2根直径为14mm: a count, then a diameter or a lower bound to it
+_COUNT_DIA_WORDS = re.compile(
+    rf"(\d{{1,2}})\s*根\s*(?:直径\s*(?:为\s*)?({_AT_LEAST})?|({_AT_LEAST})\s*(?:直径\s*)?)"
+    r"\s*[ΦφфФ]?\s*(\d{1,2})(?![\d.])\s*(?:mm|毫米)?"
+)
 _STIRRUP_SPEC = re.compile(r"[ΦφфФ]\s*(\d{1,2})\s*@\s*(\d{2,3})")
 _EDGE_DISTANCE = re.compile(r"距洞边\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?")
 _CLEAR_SPACING = re.compile(r"净距\s*(?:为)?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?")
@@ -1041,9 +1046,9 @@ _OTHER_MEMBERS = re.compile(r"构造柱|GZ|圈梁|系梁|过梁|窗台|腰梁|�
 def _opening_bars(clause: str) -> list[_Found]:
     found: list[_Found] = []
     for match in _COUNT_DIA_WORDS.finditer(clause):
-        count, dia = int(match.group(1)), int(match.group(3))
-        shown = f"{count}根{'≥' if match.group(2) else ''}Φ{dia}"
-        found.append(("洞口补强钢筋", _Value("count_dia", (count, dia), shown, "min" if match.group(2) else "eq"), match.span()))
+        count, dia, least = int(match.group(1)), int(match.group(4)), bool(match.group(2) or match.group(3))
+        shown = f"{count}根{'≥' if least else ''}Φ{dia}"
+        found.append(("洞口补强钢筋", _Value("count_dia", (count, dia), shown, "min" if least else "eq"), match.span()))
     for match in _COUNT_DIA.finditer(clause):
         if any(start < match.end() and match.start() < end for _f, _v, (start, end) in found):
             continue
@@ -1303,7 +1308,7 @@ class _Stmt:
     scope: _Scope
     modality: str
     clause: str
-    fallback: bool = False  # the plan's own default (设计未注明时…), never against an explicit drawing value
+    fallback: bool = False  # the plan's own default (设计未注明时…): never in conflict with an explicit drawing value
 
 
 _FALLBACK = re.compile(r"设计未注明|设计无要求|设计未要求|设计未说明|图纸未注明|无设计要求|未注明时")
@@ -2176,6 +2181,7 @@ class _Pair:
     narrower: tuple[str, ...]
     rank: int = 0  # how loosely the plan sentence is put (qualifiers left open, 宜/优先); the firmest leads
     open: int = 0  # the drawing's qualifiers this plan sentence leaves unstated
+    default: bool = False  # a plan default unlike the drawing's value: heard only where nothing else answers
 
 
 @dataclass
@@ -2225,7 +2231,7 @@ def _paired(
         return None
     outcome, why = compared
     if said.fallback and outcome != "same":
-        return None
+        return _default_pair(said, place, tie, outcome, why, unstated, narrower)
     if outcome == "same" and tie == "exact":
         # A default (设计未注明时…) yields to the drawing; its own conditions neither narrow nor widen what is drawn.
         added = [dim for dim in narrower if dim in _CONDITIONS and not said.fallback]
@@ -2268,6 +2274,21 @@ def _paired(
     return _Pair(said, place, tie, NEEDS_REVIEW, why, narrower)
 
 
+def _default_pair(
+    said: _Stmt, place: _Place, tie: str, outcome: str, why: str, unstated: tuple[str, ...], narrower: tuple[str, ...],
+) -> _Pair | None:
+    """A plan default (设计未注明时…) unlike the drawing's value: the drawing's value overrides it, so no conflict;
+    but the plan is not silent either."""
+
+    if outcome == "different" and unstated and "kinds" in narrower:
+        return None  # another member's default
+    if tie == "unbound":
+        return _Pair(said, place, tie, NOT_MENTIONED, _GENERAL_ONLY, narrower, default=True)
+    if outcome == "different" and unstated:
+        why = _join(why, f"方案未写{'、'.join(_DIM_NAMES.get(dim, dim) for dim in unstated)}")
+    return _Pair(said, place, tie, NEEDS_REVIEW, why, narrower, default=True)
+
+
 _GENERAL_ONLY = "方案只有泛写（没写用于哪类构件或部位）且取值不同"
 _UNBOUND_NOTE = "方案没写用于哪类构件或部位"
 # Conditions a value holds under; the seismic grade is left out, plan sentences for other grades being dropped.
@@ -2306,11 +2327,11 @@ def _matrix_pair(
             return _Pair(said, place, tie, STATED_SAME if whole else PLAN_COVERS_SUBSET,
                          "" if whole else f"方案只写了环境类别 {label}", narrower)
         if any(outcome == "different" for outcome in outcomes.values()):
-            if unstated or said.fallback:
-                open_dims = "、".join(_DIM_NAMES.get(dim, dim) for dim in unstated) or "适用条件"
-                return None if said.fallback else _Pair(
-                    said, place, tie, NEEDS_REVIEW, f"方案未写{open_dims}，取值不同", narrower,
-                )
+            if said.fallback:
+                return _Pair(said, place, tie, NEEDS_REVIEW, "取值不同", narrower, default=True)
+            if unstated:
+                open_dims = "、".join(_DIM_NAMES.get(dim, dim) for dim in unstated)
+                return _Pair(said, place, tie, NEEDS_REVIEW, f"方案未写{open_dims}，取值不同", narrower)
             return _Pair(said, place, tie, STATED_DIFFERENT, "", narrower)
         return _Pair(said, place, tie, NEEDS_REVIEW, "写法不同", narrower)
     matches = [env for env, (value, _sources) in requirement.cells.items()
@@ -2569,8 +2590,11 @@ def _verdict(
 ) -> _Judged:
     """``echoes``: plan statements (by id) answering another drawing requirement word for word (板15mm beside
     屋面板20mm). Such a statement answers that one, not this one, where it reaches only part of this requirement
-    or the plan answers this one word for word too; otherwise it still disagrees with this one."""
+    or the plan answers this one word for word too; otherwise it still disagrees with this one. A plan default
+    unlike the drawing's value (设计未注明时…) answers only where nothing else does."""
 
+    defaults = [pair for pair in pairs if pair.default]
+    pairs[:] = [pair for pair in pairs if not pair.default]  # in place: the caller sorts the judged pairs afterwards
     own = any(pair.verdict == STATED_SAME and pair.tie == "exact" and not pair.narrower for pair in pairs)
     counted = [pair for pair in pairs if not (
         id(pair.said) in echoes and pair.verdict in (STATED_DIFFERENT, NEEDS_REVIEW, NOT_MENTIONED)
@@ -2630,6 +2654,9 @@ def _verdict(
         return _Judged(requirement, PLAN_SCOPE_UNBOUND, _join(note, rivals), pairs)
     if by_verdict.get(NEEDS_REVIEW):
         return _Judged(requirement, NEEDS_REVIEW, _join(by_verdict[NEEDS_REVIEW][0].note, rivals), pairs)
+    review = [pair for pair in defaults if pair.verdict == NEEDS_REVIEW]
+    if review or (defaults and not by_verdict):
+        return _default_only(requirement, plan, review or defaults, rivals)
     note = "正文和已转写图片里都没写"
     if by_verdict.get(NOT_MENTIONED):
         shown = "、".join(dict.fromkeys(pair.said.value.shown for pair in by_verdict[NOT_MENTIONED][:3]))
@@ -2637,6 +2664,27 @@ def _verdict(
     if plan.unchecked:
         note += f"；另有 {plan.unchecked} 张图片{'转写未开启' if not plan.shown else '未转写'}"
     return _Judged(requirement, NOT_MENTIONED, _join(note, rivals), pairs)
+
+
+def _default_only(requirement: _Requirement, plan: _PlanSide, defaults: Sequence[_Pair], rivals: str) -> _Judged:
+    """Only the plan's default (设计未注明时…) speaks to the requirement, with another value: not 都没写, and not
+    写法不同 either, the drawing's value overriding it; for a default bound to no member, as for a general rule."""
+
+    pair = defaults[0]
+    found = _FALLBACK.search(pair.place.quote) or _FALLBACK.search(pair.said.clause)
+    word = found.group(0).removesuffix("时") if found else "设计未注明"
+    said = "、".join(dict.fromkeys(item.said.value.shown for item in defaults[:3]))
+    where = pair.said.scope.shown()
+    lead = f"只有“{word}”时的默认做法 {said}" + (f"（{where}）" if where and where != _Scope().shown() else "")
+    if pair.verdict == NEEDS_REVIEW:
+        extra = pair.note if pair.said.value.shown not in pair.note else ""
+        note = _join(f"方案{lead}，图纸注明 {_shown_requirement(requirement)}", extra,
+                     "图纸注明处不按默认做法，读原文确认方案是否写了图纸注明的做法")
+        return _Judged(requirement, NEEDS_REVIEW, _join(note, rivals), list(defaults))
+    note = f"方案没有针对图纸要求范围的写法，{lead}，没写用于哪类构件或部位，读原文确认"
+    if plan.unchecked:
+        note += f"；另有 {plan.unchecked} 张图片{'转写未开启' if not plan.shown else '未转写'}"
+    return _Judged(requirement, NOT_MENTIONED, _join(note, rivals), list(defaults))
 
 
 def _join(*parts: str) -> str:
@@ -2926,19 +2974,7 @@ def make_requirements_against_plan_executor(
                 REQUIREMENTS_AGAINST_PLAN_ID, "precondition_missing", "Ground 索引不支持完整扫描，拒绝返回可能不全的结果。",
                 details={"reason": str(error)},
             )
-        requirements = _requirements(topic, candidates)
-        plan = _plan_side(topic, parsed, image_reads)
-        grade = _project_grade(candidates)
-        thickness: dict[str, tuple[float, float, int, str]] = {}
-        if any(item.scope.size is not None for item in requirements) and topic.size_label == "厚度":
-            try:
-                thickness = _slab_thickness(index, scope)
-            except IncompletePlanIndexError:  # facts that cannot be read whole settle no condition
-                thickness = {}
-        facts = _Facts(thickness, grade)
-        paired = [_pairs_of(requirement, plan, grade) for requirement in requirements]
-        judged = [_judge(requirement, plan, topic, pairs, echoes, facts)
-                  for requirement, pairs, echoes in zip(requirements, paired, _echoes(requirements, paired))]
+        requirements, plan, judged = _judge_topic(topic, parsed, candidates, index, scope, image_reads)
         numbers = _drawing_numbers(drawing_catalog(compiler_outputs_dir), candidates)
         offset = int(parameters.get("offset") or 0)
         limit = int(parameters.get("limit") or ITEMS_MAX)
@@ -2949,6 +2985,50 @@ def make_requirements_against_plan_executor(
     execute_requirements_against_plan.read_only = True  # type: ignore[attr-defined]
     execute_requirements_against_plan.deterministic = True  # type: ignore[attr-defined]
     return execute_requirements_against_plan
+
+
+def _judge_topic(
+    topic: _Topic, parsed: Any, candidates: Sequence[Mapping[str, Any]], index: Any, scope: Any, image_reads: Any | None,
+) -> tuple[list[_Requirement], _PlanSide, list[_Judged]]:
+    requirements = _requirements(topic, candidates)
+    plan = _plan_side(topic, parsed, image_reads)
+    grade = _project_grade(candidates)
+    thickness: dict[str, tuple[float, float, int, str]] = {}
+    if any(item.scope.size is not None for item in requirements) and topic.size_label == "厚度":
+        try:
+            thickness = _slab_thickness(index, scope)
+        except IncompletePlanIndexError:  # facts that cannot be read whole settle no condition
+            thickness = {}
+    facts = _Facts(thickness, grade)
+    paired = [_pairs_of(requirement, plan, grade) for requirement in requirements]
+    judged = [_judge(requirement, plan, topic, pairs, echoes, facts)
+              for requirement, pairs, echoes in zip(requirements, paired, _echoes(requirements, paired))]
+    return requirements, plan, judged
+
+
+def topic_items(
+    parsed: Any, index: Any, scope: Any, *, topics: Sequence[str], image_reads: Any | None = None,
+    compiler_outputs_dir: Any | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Topic → every item as this tool lists it (same order and numbers, no paging), with the plan's pictures
+    left unread (``unchecked``) and whether transcripts are shown; the candidate pool is read once.
+
+    Raises IncompletePlanIndexError when the index cannot be read whole."""
+
+    candidates = _candidates(index, scope)
+    numbers = _drawing_numbers(drawing_catalog(compiler_outputs_dir), candidates)
+    found: dict[str, dict[str, Any]] = {}
+    for key in topics:
+        topic = _TOPICS[key]
+        _requirements_found, plan, judged = _judge_topic(topic, parsed, candidates, index, scope, image_reads)
+        judged = sorted(judged, key=lambda item: _order(item, topic, numbers))
+        found[key] = {
+            "label": topic.label,
+            "items": [_item(entry, number, topic, SAYINGS_MAX, numbers) for number, entry in enumerate(judged, 1)],
+            "unchecked": plan.unchecked,
+            "transcripts_shown": bool(plan.shown),
+        }
+    return found
 
 
 def _drawing_numbers(catalog: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]) -> dict[str, str]:
@@ -2998,4 +3078,5 @@ __all__ = [
     "executors",
     "make_requirements_against_plan_executor",
     "requirements_against_plan_spec",
+    "topic_items",
 ]

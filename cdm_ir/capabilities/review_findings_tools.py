@@ -143,7 +143,7 @@ EVIDENCE_INPUT = {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Ground 图纸事实 fact_ref（带 @修订号），只能抄工具返回值：plan.locate、"
+                "图纸事实 fact_ref（带 @修订号），只能抄工具返回值：plan.locate、"
                 "review.drawing_evidence_for_plan、extract.column_extractor / extract.slab_extractor "
                 "返回的柱、板区格、编号板，或 ui.selection.resolve 的 ground_fact 命中的 preview.fact_ref"
                 "（轴线、标注、平法标注、索引符号、柱表行按它自己的 handle 在所在图上画框，"
@@ -156,7 +156,7 @@ EVIDENCE_INPUT = {
             "description": (
                 "Ledger 对象 stable_key（ui.selection.resolve 的 ledger 命中），只能抄工具返回值；"
                 f"按对象几何在该图上的 CAD handle 画框，定位不到的略去并给出原因；{_LIST_CAP_TEXT}；"
-                "误填的 Ground fact_ref 按 fact_refs 解析"
+                "误填的图纸事实 fact_ref 按 fact_refs 解析"
             ),
         },
         "note": _text(NOTE_MAX, f"图纸侧原文摘录，≤{NOTE_MAX} 字"),
@@ -429,7 +429,7 @@ def make_findings_record_executor(
         summary = (
             f"记录 {len(recorded)} 条问题，拒绝 {len(rejected)} 条，撤回 {len(withdrawn)} 条；"
             f"该方案未撤回问题共 {open_count} 条。{_spread_note(written, catalog)}"
-            "只写审查问题库，不写 Ground。"
+            "只写审查问题库，不写进图纸事实库。"
         )
         if not recorded and not withdrawn:
             return wrap_error(
@@ -1048,7 +1048,7 @@ def _prepare_ref_lists(
     notes: list[str] = []
     if routed:
         notes.append(
-            f"object_refs 里有 {routed} 个 Ground fact_ref，已按 fact_refs 解析；"
+            f"object_refs 里有 {routed} 个图纸事实引用，已按 fact_refs 解析；"
             "ui.selection.resolve 的 ground_fact 命中请把 preview.fact_ref 写进 fact_refs，"
             "只有 ledger 命中的 stable_key 写进 object_refs。"
         )

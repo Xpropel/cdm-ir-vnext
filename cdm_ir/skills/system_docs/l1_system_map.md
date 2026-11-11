@@ -1,5 +1,5 @@
 # Ground
-解析事实。producer 为能力 id 或解析器。只追加。origin 只能是 parser 或 deterministic。
+图纸事实。producer 为能力 id 或解析器。只追加。origin 只能是 parser 或 deterministic。
 
 # Workspace
 可反驳草案。LLM 最多写到这里。

@@ -971,7 +971,7 @@ class RegistryAndRuntimeTests(ReviewFixture):
             "有 plan.consistency_scan 时先用它取候选", "没有这个工具或它没覆盖的，照样逐类查",
             "每张图各写一项", "同一参数（温度、时间、厚度、比例、人数）在各节取值不同", "表格分项与合计复算",
             "占位名称", "模板残留", "“全面审查”", "按主题逐个核对", "已翻过的页不要重翻",
-            "先 review.findings.record 落库，再 ui.reveal_findings 上图",
+            "先 review.findings.record 落库；全部记完、上图之前调一次 review.findings.pending", "再 ui.reveal_findings 上图",
         ):
             self.assertIn(phrase, flow)
         head = flow.split("\n1) ", 1)[0]
@@ -1006,7 +1006,8 @@ class RegistryAndRuntimeTests(ReviewFixture):
             self.assertIn(category, record.split("上限：", 1)[0])
         for phrase in (
             "同一对象、同一适用小节", "某种基础形式或某类构件小节下的条款不套用到别的基础、底板或构件",
-            "“口径未声明”（scope_mismatch）",
+            "温度限值先分对象（室外气温、围挡内、入模、混凝土表面或内部、温差）",
+            "带“不能满足即增设覆盖或加热”的是环境条件，对象不同不记矛盾", "“口径未声明”（scope_mismatch）",
             "“依据不足、需复核”（needs_confirmation）", "critical 只给结构安全、强度或抗渗等级低于设计要求的问题",
         ):
             self.assertIn(phrase, record)
@@ -1016,6 +1017,9 @@ class RegistryAndRuntimeTests(ReviewFixture):
         self.assertIn("critical=严重、high=高、medium=中、low=低", load_l2_hint("review.findings.list"))
         hints = load_l2_hint("review.full_plan_against_drawings") + record
         for word in ("某工程", "条形基础", "筏板属大体积", "高层", "校内", "1.3 强度等级表"):
+            self.assertNotIn(word, hints, word)
+        self.assertIn("审查以图纸事实为准，方案里的说法逐条核对", hints)
+        for word in ("Ground 为事实源", "待核声明", "Ground 事实", "Ground 里", "不是 Ground"):
             self.assertNotIn(word, hints, word)
 
     def test_review_flow_sends_possible_picture_content_to_needs_confirmation(self) -> None:

@@ -86,6 +86,7 @@ export const CONSTITUTION_CAPABILITY_IDS: readonly string[] = [
   'review.drawing_evidence_for_plan',
   'review.member_against_plan',
   'review.requirements_against_plan',
+  'review.findings.pending',
   'plan.annotate_review',
   'review.findings.record',
   'review.findings.list',

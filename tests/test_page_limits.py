@@ -890,10 +890,10 @@ class DrawingPageLimitTests(unittest.TestCase):
         self.assertEqual((output["emitted_fact_refs"], output["data"]["emitted_fact_refs"]), (listed, listed))
         self.assertEqual(output["counts"], {"returned": LISTED_FACT_REFS, "truncated": True, "total": total})
         self.assertEqual(output["data"]["emitted_fact_ref_count"], total)
-        self.assertTrue(output["summary"].startswith(f"已发布 {total} 个 Ground 事实，其中图纸候选 {total} 条"))
+        self.assertTrue(output["summary"].startswith(f"已发布 {total} 条图纸事实，其中图纸候选 {total} 条"))
         self.assertTrue(
             output["summary"].endswith(
-                f"fact_ref 只列出 {LISTED_FACT_REFS} 个，其余都已在 Ground 中，可用 ground.query 查询。",
+                f"fact_ref 只列出 {LISTED_FACT_REFS} 个，其余都已在图纸事实里，可用 ground.query 查询。",
             ),
             output["summary"],
         )

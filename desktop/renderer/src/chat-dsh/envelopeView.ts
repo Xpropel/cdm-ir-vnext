@@ -1534,6 +1534,7 @@ const TOOL_TITLES: Readonly<Record<string, string>> = {
   "review.requirements_against_plan": "图纸要求对方案",
   "review.findings.record": "记录审查问题",
   "review.findings.list": "审查问题列表",
+  "review.findings.pending": "待记问题清单",
   "ui.catalog.documents": "已上传资料",
   "ui.catalog.sheets": "图纸清单",
   "ui.catalog.regions": "图纸区域",

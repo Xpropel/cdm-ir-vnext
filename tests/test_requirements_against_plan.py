@@ -7,9 +7,11 @@ quantity in the same sentence, another member's value, a fallback default, a con
 pipe's chair, an old class name). Then, rule by rule with at least three of each kind: every clause keeps its
 own scope and a line going on from the one before takes that one's subject; a grade bound to members is
 answered by a sentence binding them, a material list or a legend settles nothing; one agreement does not hide
-another place, an added condition or an unnamed part; a drawing condition is tried against the extracted
-members and the seismic grade, and a template sheet's note waits for applicability. Then: the length a seismic
-grade gives the beam ends and plan values for other grades; a stored picture transcript and transcripts
+another place, an added condition or an unnamed part; a plan default (设计未注明时…) yields to the drawing's
+value, shown for review where it differs and never as unwritten; a drawing condition is tried against the
+extracted members and the seismic grade, and a template sheet's note waits for applicability. Then: the length a
+seismic grade gives the beam ends and plan values for other grades; bar counts and diameters written in words;
+a stored picture transcript and transcripts
 switched off; drawing values that disagree; paging, the response budget and input checks; and the
 registration in catalog, constitution, DSH, renderer and the review flow.
 
@@ -318,6 +320,9 @@ class Rule(NamedTuple):
 SPLIT = "基础、外墙等与土壤接触处混凝土抗渗等级P8，顶板、梁混凝土抗渗等级P6。"
 LEAD, GOES_ON = "受拉钢筋绑扎搭接长度为1.2laE,", "且不应小于300mm。"
 LABELLED = "楼梯间设构造柱,截面240x240,集水坑:抗渗等级P8。"
+OPENING_BARS = "洞口两侧各设2Φ14补强钢筋。"
+DEFAULT_BARS = "设计未注明时,洞口两侧各配置2根直径不小于12mm的补强钢筋。"
+COVER_BY_ENV = ("环境类别为一类时,板的混凝土保护层厚度为15mm。", "环境类别为二a时,板的混凝土保护层厚度为20mm。")
 THICK_RAFT = "厚度大于1500mm的底板上层钢筋采用角钢支架。"
 NOTHING = ("钢筋进场应验收。",)
 HELD_BACK = (STATED_SAME, NOT_APPLICABLE)
@@ -376,6 +381,23 @@ RULES = (
          ("人防区筏板混凝土强度等级为C30。",), "混凝土强度等级", "", STATED_SAME),
     Rule("agreement", "默认规定的条件不算另设", "opening_reinforcement", notes("洞口补强筋净距30mm。"),
          ("设计未注明时,边长大于300mm小于1000mm的洞口补强钢筋之间的净距为30mm。",), "补强筋净距", "", STATED_SAME),
+    # ----- a plan default (设计未注明时…) yields to the drawing's value: shown for review where it differs
+    Rule("defaults", "默认补强筋与图纸注明不同", "opening_reinforcement", notes(OPENING_BARS), (DEFAULT_BARS,),
+         "洞口补强钢筋", "", NEEDS_REVIEW),
+    Rule("defaults", "默认保护层与图纸注明不同", "concrete_cover", notes("板的混凝土保护层厚度为15mm。"),
+         ("设计未注明时,板的保护层厚度取20mm。",), "保护层厚度", "", NEEDS_REVIEW),
+    Rule("defaults", "按环境类别的默认值不同", "concrete_cover", notes(*COVER_BY_ENV),
+         ("设计未注明时,一类环境中板的保护层厚度取20mm。",), "保护层厚度", "", NEEDS_REVIEW),
+    Rule("defaults", "默认做法没写构件", "opening_reinforcement", notes("剪力墙洞口两侧暗柱配6Φ16补强钢筋。"),
+         ("设计未注明时,洞口每边配置2根直径不小于12mm的补强钢筋。",), "洞口补强钢筋", "", NOT_MENTIONED),
+    Rule("defaults", "注明处写法不同默认值不掺和", "concrete_cover", notes("板的混凝土保护层厚度为15mm。"),
+         ("板的保护层厚度为20mm。", "设计未注明时,板的保护层厚度取25mm。"), "保护层厚度", "", STATED_DIFFERENT),
+    Rule("defaults", "默认值与图纸相同", "concrete_cover", notes("板的混凝土保护层厚度为15mm。"),
+         ("设计未注明时,板的保护层厚度取15mm。",), "保护层厚度", "", STATED_SAME),
+    Rule("defaults", "注明做法写了默认值不同不算", "opening_reinforcement", notes(OPENING_BARS),
+         (OPENING_BARS, DEFAULT_BARS), "洞口补强钢筋", "", STATED_SAME),
+    Rule("defaults", "默认补强筋与图纸相同", "opening_reinforcement", notes("洞口两侧各设2Φ12补强钢筋。"),
+         ("设计未注明时,洞口两侧各配置2根直径12mm的补强钢筋。",), "洞口补强钢筋", "", STATED_SAME),
     # ----- a drawing condition against the extracted members and grade; a template sheet's note waits
     Rule("applicability", "通用说明方案未写", "rebar_connection",
          [note(1, "夹芯保温外墙板连接节点的钢筋不得采用焊接连接。", "D3", title=TEMPLATE)], NOTHING,
@@ -486,6 +508,21 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
         self.assertEqual((card["section_path"], card["section"]), ("1.1", "1.1一般规定"))
         self.assertEqual(result["refs"]["facts"], [record_id(1)])
 
+    def test_a_plan_default_says_what_it_is(self) -> None:
+        result = run_tool({"topic": "opening_reinforcement"}, drawing=(OPENING_BARS,), plan=plan_docx(DEFAULT_BARS))
+        item = found(result, "洞口补强钢筋")
+        self.assertIn("只有“设计未注明”时的默认做法 2根≥Φ12", item["note"])
+        self.assertIn("图纸注明 2Φ14", item["note"])
+        self.assertNotIn("都没写", item["note"])
+        card = item["plan"][0]
+        self.assertEqual((card["said"], card["tie"], card.get("fallback")), ("2根≥Φ12", "exact", True))
+        self.assertIn("设计未注明时", card["quote"])
+        unbound = run_tool({"topic": "concrete_cover"}, drawing=("梁的混凝土保护层厚度为25mm。",),
+                           plan=plan_docx("设计未注明时,钢筋的保护层厚度取20mm。"))
+        item = found(unbound, "保护层厚度")
+        self.assertEqual((item["verdict"], item["plan"][0]["tie"]), (NOT_MENTIONED, "unbound"), listed(unbound))
+        self.assertIn("只有“设计未注明”时的默认做法 20mm，没写用于哪类构件或部位", item["note"])
+
     def test_seismic_grade_gives_the_beam_end_length(self) -> None:
         result = run_tool({"topic": "seismic_values"}, drawing=("本工程框架抗震等级为三级。",), plan=plan_docx())
         lengths = [item for item in result["data"]["items"] if item["facet"] == "箍筋加密区长度"]
@@ -510,6 +547,21 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
             plan=plan_docx("抗震等级为二~四级时,框架梁箍筋加密区长度取1.5hb且不小于500mm。"),
         )
         self.assertEqual({found(matching, "箍筋加密区长度", shown)["verdict"] for shown in ("1.5hb", "500")}, {STATED_SAME})
+
+    def test_bar_count_and_diameter_in_words(self) -> None:
+        for words, verdict, said in (
+            ("2根直径14mm", STATED_SAME, "2根Φ14"), ("2根直径为14mm", STATED_SAME, "2根Φ14"),
+            ("2根直径不小于14mm", NEEDS_REVIEW, "2根≥Φ14"), ("2根≥14mm", NEEDS_REVIEW, "2根≥Φ14"),
+            ("2根不宜小于Φ14", NEEDS_REVIEW, "2根≥Φ14"), ("2根直径不小于16mm", STATED_DIFFERENT, "2根≥Φ16"),
+            ("3根直径不小于12mm", STATED_DIFFERENT, "3根≥Φ12"), ("2根直径与被截断钢筋相同", NOT_MENTIONED, None),
+        ):
+            with self.subTest(words=words):
+                result = run_tool({"topic": "opening_reinforcement"}, drawing=(OPENING_BARS,),
+                                  plan=plan_docx(f"洞口两侧各配置{words}的补强钢筋。"))
+                item = found(result, "洞口补强钢筋")
+                self.assertEqual(item["verdict"], verdict, listed(result))
+                cards = item.get("plan") or []
+                self.assertEqual(cards[0]["said"] if cards else None, said)
 
     def test_diameter_and_condition_scopes_are_not_compared_across(self) -> None:
         result = run_tool(

@@ -1732,7 +1732,7 @@ class RoutingAndHintTests(ComponentFixture):
         evidence = self.stored_evidence(result)[0]
         self.assertEqual((evidence["fact_refs"], evidence["object_refs"]), ([FACT_BPB01], []))
         self.assertEqual(evidence["boxes"], [RAFT_ON_6DC25])
-        self.assertTrue(any(note.startswith("object_refs 里有 1 个 Ground fact_ref，已按 fact_refs 解析")
+        self.assertTrue(any(note.startswith("object_refs 里有 1 个图纸事实引用，已按 fact_refs 解析")
                             for note in result["warnings"]), result["warnings"])
         self.assertEqual(result["data"]["recorded"][0]["unresolved_refs"], [])
 

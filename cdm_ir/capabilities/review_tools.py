@@ -257,7 +257,7 @@ def make_drawing_evidence_executor(
             return wrap_error(
                 DRAWING_EVIDENCE_CAPABILITY_ID,
                 "precondition_missing",
-                "图纸解析事实不符合统一候选契约。",
+                "图纸事实不符合统一候选契约。",
                 details={"reason": str(error)},
             )
         properties = {
@@ -1339,7 +1339,7 @@ def _summary_text(findings: Sequence[Mapping[str, Any]], returned: int, offset: 
         else f"本轮返回 {returned} 条。"
     )
     return (
-        f"以图纸 Ground 事实审查方案：共 {len(findings)} 条，直接冲突 "
+        f"以图纸事实审查方案：共 {len(findings)} 条，直接冲突 "
         f"{kinds['direct_conflict']}，方案缺失 {kinds['missing_in_plan']}，"
         f"范围待核 {kinds['scope_mismatch']}，模型复核 {counts['model_review']}；"
         + page

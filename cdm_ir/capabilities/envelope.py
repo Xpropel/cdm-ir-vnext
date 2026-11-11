@@ -1539,15 +1539,15 @@ def _refine_query(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
         query = f"『{text}』" if text else "给定条件"
         return wrap_empty(
             "ground.query",
-            f"查过了，没有匹配{query}的 Ground 事实。",
+            f"查过了，没有匹配{query}的图纸事实。",
             data,
             refs=refs,
             warnings=warnings,
         )
     unit_note = "，bbox 单位 mm" if any(item.get("bbox") for item in cards) else ""
-    summary = f"查到 {len(cards)} 条 Ground 事实{unit_note}。"
+    summary = f"查到 {len(cards)} 条图纸事实{unit_note}。"
     if missing:
-        summary = f"查到 {len(cards)} 条，另有 {len(missing)} 个 ref 不在 Ground。"
+        summary = f"查到 {len(cards)} 条，另有 {len(missing)} 个 ref 不在图纸事实里。"
     if skipped:
         return wrap_truncated(
             "ground.query",
@@ -1560,7 +1560,7 @@ def _refine_query(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
     if raw.get("truncated"):
         return wrap_truncated(
             "ground.query",
-            f"查到 {len(cards)} 条 Ground 事实{unit_note}；还有结果未返回，请用更具体的 text 再查。",
+            f"查到 {len(cards)} 条图纸事实{unit_note}；还有结果未返回，请用更具体的 text 再查。",
             data,
             counts=empty_counts(total=None, returned=len(cards), truncated=True),
             refs=refs,
@@ -1600,8 +1600,8 @@ def _refine_expand(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, 
         warnings.append("partial_not_found")
         data["missing_refs"] = missing
     if not cards:
-        return wrap_empty("ground.expand", "没有可展开的 Ground 事实。", data, refs=refs, warnings=warnings)
-    summary = f"展开 {len(cards)} 条 Ground 事实（含 label/text/mark 标量）。"
+        return wrap_empty("ground.expand", "没有可展开的图纸事实。", data, refs=refs, warnings=warnings)
+    summary = f"展开 {len(cards)} 条图纸事实（含 label/text/mark 标量）。"
     if skipped:
         return wrap_truncated(
             "ground.expand",
@@ -2177,11 +2177,11 @@ def _refine_structure_specialist_ground(raw: dict[str, Any]) -> dict[str, Any] |
         return None
     total = max(int(raw.get("emitted_fact_ref_count") or 0), len(listed))
     summary = (
-        f"已发布 {total} 个 Ground 事实，其中图纸候选 {int(raw.get('parsed_count') or 0)} 条"
+        f"已发布 {total} 条图纸事实，其中图纸候选 {int(raw.get('parsed_count') or 0)} 条"
         f"（{int(raw.get('unresolved_count') or 0)} 条需模型复核）。"
     )
     if len(listed) < total:
-        summary += f"fact_ref 只列出 {len(listed)} 个，其余都已在 Ground 中，可用 ground.query 查询。"
+        summary += f"fact_ref 只列出 {len(listed)} 个，其余都已在图纸事实里，可用 ground.query 查询。"
     return wrap_ok(
         "extract.structure_specialist_ground", summary, _generic_data(raw),
         counts=empty_counts(total=total, returned=len(listed), truncated=len(listed) < total),

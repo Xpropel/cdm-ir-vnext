@@ -23,6 +23,8 @@ from cdm_ir.capabilities.paging import (
     REGION_MAX_LIMIT,
     page_policy,
 )
+from cdm_ir.capabilities.findings_pending_tools import executors as findings_pending_executors
+from cdm_ir.capabilities.findings_pending_tools import findings_pending_spec
 from cdm_ir.capabilities.member_plan_tools import executors as member_plan_executors
 from cdm_ir.capabilities.member_plan_tools import member_against_plan_spec
 from cdm_ir.capabilities.plan_consistency_tools import (
@@ -517,6 +519,7 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "review.drawing_evidence_for_plan",
     "review.member_against_plan",
     "review.requirements_against_plan",
+    "review.findings.pending",
     "plan.annotate_review",
     "review.findings.record",
     "review.findings.list",
@@ -610,6 +613,13 @@ def build_full_catalog(
             image_reads=plan_image_reads(assist),
         ),
         **requirement_plan_executors(
+            plan_inbox=plan_inbox,
+            compiler_outputs_dir=compiler_outputs_dir,
+            index=index,
+            image_reads=plan_image_reads(assist),
+        ),
+        **findings_pending_executors(
+            findings_store=findings_store,
             plan_inbox=plan_inbox,
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
@@ -723,6 +733,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((_plan_annotation_spec(review_policy), "llm", True))
     rows.append((_findings_record_spec(review_policy), "llm", True))
     rows.append((_findings_list_spec(page_policy(LIST_LIMIT_MAX)), "llm", True))
+    rows.append((findings_pending_spec(), "llm", True))
     rows.append((_catalog_documents_spec(review_policy), "llm", True))
     rows.append((_plan_locate_spec(page_policy(LOCATE_LIMIT_MAX)), "llm", True))
     rows.append((assist_resolve_spec(), "llm", True))
@@ -737,7 +748,7 @@ def _search_text_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         category="ground_query",
         discipline="common",
         purpose=(
-            "search Ground text and return summaries for closed-set admission; "
+            "search drawing-fact text and return summaries for closed-set admission; "
             "默认只查画布当前的图，drawing_id 可指定别的图（图号如 06/33）或 all 查全项目，"
             "命中带 drawing_id 和图号 formal_number；"
             f"limit 默认且最多 {SEARCH_TEXT_MAX_ITEMS}，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回，"
@@ -770,7 +781,7 @@ def _axis_grid_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="common",
-        purpose="assemble an axis grid from imported Ground facts",
+        purpose="assemble an axis grid from imported drawing facts",
         input_schema=FACT_REFS_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -919,7 +930,7 @@ def _pingfa_beam_mark_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         category="deterministic_extract",
         discipline="structure",
         purpose=(
-            "parse 22G101 drawing beam marks into Ground (not plan-side); no LLM; "
+            "parse 22G101 drawing beam marks into drawing facts (not plan-side); no LLM; "
             + IDENTITY_PAGE_NOTE
         ),
         input_schema=DRAWING_FACT_PAGE_INPUT,
@@ -1135,7 +1146,7 @@ def _measure_spec() -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_compute",
         discipline="common",
-        purpose="measure distance between two Ground facts",
+        purpose="measure distance between two drawing facts",
         input_schema=MEASURE_INPUT,
         output_schema=envelope_output_schema(MEASURE_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -1216,7 +1227,7 @@ def _plan_intake_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         version="1.0.0",
         category="deterministic_extract",
         discipline="common",
-        purpose="parse inbox plan documents into Ground plan facts",
+        purpose="parse inbox plan documents into plan facts",
         input_schema=PLAN_INTAKE_INPUT,
         output_schema=envelope_output_schema(EXTRACT_DATA_PROPERTIES),
         scopes=ALL_SCOPE_FIELDS,
@@ -1389,7 +1400,7 @@ def _findings_record_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         purpose=(
             "记录模型审查方案得出的问题，每条必须带方案原文引用和图纸证据"
             "（图号 + CAD handle / fact_ref / object_ref）；"
-            "只写审查问题库，不写 Ground。上限：findings≤20 条，withdraw_finding_ids≤20 条；"
+            "只写审查问题库，不写进图纸事实库。上限：findings≤20 条，withdraw_finding_ids≤20 条；"
             "title≤60 字，label≤16 字，reason≤400 字，suggestion≤200 字，quote≤200 字，"
             "note≤120 字；evidence 1～6 项（仅 plan_internal 可省略），"
             "每项 handles、fact_refs、object_refs 去重后各只解析前 12 个"
