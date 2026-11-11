@@ -18,8 +18,14 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from jsonschema import Draft202012Validator
+
 from cdm_ir.capabilities.catalog import SEARCH_TEXT_INPUT
-from cdm_ir.capabilities.extract_tools import SEARCH_ALL_DRAWINGS, make_search_text_executor
+from cdm_ir.capabilities.extract_tools import (
+    SEARCH_ALL_DRAWINGS,
+    _collect_axis_sources,
+    make_search_text_executor,
+)
 from cdm_ir.capabilities.intake_tools import NullIntakeCatalogPort
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.capabilities.runtime import FORBIDDEN_PARAMETER_KEYS
@@ -57,12 +63,23 @@ FACTS = {
     "claim_project": ("plan_structure_claim", None, {"text": "方案：C35 抗渗混凝土"}),
     "column_mark_06": ("cad_text", D06, {"text": "KZ-10 600x600 配筋率1.2%"}),
 }
+# Marks glued to Chinese, one character longer or shorter, letters running into digits;
+# CAD handles and hashes, which search text also holds.
+BOUNDARY_FACTS = {
+    "column_glued": ("cad_text", D06, {"text": "柱KZ-1详图"}),
+    "column_longer": ("cad_text", D06, {"text": "KZ-10"}),
+    "beam": ("cad_text", D06, {"text": "KL2(1) 300x600"}),
+    "roof_beam": ("cad_text", D06, {"text": "WKL5"}),
+    "grade": ("cad_text", D06, {"handle": "B4C35", "text": "C35P6"}),
+    "grade_glued": ("cad_text", D06, {"text": "C35混凝土"}),
+    "handles": ("cad_geometry_profile", D06, {"handles": ["35C35", "B4C35"], "ref": "evidence:17c35bc02706d5529da23bfc"}),
+}
 
 
-def seed_project(root: Path) -> tuple[ProjectRuntime, dict[str, str]]:
+def seed_project(root: Path, facts=FACTS) -> tuple[ProjectRuntime, dict[str, str]]:
     runtime = ProjectRuntime.initialize(root, PROJECT)
     refs: dict[str, str] = {}
-    for name, (kind, drawing_ref, value) in FACTS.items():
+    for name, (kind, drawing_ref, value) in facts.items():
         record = runtime.ground.append(GroundFact(
             stable_key=f"ground.scope-test:{name}",
             scope=RecordScope(project_ref=PROJECT, drawing_ref=drawing_ref),
@@ -83,11 +100,13 @@ def write_catalog(outputs: Path) -> None:
 
 
 class GroundFixture(unittest.TestCase):
+    facts = FACTS
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="search-scope-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.runtime, refs = seed_project(self.root / "project")
+        self.runtime, refs = seed_project(self.root / "project", self.facts)
         self.index = self.runtime.ground_index()
         self.names = {ref: name for name, ref in refs.items()}
 
@@ -97,10 +116,11 @@ class GroundFixture(unittest.TestCase):
 
 class DrawingKeyTests(unittest.TestCase):
     def test_one_spelling_for_scopes_and_one_key_for_comparing(self) -> None:
-        for raw in (D06, f"drawing:{D06}", f" drawing:{D06} ", f" {D06}"):
+        for raw in (D06, f"drawing:{D06}", f" drawing:{D06} ", f" {D06}", f"Drawing:{D06}", "DRAWING:６Ｄ８Ｄ４"):
             self.assertEqual(drawing_key(raw), D06, raw)
             self.assertEqual(canonical_drawing_ref(raw), f"drawing:{D06}", raw)
-        for raw in (None, "", "  ", "drawing:", True, ["x"]):
+        self.assertEqual(drawing_key("6／33"), "6/33")
+        for raw in (None, "", "  ", "\u3000", "drawing:", "Drawing: ", True, ["x"]):
             self.assertIsNone(drawing_key(raw), raw)
             self.assertIsNone(canonical_drawing_ref(raw), raw)
 
@@ -184,6 +204,36 @@ class IndexDrawingFilterTests(GroundFixture):
         self.assertEqual(len({row["record_id"] for row in rows}), 4)
 
 
+class SubstringBoundaryTests(GroundFixture):
+    facts = BOUNDARY_FACTS
+
+    def search(self, text: str, limit: int = 20) -> set[str]:
+        return self.found(self.index.search(text, project_ref=PROJECT, substring=True, limit=limit))
+
+    def test_only_a_character_of_the_same_kind_runs_on(self) -> None:
+        cases = {
+            "KZ-1": {"column_glued"},
+            "kz-1": {"column_glued"},
+            "Z-1": set(),
+            "KZ-10": {"column_longer"},
+            "KL": {"beam"},
+            "C35": {"grade", "grade_glued"},
+            "35": {"grade"},
+        }
+        for text, names in cases.items():
+            with self.subTest(text):
+                self.assertEqual(self.search(text), names)
+
+    def test_handles_and_hashes_are_not_searched_inside(self) -> None:
+        self.assertNotIn("handles", self.search("C35"))
+        self.assertEqual(self.search("17c35"), set())
+        self.assertEqual(self.search("B4C35"), {"grade", "handles"})
+
+    def test_the_limit_holds_when_substring_hits_follow_token_hits(self) -> None:
+        self.assertEqual(self.search("KZ"), {"column_glued", "column_longer"})
+        self.assertEqual(len(self.index.search("KZ", project_ref=PROJECT, substring=True, limit=1)), 1)
+
+
 class SearchExecutorTests(GroundFixture):
     def setUp(self) -> None:
         super().setUp()
@@ -221,11 +271,15 @@ class SearchExecutorTests(GroundFixture):
         self.assertIn(f"drawing_id: {SEARCH_ALL_DRAWINGS}", output["summary"])
 
     def test_drawing_id_names_another_drawing_or_the_project(self) -> None:
-        for token in ("01/33", "1/33", D01, f"drawing:{D01}", D01.lower()):
+        self.assertEqual(self.names_of(self.search("C35", drawing_id="01/33")), {"candidate_01"})
+        for token, drawing, number in (
+            ("01/33", D01, "01/33"), ("1/33", D01, "01/33"), (D01, D01, "01/33"), (f"drawing:{D01}", D01, "01/33"),
+            (D06.lower(), D06, "06/33"), (f"Drawing:{D06}", D06, "06/33"), ("6／33", D06, "06/33"),
+            ("０６/３３", D06, "06/33"),
+        ):
             with self.subTest(token):
-                output = self.search("C35", drawing_id=token)
-                self.assertEqual(self.names_of(output), {"candidate_01"})
-                self.assertEqual(output["data"]["searched"]["formal_number"], "01/33")
+                searched = self.search("C35", drawing_id=token)["data"]["searched"]
+                self.assertEqual((searched["drawing_id"], searched["formal_number"]), (drawing, number))
         whole = self.search("C35", drawing_id="ALL")
         self.assertEqual(
             self.names_of(whole), {"candidate_06_bare", "column_06_prefixed", "candidate_01", "claim_project"},
@@ -270,13 +324,32 @@ class SearchExecutorTests(GroundFixture):
         self.assertNotIn("drawing_id", FORBIDDEN_PARAMETER_KEYS)
         self.assertNotIn("drawing_id", ALL_SCOPE_FIELDS)
         self.assertIn("drawing_id", spec.purpose)
+        validator = Draft202012Validator(spec.input_schema)
+        self.assertTrue(validator.is_valid({"text": "C35", "drawing_id": " 06/33"}))
+        for blank in (" ", "\t", "\u3000"):
+            self.assertFalse(validator.is_valid({"text": "C35", "drawing_id": blank}), repr(blank))
 
     def test_the_hint_says_what_is_searched_by_default(self) -> None:
         hint = load_l2_hint("ground.search_text")
         self.assertTrue(hint.startswith("# when_to_use"))
         self.assertIn("# do_not", hint)
-        for phrase in ("画布当前", "drawing_id", "06/33", "all", "formal_number", "最多 20", "不分页"):
+        for phrase in ("画布当前", "drawing_id", "06/33", "all", "formal_number", "最多 20", "不分页", "ui.show_sheet"):
             self.assertIn(phrase, hint)
+
+
+class AxisSourceTests(unittest.TestCase):
+    def test_named_refs_are_kept_to_the_project_not_to_the_drawing(self) -> None:
+        records = {
+            "ours": {"fact_kind": "axis_source", "scope": {"project_ref": PROJECT, "drawing_ref": D01}, "value": {"label": "A"}},
+            "theirs": {"fact_kind": "axis_source", "scope": {"project_ref": "project:other"}, "value": {"label": "B"}},
+        }
+        index = SimpleNamespace(get_many=lambda refs: [records.get(ref) for ref in refs])
+        context = SimpleNamespace(
+            scope=SESSION_SCOPE, read_scope=RecordScope(project_ref=PROJECT, drawing_ref=f"drawing:{D06}"),
+            allowed_fact_refs=(),
+        )
+        sources, truncated = _collect_axis_sources({"fact_refs": ["ours", "theirs"]}, context, index)
+        self.assertEqual(([item["source_ref"] for item in sources], truncated), (["ours"], False))
 
 
 class Canvas:
@@ -349,6 +422,8 @@ class BridgeReadScopeTests(GroundFixture):
         self.assertEqual(output["data"]["searched"]["drawing_id"], D06)
         other = self.invoke(hub, "ground.search_text", {"text": "C35", "drawing_id": D01})
         self.assertEqual({self.names[ref] for ref in other["refs"]["facts"]}, {"candidate_01"})
+        blank = self.invoke(hub, "ground.search_text", {"text": "C35", "drawing_id": " "})
+        self.assertEqual(blank["error"]["code"], "invalid_args")
 
     def test_the_same_search_on_another_drawing_is_not_a_repeat(self) -> None:
         canvas = Canvas(D06)
@@ -375,6 +450,15 @@ class BridgeReadScopeTests(GroundFixture):
         output = self.invoke(self.hub(self.registry(), Canvas(D04)), "extract.axis_grid", {})
         self.assertEqual(output["status"], "empty", output)
         self.assertEqual(output["refs"]["facts"], [])
+
+    def test_axis_grid_writes_no_grid_of_no_axes(self) -> None:
+        registry = self.registry()
+        self.invoke(self.hub(registry, Canvas(D06)), "extract.axis_grid", {})
+        # That grid is stamped with the session drawing, 04/33, and names no axis label itself.
+        output = self.invoke(self.hub(registry, Canvas(D04)), "extract.axis_grid", {})
+        self.assertEqual((output["status"], output["refs"]["facts"]), ("empty", []))
+        grids = self.runtime.ground_index().query(project_ref=PROJECT, fact_kinds=("axis_grid",), limit=10)
+        self.assertEqual(len(grids), 1)
 
 
 if __name__ == "__main__":

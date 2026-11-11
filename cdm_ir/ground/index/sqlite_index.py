@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -30,6 +31,8 @@ _FACT_COLUMNS = (
     "availability", "coordinate_system_ref", "unit", "evidence_class", "title",
 )
 _ATTRIBUTION_BATCH_MAX = 1000
+_ASCII_ALNUM = re.compile(r"[0-9A-Za-z]")
+_HEX_RUN = re.compile(r"[0-9A-Fa-f]+")
 
 
 def drawing_key(value: Any) -> str | None:
@@ -37,12 +40,14 @@ def drawing_key(value: Any) -> str | None:
 
     Scopes are written ``drawing:<id>`` (``canonical_drawing_ref``) but Ground
     also holds facts scoped with the bare id, so drawings are compared by this.
+    The text is NFKC-folded first (``6／33`` is ``6/33``) and the prefix may be
+    in any case.
     """
 
     if not isinstance(value, (str, int)) or isinstance(value, bool):
         return None
-    text = str(value).strip()
-    if text.startswith(DRAWING_REF_PREFIX):
+    text = unicodedata.normalize("NFKC", str(value)).strip()
+    if text[:len(DRAWING_REF_PREFIX)].casefold() == DRAWING_REF_PREFIX:
         text = text[len(DRAWING_REF_PREFIX):].strip()
     return text or None
 
@@ -526,8 +531,12 @@ class GroundIndex:
         ``substring`` follows the token matches with facts holding ``text``
         inside a longer token: the tokenizer keeps a CJK run together with the
         letters and digits glued to it, so ``抗渗`` alone misses ``抗渗等级P6``.
-        ASCII letters and digits next to the text still reject a hit, so
-        ``KZ-1`` does not find ``KZ-10``.
+        A hit is rejected where the text ends in an ASCII digit and a digit
+        follows, or ends in a letter and a letter follows; likewise at its
+        start. So ``KZ-1`` does not find ``KZ-10`` and ``Z-1`` does not find
+        ``KZ-1``, while ``KL`` finds ``KL2(1)`` and ``C35`` finds ``C35P6``.
+        Nor is a hit one that is glued into a run of hex digits, so ``C35``
+        does not find the CAD handle ``B4C35``.
         """
 
         if not text.strip():
@@ -842,9 +851,11 @@ def _substring_matches(
 ) -> Iterator[dict[str, Any]]:
     """Facts not in ``seen`` whose search text holds ``text`` (see ``GroundIndex.search``)."""
 
-    head = r"(?<![0-9A-Za-z])" if re.match(r"[0-9A-Za-z]", text) else ""
-    tail = r"(?![0-9A-Za-z])" if re.search(r"[0-9A-Za-z]$", text) else ""
-    pattern = re.compile(head + re.escape(text) + tail, re.IGNORECASE)
+    head, tail = _same_class(text[:1]), _same_class(text[-1:])
+    pattern = re.compile(
+        (f"(?<![{head}])" if head else "") + re.escape(text) + (f"(?![{tail}])" if tail else ""),
+        re.IGNORECASE,
+    )
     escaped = re.sub(r"([\\%_])", r"\\\1", text)
     rows = connection.execute(
         columns + ", fact_search.search_text" + source
@@ -853,8 +864,36 @@ def _substring_matches(
         [f"%{escaped}%", *values],
     )
     for row in rows:
-        if str(row[0]) not in seen and pattern.search(str(row[-1] or "")):
+        if str(row[0]) not in seen and _found(pattern, str(row[-1] or "")):
             yield _metadata(row[:-1])
+
+
+def _same_class(char: str) -> str:
+    """Regex class of ``char`` when it is an ASCII digit or letter, else ''."""
+
+    if "0" <= char <= "9":
+        return "0-9"
+    if char.isascii() and char.isalpha():
+        return "A-Za-z"
+    return ""
+
+
+def _found(pattern: re.Pattern[str], text: str) -> bool:
+    """Whether ``pattern`` matches ``text`` other than glued into a run of hex digits.
+
+    Search text holds CAD handles and hashes (``B4C35``, ``17c35bc0…``) that a
+    query mixing letters and digits, such as ``C35``, would otherwise land inside.
+    """
+
+    for match in pattern.finditer(text):
+        start, end = match.span()
+        while start and _ASCII_ALNUM.match(text, start - 1):
+            start -= 1
+        while _ASCII_ALNUM.match(text, end):
+            end += 1
+        if (start, end) == match.span() or not _HEX_RUN.fullmatch(text, start, end):
+            return True
+    return False
 
 
 def _index_fields(

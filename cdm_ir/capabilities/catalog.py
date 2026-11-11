@@ -207,7 +207,7 @@ SEARCH_TEXT_INPUT = {
             "description": f"最多 {SEARCH_TEXT_MAX_ITEMS} 条，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回",
         },
         "drawing_id": {
-            "type": "string", "minLength": 1, "maxLength": 40,
+            "type": "string", "minLength": 1, "maxLength": 40, "pattern": "\\S",
             "description": "查哪张图：正式图号（如 06/33）或图纸 id；all 查全项目。缺省查画布当前的图",
         },
     },

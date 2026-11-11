@@ -129,19 +129,19 @@ def make_search_text_executor(
         limit = min(requested, SEARCH_TEXT_MAX_ITEMS)
         scope = _read_scope(context)
         catalog = drawing_catalog(compiler_outputs_dir)
-        token = str(parameters.get("drawing_id") or "").strip()
-        if token.casefold() == SEARCH_ALL_DRAWINGS:
+        token = drawing_key(parameters.get("drawing_id"))
+        if token is None:
+            drawing = drawing_key(scope.drawing_ref) if scope else None
+        elif token.casefold() == SEARCH_ALL_DRAWINGS:
             drawing = None
-        elif token:
+        else:
             drawing = resolve_drawing_id(catalog, token)
             if drawing is None and catalog:
                 return wrap_error(
                     "ground.search_text", "not_found", f"未知图纸：{token}。",
                     recovery_hint=f"drawing_id 传正式图号（如 06/33）或图纸 id；查全项目传 {SEARCH_ALL_DRAWINGS}。",
                 )
-            drawing = drawing or drawing_key(token)
-        else:
-            drawing = drawing_key(scope.drawing_ref) if scope else None
+            drawing = drawing or token
         rows = index.search(
             text,
             project_ref=scope.project_ref if scope else None,
@@ -278,19 +278,16 @@ def make_axis_grid_executor(
             sources, source_truncated = _collect_axis_sources(parameters, context, index)
             base_warnings = ["axis_source_query_truncated"] if source_truncated else []
         if not _has_axis_grid_source(sources):
-            return {
-                "emitted_fact_refs": [],
-                "labels": [],
-                "count": 0,
-                "warnings": list(base_warnings),
-                "missing_source": "axis_family",
-                "recovery_hint": AXIS_EMPTY_RECOVERY,
-            }
+            return _no_axes(base_warnings)
         if writer is None:
             raise RuntimeError("Ground writer is absent for extract.axis_grid")
         from cdm_ir.capabilities.intake_tools import _append_facts
 
         assembled = assemble_axis_grid(sources)
+        if not assembled["count"]:
+            # Axis-family facts without one axis label (an earlier axis_grid): a grid
+            # of 0 axes would only replace the project's latest real one.
+            return _no_axes(base_warnings)
         source_refs = tuple(item["source_ref"] for item in sources)
         revision_hash = _aggregate_source_revision(sources)
         scope = _context_scope(context) or _record_scope(sources[0]["record"])
@@ -659,6 +656,17 @@ def _axis_member_summary(member: Mapping[str, Any]) -> dict[str, Any]:
     if member.get("cad_entity"):
         summary["cad_entity"] = member["cad_entity"]
     return summary
+
+
+def _no_axes(warnings: list[str]) -> dict[str, Any]:
+    return {
+        "emitted_fact_refs": [],
+        "labels": [],
+        "count": 0,
+        "warnings": list(warnings),
+        "missing_source": "axis_family",
+        "recovery_hint": AXIS_EMPTY_RECOVERY,
+    }
 
 
 def _has_axis_grid_source(sources: list[dict[str, Any]]) -> bool:
