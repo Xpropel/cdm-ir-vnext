@@ -735,7 +735,7 @@ class DocumentsAndLocateTests(ReviewFixture):
         self.assertEqual(mixed["status"], "ok")
         self.assertEqual({item["drawing_id"] for item in mixed["data"]["candidates"]}, {"6D8D4"})
         self.assertEqual(mixed["warnings"], [
-            "drawing_ids 里的 99/33 不是本项目已知的图纸，没有按它筛到候选；请用正式图号（如 06/33）或候选卡片的 drawing_id。",
+            "drawing_ids 里的 99/33 不是本项目已知的图纸，没有按它筛到候选；请用正式图号（如 03/12）或候选卡片的 drawing_id。",
         ])
         only_unknown = locate(self.outputs, "7A1B2")
         self.assertEqual(only_unknown["status"], "empty")

@@ -26,6 +26,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from difflib import SequenceMatcher
 from typing import Any
 
 from cdm_ir.llm.assist.contract import (
@@ -48,7 +49,7 @@ THINKING = "max"
 MIN_AGREEMENT = 0.8
 # The rules ``cross_checked`` compares two reads by; a transcript compared by other rules is
 # compared again (both reads come from the runner's cache).
-CHECK_VERSION = "xc-2"
+CHECK_VERSION = "xc-3"
 IMAGE_ALIAS = "i1"
 IMAGE_KINDS = ("table", "drawing", "photo", "logo", "other")
 TEXTLESS_KINDS = frozenset({"photo", "logo"})
@@ -60,15 +61,18 @@ MAX_LINE_CHARS = 400
 _UNCERTAIN_RE = re.compile(r"^(?:r([1-9][0-9]{0,2})c([1-9][0-9]{0,1})|t([1-9][0-9]{0,2}))$")
 _BLANKS_RE = re.compile(r"[ \t\u3000]+")
 # Comparison keys keep every mark that can change what a cell says (± % @ # / ~ ≥ …); only
-# separators are dropped, and these marks count only in the place they mean something.
+# separators and blanks are dropped, and these marks count only in the place they mean something.
 _MINUS = frozenset("-\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63")  # next to a digit
-_NUMBER_MARKS = frozenset(".,:")  # between two digits
+_NUMBER_MARKS = frozenset(".:")  # between two digits
 _COMPARISONS = frozenset("<>")  # before a digit, "=", "." or a minus; else book-title marks
 _SEPARATORS = frozenset(
     ",;!?'\"()[]{}_"
     "、。，；：！？…‥·•‧"
     "‘’“”「」『』《》〈〉【】〔〕〖〗"
 )
+# What separators and blanks stand between two digits as, however written: "1、2号楼" is not
+# "12号楼", nor "Φ8@100(2)" "Φ8@1002".
+_DIGIT_GAP = ","
 
 INSTRUCTIONS = (
     "附图 i1 是一份施工方案（Word 文档）里嵌入的一张图片。按图片上实际看得到的内容逐字转写；"
@@ -195,26 +199,29 @@ def cross_checked(
     "rule"}`` (``"shapes_differ": true`` when the tables do).
 
     A cell or line agrees when the second read gives the same text, width, case, blanks and
-    separators aside (``_key``: signs, ``%``, ``@``, ``#``, ``±`` and a mark between two
-    digits count: -0.050 is not 0.050, 7.750 is not 7750). Tables are compared cell by cell
-    once trailing empty rows and columns are cut; tables of another shape agree nowhere and
-    leave every place uncertain. Lines are compared as a multiset. In doubt: the places that
-    do not agree, the cells only the second read wrote, and what the second read put in its
-    own ``uncertain``; every place when the reads agree on fewer than ``MIN_AGREEMENT`` of the
-    places either wrote. ``illegible`` when either read says so.
+    separators aside (``_key``: signs, ``%``, ``@``, ``#``, ``±`` and what stands between two
+    digits count: -0.050 is not 0.050, 7.750 is not 7750, 1、2 is not 12). Tables are
+    compared cell by cell once trailing empty rows and columns are cut; tables as wide but
+    with rows one read has and the other not are lined up row by row first (``_lined_up``);
+    tables of another width, or a table against none, agree nowhere and leave every place
+    uncertain. Lines are compared as a multiset. In doubt: the places that do not agree, the
+    cells only the second read wrote, what the second read put in its own ``uncertain``, and
+    the row just below rows only one read has; every place when the reads agree on fewer
+    than ``MIN_AGREEMENT`` of the places either wrote. ``illegible`` when either read says so.
     """
 
     rows, others = _trimmed(first.get("rows")), _trimmed(second.get("rows"))
     tables = bool(rows or others)
-    same = tables and [len(row) for row in rows] == [len(row) for row in others]
-    agreed: set[str] = set()
-    if same:
-        agreed = {
-            cell_ref(r, c)
-            for r, (row, other) in enumerate(zip(rows, others), start=1)
-            for c, (cell, read) in enumerate(zip(row, other), start=1)
-            if _key(cell) and _key(cell) == _key(read)
-        }
+    same = bool(rows) and len(rows) == len(others) and len(rows[0]) == len(others[0])
+    lined = _lined_up(rows, others)
+    pairs, below = lined if lined is not None else ([], set())
+    compared = [(r, rows[r], others[o]) for r, o in pairs]
+    agreed = {
+        cell_ref(r + 1, c)
+        for r, row, other in compared
+        for c, (cell, read) in enumerate(zip(row, other), start=1)
+        if _key(cell) and _key(cell) == _key(read)
+    }
     pool = Counter(key for key in map(_key, second.get("free_text") or ()) if key)
     for place, key in _written({"free_text": first.get("free_text")}):
         if pool[key] > 0:
@@ -222,16 +229,16 @@ def cross_checked(
             agreed.add(place)
     written = _written(first)
     places = max(len(written), len(_written(second)))
-    whole = (tables and not same) or (places > 0 and len(agreed) < MIN_AGREEMENT * places)
+    whole = lined is None or (places > 0 and len(agreed) < MIN_AGREEMENT * places)
     doubtful = {place for place, _key_text in written if whole or place not in agreed}
-    if same:
-        doubtful |= {
-            cell_ref(r, c)
-            for r, (row, other) in enumerate(zip(rows, others), start=1)
-            for c, (cell, read) in enumerate(zip(row, other), start=1)
-            if not _key(cell) and _key(read)
-        }
-        doubtful |= {place for place in second.get("uncertain") or () if place in _cells(first.get("rows") or ())}
+    doubtful |= {
+        cell_ref(r + 1, c)
+        for r, row, other in compared
+        for c, (cell, read) in enumerate(zip(row, other), start=1)
+        if not _key(cell) and _key(read)
+    }
+    doubtful |= {cell_ref(r + 1, c) for r in below for c, cell in enumerate(rows[r], start=1) if _key(cell)}
+    doubtful |= _cells_doubted(first, second, pairs, same)
     doubtful |= _lines_doubted(first, second)
     uncertain = sorted(set(first.get("uncertain") or ()) | doubtful, key=_place_order)
     check: dict[str, Any] = {
@@ -366,6 +373,54 @@ def _cells(rows: Any) -> set[str]:
     return {cell_ref(r, c) for r, row in enumerate(rows, start=1) for c in range(1, len(row) + 1)}
 
 
+def _lined_up(rows: list[list[str]], others: list[list[str]]) -> tuple[list[tuple[int, int]], set[int]] | None:
+    """The (first, second) read rows compared cell by cell, 0-based, and the first read's
+    rows just below rows only one read has, whose cells merged from above may differ.
+
+    Tables of one shape pair row for row. Tables as wide whose rows differ in number (a note
+    under the table in one read and in the text in the other) are lined up in order: rows
+    alike in every cell pair, and a run of rows unlike in each read pairs row for row when
+    the runs are as long. None when the tables are not as wide or one read has none: a
+    column added or dropped shifts every cell, so no row can be paired.
+    """
+
+    if not rows and not others:
+        return [], set()
+    if not rows or not others or len(rows[0]) != len(others[0]):
+        return None
+    if len(rows) == len(others):
+        return [(r, r) for r in range(len(rows))], set()
+    keys = [tuple(map(_key, row)) for row in rows]
+    other_keys = [tuple(map(_key, row)) for row in others]
+    pairs: list[tuple[int, int]] = []
+    below: set[int] = set()
+    for tag, start, end, other_start, other_end in SequenceMatcher(None, keys, other_keys, autojunk=False).get_opcodes():
+        if tag == "equal" or (tag == "replace" and end - start == other_end - other_start):
+            pairs.extend(zip(range(start, end), range(other_start, other_end)))
+        elif end < len(rows):
+            below.add(end)
+    return pairs, below
+
+
+def _cells_doubted(
+    first: Mapping[str, Any], second: Mapping[str, Any], pairs: list[tuple[int, int]], same: bool,
+) -> set[str]:
+    """The first read's cells the second read put in ``uncertain``: the same cell when the
+    tables are of one shape, else that cell of the row it is lined up with."""
+
+    cells = _cells(first.get("rows") or ())
+    row_of = {other + 1: row + 1 for row, other in pairs}
+    doubted: set[str] = set()
+    for place in second.get("uncertain") or ():
+        match = _UNCERTAIN_RE.match(str(place))
+        if match is None or match.group(1) is None:
+            continue
+        row = int(match.group(1)) if same else row_of.get(int(match.group(1)))
+        if row is not None and cell_ref(row, int(match.group(2))) in cells:
+            doubted.add(cell_ref(row, int(match.group(2))))
+    return doubted
+
+
 def _lines_doubted(first: Mapping[str, Any], second: Mapping[str, Any]) -> set[str]:
     """The first read's lines that say what a line the second read put in ``uncertain`` says."""
 
@@ -385,27 +440,44 @@ def _lines_doubted(first: Mapping[str, Any], second: Mapping[str, Any]) -> set[s
 
 
 def _key(text: Any) -> str:
-    """``text`` as two reads are compared: NFKC, case folded, no blanks or separators;
-    minus signs (any dash) next to a digit, ``.,:`` between digits and ``<>`` before a
-    number kept, every other mark kept as is."""
+    """``text`` as two reads are compared: NFKC, case folded; minus signs (any dash) next to
+    a digit, ``.:`` between digits and ``<>`` before a number kept; blanks and separators
+    dropped, save that any run of them between two digits is one ``_DIGIT_GAP``; every other
+    mark kept as is. A mark's neighbours are taken with blanks left out."""
 
-    chars = [char for char in unicodedata.normalize("NFKC", str(text or "")).casefold() if not char.isspace()]
-    kept = []
-    for index, char in enumerate(chars):
-        before = chars[index - 1] if index else ""
-        after = chars[index + 1] if index + 1 < len(chars) else ""
-        if char in _MINUS:
-            if before.isdigit() or after.isdigit():
-                kept.append("-")
-        elif char in _NUMBER_MARKS:
-            if before.isdigit() and after.isdigit():
-                kept.append(char)
-        elif char in _COMPARISONS:
-            if after.isdigit() or (after and after in "=.-"):
-                kept.append(char)
-        elif char not in _SEPARATORS:
-            kept.append(char)
+    chars = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    solid = [char for char in chars if not char.isspace()]
+    kept: list[str] = []
+    gap = False
+    place = 0
+    for char in chars:
+        if char.isspace():
+            gap = True
+            continue
+        before = solid[place - 1] if place else ""
+        after = solid[place + 1] if place + 1 < len(solid) else ""
+        place += 1
+        mark = _mark(char, before, after)
+        if not mark:
+            gap = True
+            continue
+        if gap and kept and kept[-1].isdigit() and mark.isdigit():
+            kept.append(_DIGIT_GAP)
+        kept.append(mark)
+        gap = False
     return "".join(kept)
+
+
+def _mark(char: str, before: str, after: str) -> str:
+    """What ``char`` leaves in a comparison key ("" for nothing), by its neighbours."""
+
+    if char in _MINUS:
+        return "-" if before.isdigit() or after.isdigit() else ""
+    if char in _NUMBER_MARKS:
+        return char if before.isdigit() and after.isdigit() else ""
+    if char in _COMPARISONS:
+        return char if after.isdigit() or after in ("=", ".") or after in _MINUS else ""
+    return "" if char in _SEPARATORS else char
 
 
 __all__ = [

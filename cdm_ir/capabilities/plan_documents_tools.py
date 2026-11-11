@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -47,6 +48,7 @@ from cdm_ir.capabilities.review_tools import (
     _publication_is_active,
 )
 from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL
+from cdm_ir.plan.images import _IMAGE_RELATIONSHIP, _PAGE_PART_TYPES
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.review.evidence_boxes import (
     DrawingInfo,
@@ -233,6 +235,7 @@ def documents_catalog(
             "paragraph_count": _count(value.get("paragraph_count"), stats["paragraph_count"]),
             "table_count": stats["table_count"],
             "image_count": stats["image_count"],
+            "header_footer_image_count": stats["header_footer_image_count"],
             "images_transcribed": False,
             "fact_ref": _fact_ref(fact),
         }
@@ -266,12 +269,14 @@ def document_stats(document: Any) -> dict[str, Any]:
         if cached is not None:
             _STATS_CACHE.move_to_end(key)
             return dict(cached)
+    image_count = _embedded_media_count(document)
     stats: dict[str, Any] = {
         "title": "",
         "section_count": 0,
         "paragraph_count": 0,
         "table_count": 0,
-        "image_count": _embedded_media_count(document),
+        "image_count": image_count,
+        "header_footer_image_count": _page_only_media(document) if image_count else 0,
     }
     try:
         parsed = parse_inbox_document_cached(document)
@@ -304,19 +309,44 @@ def _transcribed_image_count(document: Any, image_reads: Any) -> int:
     return len(_transcribed(parsed, image_reads))
 
 
+def _page_only_media(document: Any) -> int:
+    """Media files only page headers and footers show: outside the body, never transcribed."""
+
+    if document.suffix != ".docx":
+        return 0
+    page: set[str] = set()
+    elsewhere: set[str] = set()
+    try:
+        from docx import Document
+
+        for part in Document(BytesIO(document.data)).part.package.iter_parts():
+            shown = page if str(getattr(part, "content_type", "")).endswith(_PAGE_PART_TYPES) else elsewhere
+            for rel in part.rels.values():
+                if not rel.is_external and str(rel.reltype).endswith(_IMAGE_RELATIONSHIP):
+                    shown.add(str(rel.target_part.partname))
+    except Exception:
+        return 0
+    return len(page - elsewhere)
+
+
 def _pictures_said(plans: Sequence[Mapping[str, Any]]) -> str:
     """The plans' pictures in the summary: those with a transcript under its label, the
-    rest not read."""
+    rest not read; once any has one, those only in page headers and footers apart."""
 
     pictures = sum(int(row.get("image_count") or 0) for row in plans)
     transcribed = sum(int(row.get("transcribed_image_count") or 0) for row in plans)
+    page = sum(int(row.get("header_footer_image_count") or 0) for row in plans)
     if not pictures:
         return ""
     if not transcribed:
         return f"方案图片未转写（共 {pictures} 张），图片内容未核对。"
-    if transcribed >= pictures:
-        return f"方案图片 {pictures} 张都有转写（{TRANSCRIPT_LABEL}）。"
-    return f"方案图片 {pictures} 张，{transcribed} 张有转写（{TRANSCRIPT_LABEL}），其余未转写、内容未核对。"
+    rest = max(pictures - transcribed - page, 0)
+    head = f"方案图片 {pictures} 张（页眉页脚 {page} 张不转写），" if page else f"方案图片 {pictures} 张，"
+    if not rest:
+        if not page:
+            return f"方案图片 {pictures} 张都有转写（{TRANSCRIPT_LABEL}）。"
+        return f"{head}其余 {transcribed} 张都有转写（{TRANSCRIPT_LABEL}）。"
+    return f"{head}{transcribed} 张有转写（{TRANSCRIPT_LABEL}），{rest} 张未转写、内容未核对。"
 
 
 def make_catalog_documents_executor(
@@ -455,7 +485,7 @@ def make_plan_locate_executor(
         unknown = [item for item, resolved in requested.items() if resolved is None and item.upper() not in drawn]
         warnings = [
             f"drawing_ids 里的 {'、'.join(unknown)} 不是本项目已知的图纸，没有按它筛到候选；"
-            "请用正式图号（如 06/33）或候选卡片的 drawing_id。"
+            "请用正式图号（如 03/12）或候选卡片的 drawing_id。"
         ] if unknown else []
         warnings.extend(limit_warnings(
             requested_limit, LOCATE_LIMIT_MAX, paged=False,

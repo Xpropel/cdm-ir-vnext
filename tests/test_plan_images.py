@@ -142,6 +142,7 @@ TINY = png(40, 12, (30, 160, 30))
 CHART = png(360, 300, (30, 30, 200))
 DRAWN_SMALL = png(300, 200, (90, 90, 90))
 PICTURE_GIF = gif(200, 120, (10, 100, 100))
+FOOTER_MARK = png(200, 60, (120, 60, 160))
 
 
 def sha(data: bytes) -> str:
@@ -740,17 +741,24 @@ class TranscriptReadTests(unittest.TestCase):
         output = self.project.documents()
         [plan] = output["data"]["plans"]
         self.assertEqual(
-            (plan["image_count"], plan["transcribed_image_count"], plan["images_transcribed"]), (6, 1, False),
+            (plan["image_count"], plan["header_footer_image_count"], plan["transcribed_image_count"], plan["images_transcribed"]),
+            (6, 0, 1, False),
         )
         self.assertEqual(
             output["summary"],
             "已上传方案 1 份（入库 1 份）：混凝土工程施工方案.docx；图纸集 0 张。"
-            "方案图片 6 张，1 张有转写（图片转写·待核对），其余未转写、内容未核对。",
+            "方案图片 6 张，1 张有转写（图片转写·待核对），5 张未转写、内容未核对。",
         )
         never_checked(self, output)
-        self.assertEqual(
-            _pictures_said([{"image_count": 2, "transcribed_image_count": 2}]), "方案图片 2 张都有转写（图片转写·待核对）。",
-        )
+        said = {
+            (2, 2, 0): "方案图片 2 张都有转写（图片转写·待核对）。",
+            (7, 6, 1): "方案图片 7 张（页眉页脚 1 张不转写），其余 6 张都有转写（图片转写·待核对）。",
+            (7, 5, 1): "方案图片 7 张（页眉页脚 1 张不转写），5 张有转写（图片转写·待核对），1 张未转写、内容未核对。",
+            (7, 0, 1): "方案图片未转写（共 7 张），图片内容未核对。",
+        }
+        for (pictures, transcribed, page), expected in said.items():
+            row = {"image_count": pictures, "transcribed_image_count": transcribed, "header_footer_image_count": page}
+            self.assertEqual(_pictures_said([row]), expected)
         self.assertEqual(_pictures_said([{"image_count": 0}, {"image_count": 0, "transcribed_image_count": 0}]), "")
         spec = next(spec for spec, _d, _e in _catalog_specs() if spec.capability_id == DOCUMENTS_ID)
         self.assertIn(f"方案图片有转写的按转写、标“{TRANSCRIPT_LABEL}”，未转写的内容未核对", spec.purpose)
@@ -758,6 +766,25 @@ class TranscriptReadTests(unittest.TestCase):
         hint = load_l2_hint(DOCUMENTS_ID)
         self.assertIn(f"transcribed_image_count 是 plan.read 会附上转写的图片张数，转写是“{TRANSCRIPT_LABEL}”", hint)
         self.assertIn("其余图片未转写，内容未核对，不得声称读过", hint)
+
+    def test_the_plan_catalog_tells_pictures_only_in_page_headers_and_footers_apart(self) -> None:
+        document = Document()
+        document.sections[0].footer.paragraphs[0].add_run().add_picture(io.BytesIO(FOOTER_MARK), width=Cm(2))
+        document.add_paragraph("混凝土工程施工方案", style="Title")
+        document.add_paragraph(TABLE_INTRO)
+        document.add_picture(io.BytesIO(TABLE), width=Cm(12))
+        data = docx_bytes(document)
+        self.assertEqual([anchor.sha256 for anchor in parse_docx_bytes(data, entry_id=ENTRY).image_anchors], [sha(TABLE)])
+        project = Project(self, data=data)
+        output = project.documents()
+        [plan] = output["data"]["plans"]
+        self.assertEqual((plan["image_count"], plan["header_footer_image_count"], plan["transcribed_image_count"]), (2, 1, 0))
+        self.assertTrue(output["summary"].endswith("。方案图片未转写（共 2 张），图片内容未核对。"), output["summary"])
+        project.store()
+        summary = project.documents()["summary"]
+        self.assertTrue(
+            summary.endswith("。方案图片 2 张（页眉页脚 1 张不转写），其余 1 张都有转写（图片转写·待核对）。"), summary,
+        )
 
     def test_a_paragraph_is_flagged_only_while_a_picture_after_it_has_no_transcript(self) -> None:
         def flagged(output: dict) -> set[str]:
@@ -1023,13 +1050,13 @@ class ReadImagesTests(unittest.TestCase):
     def test_a_transcript_compared_by_older_rules_is_compared_again_from_the_cache(self) -> None:
         project = Project(self, cache=True)
         self.assertEqual(project.read_images(image_id(TABLE))["status"], "ok")
-        project.store(read_check={"reads": 2, "places": 10, "agreed": 10, "all_uncertain": False})
+        project.store(read_check={"reads": 2, "places": 10, "agreed": 10, "all_uncertain": False, "rule": "xc-2"})
         self.assertEqual(project.read()["data"]["reading_coverage"]["embedded_images"], "not_transcribed")
         again = project.read_images(image_id(TABLE))
         self.assertEqual(again["status"], "ok", again)
         self.assertEqual(len(project.provider.calls), 2)
         rules = [record["value"]["transcription"]["read_check"].get("rule") for record in project.stream()]
-        self.assertEqual(rules, [CHECK_VERSION, None, CHECK_VERSION])
+        self.assertEqual(rules, [CHECK_VERSION, "xc-2", CHECK_VERSION])
 
     def test_a_failed_job_cools_down_before_it_is_asked_again(self) -> None:
         wall = [1_000_000.0]
@@ -1089,6 +1116,36 @@ def table_payload(rows: list[list[str]], free_text: tuple[str, ...] = ()) -> dic
     return {"image_kind": "table", "rows": rows, "free_text": list(free_text), "illegible": False, "uncertain": []}
 
 
+# Two reads of one plan's strength table as the model gave them: alike in every cell, but the
+# note under the table is a ninth row in the first and two lines of text in the second.
+STRENGTH_ROWS = [
+    ["结构类别", "", "强度等级", "", "抗渗等级"],
+    ["", "", "砼结构体系", "非结构构件", ""],
+    ["地下构件", "垫层", "C15", "", "±0.0以下P8仅用于电梯基坑处"],
+    ["", "基础", "C35", "", ""],
+    ["上部结构", "基础顶面至标高7.750以下(含标高7.750)", "柱、剪力墙梁板C35", "", ""],
+    ["", "标高7.750以上", "梁板柱C35", "", ""],
+    ["圈梁,过梁,构造柱", "", "", "C25", ""],
+    ["窗台梁,窗台板带", "", "", "C25", ""],
+]
+STRENGTH_FIRST = {
+    "task": "plan.image_transcribe", "kind": "table",
+    "rows": [*STRENGTH_ROWS, [
+        "所有拌制混凝土的水泥,粗细骨料,水及其他的外加剂,必须进行严格的验收.其验收标准应符合<<混凝土结构工程施工质量验收规范>>GB 50204-2015.",
+        "", "", "", "",
+    ]],
+    "free_text": [], "illegible": False, "uncertain": [],
+}
+STRENGTH_SECOND = {
+    "task": "plan.image_transcribe", "kind": "table", "rows": STRENGTH_ROWS,
+    "free_text": [
+        "所有拌制混凝土的水泥,粗细骨料,水及其他的外添加剂,必须进行严格的验收.",
+        "其验收标准应符合<<混凝土结构工程施工质量验收规范>>GB 50204-2015.",
+    ],
+    "illegible": False, "uncertain": ["t1"],
+}
+
+
 class SecondReadTests(unittest.TestCase):
     """A picture with text is read twice; what the two reads do not give alike is uncertain."""
 
@@ -1133,27 +1190,87 @@ class SecondReadTests(unittest.TestCase):
         self.assertEqual(payload["uncertain"], ["t1"])
         self.assertEqual(check, {"reads": 2, "places": 5, "agreed": 4, "all_uncertain": False, "rule": CHECK_VERSION})
 
-    def test_signs_and_marks_that_change_what_a_cell_says_count(self) -> None:
-        differ = [
-            ("-0.050", "0.050"), ("－0.050", "0.050"), ("−0.050", "0.050"), ("±0.000", "0.000"),
-            ("10%", "10"), ("Φ12@200", "Φ12200"), ("3#楼", "3楼"), ("≥C30", "C30"), ("<0.2mm", "0.2mm"),
-            ("1:100", "1100"), ("7.750", "7750"), ("1~3层", "1-3层"),
-        ]
-        alike = [
-            ("−0.050", "-0.050"), ("－0.050", "-0.050"), ("–0.050", "-0.050"), ("构造柱、圈梁", "构造柱,圈梁"),
-            ("《混凝土规范》", "<<混凝土规范>>"), ("自动车间(在建)", "自动车间（在建）"), ("2.配合", "2 配合"),
-            ("Ｃ３０", "C30"), ("北环路——", "北环路"),
-        ]
+    def assert_read_alike(self, differ: list[tuple[str, str]], alike: list[tuple[str, str]]) -> None:
         for pairs, agreed in ((differ, 0), (alike, 1)):
             for first, second in pairs:
                 with self.subTest(first=first, second=second):
                     _payload, check = cross_checked(table_payload([], (first,)), table_payload([], (second,)))
                     self.assertEqual(check["agreed"], agreed)
+                    _payload, check = cross_checked(table_payload([[first]]), table_payload([[second]]))
+                    self.assertEqual(check["agreed"], agreed)
+
+    def test_signs_and_marks_that_change_what_a_cell_says_count(self) -> None:
+        differ = [
+            ("-0.050", "0.050"), ("－0.050", "0.050"), ("−0.050", "0.050"), ("±0.000", "0.000"),
+            ("10%", "10"), ("Φ12@200", "Φ12200"), ("3#楼", "3楼"), ("≥C30", "C30"), ("<0.2mm", "0.2mm"),
+            ("1:100", "1100"), ("7.750", "7750"), ("1~3层", "1-3层"), ("≥600", "600"), ("+0.050", "0.050"),
+            ("<0.2", "0.2"), ("≤0.2", "0.2"), ("<−0.2", "−0.2"), ("1,000", "1000"), ("3~5", "35"), ("1/2", "12"),
+            ("1-1剖面", "11剖面"), ("M7.5", "M75"), ("C30", "C35"),
+        ]
+        alike = [
+            ("−0.050", "-0.050"), ("－0.050", "-0.050"), ("–0.050", "-0.050"), ("- 0.050", "-0.050"),
+            ("构造柱、圈梁", "构造柱,圈梁"), ("《混凝土规范》", "<<混凝土规范>>"), ("自动车间(在建)", "自动车间（在建）"),
+            ("2.配合", "2 配合"), ("GB 50204-2015", "GB50204-2015"), ("Ｃ３０", "C30"), ("1，000", "1,000"),
+            ("50％", "50%"), ("3～5", "3~5"), ("HRB400", "HRB 400"), ("Φ12@200", "φ12@200"), ("北环路——", "北环路"),
+        ]
+        self.assert_read_alike(differ, alike)
+
+    def test_what_stands_between_two_digits_counts_however_written(self) -> None:
+        differ = [
+            ("1、2号楼", "12号楼"), ("1;2", "12"), ("Φ8@100(2)", "Φ8@1002"), ("Φ8@100/200(4)", "Φ8@100/2004"),
+            ("1 2号楼", "12号楼"), ("第1、2、3层", "第123层"), ("1.5", "1,5"), ("1、2", "1.2"), ("1、2", "1-2"),
+        ]
+        alike = [
+            ("1、2号楼", "1,2号楼"), ("1;2", "1、2"), ("Φ8@100(2)", "Φ8@100（2）"), ("Φ8@100(2)", "Φ8@100 (2)"),
+            ("1 000", "1,000"), ("1, 000", "1,000"), ("1. 5", "1.5"), ("2 - 3", "2-3"), ("C 30", "C30"),
+            ("≥ 600", "≥600"), ("No.1", "No1"),
+        ]
+        self.assert_read_alike(differ, alike)
 
     def test_a_cell_only_the_second_read_found_is_uncertain(self) -> None:
         first = table_payload([["A", "B", "C"], ["D", "E", ""]])
         payload, check = cross_checked(first, table_payload([["A", "B", "C"], ["D", "E", "F"]]))
         self.assertEqual((payload["uncertain"], check["all_uncertain"]), (["r2c3"], False))
+
+    def test_a_note_under_the_table_in_one_read_only_leaves_the_rows_alike_agreed(self) -> None:
+        first, second = (assist_tasks.transcript_payload(answer)[0] for answer in (STRENGTH_FIRST, STRENGTH_SECOND))
+        payload, check = cross_checked(first, second)
+        self.assertEqual(
+            check,
+            {"reads": 2, "places": 22, "agreed": 20, "all_uncertain": False, "rule": CHECK_VERSION, "shapes_differ": True},
+        )
+        self.assertEqual(payload["uncertain"], ["r9c1"])
+        payload, check = cross_checked(second, first)
+        self.assertEqual((check["places"], check["agreed"], check["all_uncertain"]), (22, 20, False))
+        self.assertEqual(payload["uncertain"], ["t1", "t2"])
+
+    def test_rows_lined_up_still_differ_by_a_digit_a_sign_or_a_swap(self) -> None:
+        first = assist_tasks.transcript_payload(STRENGTH_FIRST)[0]
+        changes = {
+            (4, 3): "C30", (3, 5): "0.0以下P8仅用于电梯基坑处", (5, 2): "基础顶面至标高7.75以下(含标高7.750)",
+            (6, 3): "梁板柱C35P6",
+        }
+        for (row, column), text in changes.items():
+            rows = [list(cells) for cells in STRENGTH_ROWS]
+            rows[row - 1][column - 1] = text
+            with self.subTest(text=text):
+                payload, check = cross_checked(first, assist_tasks.transcript_payload({**STRENGTH_SECOND, "rows": rows})[0])
+                self.assertEqual((check["agreed"], check["all_uncertain"]), (19, False))
+                self.assertEqual(payload["uncertain"], [assist_tasks.cell_ref(row, column), "r9c1"])
+        rows = [list(cells) for cells in STRENGTH_ROWS]
+        rows[2][2], rows[3][2] = "C35", "C15"
+        payload, check = cross_checked(first, assist_tasks.transcript_payload({**STRENGTH_SECOND, "rows": rows})[0])
+        self.assertEqual((check["agreed"], payload["uncertain"]), (18, ["r3c3", "r4c3", "r9c1"]))
+
+    def test_the_row_below_a_row_only_one_read_has_is_uncertain(self) -> None:
+        short = [["地下构件", "垫层", "C15"], ["", "基础", "C35"], ["上部结构", "柱", "C35"], ["", "梁板", "C30"]]
+        long = [short[0], ["", "承台", "C35"], *short[1:]]
+        payload, check = cross_checked(table_payload(short), table_payload(long))
+        self.assertEqual((check["places"], check["agreed"], check["all_uncertain"]), (12, 10, False))
+        self.assertEqual(payload["uncertain"], ["r2c2", "r2c3"])
+        payload, check = cross_checked(table_payload(long), table_payload(short))
+        self.assertEqual((check["places"], check["agreed"], check["all_uncertain"]), (12, 10, False))
+        self.assertEqual(payload["uncertain"], ["r2c2", "r2c3", "r3c2", "r3c3"])
 
     def test_tables_read_in_another_shape_leave_every_place_uncertain(self) -> None:
         first = table_payload([["A", "B"], ["C", "D"]], ("E",))
