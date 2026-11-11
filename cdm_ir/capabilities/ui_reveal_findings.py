@@ -35,6 +35,7 @@ MAX_DRAWING_ITEMS = 50
 OVERLAY_MODES = ("replace", "append")
 DISPLAY_STATES = ("accepted", "blocked")
 SUMMARY_NAMES_MAX = 6
+OTHER_SHEETS_MAX = 6
 SEVERITY_WORDS = {"critical": "严重", "high": "高", "medium": "中", "low": "低"}
 
 REVEAL_FINDINGS_INPUT_SCHEMA = {
@@ -73,6 +74,7 @@ REVEAL_DATA_PROPERTIES = {
     "drawing_number": {"type": "string"},
     "revealed": {"type": "array", "items": {"type": "object"}},
     "skipped": {"type": "array", "items": {"type": "object"}},
+    "other_sheets": {"type": "array", "items": {"type": "object"}},
 }
 
 _VALIDATOR = Draft202012Validator(REVEAL_FINDINGS_INPUT_SCHEMA)
@@ -220,6 +222,9 @@ def make_reveal_findings_executor(
             }
             for item in items
         ]
+        other_sheets = _other_sheets(findings_store, catalog, records, items, drawing_id)
+        if other_sheets:
+            data["other_sheets"] = other_sheets
         label = f"{info.number}《{title}》" if info is not None and info.number and title else drawing_id
         skip_note = f"（跳过 {len(skipped)} 条）" if skipped else ""
         if accepted:
@@ -227,8 +232,14 @@ def make_reveal_findings_executor(
         else:
             summary = f"界面未连接，未能标出；{len(items)} 条问题已在库中，待界面连接后再标{skip_note}"
             warnings.append(reason_code or "frontend_not_connected")
+        summary += "。只改界面，不改数据。"
+        if other_sheets:
+            remaining = "、".join(
+                f"{row['drawing_number']}（{row['open_count']} 条）" for row in other_sheets
+            )
+            summary += f"另有 {remaining}有问题框，本次未显示。"
         return wrap_ok(
-            CAPABILITY_ID, summary + "。只改界面，不改数据。", data,
+            CAPABILITY_ID, summary, data,
             counts=empty_counts(total=len(records), returned=len(items)),
             warnings=warnings,
             next_hints=[],
@@ -237,6 +248,50 @@ def make_reveal_findings_executor(
     execute_reveal_findings.capability_id = CAPABILITY_ID
     execute_reveal_findings.enabled = True
     return execute_reveal_findings
+
+
+def _other_sheets(
+    findings_store: Any,
+    catalog: Mapping[str, Any],
+    records: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    drawing_id: str,
+) -> list[dict[str, Any]]:
+    """Other sheets of the same plan with un-withdrawn finding boxes, most findings first."""
+
+    shown = {str(item.get("finding_id") or "") for item in items}
+    entries = list(dict.fromkeys(
+        str(record.get("inbox_entry_id") or "")
+        for record in records
+        if str(record.get("finding_id") or "") in shown and record.get("inbox_entry_id")
+    ))
+    open_counts: dict[str, int] = {}
+    box_counts: dict[str, int] = {}
+    for entry in entries:
+        for record in findings_store.query(inbox_entry_id=entry, status="open"):
+            for other in finding_drawing_ids(record):
+                if other == drawing_id:
+                    continue
+                boxes = sum(
+                    len(evidence.get("boxes") or ())
+                    for evidence in record.get("evidence") or ()
+                    if isinstance(evidence, Mapping)
+                    and str(evidence.get("drawing_id") or "") == other
+                )
+                if not boxes:
+                    continue
+                open_counts[other] = open_counts.get(other, 0) + 1
+                box_counts[other] = box_counts.get(other, 0) + boxes
+    rows = [
+        {
+            "drawing_number": (catalog[other].number if other in catalog else "") or other,
+            "open_count": open_counts[other],
+            "box_count": box_counts[other],
+        }
+        for other in open_counts
+    ]
+    rows.sort(key=lambda row: (-row["open_count"], -row["box_count"], row["drawing_number"]))
+    return rows[:OTHER_SHEETS_MAX]
 
 
 def _skipped_row(finding_id: str, reason: str, record: Mapping[str, Any]) -> dict[str, str]:

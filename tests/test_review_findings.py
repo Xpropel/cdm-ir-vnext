@@ -625,6 +625,25 @@ class RevealFindingsTests(ReviewFixture):
         self.assertIsNone(command["focus_finding_id"])
         self.assertEqual(len(command["items"]), 2)
 
+    def test_other_sheets_counts_findings_left_off_this_sheet(self) -> None:
+        self.hub.bus.subscribe(PROJECT_ID, "client-1")
+        self.record_ok(slab_finding())
+        self.record_ok(column_finding())
+        self.record_ok(column_finding(title="第二条", label="柱强度"))
+        result = self.reveal({"drawing_id": "06/33"}, tool_context())
+        self.assertEqual(result["data"]["other_sheets"], [
+            {"drawing_number": "01/33", "open_count": 2, "box_count": 2},
+        ])
+        self.assertIn("另有 01/33（2 条）有问题框，本次未显示。", result["summary"])
+
+    def test_no_other_sheets_when_every_finding_box_is_on_this_sheet(self) -> None:
+        self.hub.bus.subscribe(PROJECT_ID, "client-1")
+        self.record_ok(slab_finding())
+        self.record_ok(slab_finding(title="第二条", label="板厚"))
+        result = self.reveal({"drawing_id": "06/33"}, tool_context())
+        self.assertNotIn("other_sheets", result["data"])
+        self.assertNotIn("另有", result["summary"])
+
     def test_summary_names_findings_by_label_and_chinese_severity(self) -> None:
         self.hub.bus.subscribe(PROJECT_ID, "client-1")
         for number in range(7):
