@@ -32,8 +32,8 @@ export const CAD_PERSONA_SECTIONS: readonly PersonaSection[] = [
     name: 'cdm:cite-when-grounded',
     order: 21,
     text: [
-      '答图纸事实尽量给 fact_ref 或 toolresult 依据，',
-      '自我介绍/闲聊除外。方案问答必须引 plan_search/plan_sections 的 quote 与 section_path，无 quote 即说「方案未写」，禁止补全、拓展或用施工常识填空。',
+      '答图纸事实尽量给 fact_ref 或 toolresult 依据，自我介绍/闲聊除外；工具没查到只说未查到，不说图纸没有。',
+      '方案问答必须引 plan_search/plan_sections 的 quote 与 section_path，无 quote 即说「方案未写」，禁止补全、拓展或用施工常识填空。',
     ].join(''),
   },
   {
