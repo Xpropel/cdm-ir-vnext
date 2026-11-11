@@ -50,6 +50,7 @@ from cdm_ir.llm.assist import (
     ScriptExhausted,
     ScriptedProvider,
     SessionQuota,
+    SessionQuotaBook,
     VisionSelfCheck,
     check_axis_range,
     check_closed_ids,
@@ -72,12 +73,14 @@ from cdm_ir.llm.assist.budget import LEVEL_BUDGETS, BudgetTracker, level_budget
 from cdm_ir.llm.assist.runner import (
     NEGATIVE_CACHE_TTL_S,
     VERIFY_MIN_S,
+    VISION_PROBE_CALL_S,
     VISION_PROBE_TASK_ID,
     VISION_RETRY_AFTER_S,
     _SafeClock,
     backend_image_preparation,
     backend_request_identity,
     render_digits_png,
+    thinking_slots,
 )
 from cdm_ir.llm.backends import openai_http
 from cdm_ir.llm.backends.openai_http import HttpBackendError
@@ -163,7 +166,7 @@ class StingyQuota:
 
 
 def resolve_task(**overrides: Any) -> ClosedChoiceTask:
-    params: dict[str, Any] = {"task_label": "候选消歧", "enabled_by_default": True}
+    params: dict[str, Any] = {"task_label": "候选消歧", "enabled_by_default": True, "thinking": "off"}
     params.update(overrides)
     return ClosedChoiceTask(
         params.pop("task_id", "drawing.candidate_resolve"),
@@ -264,6 +267,7 @@ class LevelAliasTask(SchemaTask):
 
     task_id = "structure.level_alias"
     prompt_version = "la-test-1"
+    thinking = "off"
     task_label = "标高名称归并"
     instructions = "哪些标高名称指同一层；每一组对应哪一句里的哪个数字；该数字有没有轴线范围限定。只引用给出的 id。"
     answer_schema = LEVEL_ALIAS_SCHEMA
@@ -394,6 +398,7 @@ class EchoTask(SchemaTask):
 
     task_id = "structure.echo"
     prompt_version = "echo-test-1"
+    thinking = "off"
     instructions = "列出要采纳的 mention id。"
     answer_schema = {"type": "object"}
     enabled_by_default = True
@@ -437,6 +442,7 @@ def replay_fixture_case():
         "判断抗渗等级的取值位置；只能引用给出的证据。",
         task_label="候选消歧",
         enabled_by_default=True,
+        thinking="off",
     )
     cases = [
         task.make_case(
@@ -459,7 +465,9 @@ HOSTILE_HTTP_ENVIRONMENTS = (
 )
 
 
-def deepseek_identity(*, task_id: str, thinking: str, max_tokens: int, images: bool) -> dict[str, Any] | None:
+def deepseek_identity(
+    *, task_id: str, thinking: str, max_tokens: int, images: bool, prompt_version: str | None = None
+) -> dict[str, Any] | None:
     """The DeepSeek backend's identity of one request, as ``LLMProviderAdapter`` gives it."""
 
     return backend_request_identity("deepseek", thinking=thinking, max_tokens=max_tokens, images=images)
@@ -940,6 +948,8 @@ class ResponseCheckTests(AssistTestCase):
 
     def test_verify_that_overruns_is_verify_error(self) -> None:
         class SlowVerify(ClosedChoiceTask):
+            thinking = "off"
+
             def verify(self, answer, candidates):
                 time.sleep(1.0)
                 return super().verify(answer, candidates)
@@ -956,6 +966,8 @@ class ResponseCheckTests(AssistTestCase):
 
     def test_verify_after_the_deadline_still_gets_its_minimum(self) -> None:
         class SlowVerify(ClosedChoiceTask):
+            thinking = "off"
+
             def verify(self, answer, candidates):
                 time.sleep(0.1)
                 return super().verify(answer, candidates)
@@ -1652,6 +1664,9 @@ class TruncationTests(AssistTestCase):
         rows = [
             ("high", {"reasoning_tokens": 60_000, "completion_tokens": 65_536}, 1),
             ("max", {"reasoning_tokens": 65_536, "completion_tokens": 131_072}, 1),
+            ("low", {"reasoning_tokens": 30_000, "completion_tokens": 32_768}, 1),
+            ("low", {}, 1),
+            ("low", {"reasoning_tokens": 2_000, "completion_tokens": 32_768}, 3),
             ("high", {}, 1),  # share unknown at a thinking level
             ("high", {"reasoning_tokens": 1_000, "completion_tokens": 65_536}, 3),
             ("high", {"reasoning_tokens": 20_000, "completion_tokens": 65_536}, 3),
@@ -1701,16 +1716,18 @@ class TruncationTests(AssistTestCase):
 
 class ThinkingLevelTests(AssistTestCase):
     def test_level_budgets(self) -> None:
-        off = level_budget("off")
-        self.assertEqual(
-            (off.call_timeout_s, off.min_call_s, off.max_tokens, off.session_s), (20.0, 2.0, 4096, 120.0)
-        )
-        self.assertEqual(off.max_tokens, llm_settings.DEFAULT_HTTP_MAX_TOKENS)
-        for level, tokens in llm_settings.HTTP_THINKING_MAX_TOKENS.items():
-            self.assertEqual(LEVEL_BUDGETS[level].max_tokens, tokens)
-        self.assertEqual(set(LEVEL_BUDGETS), set(llm_settings.HTTP_THINKING_LEVELS))
-        self.assertEqual((level_budget("high").call_timeout_s, level_budget("high").min_call_s), (300.0, 60.0))
-        self.assertEqual((level_budget("max").call_timeout_s, level_budget("max").min_call_s), (600.0, 120.0))
+        # Literals on purpose: these budgets are part of every request hash, so a change
+        # in the backend's defaults must not move them silently.
+        expected = {
+            "off": (20.0, 2.0, 4096, 120.0),
+            "low": (300.0, 60.0, 32_768, 600.0),
+            "high": (300.0, 60.0, 65_536, 600.0),
+            "max": (600.0, 120.0, 131_072, 1200.0),
+        }
+        self.assertEqual(tuple(LEVEL_BUDGETS), ("off", "low", "high", "max"))
+        for level, row in expected.items():
+            budget = level_budget(level)
+            self.assertEqual((budget.call_timeout_s, budget.min_call_s, budget.max_tokens, budget.session_s), row, level)
         # longest measured call at max: 314 s
         self.assertGreater(level_budget("max").call_timeout_s, 314.0)
         with self.assertRaises(ValueError):
@@ -1803,10 +1820,130 @@ class ThinkingLevelTests(AssistTestCase):
         with self.assertRaises(ValueError):
             tracker("extreme")
 
+    def test_a_raised_floor_is_the_floor_of_the_early_refusal(self) -> None:
+        def tracker(**budget: Any) -> BudgetTracker:
+            return BudgetTracker(AssistBudget(**budget), clock=FakeClock(), level="high")
+
+        self.assertFalse(tracker(timeout_s=80).too_small_for_level())
+        self.assertTrue(tracker(timeout_s=80, min_call_s=90).too_small_for_level())
+        self.assertTrue(tracker(timeout_s=900, call_timeout_s=80, min_call_s=90).too_small_for_level())
+        self.assertFalse(tracker(timeout_s=900, call_timeout_s=95, min_call_s=90).too_small_for_level())
+        task = resolve_task(thinking="high")
+        provider = ScriptedProvider(accept_all)
+        outcome = AssistRunner(provider, config=ON).run(task, make_cases(task), AssistBudget(timeout_s=80, min_call_s=90))
+        self.assertEqual(
+            (outcome.status, outcome.meta["reason"]), (AssistStatus.BUDGET_EXHAUSTED, "budget_too_small_for_level")
+        )
+        self.assertEqual(provider.calls, [])
+
     def test_session_quota_follows_the_level(self) -> None:
         self.assertEqual(ON.new_session_quota().max_seconds, 120.0)
+        self.assertEqual(ON.new_session_quota("low").max_seconds, 600.0)
         self.assertEqual(ON.new_session_quota("high").max_seconds, 600.0)
         self.assertEqual(ON.new_session_quota("max").max_seconds, 1200.0)
+
+    def test_thinking_batches_wait_for_the_session_instead_of_skipping(self) -> None:
+        # Every request reserves its whole timeout (300 s at low/high, 600 s at max) and a
+        # session holds two of them: the third batch waits for one to settle.
+        lock = threading.Lock()
+        live = {"now": 0, "peak": 0}
+
+        def fast(request: AssistRequest) -> dict:
+            with lock:
+                live["now"] += 1
+                live["peak"] = max(live["peak"], live["now"])
+            time.sleep(0.05)
+            with lock:
+                live["now"] -= 1
+            return accept_all(request)
+
+        for level in ("low", "high", "max"):
+            with self.subTest(level=level):
+                live.update(now=0, peak=0)
+                task = resolve_task(thinking=level, max_cases_per_call=1)
+                quota = ON.new_session_quota(level)
+                self.assertTrue(quota.begin_tool_call())
+                provider = ScriptedProvider(fast)
+                outcome = AssistRunner(provider, config=ON).run(
+                    task, make_cases(task, 4), AssistBudget(timeout_s=900, max_calls=4, max_concurrency=4, session=quota)
+                )
+                self.assertEqual(outcome.status, AssistStatus.COMPLETED)
+                self.assertEqual([state for _, state, _ in states(outcome)], ["accepted"] * 4)
+                self.assertEqual(len(provider.calls), 4)
+                self.assertLessEqual(live["peak"], 2)
+                self.assertEqual(quota.snapshot()["seconds_reserved"], 0.0)
+
+    def test_a_session_that_cannot_fit_another_request_still_skips(self) -> None:
+        task = resolve_task(thinking="high", max_cases_per_call=1)
+        quota = SessionQuota(max_seconds=650)
+        provider = ScriptedProvider(accept_all, on_call=lambda request: time.sleep(0.02))
+        outcome = AssistRunner(provider, config=ON).run(
+            task, make_cases(task, 3), AssistBudget(timeout_s=900, max_calls=3, max_concurrency=4, session=quota)
+        )
+        # 650 s fit two 300 s reservations; with both settled, 650 s minus what they used is
+        # still enough, so all three run.
+        self.assertEqual((outcome.status, len(provider.calls)), (AssistStatus.COMPLETED, 3))
+        spent = SessionQuota(max_seconds=650)
+        spent.charge(600)
+        refused = ScriptedProvider(accept_all)
+        outcome = AssistRunner(refused, config=ON).run(
+            task, make_cases(task, 3), AssistBudget(timeout_s=900, max_calls=3, max_concurrency=4, session=spent)
+        )
+        self.assertEqual((outcome.status, outcome.meta["reason"]), (AssistStatus.BUDGET_EXHAUSTED, "session_quota"))
+        self.assertEqual(refused.calls, [])
+
+    def test_thinking_runs_hold_no_more_slots_than_the_backend_gives_thinking(self) -> None:
+        lock = threading.Lock()
+        live = {"now": 0, "peak": 0}
+
+        def slow(request: AssistRequest) -> dict:
+            with lock:
+                live["now"] += 1
+                live["peak"] = max(live["peak"], live["now"])
+            time.sleep(0.2)
+            with lock:
+                live["now"] -= 1
+            return accept_all(request)
+
+        wide = on(max_concurrency=16)
+        for level in ("high", "off"):
+            with self.subTest(level=level), mock.patch("cdm_ir.llm.assist.runner.thinking_slots", return_value=2):
+                live.update(now=0, peak=0)
+                task = resolve_task(thinking=level, max_cases_per_call=1)
+                outcome = AssistRunner(ScriptedProvider(slow), config=wide).run(
+                    task, make_cases(task, 4), AssistBudget(timeout_s=900, max_calls=4, max_concurrency=8)
+                )
+                self.assertEqual(outcome.status, AssistStatus.COMPLETED)
+                if level == "off":
+                    self.assertGreater(live["peak"], 2)
+                else:
+                    self.assertLessEqual(live["peak"], 2)
+        with mock.patch.object(llm_settings, "MAX_CONCURRENT_THINKING_CALLS", 3):
+            self.assertEqual(thinking_slots(), 3)
+        self.assertEqual(thinking_slots(), llm_settings.MAX_CONCURRENT_THINKING_CALLS)
+
+    def test_session_quota_book_keeps_one_quota_per_session_and_level(self) -> None:
+        book = SessionQuotaBook()
+        high = book.for_session("s1", "high")
+        self.assertIs(book.for_session("s1", "high"), high)
+        self.assertEqual(
+            (high.max_seconds, book.for_session("s1").max_seconds, book.for_session("s1", "max").max_seconds),
+            (600.0, 120.0, 1200.0),
+        )
+        self.assertIsNot(book.for_session("s2", "high"), high)
+        limited = on(project=ProjectAssistSettings(enabled=True, max_calls_per_session=3))
+        self.assertEqual(SessionQuotaBook(limited.new_session_quota).for_session("s1", "low").max_tool_calls, 3)
+        small = SessionQuotaBook(max_sessions=2)
+        first = small.for_session("a")
+        second = small.for_session("b")
+        small.for_session("a", "high")
+        small.for_session("c")
+        self.assertIs(small.for_session("a"), first)
+        self.assertIsNot(small.for_session("b"), second)
+        with self.assertRaises(ValueError):
+            book.for_session("s1", "extreme")
+        with self.assertRaises(ValueError):
+            SessionQuotaBook(max_sessions=0)
 
     def test_unknown_levels_are_caller_errors(self) -> None:
         for level in ("extreme", "MAX", "", 3):
@@ -1998,44 +2135,45 @@ class CacheTests(AssistTestCase):
                 self.assertEqual(outcome.status, AssistStatus.COMPLETED if calls else AssistStatus.INVALID_OUTPUT)
 
     def test_thinking_levels_cache_no_failures(self) -> None:
-        task = resolve_task(thinking="high")
         budget = AssistBudget(timeout_s=300)
-        answer = {"task": task.task_id, "decisions": [good("c1")]}
-        for bad in ("not json", json.dumps({"task": task.task_id})):
-            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
-                provider = ScriptedProvider([bad, answer])
+        for level in ("low", "high", "max"):
+            task = resolve_task(thinking=level)
+            answer = {"task": task.task_id, "decisions": [good("c1")]}
+            for bad in ("not json", json.dumps({"task": task.task_id})):
+                with self.subTest(level=level, bad=bad), tempfile.TemporaryDirectory() as tmp:
+                    provider = ScriptedProvider([bad, answer])
+                    cache = LLMCache(Path(tmp) / "llm")
+                    runner = AssistRunner(provider, config=ON, cache=cache)
+                    first = runner.run(task, make_cases(task, 1), budget)
+                    self.assertIsNone(cache.get(base_key=base_key(runner, task, make_cases(task, 1)), sample_index=0))
+                    second = runner.run(task, make_cases(task, 1), budget)
+                    third = runner.run(task, make_cases(task, 1), budget)
+                    self.assertEqual(
+                        (first.status, second.status, third.status),
+                        (AssistStatus.INVALID_OUTPUT, AssistStatus.COMPLETED, AssistStatus.COMPLETED),
+                    )
+                    self.assertEqual((len(provider.calls), third.meta["cache_hit"]), (2, True))
+            with self.subTest(level=level, backend="adapter"), tempfile.TemporaryDirectory() as tmp:
+                fake = FakeLLMProvider([HttpBackendError("invalid_json", "not JSON"), answer_prompt])
+                runner = AssistRunner(LLMProviderAdapter(fake), config=ON, cache=LLMCache(Path(tmp) / "llm"))
+                self.assertEqual(runner.run(task, make_cases(task), budget).meta["reason"], "invalid_json")
+                self.assertEqual(runner.run(task, make_cases(task), budget).status, AssistStatus.COMPLETED)
+                self.assertEqual(len(fake.calls), 2)
+            with self.subTest(level=level, marker="planted"), tempfile.TemporaryDirectory() as tmp:
                 cache = LLMCache(Path(tmp) / "llm")
-                runner = AssistRunner(provider, config=ON, cache=cache)
-                first = runner.run(task, make_cases(task, 1), budget)
-                self.assertIsNone(cache.get(base_key=base_key(runner, task, make_cases(task, 1)), sample_index=0))
-                second = runner.run(task, make_cases(task, 1), budget)
-                third = runner.run(task, make_cases(task, 1), budget)
-                self.assertEqual(
-                    (first.status, second.status, third.status),
-                    (AssistStatus.INVALID_OUTPUT, AssistStatus.COMPLETED, AssistStatus.COMPLETED),
+                provider = ScriptedProvider([answer])
+                runner = AssistRunner(provider, config=ON, cache=cache, wall_clock=lambda: 5000.0)
+                cache.put(
+                    base_key=base_key(runner, task, make_cases(task, 1)),
+                    sample_index=0,
+                    prompt="p",
+                    schema_canonical=None,
+                    model="scripted-model",
+                    reasoning_effort=level,
+                    response_text="\x00assist-negative:" + json.dumps({"kind": "invalid_output", "reason": "invalid_json", "at": 5000.0}),
                 )
-                self.assertEqual((len(provider.calls), third.meta["cache_hit"]), (2, True))
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = FakeLLMProvider([HttpBackendError("invalid_json", "not JSON"), answer_prompt])
-            runner = AssistRunner(LLMProviderAdapter(fake), config=ON, cache=LLMCache(Path(tmp) / "llm"))
-            self.assertEqual(runner.run(task, make_cases(task), budget).meta["reason"], "invalid_json")
-            self.assertEqual(runner.run(task, make_cases(task), budget).status, AssistStatus.COMPLETED)
-            self.assertEqual(len(fake.calls), 2)
-        with tempfile.TemporaryDirectory() as tmp:
-            cache = LLMCache(Path(tmp) / "llm")
-            provider = ScriptedProvider([answer])
-            runner = AssistRunner(provider, config=ON, cache=cache, wall_clock=lambda: 5000.0)
-            cache.put(
-                base_key=base_key(runner, task, make_cases(task, 1)),
-                sample_index=0,
-                prompt="p",
-                schema_canonical=None,
-                model="scripted-model",
-                reasoning_effort="high",
-                response_text="\x00assist-negative:" + json.dumps({"kind": "invalid_output", "reason": "invalid_json", "at": 5000.0}),
-            )
-            self.assertEqual(runner.run(task, make_cases(task, 1), budget).status, AssistStatus.COMPLETED)
-            self.assertEqual(len(provider.calls), 1)
+                self.assertEqual(runner.run(task, make_cases(task, 1), budget).status, AssistStatus.COMPLETED)
+                self.assertEqual(len(provider.calls), 1)
 
     def test_a_slow_cache_is_a_miss(self) -> None:
         gate = threading.Event()
@@ -2171,11 +2309,12 @@ class CacheTests(AssistTestCase):
 
     def test_prompt_hash_ignores_candidates_but_not_instructions_or_rules(self) -> None:
         self.assertEqual(prompt_frame_hash(resolve_task()), prompt_frame_hash(resolve_task()))
-        changed = ClosedChoiceTask("drawing.candidate_resolve", "dcr-test-1", "另一段说明", task_label="候选消歧")
+        changed = ClosedChoiceTask("drawing.candidate_resolve", "dcr-test-1", "另一段说明", task_label="候选消歧", thinking="off")
         self.assertNotEqual(prompt_frame_hash(resolve_task()), prompt_frame_hash(changed))
 
         class OtherRules(ClosedChoiceTask):
             rules_version = "ccr-test"
+            thinking = "off"
 
         relabelled = OtherRules(
             "drawing.candidate_resolve", "dcr-test-1", "判断抗渗等级的取值位置；只能引用给出的证据。",
@@ -2191,8 +2330,41 @@ class ReplayTests(AssistTestCase):
             provider = ReplayProvider(tmp)
             with self.assertRaises(ReplayMiss) as caught:
                 AssistRunner(provider, config=ON).run(task, make_cases(task))
+            expected = sample_path(tmp, task.task_id, provider.calls[0].request_hash)
         self.assertIsInstance(caught.exception, AssertionError)
-        self.assertIn(provider.calls[0].request_hash.split(":", 1)[1], str(caught.exception))
+        message = str(caught.exception)
+        self.assertIn(provider.calls[0].request_hash.split(":", 1)[1], message)
+        self.assertIn(f"no replay sample for {task.task_id} (prompt version {task.prompt_version})", message)
+        self.assertIn(f"expected {expected}", message)
+        self.assertIn("Re-record with CDM_IR_ASSIST_RECORD=1 and a live provider", message)
+
+    def test_replay_identity_ignores_samples_of_other_models_and_prompt_versions(self) -> None:
+        task, cases = replay_fixture_case()
+        [path] = sorted((FIXTURE_DIR / task.task_id).glob("*.json"))
+        sample = json.loads(path.read_text(encoding="utf-8"))
+        stale = {**sample["request_identity"], "wire": "chat-completions/0"}
+        others = [
+            {"model": "deepseek-v4-pro", "request_identity": stale},
+            {"prompt_version": "dcr-replay-0", "request_identity": stale},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / task.task_id
+            folder.mkdir()
+            (folder / path.name).write_text(json.dumps(sample), encoding="utf-8")
+            for index, changes in enumerate(others, 5):
+                other = {**sample, "request_hash": f"sha256:{index}" + "0" * 63, **changes}
+                (folder / f"{index}{'0' * 63}.json").write_text(json.dumps(other), encoding="utf-8")
+            outcome = AssistRunner(ReplayProvider(tmp), config=ON).run(task, cases)
+            self.assertEqual(outcome.status, AssistStatus.COMPLETED)
+            pro = ReplayProvider(tmp, model="deepseek-v4-pro").request_identity(
+                task_id=task.task_id, prompt_version=task.prompt_version, thinking="off", max_tokens=4096, images=False
+            )
+            old = ReplayProvider(tmp).request_identity(
+                task_id=task.task_id, prompt_version="dcr-replay-0", thinking="off", max_tokens=4096, images=False
+            )
+            with self.assertRaises(AssistHarnessError):
+                ReplayProvider(tmp).request_identity(task_id=task.task_id, thinking="off", max_tokens=4096, images=False)
+        self.assertEqual((pro, old), (stale, stale))
 
     def test_core_fixture_replays(self) -> None:
         task, cases = replay_fixture_case()
@@ -2717,6 +2889,7 @@ TRANSCRIBE_SCHEMA = {
 class TranscribeTask(SchemaTask):
     task_id = "plan.image_transcribe"
     prompt_version = "pit-test-1"
+    thinking = "off"
     instructions = "把图片里的文字逐格转写；看不清就标 illegible。"
     answer_schema = TRANSCRIBE_SCHEMA
     enabled_by_default = True
@@ -2963,6 +3136,56 @@ class VisionTests(AssistTestCase):
         self.assertEqual(outcome.status, AssistStatus.COMPLETED)
         self.assertEqual([request.task_id for request in provider.calls], [VISION_PROBE_TASK_ID, "plan.image_transcribe"])
         self.assertEqual(quota.snapshot()["seconds_reserved"], 0.0)
+
+    def test_the_probe_is_an_off_request_at_every_level(self) -> None:
+        for level in ("off", "high", "max"):
+            with self.subTest(level=level):
+                task = TranscribeTask()
+                task.thinking = level
+                quota = SessionQuota(max_seconds=2000)
+                provider = self.vision_provider({"digits": "4821"})
+                outcome = AssistRunner(provider, config=VISION_ON, vision_check=VisionSelfCheck(digits=lambda: "4821")).run(
+                    task, self.candidates, AssistBudget(timeout_s=900, session=quota), images=[self.image]
+                )
+                self.assertEqual(outcome.status, AssistStatus.COMPLETED)
+                probe, call = provider.calls
+                self.assertEqual(probe.task_id, VISION_PROBE_TASK_ID)
+                self.assertEqual((probe.timeout_s, probe.max_tokens), (VISION_PROBE_CALL_S, 4096))
+                self.assertEqual(VISION_PROBE_CALL_S, 20.0)
+                self.assertEqual((call.timeout_s, call.thinking), (level_budget(level).call_timeout_s, level))
+        capped = self.vision_provider({"digits": "4821"})
+        AssistRunner(capped, config=VISION_ON, vision_check=VisionSelfCheck(digits=lambda: "4821")).run(
+            TranscribeTask(), self.candidates, AssistBudget(call_timeout_s=5), images=[self.image]
+        )
+        self.assertEqual(capped.calls[0].timeout_s, 5.0)
+
+    def test_image_requests_carry_their_own_identity(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def identity(**call: Any) -> dict[str, Any] | None:
+            seen.append(call)
+            return backend_request_identity(
+                "deepseek", thinking=call["thinking"], max_tokens=call["max_tokens"], images=call["images"]
+            )
+
+        provider = ScriptedProvider([TRANSCRIPT], model="deepseek-flash", backend="deepseek", identity=identity)
+        runner = AssistRunner(provider, config=VISION_ON)
+        [with_image] = runner.preview(TranscribeTask(), self.candidates, images=[self.image])
+        [without] = runner.preview(TranscribeTask(), self.candidates)
+        self.assertEqual(
+            seen,
+            [
+                {"task_id": "plan.image_transcribe", "prompt_version": "pit-test-1", "thinking": "off", "max_tokens": 4096, "images": True},
+                {"task_id": "plan.image_transcribe", "prompt_version": "pit-test-1", "thinking": "off", "max_tokens": 4096, "images": False},
+            ],
+        )
+        self.assertEqual(with_image.identity, backend_request_identity("deepseek", thinking="off", max_tokens=4096, images=True))
+        self.assertNotEqual(with_image.identity, without.identity)
+        self.assertNotEqual(with_image.request_hash, without.request_hash)
+        outcome = runner.run(TranscribeTask(), self.candidates, images=[self.image])
+        self.assertEqual(outcome.status, AssistStatus.COMPLETED)
+        self.assertEqual(provider.calls[0].identity, with_image.identity)
+        self.assertEqual(provider.calls[0].request_hash, with_image.request_hash)
 
     def test_unexpected_failures_are_internal_error(self) -> None:
         class BrokenCheck(VisionSelfCheck):

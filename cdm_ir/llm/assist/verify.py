@@ -112,7 +112,8 @@ CLOSED_CHOICE_RULES = (
     "note 不超过 40 字。",
 )
 _REF_SEARCH_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:ground:[^\s@]+@\d+|cad:[^:\s]+:[0-9A-Fa-f]+|plan-image:[0-9a-f]{16,}"
+    r"(?<![A-Za-z0-9_-])(?:ground:[^\s@]+@\d+|ground\.[^\s:@]+:[^\s:@]+@\d+"
+    r"|cad:[^:\s]+:[0-9A-Fa-f]+|plan-image:[0-9a-f]{16,}"
     r"|plan:[^:\s]+:[^:\s]+)"
 )
 _PATH_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")

@@ -33,7 +33,7 @@ cut short::
 A tool timeout under ``DEFAULT_MIN_CALL_S / INTERNAL_DEADLINE_FRACTION`` (about 2.7 s)
 sends no request at all: the run window is 75 % of it, less than ``min_call_s``.
 
-Thinking levels. Each task declares one (``thinking``, default ``"off"``); its request
+Thinking levels. Each task declares one (``thinking``, default ``"max"``); its request
 budgets come from ``LEVEL_BUDGETS`` unless the ``AssistBudget`` sets them: the cap of one
 request (``call_timeout_s``), the least time a request may start with (``min_call_s``; an
 explicit value can only raise it above the level's floor), the output budget sent with
@@ -41,6 +41,14 @@ every request (``max_tokens``) and a session quota that fits (``session_s``). A 
 window or request cap is below the level's floor sends nothing and returns
 ``budget_exhausted`` / ``budget_too_small_for_level``: a 30–60 s tool call (22.5–45 s
 window) cannot run ``high`` or ``max``.
+
+Background jobs (``jobs``). ``AssistBudget.for_job`` gives every request the level's
+whole cap and the run a window of ``ceil(calls / concurrency) + JOB_SPARE_WAVES``
+requests at that cap, for at most ``JOB_MAX_CALLS`` requests: at ``max`` a 16-call
+read-through fits even if every request runs to its 600 s cap. A job is charged to no
+agent session; the session that polls for it spends ``SESSION_MAX_WAIT_S`` of waiting at
+most. ``stop`` (a callable) ends a run early: nothing more is sent, and requests in
+flight are abandoned within ``STOP_POLL_S`` (``OutcomeReason.STOPPED``).
 """
 
 from __future__ import annotations
@@ -48,6 +56,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -63,7 +72,11 @@ DEFAULT_SPLIT_ALLOWANCE = 2
 DEFAULT_ABANDON_GRACE_S = 1.0
 SESSION_MAX_TOOL_CALLS = 12
 SESSION_MAX_SECONDS = 120.0
+SESSION_MAX_WAIT_S = 180.0  # seconds one session's tool calls may wait for background jobs
 THINKING_LEVELS = ("off", "low", "high", "max")
+JOB_MAX_CALLS = 16  # requests of one background job: a cross-sheet read-through is 13–16
+JOB_SPARE_WAVES = 2  # requests at the cap a job window holds beyond its own: slots, splits
+STOP_POLL_S = 0.25  # a stoppable run looks at its stop signal at least this often
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +143,7 @@ class AssistBudget:
     session: SessionQuotaHook | None = None
     split_allowance: int = DEFAULT_SPLIT_ALLOWANCE  # extra requests only the halves of a truncated batch may use
     abandon_grace_s: float = DEFAULT_ABANDON_GRACE_S  # a request is abandoned this long after its timeout
+    stop: Callable[[], bool] | None = None  # True: send nothing more, abandon what is in flight
 
     def __post_init__(self) -> None:
         if not self.timeout_s > 0:
@@ -167,6 +181,37 @@ class AssistBudget:
             max_calls=max_calls,
             deadline=start + window,
             session=session,
+            **overrides,
+        )
+
+    @classmethod
+    def for_job(
+        cls,
+        level: str,
+        *,
+        planned: int,
+        started_at: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        max_calls: int = JOB_MAX_CALLS,
+        max_concurrency: int = DEFAULT_TOOL_CONCURRENCY,
+        stop: Callable[[], bool] | None = None,
+        **overrides: Any,
+    ) -> "AssistBudget":
+        """Budget of one background job of ``planned`` requests (see the module docstring)."""
+
+        levels = level_budget(level)
+        start = clock() if started_at is None else float(started_at)
+        calls = max(1, min(int(planned), int(max_calls)))
+        waves = math.ceil(calls / max(1, int(max_concurrency))) + JOB_SPARE_WAVES
+        window = waves * levels.call_timeout_s
+        return cls(
+            timeout_s=window,
+            max_calls=max_calls,
+            deadline=start + window,
+            call_timeout_s=levels.call_timeout_s,
+            min_call_s=levels.min_call_s,
+            max_concurrency=max_concurrency,
+            stop=stop,
             **overrides,
         )
 
@@ -264,6 +309,22 @@ class BudgetTracker:
     def can_split(self) -> bool:
         return self.budget.split_on_truncation and self.calls_left(split=True) >= 2
 
+    @property
+    def stoppable(self) -> bool:
+        return self.budget.stop is not None
+
+    def stopped(self) -> bool:
+        """The budget's stop signal is up; a signal that raises counts as up."""
+
+        stop = self.budget.stop
+        if stop is None:
+            return False
+        try:
+            return bool(stop())
+        except Exception as error:  # noqa: BLE001 - a broken signal stops the run
+            self._hook_failed("stop", error)
+            return True
+
     def blocked_reason(self, *, split: bool = False, count_call: bool = True) -> OutcomeReason | None:
         """Why another request may not start now, or None.
 
@@ -271,6 +332,8 @@ class BudgetTracker:
         self-check, which is not a task call).
         """
 
+        if self.stopped():
+            return OutcomeReason.STOPPED
         if count_call and self.calls_left(split=split) <= 0:
             return OutcomeReason.MAX_CALLS
         floor = self.floor
@@ -292,15 +355,19 @@ class BudgetTracker:
         return None
 
     def admit(
-        self, *, split: bool = False, count_call: bool = True
+        self, *, split: bool = False, count_call: bool = True, call_cap: float | None = None
     ) -> tuple[float, float | None] | OutcomeReason:
         """Admit one request: ``(timeout_s, reserved session seconds or None)``,
-        or the reason it may not start. Settle every admitted request."""
+        or the reason it may not start. Settle every admitted request.
+
+        ``call_cap`` lowers the request cap for this request only (the vision
+        self-check is an "off" request whatever the task's level)."""
 
         reason = self.blocked_reason(split=split, count_call=count_call)
         if reason is not None:
             return reason
-        timeout = min(self.call_cap, self.run_remaining())
+        cap = self.call_cap if call_cap is None else min(self.call_cap, float(call_cap))
+        timeout = min(cap, self.run_remaining())
         granted: float | None = None
         session = self.budget.session
         if session is not None:
@@ -355,11 +422,12 @@ class BudgetTracker:
         return max(0.0, min(self.call_cap, self.remaining()))
 
     def too_small_for_level(self) -> bool:
-        """The run window or the request cap is below the floor of a thinking level."""
+        """The run window or the request cap is below the start floor of a thinking level
+        (``floor``: the level's, or the budget's ``min_call_s`` where that is higher)."""
 
         if self.level == "off":
             return False
-        return min(self.run_remaining(), self.real_remaining(), self.call_cap) < level_budget(self.level).min_call_s
+        return min(self.run_remaining(), self.real_remaining(), self.call_cap) < self.floor
 
     def charge(self, seconds: float) -> None:
         self.settle(None, seconds)
@@ -440,28 +508,50 @@ class SessionQuota:
             }
 
 
+def level_session_quota(level: str = "off", *, max_tool_calls: int = SESSION_MAX_TOOL_CALLS) -> SessionQuota:
+    """A session quota sized for ``level``: ``LEVEL_BUDGETS[level].session_s`` seconds
+    (never less than ``SESSION_MAX_SECONDS``), two requests at the level's cap."""
+
+    return SessionQuota(
+        max_tool_calls=max_tool_calls,
+        max_seconds=max(SESSION_MAX_SECONDS, level_budget(level).session_s),
+    )
+
+
 class SessionQuotaBook:
-    """``session_ref`` → ``SessionQuota``, created on first use. Thread-safe."""
+    """(``session_ref``, thinking level) → ``SessionQuota``, created on first use by
+    ``factory(level)`` (default ``level_session_quota``; the capability layer passes
+    ``AssistConfig.new_session_quota``, which honours the project's
+    ``max_calls_per_session``). Each level of a session has its own quota, so a
+    session's "off" calls never wait for seconds its "max" calls reserved. At most
+    ``max_sessions`` sessions are kept, least recently used first out. Thread-safe."""
 
     def __init__(
         self,
+        factory: Callable[[str], SessionQuota] | None = None,
         *,
-        max_tool_calls: int = SESSION_MAX_TOOL_CALLS,
-        max_seconds: float = SESSION_MAX_SECONDS,
+        max_sessions: int = 256,
     ) -> None:
-        self.max_tool_calls = max_tool_calls
-        self.max_seconds = max_seconds
-        self._quotas: dict[str, SessionQuota] = {}
+        if int(max_sessions) < 1:
+            raise ValueError("max_sessions must be >= 1")
+        self._factory = factory or level_session_quota
+        self.max_sessions = int(max_sessions)
+        self._sessions: OrderedDict[str, dict[str, SessionQuota]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def for_session(self, session_ref: str) -> SessionQuota:
+    def for_session(self, session_ref: str, level: str = "off") -> SessionQuota:
+        level_budget(level)
+        ref = str(session_ref)
         with self._lock:
-            quota = self._quotas.get(session_ref)
+            levels = self._sessions.get(ref)
+            if levels is None:
+                while len(self._sessions) >= self.max_sessions:
+                    self._sessions.popitem(last=False)
+                levels = self._sessions[ref] = {}
+            self._sessions.move_to_end(ref)
+            quota = levels.get(level)
             if quota is None:
-                quota = SessionQuota(
-                    max_tool_calls=self.max_tool_calls, max_seconds=self.max_seconds
-                )
-                self._quotas[session_ref] = quota
+                quota = levels[level] = self._factory(level)
             return quota
 
 
@@ -475,13 +565,18 @@ __all__ = [
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_TOOL_CONCURRENCY",
     "INTERNAL_DEADLINE_FRACTION",
+    "JOB_MAX_CALLS",
+    "JOB_SPARE_WAVES",
     "LEVEL_BUDGETS",
     "LevelBudget",
     "SESSION_MAX_SECONDS",
     "SESSION_MAX_TOOL_CALLS",
+    "SESSION_MAX_WAIT_S",
+    "STOP_POLL_S",
     "SessionQuota",
     "SessionQuotaBook",
     "SessionQuotaHook",
     "THINKING_LEVELS",
     "level_budget",
+    "level_session_quota",
 ]

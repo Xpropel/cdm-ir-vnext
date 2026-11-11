@@ -139,9 +139,11 @@ _ELEVATION_TAIL_RE = re.compile(r"(?:标高|高程|高差)(?:均为|为|是|约)
 _LABELED_TAIL_RE = re.compile(r"\d(?:[mM]|米)? ?(?:标高|高程|高差) ?$")
 # "基础顶面至标高7.750": 至/到/~ before the elevation phrase makes the number a range end.
 _RANGED_ELEVATION_RE = re.compile(r"[~至到][\u4e00-\u9fff]{0,4}(?:标高|高程|高差)(?:均为|为|是|约)?:? ?$")
-# 至/到 after these words names a target ("可增至45%", "降水至设计高程", "截至"), not a range end.
+# 至/到 after these words names a target ("可增至45%", "降水至设计高程", "截至", "伸至标高23.30m"),
+# not a range end.
 _TARGET_TO_RE = re.compile(
-    r"(?:增|加|减|降|升|调|挖|填|浇|砌|截|直|甚|乃|以|降水|增大|减小|减少|提高|放大|缩小|调整|延长|浇筑)$"
+    r"(?:增|加|减|降|升|调|挖|填|浇|砌|截|直|甚|乃|以|伸|降水|增大|减小|减少|提高|放大|缩小|调整|延长|浇筑"
+    r"|升高|降低|抬高|加厚|加宽|加深|放宽|延伸)$"
 )
 # cdm_ir.core.antiforgery.PREFIXED_ELEVATION_RE: after these words '-' separates a range.
 _COMPONENT_TAIL_RE = re.compile(r"(?:基础顶|基础底|屋面|地下室|楼面|层|梁顶|柱顶|板顶|桩顶|承台顶) ?$")
@@ -149,6 +151,9 @@ _UNIT_TAIL_RE = re.compile(
     r"\d ?(?:mm|cm|dm|km|kn|kpa|mpa|gpa|pa|kg|m|n|t|%|‰|°[cf]?|米|毫米|厘米)[²³]?$", re.IGNORECASE
 )
 _RUN = 32  # longest digit or token run looked at around an occurrence
+# "C30(P8)": a concrete grade, then a bracketed note of letters and digits (_grade_note).
+_GRADE_BEFORE_NOTE_RE = re.compile(r"(?<![A-Za-z0-9])L?C\d{2}$")
+_NOTE_BODY_RE = re.compile(r"[A-Za-z0-9]{1,8}\)")
 _NUMERIC_RE = re.compile(r"[-+±]?\d+(?:\.\d+)?")
 
 # Comparators and qualifiers. Kinds read "the quantity is <kind> the value".
@@ -697,6 +702,35 @@ def _partner_start_ok(t: str, start: int) -> bool:
     return p not in _RANGE_SEPARATORS or _target_to(t, start - 1)
 
 
+def _partner_qualified_left(t: str, start: int) -> bool:
+    """The number starting at ``start``, the lower end of a range, has a comparator or
+    qualifier on its left ("约15~20mm", "约为15%-20%"): it bounds the whole range."""
+
+    if _at(t, start - 1) in ("-", "+", "±"):
+        start -= 1
+    return _left_qualifier(t, start) is not None
+
+
+def _partner_qualified_right(t: str, end: int) -> bool:
+    """The number ending at ``end``, the upper end of a range, has a comparator or
+    qualifier after it and its unit ("15~20mm左右"): it bounds the whole range."""
+
+    ch = _at(t, end)
+    after = end
+    if _letter(ch):
+        unit = _unit_at(t, end)
+        after = _unit_tail(t, unit) if unit > 0 else end
+    elif ch in _SYMBOL_UNITS:
+        after = end + 1
+        if ch == "°" and _at(t, after) in ("C", "F") and not _letter(_at(t, after + 1)):
+            after += 1
+    elif _cjk_unit_end(t, end) > 0:
+        after = _cjk_unit_end(t, end)
+    elif ch == " " and _spaced_unit_end(t, end + 1) > 0:
+        after = _spaced_unit_end(t, end + 1)
+    return _right_qualifier(t, after) is not None
+
+
 def _partner_end_ok(t: str, end: int) -> bool:
     """The number ending at ``end`` stands alone on its right (unit allowed, no chain or axis)."""
 
@@ -771,7 +805,10 @@ def _separator_left(t: str, i: int) -> str:
         end = match.start() + 1
     elif not _digit(ch):
         return BAD
-    return RANGE if _partner_start_ok(t, _number_start(t, end)) else BAD
+    start = _number_start(t, end)
+    if not _partner_start_ok(t, start):
+        return BAD
+    return QUALIFIED if _partner_qualified_left(t, start) else RANGE
 
 
 def _separator_right(t: str, i: int) -> str:
@@ -786,7 +823,10 @@ def _separator_right(t: str, i: int) -> str:
         j += 1
     ch = _at(t, j)
     if _digit(ch):
-        return RANGE if _partner_end_ok(t, _number_end(t, j)) else BAD
+        end = _number_end(t, j)
+        if not _partner_end_ok(t, end):
+            return BAD
+        return QUALIFIED if _partner_qualified_right(t, end) else RANGE
     return RANGE if _cjk(ch) else BAD
 
 
@@ -1013,6 +1053,19 @@ def _spaced_number_left(t: str, s: int, breaks: frozenset[int]) -> str:
     return _ranged_elevation(t, s, 13) or CLEAN
 
 
+def _grade_note(t: str, s: int) -> bool:
+    """The word at ``s`` is a bracketed note right after a concrete grade ("P8" in
+    "C30(P8)"): the grade before the '(' is a whole word (C or LC and two digits, nothing
+    alphanumeric before it) and only letters and digits stand between ``s`` and the ')'.
+    A note glued to anything else stays a fragment ("P50" in "2019(P50)")."""
+
+    return (
+        _at(t, s - 1) == "("
+        and bool(_GRADE_BEFORE_NOTE_RE.search(t, 0, s - 1))
+        and bool(_NOTE_BODY_RE.match(t, s))
+    )
+
+
 def _word_left(t: str, s: int) -> tuple[str, Qualifier | None]:
     qualifier = _left_qualifier(t, s)
     if qualifier is not None:
@@ -1020,7 +1073,7 @@ def _word_left(t: str, s: int) -> tuple[str, Qualifier | None]:
     p = t[s - 1]
     if _alnum(p) or _glue(p) or p in (".", "%"):
         return BAD, None
-    if p in _OPEN and (_alnum(_at(t, s - 2)) or _glue(_at(t, s - 2))):
+    if p in _OPEN and (_alnum(_at(t, s - 2)) or _glue(_at(t, s - 2))) and not _grade_note(t, s):
         return BAD, None
     if p == "-":
         return (RANGE if _sign_role(t, s - 1) == _SEP else BAD), None
@@ -1069,6 +1122,17 @@ def _left_edge(t: str, s: int, first: str, breaks: frozenset[int]) -> tuple[str,
     return _other_left(t, s)
 
 
+def _qualified_letters(t: str, c: int) -> bool:
+    """The letters starting at ``c`` are followed by a qualifier ("d以上" in "35 d以上"): they
+    belong to the number before them as a unit the grammar does not know (35d is 35 bar
+    diameters), and the qualifier bounds that quantity, not the bare number."""
+
+    k = c
+    while k < min(len(t), c + _RUN) and _letter(t[k]):
+        k += 1
+    return _right_qualifier(t, k) is not None
+
+
 def _after_number(t: str, e: int, a: int, breaks: frozenset[int]) -> tuple[str, Qualifier | None]:
     if a > e and _alnum(_at(t, a)):
         return BAD, None
@@ -1088,6 +1152,8 @@ def _after_number(t: str, e: int, a: int, breaks: frozenset[int]) -> tuple[str, 
     if spaced and _spaced_slash_list(t, c):
         return CLEAN, None
     if _glue(ch) or (spaced and (ch in (".", ",") or ch in _REBAR_SIGNS)):
+        return BAD, None
+    if spaced and _letter(ch) and _qualified_letters(t, c):
         return BAD, None
     if ch == "-":
         if spaced and _at(t, c + 1) != " ":

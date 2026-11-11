@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .budget import SESSION_MAX_SECONDS, SESSION_MAX_TOOL_CALLS, SessionQuota, level_budget
+from .budget import SESSION_MAX_TOOL_CALLS, SessionQuota, level_session_quota
 from .contract import OutcomeReason
 
 
@@ -172,13 +172,10 @@ class AssistConfig:
         return SESSION_MAX_TOOL_CALLS if limit is None else limit
 
     def new_session_quota(self, level: str = "off") -> SessionQuota:
-        """Quota for one agent session, honouring ``assist.max_calls_per_session``; ``level``
-        is the highest thinking level its tasks run at (``LEVEL_BUDGETS[level].session_s``)."""
+        """Quota for one agent session at one thinking level (``level_session_quota``),
+        honouring ``assist.max_calls_per_session``."""
 
-        return SessionQuota(
-            max_tool_calls=self.max_tool_calls_per_session,
-            max_seconds=max(SESSION_MAX_SECONDS, level_budget(level).session_s),
-        )
+        return level_session_quota(level, max_tool_calls=self.max_tool_calls_per_session)
 
 
 def resolve_max_concurrency(environ: Mapping[str, str] | None = None) -> int:

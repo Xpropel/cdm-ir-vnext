@@ -55,7 +55,7 @@ from .audit import (
     scrub_secrets,
     utc_now,
 )
-from .budget import DEFAULT_ABANDON_GRACE_S, AssistBudget, BudgetTracker, level_budget
+from .budget import DEFAULT_ABANDON_GRACE_S, STOP_POLL_S, AssistBudget, BudgetTracker, level_budget
 from .config import DEFAULT_TEXT_MODEL, AssistConfig
 from .contract import (
     AssistAnswerRejected,
@@ -95,6 +95,8 @@ MAX_CACHE_CALLS = 2  # cache calls still running per runner; beyond that the cac
 VERIFY_MIN_S = 0.25  # verify always gets at least this long, also after the deadline
 NEGATIVE_CACHE_TTL_S = 6 * 3600.0  # cached content failures (thinking off); 0 = never reuse
 VISION_RETRY_AFTER_S = 24 * 3600.0
+VISION_PROBE_CALL_S = level_budget("off").call_timeout_s  # the self-check is an "off" request at every level
+DEFAULT_THINKING_SLOTS = 6  # cdm_ir.llm.settings.DEFAULT_HTTP_THINKING_CONCURRENCY
 VISION_PROBE_TASK_ID = "assist.vision_self_check"
 VISION_PROBE_VERSION = "vsc-1"
 VISION_PROBE_PROMPT = (
@@ -278,9 +280,9 @@ class _Identity:
 
 
 def task_thinking(task: AssistTask) -> str:
-    """The thinking level a task's requests run at (``thinking``, default ``off``)."""
+    """The thinking level a task's requests run at (``thinking``, default ``max``)."""
 
-    return str(getattr(task, "thinking", "off"))
+    return str(getattr(task, "thinking", "max"))
 
 
 def _key_effort(identity: _Identity, level: str, sent: Mapping[str, Any] | None) -> str:
@@ -316,14 +318,16 @@ def _identity(provider: AssistProvider | None) -> _Identity:
 
 
 def _request_identity(
-    identity: _Identity, task_id: str, level: str, max_tokens: int, images: bool
+    identity: _Identity, task_id: str, prompt_version: str, level: str, max_tokens: int, images: bool
 ) -> dict[str, Any] | None:
     """The provider's identity of one request; a provider that cannot give it is a caller error."""
 
     if identity.per_request is None:
         return None
     try:
-        found = identity.per_request(task_id=task_id, thinking=level, max_tokens=max_tokens, images=images)
+        found = identity.per_request(
+            task_id=task_id, prompt_version=prompt_version, thinking=level, max_tokens=max_tokens, images=images
+        )
     except (AssistHarnessError, AssistRequestError):
         raise
     except Exception as error:
@@ -372,13 +376,21 @@ class _ProcessGate:
         self._condition = threading.Condition()
         self._slots: set[_Slot] = set()
 
-    def acquire(self, limit: int, timeout: float) -> _Slot | None:
+    def acquire(
+        self, limit: int, timeout: float, cancelled: Callable[[], bool] | None = None
+    ) -> _Slot | None:
+        """A slot, or None when none frees within ``timeout`` or ``cancelled()`` turns True."""
+
         end = time.monotonic() + max(0.0, timeout)
         with self._condition:
             while len(self._slots) >= limit:
                 left = end - time.monotonic()
                 if left <= 0 or all(slot.abandoned for slot in self._slots):
                     return None
+                if cancelled is not None:
+                    if cancelled():
+                        return None
+                    left = min(left, STOP_POLL_S)
                 self._condition.wait(left)
             slot = _Slot()
             self._slots.add(slot)
@@ -406,6 +418,19 @@ class _ProcessGate:
 
 
 _PROCESS_GATE = _ProcessGate()
+
+
+def thinking_slots() -> int:
+    """Request slots the HTTP backend gives thinking calls (``CDM_IR_LLM_HTTP_THINKING_CONCURRENCY``,
+    read once by the backend at import). A thinking run never holds more process slots,
+    so its requests do not queue inside the backend and burn their timeout there."""
+
+    try:
+        from cdm_ir.llm import settings as llm_settings
+
+        return max(1, int(getattr(llm_settings, "MAX_CONCURRENT_THINKING_CALLS", DEFAULT_THINKING_SLOTS)))
+    except Exception:  # noqa: BLE001 - a broken settings module must not block assist
+        return DEFAULT_THINKING_SLOTS
 
 
 def _spawn(name: str, work: Callable[[], Any], slot: _Slot | None = None) -> Future:
@@ -544,7 +569,7 @@ class LLMProviderAdapter:
         self._available = available
 
     def request_identity(
-        self, *, task_id: str, thinking: str, max_tokens: int, images: bool
+        self, *, task_id: str, thinking: str, max_tokens: int, images: bool, prompt_version: str | None = None
     ) -> dict[str, Any] | None:
         if not self.http:
             return None
@@ -831,6 +856,17 @@ class _RunState:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     split: bool = False
+    progress: Callable[[int, int], None] | None = None
+
+    def report(self, done: int, total: int) -> None:
+        if self.progress is None:
+            return
+        try:
+            self.progress(done, total)
+        except Exception as error:  # noqa: BLE001 - a broken listener never fails the run
+            note = f"progress listener failed ({type(error).__name__})"
+            if note not in self.errors:
+                self.errors.append(note)
 
 
 class AssistRunner:
@@ -893,15 +929,22 @@ class AssistRunner:
         images: Sequence[AssistImage] = (),
         *,
         context: AssistCallContext | None = None,
+        config: AssistConfig | None = None,
+        progress: Callable[[int, int], None] | None = None,
     ) -> AssistOutcome:
+        """One run. ``context`` and ``config`` (switches read for this run) override the
+        runner's; ``progress(settled, planned)`` hears of every batch that settles."""
+
         validate_task(task)
         budget = _as_budget(budget)
         images = _as_images(images)
         if context is not None and not isinstance(context, AssistCallContext):
             raise AssistRequestError("context must be an AssistCallContext")
+        if config is not None and not isinstance(config, AssistConfig):
+            raise AssistRequestError("config must be an AssistConfig")
         batches = self._plan(task, candidates, images)
         identity = _identity(self.provider)
-        config, config_missing = self.config, False
+        config, config_missing = (config if config is not None else self.config), False
         if config is None:
             config_missing = not identity.offline
             config = AssistConfig() if config_missing else AssistConfig.offline_default()
@@ -915,6 +958,7 @@ class AssistRunner:
             identity=identity,
             prompt_hash=prompt_frame_hash(task),
             rules_version=getattr(task, "rules_version", None),
+            progress=progress,
         )
         if self.registry is not None:
             unknown = config.unknown_tasks(self.registry.task_ids())
@@ -984,7 +1028,7 @@ class AssistRunner:
         identity = _identity(self.provider)
         level = task_thinking(task)
         levels = level_budget(level)
-        sent = _request_identity(identity, task.task_id, level, levels.max_tokens, bool(images))
+        sent = _request_identity(identity, task.task_id, task.prompt_version, level, levels.max_tokens, bool(images))
         envelope: dict[str, Any] = {
             "envelope": ENVELOPE_VERSION,
             "backend": identity.backend,
@@ -1078,7 +1122,11 @@ class AssistRunner:
         return max(0.0, min(left - tracker.floor, tracker.abandon_left()))
 
     def _acquire(self, state: _RunState, timeout: float) -> _Slot | None:
-        slot = _PROCESS_GATE.acquire(max(1, int(state.config.max_concurrency)), timeout)
+        limit = max(1, int(state.config.max_concurrency))
+        tracker = state.tracker
+        if tracker.level != "off":
+            limit = min(limit, thinking_slots())
+        slot = _PROCESS_GATE.acquire(limit, timeout, tracker.stopped if tracker.stoppable else None)
         if slot is None:
             stuck = _PROCESS_GATE.abandoned
             if stuck:
@@ -1103,7 +1151,7 @@ class AssistRunner:
         slot = self._acquire(state, self._gate_wait(tracker))
         if slot is None:
             return AssistStatus.BUDGET_EXHAUSTED, OutcomeReason.CONCURRENCY_LIMIT
-        admitted = tracker.admit(count_call=False)
+        admitted = tracker.admit(count_call=False, call_cap=VISION_PROBE_CALL_S)
         if isinstance(admitted, OutcomeReason):
             _PROCESS_GATE.release(slot)
             return AssistStatus.BUDGET_EXHAUSTED, admitted
@@ -1181,11 +1229,13 @@ class AssistRunner:
         def settle(batch: _Batch, outcome: "_BatchResult | tuple[_Batch, _Batch]") -> None:
             if isinstance(outcome, _BatchResult):
                 results[batch.label] = outcome
-                return
-            position = order.index(batch.label)
-            order[position : position + 1] = [half.label for half in outcome]
-            pending.extendleft(reversed(outcome))
+            else:
+                position = order.index(batch.label)
+                order[position : position + 1] = [half.label for half in outcome]
+                pending.extendleft(reversed(outcome))
+            state.report(len(results), len(order))
 
+        state.report(0, len(order))
         try:
             while pending or inflight:
                 while pending and len(inflight) < slots:
@@ -1199,7 +1249,15 @@ class AssistRunner:
                             settle(batch, self._resolve(state, batch, reply=cached, from_cache=True))
                         continue
                     split = batch.depth > 0
-                    blocked = OutcomeReason.CONCURRENCY_LIMIT if starved else tracker.blocked_reason(split=split)
+                    blocked = (
+                        OutcomeReason.CONCURRENCY_LIMIT
+                        if starved and not tracker.stopped()
+                        else tracker.blocked_reason(split=split)
+                    )
+                    # Every request reserves its whole timeout in the session quota; one
+                    # of this run's own requests settling may free enough for the next.
+                    if blocked is OutcomeReason.SESSION_QUOTA and inflight:
+                        break
                     if blocked is not None:
                         pending.popleft()
                         settle(batch, _skipped(batch, blocked))
@@ -1213,6 +1271,8 @@ class AssistRunner:
                     admitted = tracker.admit(split=split)
                     if isinstance(admitted, OutcomeReason):
                         _PROCESS_GATE.release(slot)
+                        if admitted is OutcomeReason.SESSION_QUOTA and inflight:
+                            break
                         pending.popleft()
                         settle(batch, _skipped(batch, admitted))
                         continue
@@ -1227,11 +1287,10 @@ class AssistRunner:
                     inflight[future] = flight
                 if not inflight:
                     continue
-                done, _ = wait(
-                    tuple(inflight),
-                    timeout=min(flight.watch.left() for flight in inflight.values()),
-                    return_when=FIRST_COMPLETED,
-                )
+                timeout = min(flight.watch.left() for flight in inflight.values())
+                if tracker.stoppable:
+                    timeout = min(timeout, STOP_POLL_S)
+                done, _ = wait(tuple(inflight), timeout=timeout, return_when=FIRST_COMPLETED)
                 harness: AssistHarnessError | None = None
                 for future in done:
                     flight = inflight.pop(future)
@@ -1252,16 +1311,26 @@ class AssistRunner:
                     )
                 if harness is not None:
                     raise harness
+                stopping = bool(inflight) and tracker.stopped()
                 for future, flight in list(inflight.items()):
-                    if flight.watch.left() > 0:
+                    overdue_s = flight.watch.left() <= 0
+                    if not overdue_s and not stopping:
                         continue
                     del inflight[future]
                     _PROCESS_GATE.abandon(flight.slot)
                     tracker.settle(flight.granted_s, flight.watch.elapsed())
-                    overdue = AssistProviderError(
-                        ProviderErrorKind.TIMEOUT,
-                        "request abandoned after its timeout",
-                        reason=OutcomeReason.CALL_TIMEOUT,
+                    overdue = (
+                        AssistProviderError(
+                            ProviderErrorKind.TIMEOUT,
+                            "request abandoned after its timeout",
+                            reason=OutcomeReason.CALL_TIMEOUT,
+                        )
+                        if overdue_s
+                        else AssistProviderError(
+                            ProviderErrorKind.TIMEOUT,
+                            "request abandoned: the run was stopped",
+                            reason=OutcomeReason.STOPPED,
+                        )
                     )
                     settle(
                         flight.batch,
@@ -1711,9 +1780,16 @@ class AssistRunner:
             all_items = [
                 item for batch in batches for item in _placeholders(batch, ItemState.NOT_ATTEMPTED, item_reason)
             ]
+            voided: list[str] = []
         else:
             status, reason = _aggregate(results)
             all_items = _unique_items([item for result in results for item in result.items], state)
+            # dropped with their whole batch (the reply was unusable): asked, not answered
+            voided = sorted({
+                item.fingerprint
+                for result in results if not result.verified
+                for item in result.items if item.fingerprint and item.state is ItemState.DROPPED
+            })
         usable = status in (AssistStatus.COMPLETED, AssistStatus.PARTIAL)
         expected_total = sum(len(batch.expected) for batch in batches)
         sent = [call for call in state.calls if call["sent"]]
@@ -1789,6 +1865,7 @@ class AssistRunner:
             "cache": {"hits": hits, "misses": len(state.calls) - hits},
             "calls": len(sent),
             "requested": expected_total or (len(all_items) if usable else 0),
+            "voided": voided,
             "reason": None if reason is None else str(reason),
             "errors": list(state.errors),
             "warnings": list(state.warnings),
@@ -2116,6 +2193,7 @@ __all__ = [
     "MAX_IMAGES_PER_CALL",
     "NEGATIVE_CACHE_TTL_S",
     "VERIFY_MIN_S",
+    "VISION_PROBE_CALL_S",
     "VISION_PROBE_SCHEMA",
     "VISION_RETRY_AFTER_S",
     "VisionProbeResult",
@@ -2130,4 +2208,5 @@ __all__ = [
     "requests_abandoned",
     "requests_in_flight",
     "task_thinking",
+    "thinking_slots",
 ]

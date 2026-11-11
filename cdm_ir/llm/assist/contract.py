@@ -2,7 +2,8 @@
 
 Tasks show the model closed candidates under short aliases ("c1", "e2", "o3",
 "m4"); the alias → real reference map stays in code. Real references have one
-of four forms: ``ground:…@n``, ``cad:<drawing_id>:<handle>``,
+of four forms: a Ground record (``ground.<kind>:<key>@n``, or the older
+``ground:…@n``), ``cad:<drawing_id>:<handle>``,
 ``plan:<inbox_entry_id>:<paragraph_id>``, ``plan-image:<sha256>``.
 """
 
@@ -26,7 +27,10 @@ PROPOSAL_RECORD_TYPE = "AssistProposal"
 PROPOSAL_SCHEMA_VERSION = "1.1.0"
 ASSIST_REF_PREFIX = "assist:"
 ABSTAIN_OPTION_ID = "unknown"
-REF_PREFIXES = ("ground:", "cad:", "plan:", "plan-image:")
+REF_PREFIXES = ("ground:", "ground.", "cad:", "plan:", "plan-image:")
+# Ground record ids are revision ids of stable keys in a ``ground.*`` namespace
+# (cdm_ir.kernel.contracts.stable_id / revision_id).
+_GROUND_RECORD_RE = re.compile(r"ground\.[^\s:@]+:[^\s:@]+@\d+")
 EVIDENCE_ROLES = frozenset(
     {"subject", "same_line", "next_line", "header", "cell", "heading"}
 )
@@ -200,6 +204,7 @@ class OutcomeReason(_Token):
     SESSION_QUOTA = "session_quota"
     BUDGET_TOO_SMALL_FOR_LEVEL = "budget_too_small_for_level"  # window below the thinking level's floor
     CONCURRENCY_LIMIT = "concurrency_limit"  # no process-wide request slot freed in time
+    STOPPED = "stopped"  # the budget's stop signal: nothing more sent, requests in flight abandoned
     CALL_TIMEOUT = "call_timeout"
     TRUNCATED = "truncated"
     REASONING_TRUNCATED = "reasoning_truncated"  # the output budget went to reasoning: not split
@@ -283,6 +288,8 @@ def is_alias(value: Any) -> bool:
 def is_real_ref(value: Any) -> bool:
     if not isinstance(value, str) or any(ch.isspace() for ch in value):
         return False
+    if value.startswith("ground."):
+        return bool(_GROUND_RECORD_RE.fullmatch(value))
     return any(
         value.startswith(prefix) and len(value) > len(prefix) for prefix in REF_PREFIXES
     )
@@ -784,17 +791,29 @@ def _payload_text(payload: Mapping[str, Any], key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+_CALL_LOCAL_PAYLOAD_KEYS = frozenset({"case_id", "item_id"})
+
+
 def dedup_key(task_id: str, subject_ref: str | None, payload: Mapping[str, Any], fingerprint: str | None) -> str:
-    """``AssistProposal.dedup_key``: the same for one fact whichever call or model found it."""
+    """``AssistProposal.dedup_key``: the same for one fact whichever call or model found it.
+
+    A payload without ``option_id`` (a schema task's verified content) is keyed on that
+    content as well, less the per-call aliases: two parts of one clause share subject,
+    fingerprint and often the value, and must not collapse into one."""
 
     value = _payload_text(payload, "value_text")
-    content = {
+    option_id = _payload_text(payload, "option_id")
+    content: dict[str, Any] = {
         "task_id": task_id,
         "subject_ref": subject_ref,
-        "option_id": _payload_text(payload, "option_id"),
+        "option_id": option_id,
         "value": None if value is None else normalise_value(value),
         "fingerprint": fingerprint,
     }
+    if option_id is None:
+        content["content"] = plain(
+            {key: item for key, item in payload.items() if key not in _CALL_LOCAL_PAYLOAD_KEYS}
+        )
     return "assist-dedup:" + hashlib.sha256(canonical_json(content).encode("utf-8")).hexdigest()[:32]
 
 
@@ -1021,8 +1040,8 @@ class AssistProvider(Protocol):
     the cache key, default ``"none"``), ``request_params`` (mapping, part of
     the cache key, default ``{}``), ``base_url`` (str, part of the cache key
     when set), ``image_preparation`` (mapping, part of the cache key of
-    requests with images), ``request_identity(*, task_id, thinking, max_tokens,
-    images)`` (mapping or None: what decides an answer besides model and prompt,
+    requests with images), ``request_identity(*, task_id, prompt_version, thinking,
+    max_tokens, images)`` (mapping or None: what decides an answer besides model and prompt,
     computed per request and part of the cache key; with it the reasoning effort
     of the key is the level's, ``"none"`` when off), ``available()`` (False when
     the backend cannot be used, e.g. no key). A provider cannot declare itself offline: only the
@@ -1051,7 +1070,7 @@ class AssistTask(Protocol):
     ``task_label``, ``rules``, ``rules_version`` (version tag of shared rules
     the task uses; part of the prompt identity and of ``validator_refs``),
     ``answer_example``, ``enabled_by_default``, ``thinking`` (``off``, ``low``,
-    ``high`` or ``max``, default ``off``: the level every request of the task
+    ``high`` or ``max``, default ``max``: the level every request of the task
     runs at, with the budgets of ``budget.LEVEL_BUDGETS``),
     ``render_candidates(candidates)``, ``batches(candidates)``,
     ``halve(candidates)``, ``expected_items(candidates)``,
@@ -1095,7 +1114,7 @@ class SchemaTask:
     rules_version: str | None = None
     answer_example: Mapping[str, Any] | None = None
     enabled_by_default: bool = False
-    thinking: str = "off"
+    thinking: str = "max"
 
     def allowed_refs(self, candidates: Any) -> frozenset[str]:
         if isinstance(candidates, AssistCandidates):

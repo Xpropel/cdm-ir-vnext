@@ -85,12 +85,14 @@ transcriptions that cannot be checked against text are
 ``unverifiable_transcription`` items, kept apart from accepted ones and only
 proposed when asked (``include_unverifiable=True``).
 
-Thinking levels: a task declares ``thinking`` (``off`` by default, ``low``,
-``high``, ``max``). Every request carries the level, its output budget and its
+Thinking levels: a task declares ``thinking`` (``max`` by default, ``high``,
+``low``, ``off``). Every request carries the level, its output budget and its
 timeout explicitly (``LEVEL_BUDGETS``), and its request identity is the
 backend's for exactly that request, so no ``CDM_IR_LLM_HTTP_*`` variable
 changes what is sent or how it is cached. A run whose window is shorter than
-the level's floor sends nothing (``budget_too_small_for_level``).
+the level's floor sends nothing (``budget_too_small_for_level``); runs at
+``max`` go to background jobs (``jobs``), whose budget gives every request the
+level's whole cap (``AssistBudget.for_job``).
 
 Budgets: one ``AssistBudget`` per run; a ``SessionQuota`` shares seconds and
 calls across the runs of one tool call (see ``budget`` for a multi-drawing
@@ -102,7 +104,9 @@ calls hold their process slot until they return (``requests_in_flight``,
 from .audit import AssistAuditLog, AssistCallContext, scrub_secrets
 from .budget import (
     INTERNAL_DEADLINE_FRACTION,
+    JOB_MAX_CALLS,
     LEVEL_BUDGETS,
+    SESSION_MAX_WAIT_S,
     THINKING_LEVELS,
     AssistBudget,
     LevelBudget,
@@ -110,6 +114,7 @@ from .budget import (
     SessionQuotaBook,
     SessionQuotaHook,
     level_budget,
+    level_session_quota,
 )
 from .config import (
     ASSIST_ENV,
@@ -155,6 +160,16 @@ from .contract import (
     dedup_key,
     normalise_value,
     safe_name,
+)
+from .jobs import (
+    AssistJobs,
+    JobControl,
+    JobResult,
+    JobsClosed,
+    JobView,
+    close_all_jobs,
+    open_jobs,
+    release_jobs,
 )
 from .registry import AssistRegistry, RegisteredTask, validate_task
 from .replay import (
@@ -236,6 +251,7 @@ __all__ = [
     "AssistHarnessError",
     "AssistImage",
     "AssistItemResult",
+    "AssistJobs",
     "AssistOption",
     "AssistOutcome",
     "AssistProposal",
@@ -256,6 +272,11 @@ __all__ = [
     "INTERNAL_DEADLINE_FRACTION",
     "ItemFlag",
     "ItemState",
+    "JOB_MAX_CALLS",
+    "JobControl",
+    "JobResult",
+    "JobView",
+    "JobsClosed",
     "LEVEL_BUDGETS",
     "LLMProviderAdapter",
     "LevelBudget",
@@ -276,6 +297,7 @@ __all__ = [
     "RegisteredTask",
     "ReplayMiss",
     "ReplayProvider",
+    "SESSION_MAX_WAIT_S",
     "SchemaTask",
     "ScriptExhausted",
     "ScriptedProvider",
@@ -306,6 +328,7 @@ __all__ = [
     "check_token",
     "check_verbatim",
     "classify_provider_error",
+    "close_all_jobs",
     "dedup_key",
     "find_duplicates",
     "find_forbidden_content",
@@ -314,9 +337,12 @@ __all__ = [
     "is_numeric_literal",
     "is_offline_provider",
     "level_budget",
+    "level_session_quota",
     "normalise_value",
+    "open_jobs",
     "prompt_frame_hash",
     "read_project_assist_block",
+    "release_jobs",
     "replay_provider",
     "requests_abandoned",
     "requests_in_flight",

@@ -91,9 +91,10 @@ class ReplayProvider:
         self._lock = threading.Lock()
 
     def request_identity(
-        self, *, task_id: str, thinking: str, max_tokens: int, images: bool
+        self, *, task_id: str, thinking: str, max_tokens: int, images: bool, prompt_version: str | None = None
     ) -> dict[str, Any] | None:
-        """The identity recorded in the task's samples for this call, else the backend's."""
+        """The identity recorded in the task's samples for this call (same backend, model and,
+        when given, prompt version), else the backend's."""
 
         wanted = _call(thinking, max_tokens)
         found = {
@@ -102,6 +103,8 @@ class ReplayProvider:
             if sample.get("call") == wanted
             and bool(sample.get("image_sha256")) == bool(images)
             and sample.get("backend") == self.backend
+            and sample.get("model") == self.model
+            and (prompt_version is None or sample.get("prompt_version") == prompt_version)
         }
         if len(found) > 1:
             raise AssistHarnessError(
@@ -261,8 +264,8 @@ class ScriptedProvider:
     of answers consumed one per call. An answer is a mapping or list (sent as
     JSON), a string (sent as is), a ``ProviderReply``, or an exception (raised).
     ``on_call`` runs before each answer, e.g. to advance a fake clock;
-    ``identity`` (called with ``task_id``, ``thinking``, ``max_tokens``,
-    ``images``) stands in for a backend's per-request identity.
+    ``identity`` (called with ``task_id``, ``prompt_version``, ``thinking``,
+    ``max_tokens``, ``images``) stands in for a backend's per-request identity.
     """
 
     def __init__(

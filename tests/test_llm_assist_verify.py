@@ -328,6 +328,26 @@ RANGE_ROWS = [
     ("5", "(5)~10", "R"),
     ("10", "5～10", "R"),
     ("10", "5\u301c10", "R"),
+    # 至/到 after a verb of change names a target, not a range end
+    ("3.000", "升高至3.000", "-"),
+    ("100", "降低至100", "-"),
+    ("50", "抬高至50mm", "-"),
+    ("200", "加厚至200", "-"),
+    ("300", "加宽至300mm", "-"),
+    ("1.5", "加深至1.5m", "-"),
+    ("20", "放宽至20mm", "-"),
+    ("23.30", "延伸至标高23.30m", "-"),
+    ("23.30", "柱纵筋伸至标高23.30m", "-"),
+    ("23.30", "伸至23.30m", "-"),
+    ("3.000", "标高至3.000", "R"),
+    # a qualifier on one end bounds the whole range
+    ("20", "约15~20mm", "-"),
+    ("15", "约15~20mm", "-"),
+    ("20", "约为15%-20%", "-"),
+    ("15", "15~20mm左右", "-"),
+    ("20", "15~20mm左右", "-"),
+    ("15", "15 mm~20 mm以上", "-"),
+    ("20", "≥15~20", "-"),
 ]
 SIZE_ROWS = [
     ("120", "120 .5", "-"),
@@ -509,6 +529,17 @@ GRADE_ROWS = [
     ("235", "Q235B", "-"),
     ("C30", "C30。", "V"),
     ("C30", "(C30)", "V"),
+    # a bracketed note right after a concrete grade is a whole word; after anything else a fragment
+    ("P8", "C30(P8)", "V"),
+    ("P8", "混凝土C35（P8）", "V"),
+    ("P10", "LC30(P10)", "V"),
+    ("C30", "C30(P8)", "V"),
+    ("P50", "2019(P50)", "-"),
+    ("P8", "KZ1(P8)", "-"),
+    ("P8", "WC30(P8)", "-"),
+    ("P8", "C30(P8", "-"),
+    ("P8", "C300(P8)", "-"),
+    ("P", "C30(P8)", "-"),
 ]
 MARK_ROWS = [
     ("KZ1", "KZ1", "V"),
@@ -654,6 +685,8 @@ COMPARATOR_ROWS = [  # (value, text, kind): the default checks refuse; check_bou
     ("2", "不可以超过2m", "le"),
     ("2", "避免超过2m", "le"),
     ("2", "防止超过2m", "le"),
+    ("5", "切勿低于5℃", "ge"),
+    ("50", "切勿大于50mm", "le"),
     ("5", "严禁低于5℃", "ge"),
     ("75", "强度未达到75%时", "lt"),
     ("75", "强度达到75%时", "ge"),
@@ -683,6 +716,22 @@ NEGATED_BOUND_ROWS = [
     ("15kN/m", "值）15kN/m%%1402%%141及以上，"),  # 3/33:83D72
     ("60", "达到60 ℃~70 ℃"),
     ("15", "约为15 %-20 %"),
+    ("2", "切勿使堆载高度超过2m"),
+    ("5", "切勿在5℃以下浇筑"),
+    ("25", "以免混凝土温度超过25℃"),
+    ("50", "以免超过50mm"),
+    ("5", "以免在5℃以下浇筑"),
+    ("28", "免得拆模强度低于28MPa"),
+]
+# A qualifier that bounds something else than the bare value: the other end of a range
+# ("约15~20mm") or a quantity in a unit the grammar does not know ("35 d以上").
+SPREAD_BOUND_ROWS = [
+    ("20", "约15~20mm"),
+    ("20", "约为15%-20%"),
+    ("15", "15~20mm左右"),
+    ("20", "≥15~20"),
+    ("35", "锚固长度35 d以上"),
+    ("35", "锚固长度35d以上"),
 ]
 UNIT_ROWS = [
     ("120", "120mm", "V"),
@@ -732,6 +781,12 @@ UNIT_ROWS = [
     ("120", "¥120", "-"),
     ("120", "$120", "-"),
     ("5", "5mm/m", "V"),
+    # letters the grammar does not know as a unit, then a qualifier: the quantity is 35d, not 35
+    ("35", "锚固长度35d以上", "-"),
+    ("35", "锚固长度35 d以上", "-"),
+    ("35", "锚固长度35 d 以上", "-"),
+    ("35", "搭接长度35 La以下", "-"),
+    ("35", "锚固长度35 mm以上，", "-"),
 ]
 LOOKALIKE_ROWS = [
     ("12", "①②", "-"),
@@ -909,7 +964,7 @@ SPACING_ROWS = [
     ("23.000", "22.500 m~23.000 m~24.000 m", "-"),
     ("60", "达到60 ℃~70 ℃", "-"),  # plan p56 style
     ("15", "约为15 %-20 %", "-"),
-    ("20", "约为15 %-20 %", "R"),
+    ("20", "约为15 %-20 %", "-"),  # 约为 bounds the whole range, the upper end too
     ("25", "25 mm以上", "-"),
     ("120", "板厚120 mm", "V"),
     ("4.150", "标高4.150 m处", "V"),
@@ -1203,6 +1258,9 @@ class PrimitiveTests(unittest.TestCase):
             "ref embedded in a question": ({"q": "ground:fact-1@3 的抗渗等级？"}, "$.q: real reference"),
             "cad ref embedded": ({"text": "见 cad:84194:82D00"}, "$.text: real reference"),
             "plan ref embedded": ({"text": "见plan:inbox-1:p3"}, "$.text: real reference"),
+            "ground record embedded": (
+                {"text": "依据ground.structure-extraction-candidate:9c83d1e0@1判断"}, "$.text: real reference",
+            ),
             "ref as a key": ({"cad:1:A": "x"}, "$.? (key): real reference"),
             "bare handle under entity": ({"mentions": [{"id": "m1", "entity": "82D00"}]}, "$.mentions[0].entity"),
             "suffixed key entity_handle": ({"mentions": [{"id": "m1", "entity_handle": "82D00"}]}, "$.mentions[0].entity_handle"),
@@ -1218,6 +1276,7 @@ class PrimitiveTests(unittest.TestCase):
             {"axes": {"x": ["1", "2"], "y": ["A", "B"]}},
             {"axes": ["1", "2", "10"], "literals": [{"id": "l1", "text": "-0.050"}], "marks": ["KZ-1", "Φ8@200"]},
             {"clauses": [{"id": "c1", "text": "屋面标高见22.500-23.000"}], "room_labels": ["卫生间"]},
+            {"text": "调用 ground.query 查看"},
         ):
             with self.subTest(view=view):
                 self.assertIsNone(find_prompt_leak(view))
@@ -1329,7 +1388,7 @@ class ValueGrammarTests(unittest.TestCase):
         self.assertIsNone(find_range_endpoint("C30", ["C25~C30"]))
 
     def test_negations_leave_no_bound(self) -> None:
-        for value, text in NEGATED_BOUND_ROWS:
+        for value, text in NEGATED_BOUND_ROWS + SPREAD_BOUND_ROWS:
             with self.subTest(value=value, text=text):
                 self.assertIsNone(value_qualifier(value, text))
                 self.assertEqual(check_verbatim(value, [text]), NOT_VERBATIM)
@@ -1624,9 +1683,16 @@ class ContractTypeTests(unittest.TestCase):
         make_case(options=[AssistOption("o1", "相关"), AssistOption("o2", "无关")], value_pattern=None)
 
     def test_real_refs(self) -> None:
-        for ref in ("ground:fact-1@2", "cad:84194:82D00", "plan:inbox-7:p12", "plan-image:" + "a" * 64):
+        ground_record = "ground.structure-extraction-candidate:9c83d1e0a4b2c6f8e1d3a5b7c9e0f2a4@1"
+        for ref in (
+            "ground:fact-1@2", ground_record, "cad:84194:82D00", "plan:inbox-7:p12", "plan-image:" + "a" * 64,
+        ):
             self.assertTrue(is_real_ref(ref), ref)
-        for ref in ("e1", "cad:", "file:x", "cad:1 2:3", 7):
+        for ref in (
+            "e1", "cad:", "file:x", "cad:1 2:3", 7,
+            "ground.query", "ground.slab-field:abc", "ground.slab-field:abc@", "ground.:abc@1",
+            "ground.slab-field:a:b@1", "ground.slab-field:abc@1 ",
+        ):
             self.assertFalse(is_real_ref(ref), ref)
 
     def test_image(self) -> None:
@@ -1758,6 +1824,26 @@ class ContractTypeTests(unittest.TestCase):
             base.dedup_key,
             dedup_key("drawing.candidate_resolve", item.subject_ref, item.payload, item.fingerprint),
         )
+
+    def test_dedup_key_of_schema_content(self) -> None:
+        # Two parts of one clause: same subject, fingerprint and value, different scope.
+        subject, fingerprint = "cad:84194:5E7B3", "sha256:" + "a" * 64
+        first = {"quantity": "slab_thickness", "value_text": "100", "scope_texts": ["卫生间"]}
+        second = {"quantity": "slab_thickness", "value_text": "100", "scope_texts": ["阳台"]}
+        key = dedup_key("structure.slab_note_clause", subject, first, fingerprint)
+        self.assertRegex(key, r"^assist-dedup:[0-9a-f]{32}$")
+        self.assertNotEqual(key, dedup_key("structure.slab_note_clause", subject, second, fingerprint))
+        # The same content from another call (other item alias, other key order) is the same fact.
+        again = {"scope_texts": ["卫生间"], "value_text": "100", "quantity": "slab_thickness", "item_id": "c9.2"}
+        self.assertEqual(key, dedup_key("structure.slab_note_clause", subject, again, fingerprint))
+        self.assertEqual(key, dedup_key("structure.slab_note_clause", subject, {**first, "case_id": "c3"}, fingerprint))
+        for changed in (
+            dedup_key("structure.slab_note_clause", "cad:84194:5E7B4", first, fingerprint),
+            dedup_key("structure.slab_note_clause", subject, first, "sha256:" + "b" * 64),
+            dedup_key("structure.level_alias", subject, first, fingerprint),
+            dedup_key("structure.slab_note_clause", subject, {**first, "value_text": "120"}, fingerprint),
+        ):
+            self.assertNotEqual(changed, key)
 
     def test_item_result_invariants(self) -> None:
         with self.assertRaises(ValueError):
