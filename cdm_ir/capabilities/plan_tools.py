@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import unicodedata
 from io import BytesIO
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -16,12 +18,13 @@ from zipfile import BadZipFile, ZipFile
 from cdm_ir.capabilities.envelope import (
     empty_counts,
     empty_refs,
+    host_rendered_bytes,
     wrap_empty,
     wrap_error,
     wrap_ok,
     wrap_truncated,
 )
-from cdm_ir.capabilities.paging import limit_warnings
+from cdm_ir.capabilities.paging import INLINE_BUDGET, limit_warnings
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
 from cdm_ir.plan.cross_check import (
     FINDING_STATUSES,
@@ -42,13 +45,37 @@ from cdm_ir.plan.inbox import (
     parse_inbox_document,
     parse_inbox_document_cached,
 )
-from cdm_ir.plan.normalize import discipline_from_text
+from cdm_ir.plan.normalize import discipline_from_text, normalize_plan_text
 from cdm_ir.plan.rules import PARAM_TYPES, canonicalize_param_type
 
+logger = logging.getLogger(__name__)
 
 CARD_LIMIT = 20
 PLAN_READ_LIMIT_MAX = 50
 SEARCH_QUOTE_LIMIT = 240
+# A body quote must fit review.findings.record plan_anchor.quote (maxLength 200) as-is.
+BODY_QUOTE_LIMIT = 200
+SEARCH_LABEL_LIMIT = 16
+IMAGE_ANCHOR_LIMIT = 10
+IMAGE_CONTEXT_CHARS = 40
+UNSEARCHED_LIST_LIMIT = 5
+_SENTENCE_BREAKS = "。；;！!？?"
+# Applied after normalize_plan_text, which has already turned ，；：／ into , ; : /.
+_TERM_BREAKS = re.compile(r"[\s,、;:/]+")
+_MEMBER_SHAPE = re.compile(r"([A-Za-z]+)-?0*(\d+)([A-Za-z]?)")
+PICTURES_UNCHECKED_ANSWER = "方案文字未写，图片内容未核对"
+_BODY_HIT_HINTS = (
+    {"tool": "plan.read", "why": "按 section_path 读命中段的上下文"},
+    {"tool": "plan.locate", "why": "为命中段落找图纸候选证据"},
+)
+_UNSEARCHED_HINTS = (
+    {"tool": "plan.read", "why": "试读方案原文；仍读不到就如实说原文不可读，不得说方案未写"},
+)
+_NO_PARAMS_HINTS = (
+    {"tool": "plan.read", "why": "逐段读方案原文，按审查流程找问题"},
+    {"tool": "plan.search", "why": "按词检索方案正文，引用 quote 与 section_path"},
+    {"tool": "plan.locate", "why": "为方案段落找图纸候选证据"},
+)
 PLAN_FACT_QUERY_LIMIT = 5000
 PLAN_FACT_KINDS = frozenset({
     "plan_doc",
@@ -80,7 +107,7 @@ def plan_executors(
         "plan.list": make_plan_list_executor(index),
         "plan.read": make_plan_read_executor(inbox),
         "plan.sections": make_plan_sections_executor(index),
-        "plan.search": make_plan_search_executor(index),
+        "plan.search": make_plan_search_executor(index, plan_inbox=inbox),
         "plan.cross_check": make_plan_cross_check_executor(index),
         "plan.annotate_review": make_plan_annotation_executor(index, inbox),
     }
@@ -138,8 +165,10 @@ def make_plan_read_executor(inbox: PlanInboxPort):
         next_offset = offset + len(page_rows)
         if next_offset >= len(paragraphs):
             next_offset = None
-        chunks = [
-            {
+        images_after = _images_after(parsed)
+        chunks = []
+        for item in page_rows:
+            chunk = {
                 "chunk_id": f"{inbox_entry_id}#paragraph:{item.paragraph_id}",
                 "paragraph_id": item.paragraph_id,
                 "section_path": item.section_path,
@@ -149,8 +178,9 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 "char_start": item.char_start,
                 "char_end": item.char_end,
             }
-            for item in page_rows
-        ]
+            if item.paragraph_id in images_after:
+                chunk["images_after"] = True
+            chunks.append(chunk)
         embedded_media_count = _embedded_media_count(document)
         reading_warnings = [
             *limit_warnings(
@@ -272,6 +302,41 @@ def _embedded_media_count(document: InboxDocument) -> int:
             )
     except (BadZipFile, OSError):
         return 0
+
+
+def _images_after(parsed: Any) -> set[str]:
+    """Paragraphs directly followed by an embedded picture or figure the parse did not transcribe."""
+
+    return {
+        media.after_paragraph_id
+        for media in getattr(parsed, "media", None) or ()
+        if media.after_paragraph_id
+    }
+
+
+def _image_anchors(parsed: Any) -> list[dict[str, Any]]:
+    """Where the untranscribed pictures sit: section and the text just before each one.
+
+    A picture with no text before it (cover art) has nothing to locate it by and is only counted.
+    """
+
+    paragraphs = {item.paragraph_id: item for item in parsed.paragraphs}
+    labels: dict[str, str] = {}
+    for section in parsed.sections:
+        labels.setdefault(section.path, section.label or section.path)
+    anchors: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for media in getattr(parsed, "media", None) or ():
+        before = paragraphs.get(media.after_paragraph_id)
+        if before is None or media.after_paragraph_id in seen:
+            continue
+        seen.add(media.after_paragraph_id)
+        row: dict[str, Any] = {"section_path": media.section_path}
+        if labels.get(media.section_path):
+            row["section"] = labels[media.section_path]
+        row["preceding_text"] = before.text[-IMAGE_CONTEXT_CHARS:]
+        anchors.append(row)
+    return anchors[:IMAGE_ANCHOR_LIMIT]
 
 
 def make_plan_annotation_executor(
@@ -644,10 +709,16 @@ def make_plan_sections_executor(bound_index: Any | None = None):
     return execute_plan_sections
 
 
-def make_plan_search_executor(bound_index: Any | None = None):
+def make_plan_search_executor(
+    bound_index: Any | None = None,
+    *,
+    plan_inbox: PlanInboxPort | None = None,
+):
+    """Extracted plan_param facts (match=param), then the plan text plan.read serves (match=body)."""
+
     def execute_plan_search(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         text = str(parameters.get("text") or "").strip()
-        member_id = str(parameters.get("member_id") or "").strip()
+        member_id = "".join(unicodedata.normalize("NFKC", str(parameters.get("member_id") or "")).split())
         if not text and not member_id:
             return wrap_error(
                 "plan.search", "invalid_args",
@@ -683,6 +754,7 @@ def make_plan_search_executor(bound_index: Any | None = None):
         hits = []
         try:
             facts = _latest_facts(index, "plan_param", scope)
+            docs = _latest_facts(index, "plan_doc", scope)
         except IncompletePlanIndexError as error:
             return _incomplete_index_error("plan.search", error)
         for item in facts:
@@ -691,58 +763,436 @@ def make_plan_search_executor(bound_index: Any | None = None):
                 continue
             if param_type and str(value.get("param_type") or "") != param_type:
                 continue
-            if member_norm and str(value.get("member_id_norm") or "") != member_norm:
-                if text and text.casefold() not in str(value.get("quote") or "").casefold():
+            if member_norm:
+                by_member = str(value.get("member_id_norm") or "") == member_norm
+                by_text = bool(text) and text.casefold() in str(value.get("quote") or "").casefold()
+                if not (by_member or by_text):
                     continue
-                if not text:
-                    continue
-            elif text and not member_norm:
+            else:
                 blob = " ".join(
                     str(value.get(key) or "")
                     for key in ("quote", "member_id_norm", "member_raw", "value_raw", "param_type")
                 )
                 if text.casefold() not in blob.casefold():
                     continue
-            hits.append(_hit_card(item))
-        total = len(hits)
-        truncated = total > limit
-        shown = hits[:limit]
-        warnings = limit_warnings(
-            requested_limit, CARD_LIMIT, paged=False,
-            more="还有命中未返回，请加 param_type / inbox_entry_id 缩小范围。" if truncated else "",
+                by_member, by_text = False, True
+            card = _hit_card(item)
+            if member_norm and text:
+                card["matched_by"] = _matched_by(by_member, by_text)
+            hits.append(card)
+        known = [
+            entry
+            for entry in dict.fromkeys(
+                str(_value(item).get("inbox_entry_id") or "") for item in (*docs, *facts)
+            )
+            if entry
+        ]
+        body = _search_plan_body(
+            plan_inbox,
+            [inbox_entry_id] if inbox_entry_id else known,
+            text=text,
+            member_id=member_id,
+            member_norm=member_norm,
         )
-        data = {"hits": shown, "items": shown}
-        refs = empty_refs()
-        refs["facts"] = [str(item.get("fact_ref")) for item in shown if item.get("fact_ref")]
-        label = member_norm or text
-        if not shown:
-            return wrap_empty(
-                "plan.search",
-                f"施工方案侧：查过了，方案中没有「{label}」。",
-                data,
-                refs=refs,
-                warnings=warnings,
+        if inbox_entry_id and inbox_entry_id not in known and not body.searched:
+            return wrap_error(
+                "plan.search", "not_found", f"未知 inbox_entry_id：{inbox_entry_id}。",
+                recovery_hint="先用 plan.list 取方案的 inbox_entry_id，原样传入。",
+                details={"fields": ["inbox_entry_id"]},
             )
-        summary = f"施工方案侧：{label} 命中 {total} 条参数。不得当图纸截面引用。"
-        if truncated:
-            return wrap_truncated(
-                "plan.search",
-                f"施工方案侧：{label} 命中 {total} 条参数，只返回前 {len(shown)} 条。不得当图纸截面引用。",
-                data,
-                counts=empty_counts(total=total, returned=len(shown), truncated=True),
-                refs=refs,
-                warnings=warnings,
-            )
-        return wrap_ok(
-            "plan.search", summary, data,
-            counts=empty_counts(total=total, returned=len(shown), truncated=False),
-            refs=refs,
-            warnings=warnings,
+        cited = {
+            (card.get("inbox_entry_id"), card.get("paragraph_id"))
+            for card in hits
+            if card.get("paragraph_id")
+        }
+        body_hits = [
+            card for card in body.hits
+            if (card["inbox_entry_id"], card["paragraph_id"]) not in cited
+        ]
+        return _search_envelope(
+            member_norm,
+            text,
+            hits,
+            body_hits,
+            body,
+            limit=limit,
+            requested_limit=requested_limit,
         )
 
     execute_plan_search.capability_id = "plan.search"
     execute_plan_search.enabled = True
     return execute_plan_search
+
+
+@dataclass
+class _BodySearch:
+    """What the plan-text half of plan.search read and found."""
+
+    hits: list[dict[str, Any]] = field(default_factory=list)
+    searched: list[str] = field(default_factory=list)
+    unsearched: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
+    paragraphs: int = 0
+    media_count: int = 0
+    # Some picture sits before the first heading (cover / title page).
+    cover_media: bool = False
+    images: list[dict[str, Any]] = field(default_factory=list)
+    all_terms: bool = False
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.searched) and not self.unsearched and not self.incomplete
+
+    def coverage(self) -> dict[str, Any]:
+        if self.searched:
+            row: dict[str, Any] = {
+                "body_text": "searched" if self.complete else "partial",
+                "documents": len(self.searched),
+                "paragraphs": self.paragraphs,
+            }
+        else:
+            row = {"body_text": "not_searched"}
+        if self.unsearched:
+            row["unsearched_entries"] = self.unsearched[:UNSEARCHED_LIST_LIMIT]
+            row["unsearched_count"] = len(self.unsearched)
+        if self.incomplete:
+            row["incomplete_entries"] = self.incomplete[:UNSEARCHED_LIST_LIMIT]
+        if self.media_count:
+            row["embedded_media_count"] = self.media_count
+            row["embedded_images"] = "not_transcribed"
+            if self.images:
+                row["images"] = self.images
+        return row
+
+
+def _search_plan_body(
+    inbox: PlanInboxPort | None,
+    entries: list[str],
+    *,
+    text: str,
+    member_id: str,
+    member_norm: str,
+) -> _BodySearch:
+    """Every paragraph of the plans plan.read serves that mentions the member mark or the text.
+
+    The text matches as one string first; only when no paragraph holds it do its words, split
+    at spaces or , 、 ; : /, have to share a paragraph (all_terms).
+    """
+
+    found = _BodySearch()
+    documents: list[tuple[str, Any]] = []
+    for entry in entries:
+        try:
+            document = inbox.get_document(entry) if inbox is not None else None
+            parsed = parse_inbox_document_cached(document) if document is not None else None
+        except Exception:
+            logger.warning("plan.search could not read the plan text of %s", entry, exc_info=True)
+            document, parsed = None, None
+        if document is None or parsed is None:
+            found.unsearched.append(entry)
+            continue
+        found.searched.append(entry)
+        if parsed.parse_status != "ok":
+            found.incomplete.append(entry)
+        found.paragraphs += len(parsed.paragraphs)
+        found.media_count += _embedded_media_count(document)
+        found.cover_media = found.cover_media or any(
+            not media.section_path for media in getattr(parsed, "media", None) or ()
+        )
+        documents.append((entry, parsed))
+    if len(documents) == 1:
+        found.images = _image_anchors(documents[0][1])
+    rows = []
+    for entry, parsed in documents:
+        pictured = _images_after(parsed)
+        for paragraph, body, label in _body_rows(parsed):
+            rows.append((entry, paragraph, body, label, paragraph.paragraph_id in pictured, *_folded(body)))
+    pattern = _member_pattern(member_norm) if member_norm else None
+    member_needle = _folded(member_id)[0] if member_id and pattern is None else ""
+    needle = _folded(normalize_plan_text(text))[0] if text else ""
+    by_member: dict[int, list[tuple[str, tuple[int, int]]]] = {}
+    by_text: dict[int, list[tuple[str, tuple[int, int]]]] = {}
+    for at, (_entry, _paragraph, body, _label, _picture, folded, origins) in enumerate(rows):
+        span = _member_span(pattern, body) or _find_folded(folded, origins, member_needle)
+        if span is not None:
+            by_member[at] = [(member_norm, span)]
+        span = _find_folded(folded, origins, needle)
+        if span is not None:
+            by_text[at] = [(text, span)]
+    terms = _query_terms(text) if text and not by_text else {}
+    if len(terms) >= 2:
+        for at, (*_row, folded, origins) in enumerate(rows):
+            spans = [(word, _find_folded(folded, origins, key)) for key, word in terms.items()]
+            if all(span is not None for _word, span in spans):
+                by_text[at] = spans
+        found.all_terms = bool(by_text)
+    for at in sorted(by_member.keys() | by_text.keys()):
+        entry, paragraph, body, label, picture, *_folding = rows[at]
+        card = _body_card(entry, paragraph, body, label, [*by_member.get(at, ()), *by_text.get(at, ())], picture)
+        if member_id and text:
+            card["matched_by"] = _matched_by(at in by_member, at in by_text)
+        found.hits.append(card)
+    return found
+
+
+def _query_terms(text: str) -> dict[str, str]:
+    """The query's words (folded form → word as typed, after normalize_plan_text), each once."""
+
+    terms: dict[str, str] = {}
+    for word in _TERM_BREAKS.split(normalize_plan_text(text)):
+        key = _folded(word)[0]
+        if key:
+            terms.setdefault(key, word)
+    return terms
+
+
+def _matched_by(member: bool, text: bool) -> list[str]:
+    return [name for name, hit in (("member_id", member), ("text", text)) if hit]
+
+
+def _body_rows(parsed: Any) -> Iterator[tuple[Any, str, str]]:
+    """(paragraph, its full text, section label) in reading order."""
+
+    text = str(parsed.normalized_text or "")
+    for paragraph in parsed.paragraphs:
+        start, end = int(paragraph.char_start), int(paragraph.char_end)
+        body = text[start:end] if 0 <= start < end <= len(text) else ""
+        if len(body) < len(paragraph.text):
+            body = paragraph.text
+        yield paragraph, body, str(paragraph.section_label or paragraph.section_path or "")
+
+
+def _folded(text: str) -> tuple[str, list[int]]:
+    """``text`` case-folded with whitespace removed, and the index each character came from."""
+
+    chars: list[str] = []
+    origins: list[int] = []
+    for index, char in enumerate(text):
+        if char.isspace():
+            continue
+        folded = char.casefold()
+        chars.append(folded)
+        origins.extend([index] * len(folded))
+    return "".join(chars), origins
+
+
+def _find_folded(folded: str, origins: list[int], needle: str) -> tuple[int, int] | None:
+    at = folded.find(needle) if needle else -1
+    if at < 0:
+        return None
+    return origins[at], origins[at + len(needle) - 1] + 1
+
+
+def _member_pattern(member_norm: str) -> re.Pattern[str] | None:
+    """KZ1 as written in running text (KZ1, KZ-1, KZ01), never inside KZ10 or WKZ1."""
+
+    shape = _MEMBER_SHAPE.fullmatch(member_norm)
+    if shape is None:
+        return None
+    letters, number, suffix = shape.groups()
+    return re.compile(
+        rf"(?<![A-Za-z0-9]){letters}[-_\s]*0*{number}{suffix}(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+
+
+def _member_span(pattern: re.Pattern[str] | None, body: str) -> tuple[int, int] | None:
+    hit = pattern.search(body) if pattern is not None else None
+    return hit.span() if hit else None
+
+
+def _quote_window(body: str, start: int, end: int) -> tuple[int, int]:
+    """Bounds of the verbatim slice of ``body`` quoted for [start, end), from its sentence start where it fits."""
+
+    if len(body) <= BODY_QUOTE_LIMIT:
+        return 0, len(body)
+    if end - start >= BODY_QUOTE_LIMIT:
+        return start, start + BODY_QUOTE_LIMIT
+    left = max(body.rfind(mark, 0, start) for mark in _SENTENCE_BREAKS) + 1
+    if end - left > BODY_QUOTE_LIMIT:
+        left = max(0, start - (BODY_QUOTE_LIMIT - (end - start)) // 3)
+    right = min(len(body), left + BODY_QUOTE_LIMIT)
+    return max(0, right - BODY_QUOTE_LIMIT), right
+
+
+def _body_card(
+    entry: str,
+    paragraph: Any,
+    body: str,
+    label: str,
+    matched: list[tuple[str, tuple[int, int]]],
+    picture: bool,
+) -> dict[str, Any]:
+    """One paragraph hit. ``matched`` pairs each matched word with its span, the member mark first.
+
+    The quote holds them all when they fit in one window, else the first; words left out are
+    listed in outside_quote.
+    """
+
+    start = min(span[0] for _word, span in matched)
+    end = max(span[1] for _word, span in matched)
+    if end - start > BODY_QUOTE_LIMIT:
+        start, end = matched[0][1]
+    left, right = _quote_window(body, start, end)
+    card: dict[str, Any] = {"match": "body", "section_path": paragraph.section_path}
+    if label:
+        card["section"] = label
+    card["quote"] = body[left:right].strip()
+    if len(body) > BODY_QUOTE_LIMIT:
+        card["quote_clipped"] = True
+    outside = [
+        word for word, (begin, finish) in matched
+        if begin < left or min(finish, begin + BODY_QUOTE_LIMIT) > right
+    ]
+    if outside:
+        card["outside_quote"] = list(dict.fromkeys(outside))
+    if picture:
+        card["images_after"] = True
+    card.update({
+        "paragraph_id": paragraph.paragraph_id,
+        "inbox_entry_id": entry,
+        "source": paragraph.source,
+    })
+    return card
+
+
+def _search_envelope(
+    member: str,
+    text: str,
+    params: list[dict[str, Any]],
+    body_hits: list[dict[str, Any]],
+    body: _BodySearch,
+    *,
+    limit: int,
+    requested_limit: int,
+) -> dict[str, Any]:
+    """The plan.search envelope, holding back trailing hits until it renders within INLINE_BUDGET."""
+
+    found = [*params, *body_hits]
+    total = len(found)
+    coverage = body.coverage()
+
+    def build(count: int) -> dict[str, Any]:
+        shown = found[:count]
+        truncated = total > len(shown)
+        data: dict[str, Any] = {
+            "hits": shown,
+            "items": shown,
+            "match_counts": {"param": len(params), "body": len(body_hits)},
+            "reading_coverage": coverage,
+        }
+        if body.all_terms:
+            data["body_match"] = "all_terms"
+        refs = empty_refs()
+        refs["facts"] = [str(card["fact_ref"]) for card in shown if card.get("fact_ref")]
+        warnings = limit_warnings(
+            requested_limit, CARD_LIMIT, paged=False,
+            more="还有命中未返回，请换更具体的词或加 inbox_entry_id 缩小范围。" if truncated else "",
+        )
+        summary = _search_summary(member, text, found, len(params), shown, body)
+        if not shown:
+            return wrap_empty(
+                "plan.search", summary, data, refs=refs, warnings=warnings,
+                next_hints=_empty_search_hints(body),
+            )
+        hints = None
+        if body_hits:
+            hints = list(_BODY_HIT_HINTS)
+            if params:
+                hints.append({"tool": "plan.cross_check", "why": "对命中参数做对账"})
+        counts = empty_counts(total=total, returned=len(shown), truncated=truncated)
+        wrap = wrap_truncated if truncated else wrap_ok
+        return wrap(
+            "plan.search", summary, data,
+            counts=counts, refs=refs, warnings=warnings, next_hints=hints,
+        )
+
+    count = min(limit, total)
+    envelope = build(count)
+    while count > 1 and host_rendered_bytes(envelope) > INLINE_BUDGET:
+        count -= 1
+        envelope = build(count)
+    return envelope
+
+
+def _empty_search_hints(body: _BodySearch) -> list[dict[str, str]] | None:
+    """Next steps for an empty plan.search; None keeps the catalogue default."""
+
+    if body.complete:
+        if not body.media_count:
+            return None
+        where = "读 reading_coverage.images 所列位置前后的原文" if body.images else "逐段读方案原文"
+        return [
+            {"tool": "plan.read", "why": f"{where}；图片内容未核对，答“{PICTURES_UNCHECKED_ANSWER}”"},
+            {"tool": "plan.search", "why": "可换更短的同义词再搜一次"},
+        ]
+    if body.searched or body.unsearched:
+        return list(_UNSEARCHED_HINTS)
+    return None
+
+
+def _search_summary(
+    member: str,
+    text: str,
+    found: list[dict[str, Any]],
+    params: int,
+    shown: list[dict[str, Any]],
+    body: _BodySearch,
+) -> str:
+    """Says "方案中没有" only after both the extracted params and the whole plan text were searched.
+
+    With both a member mark and a text, each is counted on its own: a text hit is never
+    reported as a hit for the member.
+    """
+
+    quoted = "或".join(f"「{_summary_label(label)}」" for label in (member, text) if label)
+    if found:
+        body_hits = len(found) - params
+        if member and text:
+            by_member = sum("member_id" in card.get("matched_by", ()) for card in found)
+            by_text = sum("text" in card.get("matched_by", ()) for card in found)
+            member_part = f"命中 {by_member} 条" if by_member else "未命中"
+            text_part = (f"各词同段命中 {by_text} 条" if body.all_terms else f"命中 {by_text} 条") if by_text else "未命中"
+            head = f"构件号「{_summary_label(member)}」{member_part}，原文「{_summary_label(text)}」{text_part}；"
+            if params and body_hits:
+                kinds = f"抽出参数 {params} 条、正文 {body_hits} 段（match=body）"
+            elif params:
+                kinds = f"抽出参数 {params} 条"
+            else:
+                kinds = f"正文 {body_hits} 段（match=body 原文，非抽出参数）"
+        else:
+            head = quoted
+            if params and body_hits:
+                kinds = f"命中 {params} 条抽出参数、{body_hits} 段正文（match=body）"
+            elif params:
+                kinds = f"命中 {params} 条抽出参数"
+            elif body.all_terms:
+                kinds = f"整句未命中，各词同段出现的正文 {body_hits} 段（match=body 原文，非抽出参数）"
+            else:
+                kinds = f"正文命中 {body_hits} 段（match=body 原文，非抽出参数）"
+        if len(shown) < len(found):
+            kinds += f"，只返回前 {len(shown)} 条"
+        images = sum(1 for card in shown if card.get("images_after"))
+        note = f"{images} 段后接未转写图片（images_after）。" if images else ""
+        return f"施工方案侧：{head}{kinds}。引用 quote 与 section_path，不得当图纸事实。{note}"
+    if not body.searched:
+        if not body.unsearched:
+            return f"施工方案侧：项目内还没有入库的方案，无从检索{quoted}。"
+        return f"施工方案侧：抽出的参数里没有{quoted}；方案原文未能读取，正文未检索，不能据此说方案未写。"
+    if not body.complete:
+        return f"施工方案侧：参数和已读正文里没有{quoted}；有方案原文未读全（见 reading_coverage），不能据此说方案未写。"
+    if body.media_count:
+        cover = "（含封面）" if body.cover_media else ""
+        where = "（位置见 reading_coverage.images）" if body.images else ""
+        return (
+            f"施工方案侧：查过参数和正文，方案文字中没有{quoted}；另有 {body.media_count} 张嵌入图片未转写{cover}，"
+            f"图片内容未核对{where}。"
+        )
+    return f"施工方案侧：查过参数和正文，方案中没有{quoted}。"
+
+
+def _summary_label(label: str) -> str:
+    return label if len(label) <= SEARCH_LABEL_LIMIT else label[:SEARCH_LABEL_LIMIT - 1] + "…"
 
 
 def make_plan_cross_check_executor(bound_index: Any | None = None):
@@ -792,10 +1242,12 @@ def make_plan_cross_check_executor(bound_index: Any | None = None):
             facts = _latest_facts(index, "plan_param", scope)
         except IncompletePlanIndexError as error:
             return _incomplete_index_error("plan.cross_check", error)
+        in_plan = 0
         for item in facts:
             value = _value(item)
             if inbox_entry_id and str(value.get("inbox_entry_id") or "") != inbox_entry_id:
                 continue
+            in_plan += 1
             if member_norm and str(value.get("member_id_norm") or "") != member_norm:
                 continue
             if wanted_types and str(value.get("param_type") or "") not in wanted_types:
@@ -805,10 +1257,25 @@ def make_plan_cross_check_executor(bound_index: Any | None = None):
             row["unit"] = item.get("unit") or value.get("unit")
             plan_params.append(row)
         if not plan_params:
+            if in_plan:
+                summary = (
+                    f"施工方案侧：按所给构件/参数类型没有可对账的方案参数（方案共 {in_plan} 条参数），"
+                    "未做对账，不代表一致或没有问题。"
+                )
+            else:
+                summary = (
+                    "施工方案侧：这份方案没有抽出可对账的参数，未做对账，"
+                    "不能据此说方案与图纸一致或没有问题；请改用审查流程。"
+                )
             return wrap_empty(
                 "plan.cross_check",
-                "施工方案侧：方案中没有可对账的参数。",
-                {"findings": [], "summary_counts": summary_counts([])},
+                summary,
+                {"findings": [], "summary_counts": summary_counts([]), "param_count": in_plan},
+                next_hints=list(_NO_PARAMS_HINTS),
+                recovery_hint=(
+                    "改走审查流程：plan.read 读原文 → plan.locate 找图纸证据 → "
+                    "review.findings.record 记录问题。"
+                ),
             )
         members = {str(item.get("member_id_norm") or "") for item in plan_params}
         try:
@@ -1360,7 +1827,8 @@ def _path_sort_key(path: str) -> tuple[Any, ...]:
 
 def _hit_card(record: Mapping[str, Any]) -> dict[str, Any]:
     value = _value(record)
-    return {
+    card = {
+        "match": "param",
         "fact_ref": record.get("record_id"),
         "member_id_norm": value.get("member_id_norm"),
         "param_type": value.get("param_type"),
@@ -1369,6 +1837,10 @@ def _hit_card(record: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": value.get("confidence"),
         "title": f"{value.get('member_id_norm')} {value.get('param_type')}",
     }
+    for key in ("paragraph_id", "inbox_entry_id"):
+        if value.get(key):
+            card[key] = value[key]
+    return card
 
 
 def _value(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -1391,8 +1863,12 @@ def invoke_plan_tool(
     *,
     index: Any,
     scope: RecordScope,
+    plan_inbox: PlanInboxPort | None = None,
 ) -> dict[str, Any]:
-    """HTTP / panel share the same executors as LLM plan.* tools."""
+    """HTTP / panel share the same executors as LLM plan.* tools.
+
+    plan.search reads the plan text only when ``plan_inbox`` is given.
+    """
 
     makers = {
         "plan.list": make_plan_list_executor,
@@ -1412,7 +1888,11 @@ def invoke_plan_tool(
     bound.scope = scope
     bound.writer = None
     bound.action = None
-    return maker(index)(dict(parameters), bound)
+    if capability_id == "plan.search":
+        executor = make_plan_search_executor(index, plan_inbox=plan_inbox)
+    else:
+        executor = maker(index)
+    return executor(dict(parameters), bound)
 
 
 def _context_scope(context: Any) -> RecordScope:

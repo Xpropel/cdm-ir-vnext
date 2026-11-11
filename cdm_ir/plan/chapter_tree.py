@@ -56,6 +56,16 @@ class PlanTable:
 
 
 @dataclass
+class PlanMedia:
+    """Embedded pictures / drawn figures, which the text parse does not transcribe."""
+
+    section_path: str
+    # Paragraph just before the graphic; "" when the graphic opens the document.
+    after_paragraph_id: str
+    count: int
+
+
+@dataclass
 class ParsedPlan:
     title: str
     normalized_text: str
@@ -65,6 +75,7 @@ class ParsedPlan:
     warnings: list[str]
     parse_status: str
     drawing_mentions: list[str]
+    media: list[PlanMedia] = field(default_factory=list)
 
 
 @dataclass
@@ -106,6 +117,7 @@ class PlanTreeBuilder:
         self._headings: list[_Heading] = []
         self._blocks: list[_Block] = []
         self._tables: list[tuple[int, list[list[str]]]] = []
+        self._media: list[tuple[int, int, int]] = []
 
     def add_heading(
         self,
@@ -134,6 +146,10 @@ class PlanTreeBuilder:
     def add_table(self, rows: list[list[str]]) -> None:
         self._tables.append((len(self._headings) - 1, rows))
 
+    def add_media(self, count: int) -> None:
+        if count > 0:
+            self._media.append((len(self._headings) - 1, len(self._blocks) - 1, int(count)))
+
     @property
     def heading_count(self) -> int:
         return len(self._headings)
@@ -161,6 +177,14 @@ class PlanTreeBuilder:
                 rows=rows,
             )
             for index, (owner, rows) in enumerate(self._tables)
+        ]
+        plan.media = [
+            PlanMedia(
+                section_path=paths[owner] if owner >= 0 else "",
+                after_paragraph_id=plan.paragraphs[block].paragraph_id if block >= 0 else "",
+                count=count,
+            )
+            for owner, block, count in self._media
         ]
         return plan
 

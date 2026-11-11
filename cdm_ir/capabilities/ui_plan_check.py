@@ -74,6 +74,8 @@ def make_show_plan_check_executor(display_port: Any, bound_index: Any | None = N
         inbox_entry_id = str(doc.get("inbox_entry_id") or "")
         try:
             plan_params = _plan_params(index, scope, inbox_entry_id)
+            if not plan_params:
+                return _no_params(doc, plan_filename, inbox_entry_id)
             members = {str(item.get("member_id_norm") or "") for item in plan_params}
             drawing = _drawing_records(index, scope, members)
         except IncompletePlanIndexError as error:
@@ -257,6 +259,28 @@ def _plan_params(index: Any, scope: Any, inbox_entry_id: str) -> list[dict[str, 
         row["unit"] = item.get("unit") or value.get("unit")
         rows.append(row)
     return rows
+
+
+def _no_params(doc: Mapping[str, Any], plan_filename: str, inbox_entry_id: str) -> dict[str, Any]:
+    """Nothing to reconcile: no pane is opened, and nothing may read as "all consistent"."""
+
+    label = doc.get("original_name") or doc.get("stored_name") or plan_filename
+    return wrap_empty(
+        CAPABILITY_ID,
+        f"未做对账：《{label}》没有抽出可核对的参数，核对区未打开；不能据此说一致或没有问题，请改用审查流程。",
+        {
+            "plan_filename": plan_filename,
+            "stored_name": doc.get("stored_name"),
+            "original_name": doc.get("original_name"),
+            "inbox_entry_id": inbox_entry_id,
+            "title": doc.get("title"),
+            "summary_counts": summary_counts([]),
+        },
+        next_hints=[
+            {"tool": "plan.read", "why": "逐段读方案原文，按审查流程找问题"},
+            {"tool": "plan.locate", "why": "为方案段落找图纸候选证据"},
+        ],
+    )
 
 
 def _incomplete_index_error(error: Exception) -> dict[str, Any]:

@@ -48,6 +48,8 @@ _HEADER_VALUE_LABELS = (
 _SKIP_HEADERS = ("序号", "编号")
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+_GRAPHIC_TAGS = (f"{_W}drawing", f"{_W}pict", f"{_W}object")
 _HEADING_STYLE_RE = re.compile(r"^(?:heading|标题)\s*(\d)$")
 _TOC_STYLE_DIGIT_RE = re.compile(r"(\d)\s*$")
 _TOC_ENTRY_TAIL_RE = re.compile(r"(?:\t|[.…·_]{2,})\s*\d+\s*$")
@@ -75,6 +77,11 @@ class _Table:
 
 
 @dataclass
+class _Media:
+    count: int
+
+
+@dataclass
 class _Decision:
     level: int
     number: HeadingNumber | None
@@ -99,6 +106,9 @@ def parse_docx_bytes(data: bytes, *, entry_id: str) -> ParsedPlan:
     title = ""
     first_preamble = ""
     for position, item in enumerate(items):
+        if isinstance(item, _Media):
+            builder.add_media(item.count)
+            continue
         if isinstance(item, _Table):
             _emit_table(builder, item.rows)
             continue
@@ -130,7 +140,8 @@ def parse_docx_bytes(data: bytes, *, entry_id: str) -> ParsedPlan:
             if piece:
                 builder.add_text(piece)
     has_text = bool(builder.heading_count) or any(
-        isinstance(item, _Table) or (not item.toc and item.text) for item in items
+        isinstance(item, _Table) or (isinstance(item, _Para) and not item.toc and item.text)
+        for item in items
     )
     return builder.build(
         title=(title or first_preamble)[:80],
@@ -165,21 +176,24 @@ def _emit_table(builder: PlanTreeBuilder, rows: list[list[str]]) -> None:
             builder.add_text(joined, source="table")
 
 
-def _read_body(document: Any) -> Iterator[_Para | _Table]:
+def _read_body(document: Any) -> Iterator[_Para | _Table | _Media]:
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
     styles = _paragraph_styles(document)
     field_state = _TocFieldState()
 
-    def walk(parent: Any, *, in_toc: bool) -> Iterator[_Para | _Table]:
+    def walk(parent: Any, *, in_toc: bool) -> Iterator[_Para | _Table | _Media]:
         for child in parent.iterchildren():
             tag = child.tag
             if tag == f"{_W}p":
                 paragraph = Paragraph(child, document)
                 text = normalize_plan_text(paragraph.text or "").strip()
                 in_field = field_state.advance(child)
+                graphics = 0 if in_toc else _graphic_count(child)
                 if not text:
+                    if graphics:
+                        yield _Media(graphics)
                     continue
                 name, outline = _style_of(child, styles)
                 toc_level = _toc_style_level(name)
@@ -194,6 +208,8 @@ def _read_body(document: Any) -> Iterator[_Para | _Table]:
                     toc=toc,
                     title_style=name.casefold() == "title",
                 )
+                if graphics and not toc:
+                    yield _Media(graphics)
             elif tag == f"{_W}tbl":
                 table = Table(child, document)
                 rows = [
@@ -201,6 +217,9 @@ def _read_body(document: Any) -> Iterator[_Para | _Table]:
                     for row in table.rows
                 ]
                 yield _Table(rows)
+                graphics = 0 if in_toc else _graphic_count(child)
+                if graphics:
+                    yield _Media(graphics)
             elif tag == f"{_W}sdt":
                 content = child.find(f"{_W}sdtContent")
                 if content is not None:
@@ -211,7 +230,22 @@ def _read_body(document: Any) -> Iterator[_Para | _Table]:
     yield from walk(document.element.body, in_toc=False)
 
 
-def _classify_headings(items: list[_Para | _Table]) -> dict[int, _Decision]:
+def _graphic_count(element: Any) -> int:
+    """Outermost pictures / drawn shapes; Word's VML fallback copy of a drawing is not counted again."""
+
+    count = 0
+    for node in element.iter(*_GRAPHIC_TAGS):
+        ancestor = node.getparent()
+        while ancestor is not None and ancestor is not element:
+            if ancestor.tag == _MC_FALLBACK or ancestor.tag in _GRAPHIC_TAGS:
+                break
+            ancestor = ancestor.getparent()
+        else:
+            count += 1
+    return count
+
+
+def _classify_headings(items: list[_Para | _Table | _Media]) -> dict[int, _Decision]:
     """Position → heading decision for body paragraphs.
 
     Style (Heading N / outline level) wins, then an exact match against a TOC
