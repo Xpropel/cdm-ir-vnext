@@ -1336,5 +1336,80 @@ class RealProjectPageSizeTests(unittest.TestCase):
         )
 
 
+@unittest.skipUnless((REAL_PROJECT / "project.json").is_file(), "real official-structure project is not present")
+class RealProjectDrawingFilterTests(unittest.TestCase):
+    """Read-only, on a temporary copy of the real project: filters.drawing_numbers takes the formal
+    number a model reads off a sheet (06/33 or 6/33) as well as the drawing id on the cards."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="cdm-ir-real-drawings-")
+        root = Path(cls._tmp.name) / REAL_PROJECT.name
+        copy_project(REAL_PROJECT, root)
+        cls.runtime = ProjectRuntime.open(root)
+        cls.registry = cls.runtime.capability_registry()
+        documents = run(
+            cls.registry, "plan.list", {}, project_ref=cls.runtime.project_ref,
+        )["data"].get("documents") or []
+        cls.entry_id = str(documents[0]["inbox_entry_id"]) if documents else ""
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def page(self, drawing_numbers: list[str], offset: int = 0, **filters) -> dict:
+        if not self.entry_id:
+            self.skipTest("the real project has no ingested plan")
+        return run(self.registry, "review.drawing_evidence_for_plan", {
+            "inbox_entry_id": self.entry_id,
+            "filters": {"drawing_numbers": drawing_numbers, "limit": 20, "offset": offset, **filters},
+        }, project_ref=self.runtime.project_ref)
+
+    def cards(self, drawing_numbers: list[str], **filters) -> list[dict]:
+        found, offset = [], 0
+        while offset is not None:
+            output = self.page(drawing_numbers, offset, **filters)
+            found.extend(output["data"]["drawing_evidence"])
+            offset = output["data"]["page"]["next_offset"]
+        return found
+
+    def test_formal_numbers_and_drawing_ids_select_the_same_evidence(self) -> None:
+        for formal, drawing, aliases in (
+            ("06/33", "6D8D4", ("6/33", "6d8d4", "drawing:6D8D4")),
+            ("04/33", "84194", ("4/33",)),
+        ):
+            with self.subTest(formal):
+                first = self.page([formal])
+                self.assertEqual(first["warnings"], [])
+                cards = self.cards([formal])
+                self.assertTrue(cards, f"no drawing evidence selected by {formal}")
+                self.assertEqual(len(cards), first["counts"]["total"])
+                self.assertEqual(
+                    {(card["source"]["drawing_number"], card["source"]["formal_drawing_number"]) for card in cards},
+                    {(drawing, formal)},
+                )
+                by_id = self.cards([drawing])
+                self.assertEqual([card["fact_ref"] for card in by_id], [card["fact_ref"] for card in cards])
+                for alias in aliases:
+                    output = self.page([alias])
+                    self.assertEqual(output["counts"]["total"], len(cards), alias)
+                    self.assertEqual(output["data"]["drawing_evidence"], first["data"]["drawing_evidence"], alias)
+
+    def test_a_formal_number_narrows_a_property_filter_to_its_sheet(self) -> None:
+        impermeability = self.cards(["06/33"], properties=["durability.impermeability_grade"])
+        self.assertTrue(impermeability, "06/33 has no impermeability-grade evidence")
+        self.assertTrue([card for card in impermeability if "P6" in json.dumps(card, ensure_ascii=False)])
+        self.assertEqual({card["source"]["formal_drawing_number"] for card in impermeability}, {"06/33"})
+
+    def test_an_unknown_drawing_is_named_in_a_warning(self) -> None:
+        output = self.page(["99/33"])
+        self.assertEqual(output["status"], "empty")
+        self.assertEqual(output["counts"]["total"], 0)
+        self.assertIn(
+            "filters.drawing_numbers 里的 99/33 不是本项目已知的图纸；请用正式图号（如 06/33）或卡片 source.drawing_number。",
+            output["warnings"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

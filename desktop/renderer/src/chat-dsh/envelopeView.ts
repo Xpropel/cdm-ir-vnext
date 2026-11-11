@@ -222,11 +222,27 @@ export const PLAN_TEXT_UNSEARCHED_COPY = "方案正文未查全，不能据此�
 export const PLAN_NOT_RECONCILED_COPY = "未做对账";
 export const PLAN_NO_PARAMS_COPY = "未做对账：方案没有抽出可对账的参数，请改用审查流程";
 export const PLAN_CHECK_NOT_OPENED_COPY = "未做对账：方案没有抽出可核对的参数，核对区未打开";
+export const PAGE_PAST_END_COPY = "已翻到末尾，本页没有内容";
+/** Empty results of plan-side tools that are not "the plan text does not say it". */
+export const NOT_IN_PLAN_TEXT_EMPTY_COPY: Readonly<Record<string, string>> = {
+  "plan.list": "尚未上传施工方案",
+  "plan.sections": "方案没有可识别的章节",
+  "review.drawing_evidence_for_plan": "按所给条件没有找到图纸证据",
+  "review.full_plan_against_drawings": "按所给条件没有比对结果",
+};
+
+/** How many items a paged call's filters left; an empty page while some are left lies past the end. */
+const FILTERED_TOTAL: Readonly<Record<string, (data: Record<string, unknown>) => unknown>> = {
+  "plan.read": (data) => asRecord(data.page).total,
+  "review.drawing_evidence_for_plan": (data) => asRecord(data.source_counts).drawing_candidates_filtered,
+  "review.full_plan_against_drawings": (data) => asRecord(data.summary_counts).total,
+};
 
 /**
  * An empty plan.search says "未写" only after the whole plan text was searched; embedded pictures stay unchecked.
  * A cross-check that reconciled nothing says so: param_count is the plan's parameter total, and a plan-check
- * refusal carries summary_counts but no display_state (no pane was opened).
+ * refusal carries summary_counts but no display_state (no pane was opened). A page past the end, the plan list,
+ * the section tree and the drawing-side review tools never say "未写".
  */
 function planEmptyCopy(capabilityId: string, data: Record<string, unknown> | null | undefined): string {
   if (capabilityId === "plan.cross_check") {
@@ -239,6 +255,9 @@ function planEmptyCopy(capabilityId: string, data: Record<string, unknown> | nul
       ? PLAN_CHECK_NOT_OPENED_COPY
       : PLAN_NOT_RECONCILED_COPY;
   }
+  const left = Object.hasOwn(FILTERED_TOTAL, capabilityId) ? FILTERED_TOTAL[capabilityId](asRecord(data)) : 0;
+  if (typeof left === "number" && left > 0) return PAGE_PAST_END_COPY;
+  if (Object.hasOwn(NOT_IN_PLAN_TEXT_EMPTY_COPY, capabilityId)) return NOT_IN_PLAN_TEXT_EMPTY_COPY[capabilityId];
   const coverage = asRecord(data?.reading_coverage);
   if (capabilityId !== "plan.search" || !Object.keys(coverage).length) return PLAN_EMPTY_COPY;
   if (coverage.body_text !== "searched") return PLAN_TEXT_UNSEARCHED_COPY;
@@ -908,7 +927,7 @@ export function toolTitle(name: string): string {
 
 export function emptyCopyFor(name: string): string {
   const capabilityId = canonicalCapabilityId(name);
-  if (PLAN_CAPABILITIES.has(capabilityId)) return PLAN_EMPTY_COPY;
+  if (PLAN_CAPABILITIES.has(capabilityId)) return planEmptyCopy(capabilityId, null);
   return REVIEW_EMPTY_COPY[capabilityId] ?? "";
 }
 

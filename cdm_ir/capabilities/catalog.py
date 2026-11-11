@@ -364,6 +364,7 @@ DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
                 "drawing_numbers": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
+                    "description": "按图纸筛选：正式图号（如 06/33，也认 6/33）或图纸 id（卡片 source.drawing_number）",
                 },
                 "review_routes": {
                     "type": "array",
@@ -552,7 +553,7 @@ def build_full_catalog(
         ),
         **compute_executors(),
         **plan_executors(index, plan_inbox=plan_inbox),
-        **review_executors(index),
+        **review_executors(index, compiler_outputs_dir=compiler_outputs_dir),
         **findings_executors(
             findings_store=findings_store,
             plan_inbox=plan_inbox,

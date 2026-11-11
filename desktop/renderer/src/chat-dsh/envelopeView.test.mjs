@@ -17,6 +17,8 @@ import {
   toolTitle,
   toolWireName,
   warningText,
+  NOT_IN_PLAN_TEXT_EMPTY_COPY,
+  PAGE_PAST_END_COPY,
   PLAN_CHECK_NOT_OPENED_COPY,
   PLAN_EMPTY_COPY,
   PLAN_IMAGES_UNCHECKED_COPY,
@@ -223,6 +225,47 @@ for (const [coverage, copy] of [
 }
 assert.equal(PLAN_IMAGES_UNCHECKED_COPY, "方案文字未写，图片内容未核对");
 
+// An empty drawing-evidence or full-review page, plan list or section tree is not "the plan does not say it",
+// and neither is a page past the end of what the filters left.
+function emptyEnvelope(capabilityId, data) {
+  return parseToolEnvelope(JSON.stringify({
+    status: "empty", capability_id: capabilityId, summary: "没有内容。", data, counts: { returned: 0, total: 0 },
+  }));
+}
+for (const [capabilityId, data, copy] of [
+  ["review.drawing_evidence_for_plan", {
+    drawing_evidence: [], source_counts: { drawing_candidates_total: 718, drawing_candidates_filtered: 0 },
+    page: { offset: 0, limit: 20, returned: 0, next_offset: null },
+  }, "按所给条件没有找到图纸证据"],
+  ["review.drawing_evidence_for_plan", {
+    drawing_evidence: [], source_counts: { drawing_candidates_total: 718, drawing_candidates_filtered: 53 },
+    page: { offset: 60, limit: 20, returned: 0, next_offset: null },
+  }, PAGE_PAST_END_COPY],
+  ["review.full_plan_against_drawings", {
+    findings: [], summary_counts: { total: 0 }, page: { offset: 0, limit: 20, returned: 0, next_offset: null },
+  }, "按所给条件没有比对结果"],
+  ["review.full_plan_against_drawings", {
+    findings: [], summary_counts: { total: 41 }, page: { offset: 60, limit: 20, returned: 0, next_offset: null },
+  }, PAGE_PAST_END_COPY],
+  ["plan.read", { chunks: [], page: { offset: 700, limit: 50, returned: 0, next_offset: null, total: 591 } },
+    PAGE_PAST_END_COPY],
+  ["plan.read", { chunks: [], page: { offset: 0, limit: 50, returned: 0, next_offset: null, total: 0 } },
+    PLAN_EMPTY_COPY],
+  ["plan.list", { documents: [], items: [], counts: { documents: 0, params: 0 } }, "尚未上传施工方案"],
+  ["plan.sections", { sections: [], items: [] }, "方案没有可识别的章节"],
+]) {
+  const parsed = emptyEnvelope(capabilityId, data);
+  assert.ok(parsed);
+  assert.equal(resolveCardSummary(parsed, emptyCopyFor(capabilityId)), copy, capabilityId);
+  assert.equal(formatEnvelopeOut(parsed).split("\n").at(-1), copy, capabilityId);
+}
+assert.equal(
+  emptyCopyFor("review_drawing_evidence_for_plan"),
+  NOT_IN_PLAN_TEXT_EMPTY_COPY["review.drawing_evidence_for_plan"],
+);
+assert.equal(emptyCopyFor("plan_cross_check"), PLAN_NOT_RECONCILED_COPY);
+assert.equal(emptyCopyFor("ui_show_plan_check"), PLAN_NOT_RECONCILED_COPY);
+
 function groundHit(label, role) {
   const hit = {
     object_revision_ref: "",
@@ -330,6 +373,7 @@ for (const id of capabilityIds) {
   assert.notEqual(title, wire);
   assert.equal(toolTitle(wire), title, `${wire} must resolve like ${id}`);
   assert.equal(canonicalCapabilityId(wire), id, `${wire} has no explicit title`);
+  if (emptyCopyFor(id) === PLAN_EMPTY_COPY) assert.match(id, /^plan\./, `${id} is not a plan tool but says 方案未写`);
 }
 assert.equal(emptyCopyFor("plan_search"), PLAN_EMPTY_COPY);
 assert.equal(emptyCopyFor("plan_locate"), REVIEW_EMPTY_COPY["plan.locate"]);

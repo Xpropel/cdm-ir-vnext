@@ -37,6 +37,12 @@ from cdm_ir.disciplines.structure.extractors.contracts import (
     validate_candidate,
 )
 from cdm_ir.plan.claims import _operator_modality, _scope_from_text, _subject_from_text
+from cdm_ir.review.evidence_boxes import (
+    DrawingInfo,
+    drawing_catalog,
+    formal_number_key,
+    resolve_drawing_id,
+)
 from cdm_ir.review.full_audit import FINDING_CLASSES, full_plan_review
 
 
@@ -44,7 +50,7 @@ CAPABILITY_ID = "review.full_plan_against_drawings"
 DRAWING_EVIDENCE_CAPABILITY_ID = "review.drawing_evidence_for_plan"
 # A full page has to stay under the DSH host's 50,000-byte inline limit as
 # rendered: on real drawings the heaviest page of 20 finding cards comes to
-# ~45 KB, and of 20 drawing-evidence cards to ~41 KB.
+# ~45 KB, and of 20 drawing-evidence cards to ~42 KB.
 MAX_FINDING_CARDS = 20
 MAX_EVIDENCE_CARDS = 20
 MAX_COVERAGE_DETAILS = 20
@@ -90,17 +96,29 @@ _PLAN_PARAM_PROPERTY = {
     "monitor_threshold": "monitor.threshold",
 }
 
-def review_executors(index: Any | None = None) -> dict[str, Any]:
+def review_executors(
+    index: Any | None = None, *, compiler_outputs_dir: Any | None = None,
+) -> dict[str, Any]:
     """Return the executor mapping used by the central capability registry."""
 
     return {
         CAPABILITY_ID: make_full_plan_review_executor(index),
-        DRAWING_EVIDENCE_CAPABILITY_ID: make_drawing_evidence_executor(index),
+        DRAWING_EVIDENCE_CAPABILITY_ID: make_drawing_evidence_executor(
+            index, compiler_outputs_dir=compiler_outputs_dir,
+        ),
     }
 
 
-def make_drawing_evidence_executor(bound_index: Any | None = None):
-    """Page drawing-parsed facts for a model reading the original plan."""
+def make_drawing_evidence_executor(
+    bound_index: Any | None = None, *, compiler_outputs_dir: Any | None = None,
+):
+    """Page drawing-parsed facts for a model reading the original plan.
+
+    Candidates name their drawing by its internal id (``6D8D4``); the drawing
+    catalog of ``compiler_outputs_dir`` and the candidates' own title-block
+    numbers let filters.drawing_numbers also take the formal number (``06/33``
+    or ``6/33``), and give every card of a catalogued drawing that number.
+    """
 
     def execute_drawing_evidence(
         parameters: Mapping[str, Any], context: Any,
@@ -212,9 +230,10 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
         object_classes = {
             str(item).strip() for item in (filters.get("object_classes") or ())
         }
-        drawing_numbers = {
-            str(item).strip() for item in (filters.get("drawing_numbers") or ())
-        }
+        catalog = drawing_catalog(compiler_outputs_dir)
+        drawings, unknown_drawings = _wanted_drawings(
+            filters.get("drawing_numbers") or (), catalog, candidates,
+        )
         review_routes = {
             str(item).strip() for item in (filters.get("review_routes") or ())
         }
@@ -227,9 +246,7 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
                 continue
             if object_classes and str(subject.get("object_class") or "") not in object_classes:
                 continue
-            if drawing_numbers and str(
-                source.get("drawing_number") or source.get("drawing_id") or ""
-            ) not in drawing_numbers:
+            if drawings and _source_drawing(source).upper() not in drawings:
                 continue
             if review_routes and str(metadata.get("review_route") or "") not in review_routes:
                 continue
@@ -243,11 +260,15 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
         next_offset = offset + len(page_rows)
         if next_offset >= len(filtered):
             next_offset = None
-        limit_warnings = page_limit_warnings(
+        warnings = [
+            f"filters.drawing_numbers 里的 {'、'.join(unknown_drawings)} 不是本项目已知的图纸；"
+            "请用正式图号（如 06/33）或卡片 source.drawing_number。"
+        ] if unknown_drawings else []
+        warnings.extend(page_limit_warnings(
             requested_limit, MAX_EVIDENCE_CARDS, field="filters.limit",
             more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
-        )
-        cards = [_drawing_card(item) for item in page_rows]
+        ))
+        cards = [_drawing_card(item, catalog) for item in page_rows]
         refs = empty_refs()
         refs["facts"] = [
             str(item.get("ground_fact_ref") or "")
@@ -283,7 +304,7 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
                 )
             return wrap_empty(
                 DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, total=len(filtered),
-                refs=refs, warnings=limit_warnings,
+                refs=refs, warnings=warnings,
             )
         if next_offset is not None:
             return wrap_truncated(
@@ -294,11 +315,11 @@ def make_drawing_evidence_executor(bound_index: Any | None = None):
                     "limit": limit,
                     "next": next_offset,
                 },
-                warnings=limit_warnings,
+                warnings=warnings,
             )
         return wrap_ok(
             DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
-            counts=counts, refs=refs, warnings=limit_warnings,
+            counts=counts, refs=refs, warnings=warnings,
         )
 
     execute_drawing_evidence.capability_id = DRAWING_EVIDENCE_CAPABILITY_ID
@@ -624,6 +645,58 @@ def _is_string_list(value: Any) -> bool:
     )
 
 
+def _source_drawing(source: Mapping[str, Any]) -> str:
+    """The id a candidate names its drawing by: the drawing number on its card, else its sheet ref."""
+
+    return str(source.get("drawing_number") or source.get("drawing_id") or "").strip()
+
+
+def _wanted_drawings(
+    tokens: Sequence[str],
+    catalog: Mapping[str, DrawingInfo],
+    candidates: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], list[str]]:
+    """The upper-cased candidate drawings filters.drawing_numbers names, and the tokens naming none.
+
+    A token is a drawing id (any case, ``drawing:`` optional) or a formal
+    number (``06/33`` = ``6/33``); formal numbers are looked up in the drawing
+    catalog and in the candidates' title-block numbers (or drawing numbers that
+    are formal already), as the catalog may be missing or may not know every
+    drawing's number.
+    """
+
+    known: set[str] = set()
+    by_number: dict[str, set[str]] = {}
+    for candidate in candidates:
+        source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+        locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+        drawing = _source_drawing(source).upper()
+        if not drawing:
+            continue
+        known.add(drawing)
+        for number in {formal_number_key(locator.get("title_block_drawing_number")), formal_number_key(drawing)}:
+            if number:
+                by_number.setdefault(number, set()).add(drawing)
+    wanted: set[str] = set()
+    unknown: list[str] = []
+    for token in tokens:
+        text = str(token).strip()
+        resolved = resolve_drawing_id(catalog, text)
+        named = {text.removeprefix("drawing:").strip().upper()}
+        named |= by_number.get(formal_number_key(text), set())
+        if resolved:
+            named.add(resolved.upper())
+        elif not named & known:
+            unknown.append(text)
+        wanted |= named
+    return wanted, unknown
+
+
+def _catalog_number(catalog: Mapping[str, DrawingInfo] | None, drawing: Any) -> str:
+    resolved = resolve_drawing_id(catalog or {}, drawing)
+    return catalog[resolved].number if catalog and resolved else ""
+
+
 def _latest_many(index: Any, kinds: Sequence[str], scope: Any) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for kind in kinds:
@@ -870,7 +943,9 @@ def _statement(raw: Mapping[str, Any]) -> dict[str, Any]:
     return card
 
 
-def _drawing_card(raw: Any) -> dict[str, Any] | None:
+def _drawing_card(
+    raw: Any, catalog: Mapping[str, DrawingInfo] | None = None,
+) -> dict[str, Any] | None:
     """A drawing candidate as the model reads it, empty fields dropped.
 
     The source keeps what the model cites or copies into a finding: the drawing
@@ -878,7 +953,7 @@ def _drawing_card(raw: Any) -> dict[str, Any] | None:
     fact_ref, and the locator's ids and spans have no reader on the model side;
     from it the card keeps only the clause the fact was read from (when
     raw_text is a larger block) and the title-block number (when the drawing
-    number is an internal frame id).
+    number is an internal frame id; from ``catalog`` when the locator has none).
     """
 
     if not isinstance(raw, Mapping):
@@ -898,7 +973,9 @@ def _drawing_card(raw: Any) -> dict[str, Any] | None:
     metadata = raw.get("review_metadata") if isinstance(raw.get("review_metadata"), Mapping) else {}
     card["decision_eligibility_reasons"] = list(metadata.get("decision_eligibility_reasons") or ())
     drawing_number = _formal_drawing_number(source.get("drawing_number"))
-    formal = _formal_drawing_number(locator.get("title_block_drawing_number"))
+    formal = _formal_drawing_number(locator.get("title_block_drawing_number")) or _catalog_number(
+        catalog, source.get("drawing_number"),
+    )
     card["source"] = {
         "drawing_number": drawing_number,
         "formal_drawing_number": formal if formal != drawing_number else None,
