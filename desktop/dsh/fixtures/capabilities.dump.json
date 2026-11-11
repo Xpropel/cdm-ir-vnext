@@ -8979,7 +8979,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n核对方案工程概况里的层数、层高、建筑高度、地下层高、屋面标高时，先调本能力（默认 overview）拿整套图的标高链再下结论。digest 分四类：【图纸写明】可直接引用；【标高链推出】引用时写明“由标高链推出”；【未定】照实写图纸没说明；【注意】列出不能当整层的标高。\n看某段标高的全部出处用 section=levels（level_min/level_max 或 drawing_id）；看各平面视图覆盖的标高段与轴线范围用 section=views；超过每页上限按 next_hints 翻页。\n返回的 drawing_id 与 handles 可原样写进 review.findings.record 的 evidence。\n图纸只有标高链、没写层数或层高按哪些标高计时，方案数值能由标高链解释的记 scope_mismatch，理由写“口径未声明”并引用标高链，不判冲突；与写明数值和标高链都对不上才谈冲突。\n顶部有多个候选标高时，把按各候选推出的高度都列出，并指出方案没说明采用哪一个。\n没有地下楼面标高、只有基础底标高或局部地下平面时，说明方案的地下层高没有图纸依据或只对应局部范围。\n\n# do_not\n不要把仅房间、构件或局部轴线范围的标高当整层楼面，也不要用它们算整层层高或地下层高。\n不要把相邻标高之差说成图纸写明的层高。\n不要给只有名称的标高补数值。\ncoverage 列出没读的内容（立面、剖面、详图里的标高符号）；没读到不等于图纸没有，不要据此断言图纸缺项。",
+      "l2_hint": "# when_to_use\n审查方案工程概况先调 review.plan_overview_check（逐条给结论并备好可记录的问题）；要追查某个标高的全部出处、某段高度怎么来，或单独核对层数、层高、建筑高度、地下层高、屋面标高时，调本能力（默认 overview）拿整套图的标高链再下结论。digest 分四类：【图纸写明】可直接引用；【标高链推出】引用时写明“由标高链推出”；【未定】照实写图纸没说明；【注意】列出不能当整层的标高。\n看某段标高的全部出处用 section=levels（level_min/level_max 或 drawing_id）；看各平面视图覆盖的标高段与轴线范围用 section=views；超过每页上限按 next_hints 翻页。\n返回的 drawing_id 与 handles 可原样写进 review.findings.record 的 evidence。\n图纸只有标高链、没写层数或层高按哪些标高计时，方案数值能由标高链解释的记 scope_mismatch，理由写“口径未声明”并引用标高链，不判冲突；与写明数值和标高链都对不上才谈冲突。\n顶部有多个候选标高时，把按各候选推出的高度都列出，并指出方案没说明采用哪一个。\n没有地下楼面标高、只有基础底标高或局部地下平面时，说明方案的地下层高没有图纸依据或只对应局部范围。\n\n# do_not\n不要把仅房间、构件或局部轴线范围的标高当整层楼面，也不要用它们算整层层高或地下层高。\n不要把相邻标高之差说成图纸写明的层高。\n不要给只有名称的标高补数值。\ncoverage 列出没读的内容（立面、剖面、详图里的标高符号）；没读到不等于图纸没有，不要据此断言图纸缺项。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -20237,7 +20237,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n比对方案原文与图纸证据、确认有不妥之处后调用，把问题记进审查问题库（不是 Ground，可撤回）。每条给 title、severity（critical/high/medium/low）、category、reason、plan_anchor.quote 和 evidence[{drawing_id, handles / fact_refs / object_refs, note}]。判定口径：category 用 drawing_conflict（与图纸数值或做法冲突）、missing_in_plan（图纸要求方案没写）、scope_mismatch（对象、范围或口径不符或未声明）、plan_internal（方案自相矛盾）、needs_confirmation（依据不足、需复核）。判 plan_internal 前先确认两句说的是同一对象、同一适用小节，例如某种基础形式或某类构件小节下的条款不套用到别的基础、底板或构件，对象不同不算矛盾。层数、层高能用图纸标高链解释的写“口径未声明”（scope_mismatch），不判冲突。缺可复算判据时（方案给了定性结论，图纸却没给判定所需的界限或限值）写“依据不足、需复核”（needs_confirmation），不直接认定或否定。critical 只给结构安全、强度或抗渗等级低于设计要求的问题，其余按影响给 high/medium/low。上限：findings≤20 条，withdraw_finding_ids≤20 条；title≤60 字，label≤16 字，reason≤400 字，suggestion≤200 字，quote≤200 字，note≤120 字；evidence 1～6 项（仅 plan_internal 可省略）；handles、fact_refs、object_refs 每个列表去重后只解析前 12 个，多出的逐条列为 ref_over_list_cap；单个引用超过 200 字符的略去。quote 逐字抄自 plan.read 原文（服务端去空白校验，失败为 quote_not_found）。柱、板区格、有编号的板（如某编号筏板）直接引用 extract.column_extractor / extract.slab_extractor 返回的 fact_ref（带 @修订号），服务端按该项 drawing_id 取构件在这张图上的框；同一构件出现在几张图上时写在其中一张即可，服务端按同一 fact_ref 在它出现的其他图上自动补框（证据标 auto_added，recorded[].also_boxed_on 列出补框的图）。说明文字、handle、object_refs 不自动补，要框在几张图上就各写一项。ui.selection.resolve 的命中按来源写：ledger 命中把 stable_key 写进 object_refs；ground_fact 命中把 preview.fact_ref 写进 fact_refs（轴线、标注、平法标注、索引符号、柱表行按它自己的 handle 在所在图上画框；axis_grid 整套轴网不画框，改引用具体轴线的命中）；compiler_preview 命中把它的 handle 写进 handles。误写进 object_refs 的 fact_ref 按 fact_refs 解析并给警告。drawing_id 也可写正式图号如 03/12 或 drawing:<id>；reason 里引用图纸用正式图号和图名，如 03/12《二层梁配筋图》。每项证据最多画 36 个框。没画出框的引用逐条列在 recorded[].unresolved_refs 并给 reason（每条问题至多列 20 条、整次至多 40 条；unresolved_count 是总数，unlisted 说明还有几条没列出）：fact_not_on_drawing / object_not_on_drawing 附构件所在的 drawings，改写到那张图下；fact_superseded 附 current_ref，事实已有新修订，读过新修订后改引用它；fact_not_found 表示 Ground 里没有，只略去这一条；fact_not_drawing_evidence 表示不是已批准的图纸提取工具写的事实（方案、资料、推断、审查记录），不能画框；fact_kind_not_boxed 表示这类图纸事实不画框；handle_ambiguous_on_drawing、box_too_large 请换更具体的构件或 handle。同一问题再记会更新 revision，同一次调用里重复的一条被拒（duplicate_in_call）；撤回传 withdraw_finding_ids。记完用 ui.reveal_findings 在图上标出。独占执行。\n\n# do_not\nhandles、fact_refs、object_refs、drawing_id 只能抄自工具返回值（review.drawing_evidence_for_plan、plan.locate、extract.column_extractor、extract.slab_extractor、extract.project_skeleton、ground 检索、ui.selection.resolve），不得编造；不要传坐标或 bbox。构件只能写在它出现的图下，写错图的引用被略去。几何不在图面坐标的对象（如建筑模型梁）只按其 CAD handle 在该图上画框，找不到就略去。一条证据都解析不出图框时整条被拒（evidence_unresolved）。不要把问题当 Ground 事实或图纸结论写入。方案内嵌图片只按已存的图片转写引用（plan.read_images、plan.read、plan.search 返回，标“图片转写·待核对”）：plan_anchor.quote 仍逐字抄 plan.read 的正文（如图片前那句“详见下表”），转写的文字写进 reason 并标“图片转写·待核对”和图片位置，不放进 quote（quote 只按方案正文校验，转写文字会被判 quote_not_found）。图片位置写章节和第几张图（如“1.3 节的表格图片”“1.4 节第 2 张图片”，取自 data.images 的 section 与图片顺序）；title、reason、suggestion 和给用户的答复里都不写 img: 开头的 image_id，它只用作 plan.read_images 的参数（写了的会被换成图片位置）。未转写的图片不能当已读内容引用；方案文字没写、但内容可能在未转写图片里（如“详见下表”后的表格是图片）时，不得记为“方案缺项”（category 不用 missing_in_plan，改用 needs_confirmation），问题描述写“方案文字未写，图片内容未核对”。答复用户时不列 finding_id（rf-…）：用 label（图上标签，如“连墙件设置缺失”）和图号（如 03/12）指代问题，严重度写严重/高/中/低，与落库值一一对应（critical=严重、high=高、medium=中、low=低，画布也这样显示），不写“中等”“轻微”，不把 high 说成严重，不写 accepted/applied 等英文状态词。答复里提到的每个问题都要先在这里落库、再上图，不要只在答复里另列“未入册”的提醒。",
+      "l2_hint": "# when_to_use\n比对方案原文与图纸证据、确认有不妥之处后调用，把问题记进审查问题库（不是 Ground，可撤回）。每条给 title、severity（critical/high/medium/low）、category、reason、plan_anchor.quote 和 evidence[{drawing_id, handles / fact_refs / object_refs, note}]。判定口径：category 用 drawing_conflict（与图纸数值或做法冲突）、missing_in_plan（图纸要求方案没写）、scope_mismatch（对象、范围或口径不符或未声明）、plan_internal（方案自相矛盾）、needs_confirmation（依据不足、需复核）。判 plan_internal 前先确认两句说的是同一对象、同一适用小节，例如某种基础形式或某类构件小节下的条款不套用到别的基础、底板或构件，对象不同不算矛盾。层数、层高能用图纸标高链解释的写“口径未声明”（scope_mismatch），不判冲突。缺可复算判据时（方案给了定性结论，图纸却没给判定所需的界限或限值）写“依据不足、需复核”（needs_confirmation），不直接认定或否定。critical 只给结构安全、强度或抗渗等级低于设计要求的问题，其余按影响给 high/medium/low。上限：findings≤20 条，withdraw_finding_ids≤20 条；title≤60 字，label≤16 字，reason≤400 字，suggestion≤200 字，quote≤200 字，note≤120 字；evidence 1～6 项（仅 plan_internal 可省略）；handles、fact_refs、object_refs 每个列表去重后只解析前 12 个，多出的逐条列为 ref_over_list_cap；单个引用超过 200 字符的略去。quote 逐字抄自 plan.read 原文（服务端去空白校验，失败为 quote_not_found）。柱、板区格、有编号的板（如某编号筏板）直接引用 extract.column_extractor / extract.slab_extractor 返回的 fact_ref（带 @修订号），服务端按该项 drawing_id 取构件在这张图上的框；同一构件出现在几张图上时写在其中一张即可，服务端按同一 fact_ref 在它出现的其他图上自动补框（证据标 auto_added，recorded[].also_boxed_on 列出补框的图）。说明文字、handle、object_refs 不自动补，要框在几张图上就各写一项。ui.selection.resolve 的命中按来源写：ledger 命中把 stable_key 写进 object_refs；ground_fact 命中把 preview.fact_ref 写进 fact_refs（轴线、标注、平法标注、索引符号、柱表行按它自己的 handle 在所在图上画框；axis_grid 整套轴网不画框，改引用具体轴线的命中）；compiler_preview 命中把它的 handle 写进 handles。误写进 object_refs 的 fact_ref 按 fact_refs 解析并给警告。drawing_id 也可写正式图号如 03/12 或 drawing:<id>；reason 里引用图纸用正式图号和图名，如 03/12《二层梁配筋图》。每项证据最多画 36 个框。没画出框的引用逐条列在 recorded[].unresolved_refs 并给 reason（每条问题至多列 20 条、整次至多 40 条；unresolved_count 是总数，unlisted 说明还有几条没列出）：fact_not_on_drawing / object_not_on_drawing 附构件所在的 drawings，改写到那张图下；fact_superseded 附 current_ref，事实已有新修订，读过新修订后改引用它；fact_not_found 表示 Ground 里没有，只略去这一条；fact_not_drawing_evidence 表示不是已批准的图纸提取工具写的事实（方案、资料、推断、审查记录），不能画框；fact_kind_not_boxed 表示这类图纸事实不画框；handle_ambiguous_on_drawing、box_too_large 请换更具体的构件或 handle。同一问题再记会更新 revision，同一次调用里重复的一条被拒（duplicate_in_call）；撤回传 withdraw_finding_ids。记完用 ui.reveal_findings 在图上标出。独占执行。\n\n# do_not\nhandles、fact_refs、object_refs、drawing_id 只能抄自工具返回值（review.drawing_evidence_for_plan、review.plan_overview_check、plan.locate、extract.column_extractor、extract.slab_extractor、extract.project_skeleton、ground 检索、ui.selection.resolve），不得编造；不要传坐标或 bbox。构件只能写在它出现的图下，写错图的引用被略去。几何不在图面坐标的对象（如建筑模型梁）只按其 CAD handle 在该图上画框，找不到就略去。一条证据都解析不出图框时整条被拒（evidence_unresolved）。不要把问题当 Ground 事实或图纸结论写入。方案内嵌图片只按已存的图片转写引用（plan.read_images、plan.read、plan.search 返回，标“图片转写·待核对”）：plan_anchor.quote 仍逐字抄 plan.read 的正文（如图片前那句“详见下表”），转写的文字写进 reason 并标“图片转写·待核对”和图片位置，不放进 quote（quote 只按方案正文校验，转写文字会被判 quote_not_found）。图片位置写章节和第几张图（如“1.3 节的表格图片”“1.4 节第 2 张图片”，取自 data.images 的 section 与图片顺序）；title、reason、suggestion 和给用户的答复里都不写 img: 开头的 image_id，它只用作 plan.read_images 的参数（写了的会被换成图片位置）。未转写的图片不能当已读内容引用；方案文字没写、但内容可能在未转写图片里（如“详见下表”后的表格是图片）时，不得记为“方案缺项”（category 不用 missing_in_plan，改用 needs_confirmation），问题描述写“方案文字未写，图片内容未核对”。答复用户时不列 finding_id（rf-…）：用 label（图上标签，如“连墙件设置缺失”）和图号（如 03/12）指代问题，严重度写严重/高/中/低，与落库值一一对应（critical=严重、high=高、medium=中、low=低，画布也这样显示），不写“中等”“轻微”，不把 high 说成严重，不写 accepted/applied 等英文状态词。答复里提到的每个问题都要先在这里落库、再上图，不要只在答复里另列“未入册”的提醒。",
       "timeout_seconds": 60,
       "read_only": false,
       "concurrency_safe": false,
@@ -20672,7 +20672,560 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n【审查流程】审查、核对、找问题、标注施工方案（分主题或整份，含“全面审查”）都按下列步骤逐类做，不要用本工具代替。本工具只在用户明确要导出全量比对表或覆盖概览时调用；它的输出只是覆盖概览（方案侧参数与图纸候选的对账，多数条目待复核），不等于审查完成，图纸要求而方案没写的缺项仍要按 3) 查。\n1) 读方案：ui.catalog.documents → plan.read 分页读完要审的章节（每页 limit≤50）；单段、单处先用 plan.locate 取候选图号与 handle。\n2) 方案→图纸：方案写了的参数，用 plan.locate、review.drawing_evidence_for_plan 找图纸证据比对。\n3) 图纸→方案（每次都做）：review.drawing_evidence_for_plan 按属性分组翻页（filters.properties），每组翻到 next_offset 为空再换下一组，组内每条图纸要求都回方案查写没写、写得对不对。分组：分部位强度等级 material.concrete.grade 与抗渗等级 durability.impermeability_grade；采用防水混凝土的构件 waterproof_concrete_required、material.concrete_type；保护层 durability.concrete_cover；垫层（强度与厚度，在前几组的垫层条里）；后浇带位置、封闭时机、材料与养护 post_cast_strip_type、post_cast_strip_earliest_closure_time；施工缝构造与止水做法 construction_joint_presence、detail_reference；大体积判据与温控；外加剂与掺合料 concrete_admixture；养护；坍落度、水胶比、砂率（多在防水混凝土条款原文里）。各组的页里会随带与本组主题相关的通则（note.general，如大体积判据随强度等级组、坍落度与水胶比随防水混凝土组，排在可判卡片之后），它们同样是图纸要求，逐条回方案查。没有属性键的组用 filters.properties: [\"note.general\"] 加 filters.drawing_numbers 翻总说明类图纸的通则，或用 plan.locate 从方案相应段落找图纸候选，不要改用 ground_*。方案没写的图纸要求记为缺项；但内容可能在未转写图片里的（相关章节有未转写的嵌入图片），按 review.findings.record 的图片规则记 needs_confirmation，写“方案文字未写，图片内容未核对”，不记缺项；图片已有转写（标“图片转写·待核对”）的按转写内容判断，转写文字照 review.findings.record 的图片规则写进 reason（注明“图片转写·待核对”和图片位置，如“1.3 节的表格图片”，不写 img: 开头的编号；quote 仍抄图片前的正文）。只审一个主题时翻与它相关的组；不同组的首页可同一轮并行发出。\n4) 点名构件（问题或方案点到的某编号筏板、某柱、某类板）：用 extract.slab_extractor / extract.column_extractor 取它的厚度或截面、顶/底标高、强度、抗渗、垫层等事实，drawing_id 先给它的配筋图或详图（图名含该构件或部位的那张），平面图上另有标注的再取一次；逐项回方案查，方案没写的每一项都在 reason 里写明“方案未写”（每个参数各算一项；可能在未转写图片里的照 3) 的图片例外记），不要只当图纸背景写；fact_ref 写进 evidence，构件出现在几张图就每张图各写一项，上图时每张都要框到。\n5) 方案内部（不靠图纸）：每条先确认两处说的是同一对象、同一适用小节，某类构件或某种基础形式小节下的条款只管该小节的对象，不拿来和别的构件或基础形式的条款比，对象不同不记。有 plan.consistency_scan 时先用它取候选，候选原文用 plan.read 读过、确认同一对象同一工况再记；没有这个工具或它没覆盖的，照样逐类查：同一参数（温度、时间、厚度、比例、人数）在各节取值不同；表格分项与合计复算；占位名称，以及与本方案工程概况不符的地名、建筑类型和用语等模板残留。\n6) “全面审查”：plan.read 读完全文、3) 的各组翻完后，按主题逐个核对，每个主题查完再进下一个：工程概况，强度等级，抗渗与防水，基础/筏板与大体积（含 4) 的点名构件核对），后浇带与施工缝，冬期施工，方案内部一致性（5）。已翻过的页不要重翻；不要一遍读完就下结论。\n7) 判定口径与严重度按 review.findings.record 的说明；先 review.findings.record 落库，再 ui.reveal_findings 上图，最后中文简短结论，每条一句含图号。\n\n【本工具】必须先用 plan.list 取得真实 inbox_entry_id。审查以图纸 Ground 为事实源；方案只是待核声明。问题卡片分页返回：filters.limit 每页最多 20（传更大值按 20 返回），翻页把 filters.offset 设为 data.page.next_offset。卡片的 subject / scope 取自方案声明（没有方案声明时取自图纸事实），plan_claim 里不再重复；plan_claim 只含声明本身（fact_ref、property、operator、value、unit、modality、raw_text，及所在段落 paragraph_id / section_path），drawing_fact 与 review.drawing_evidence_for_plan 的卡片同形；空字段不返回。方案内部冲突的卡片用 related_plan_claims 列出与 plan_claim 冲突的其他方案声明（最多 3 条，每条 fact_ref 与 paragraph_id；related_plan_claim_count 为总数），其原文用 plan.locate 按 paragraph_id 读取，或用 ground.expand 按 fact_ref 取。coverage.include_details: true 时 coverage.drawing 列出各图纸覆盖记录的 extractor_id、drawing_id、region_id、status、candidate_count、unresolved_count（最多 20 条）。\n\n# do_not\n不要传文件路径、文件名或外部图纸数值。不要把 partial/unresolved 说成符合；完整覆盖未经 Ground 证明时，不得拿“图纸上没找到”报方案缺项或图纸缺项（图纸卡片写明的要求而方案没写，照 3) 记缺项）。普通单构件参数核对继续用 plan.cross_check。清单只决定查什么，结论仍以方案原文和图纸证据为准；不要用 run_code、bash 批量导出方案或候选池。",
+      "l2_hint": "# when_to_use\n【审查流程】审查、核对、找问题、标注施工方案（分主题或整份，含“全面审查”）都按下列步骤逐类做，不要用本工具代替。本工具只在用户明确要导出全量比对表或覆盖概览时调用；它的输出只是覆盖概览（方案侧参数与图纸候选的对账，多数条目待复核），不等于审查完成，图纸要求而方案没写的缺项仍要按 3) 查。\n1) 读方案：ui.catalog.documents → plan.read 分页读完要审的章节（每页 limit≤50）；单段、单处先用 plan.locate 取候选图号与 handle。\n2) 方案→图纸：方案写了的参数，用 plan.locate、review.drawing_evidence_for_plan 找图纸证据比对。\n3) 图纸→方案（每次都做）：review.drawing_evidence_for_plan 按属性分组翻页（filters.properties），每组翻到 next_offset 为空再换下一组，组内每条图纸要求都回方案查写没写、写得对不对。分组：分部位强度等级 material.concrete.grade 与抗渗等级 durability.impermeability_grade；采用防水混凝土的构件 waterproof_concrete_required、material.concrete_type；保护层 durability.concrete_cover；垫层（强度与厚度，在前几组的垫层条里）；后浇带位置、封闭时机、材料与养护 post_cast_strip_type、post_cast_strip_earliest_closure_time；施工缝构造与止水做法 construction_joint_presence、detail_reference；大体积判据与温控；外加剂与掺合料 concrete_admixture；养护；坍落度、水胶比、砂率（多在防水混凝土条款原文里）。各组的页里会随带与本组主题相关的通则（note.general，如大体积判据随强度等级组、坍落度与水胶比随防水混凝土组，排在可判卡片之后），它们同样是图纸要求，逐条回方案查。没有属性键的组用 filters.properties: [\"note.general\"] 加 filters.drawing_numbers 翻总说明类图纸的通则，或用 plan.locate 从方案相应段落找图纸候选，不要改用 ground_*。方案没写的图纸要求记为缺项；但内容可能在未转写图片里的（相关章节有未转写的嵌入图片），按 review.findings.record 的图片规则记 needs_confirmation，写“方案文字未写，图片内容未核对”，不记缺项；图片已有转写（标“图片转写·待核对”）的按转写内容判断，转写文字照 review.findings.record 的图片规则写进 reason（注明“图片转写·待核对”和图片位置，如“1.3 节的表格图片”，不写 img: 开头的编号；quote 仍抄图片前的正文）。只审一个主题时翻与它相关的组；不同组的首页可同一轮并行发出。\n4) 点名构件（问题或方案点到的某编号筏板、某柱、某类板）：先用 extract.slab_extractor / extract.column_extractor 取构件事实，drawing_id 先给它的配筋图或详图（图名含该构件或部位的那张），平面图上另有标注的再取一次；再把返回的 fact_ref 交给 review.member_against_plan 逐项核对厚度或截面、顶/底标高、强度、抗渗、垫层与所在部位。not_mentioned 的每一项都记方案缺项（missing_in_plan），reason 里写明“方案未写”（每个参数各算一项，可在该构件的一条里逐项列出；可能在未转写图片里的照 3) 的图片例外记），不要只当图纸背景写；stated_different 先读 plan 里的原文、确认是同一对象再记冲突；needs_review 按 note 读原文判断，不直接记冲突；stated_same 而 note 写“作用域未绑定”的，按口径未声明考虑。evidence 照抄该项的 evidence（fact_ref 与图号），构件出现在几张图就每张图各写一项，上图时每张都要框到。\n5) 方案内部（不靠图纸）：每条先确认两处说的是同一对象、同一适用小节，某类构件或某种基础形式小节下的条款只管该小节的对象，不拿来和别的构件或基础形式的条款比，对象不同不记。有 plan.consistency_scan 时先用它取候选，候选原文用 plan.read 读过、确认同一对象同一工况再记；没有这个工具或它没覆盖的，照样逐类查：同一参数（温度、时间、厚度、比例、人数）在各节取值不同；表格分项与合计复算；占位名称，以及与本方案工程概况不符的地名、建筑类型和用语等模板残留。\n6) “全面审查”：plan.read 读完全文、3) 的各组翻完后，按主题逐个核对，每个主题查完再进下一个：工程概况（先调 review.plan_overview_check，按它的结论记），强度等级，抗渗与防水，基础/筏板与大体积（含 4) 的点名构件核对），后浇带与施工缝，冬期施工，方案内部一致性（5）。已翻过的页不要重翻；不要一遍读完就下结论。\n7) 判定口径与严重度按 review.findings.record 的说明；先 review.findings.record 落库，再 ui.reveal_findings 上图，最后中文简短结论，每条一句含图号。\n\n【本工具】必须先用 plan.list 取得真实 inbox_entry_id。审查以图纸 Ground 为事实源；方案只是待核声明。问题卡片分页返回：filters.limit 每页最多 20（传更大值按 20 返回），翻页把 filters.offset 设为 data.page.next_offset。卡片的 subject / scope 取自方案声明（没有方案声明时取自图纸事实），plan_claim 里不再重复；plan_claim 只含声明本身（fact_ref、property、operator、value、unit、modality、raw_text，及所在段落 paragraph_id / section_path），drawing_fact 与 review.drawing_evidence_for_plan 的卡片同形；空字段不返回。方案内部冲突的卡片用 related_plan_claims 列出与 plan_claim 冲突的其他方案声明（最多 3 条，每条 fact_ref 与 paragraph_id；related_plan_claim_count 为总数），其原文用 plan.locate 按 paragraph_id 读取，或用 ground.expand 按 fact_ref 取。coverage.include_details: true 时 coverage.drawing 列出各图纸覆盖记录的 extractor_id、drawing_id、region_id、status、candidate_count、unresolved_count（最多 20 条）。\n\n# do_not\n不要传文件路径、文件名或外部图纸数值。不要把 partial/unresolved 说成符合；完整覆盖未经 Ground 证明时，不得拿“图纸上没找到”报方案缺项或图纸缺项（图纸卡片写明的要求而方案没写，照 3) 记缺项）。普通单构件参数核对继续用 plan.cross_check。清单只决定查什么，结论仍以方案原文和图纸证据为准；不要用 run_code、bash 批量导出方案或候选池。",
+      "timeout_seconds": 30,
+      "read_only": true,
+      "concurrency_safe": true,
+      "idempotent": true,
+      "concurrency": "parallel"
+    },
+    {
+      "capability_id": "review.member_against_plan",
+      "purpose": "逐项核对图纸上一个构件的参数方案写没写：取柱、板提取器写入的构件事实（编号板：板厚、板底与板面标高、强度、抗渗、垫层强度与厚度、所在区域与轴范围；柱：截面、标高段、强度），在方案正文、图形文本框和已存的图片转写里找同一对象附近的取值，每项给 stated_same / stated_different / not_mentioned / needs_review；图纸侧给图号、fact_ref 与 handle，可直接作 evidence；转写里的说法标“图片转写·待核对”；对象对不上不判不同；一次最多 4 个构件，不调用模型",
+      "enabled": true,
+      "disposition": "llm",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "inbox_entry_id"
+        ],
+        "properties": {
+          "inbox_entry_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "被核对方案的 inbox_entry_id"
+          },
+          "fact_refs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "minItems": 1,
+            "maxItems": 4,
+            "uniqueItems": true,
+            "description": "构件事实的 fact_ref（extract.slab_extractor 的编号板，extract.column_extractor 的柱实例或柱表行），最多 4 个；与 mark 二选一"
+          },
+          "mark": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "构件编号（如 KZ-1）：在提取器已写入的编号板、柱实例里找；与 fact_refs 二选一"
+          },
+          "drawing_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "只配合 mark：只取这张图上的构件（图号如 03/12 或内部 id）"
+          }
+        }
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "ok",
+          "status",
+          "capability_id",
+          "summary",
+          "data",
+          "counts",
+          "refs",
+          "page",
+          "warnings",
+          "next_hints",
+          "error"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "empty",
+              "truncated",
+              "error"
+            ]
+          },
+          "capability_id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "data": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "inbox_entry_id": {
+                "type": "string"
+              },
+              "members": {
+                "type": "array"
+              },
+              "verdict_counts": {
+                "type": "object"
+              },
+              "plan_scope": {
+                "type": "object"
+              },
+              "missing_refs": {
+                "type": "array"
+              }
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "returned": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "returned",
+              "truncated"
+            ]
+          },
+          "refs": {
+            "type": "object",
+            "required": [
+              "facts",
+              "derivations",
+              "artifacts",
+              "objects",
+              "drafts"
+            ],
+            "properties": {
+              "facts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "derivations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "drafts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "page": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "next": {},
+              "limit": {
+                "type": "integer"
+              },
+              "page": {
+                "type": "integer"
+              }
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_hints": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "required": [
+                "tool",
+                "why"
+              ],
+              "properties": {
+                "tool": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_args",
+                  "not_found",
+                  "scope_denied",
+                  "precondition_missing",
+                  "not_enabled",
+                  "not_authorized",
+                  "repeated_identical_call",
+                  "result_size_exceeded",
+                  "timeout",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "recovery_hint": {
+                "type": "string",
+                "minLength": 1
+              },
+              "details": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "recovery_hint"
+            ]
+          },
+          "provenance": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "producer": {
+                "type": "string"
+              },
+              "producer_version": {
+                "type": "string"
+              }
+            }
+          },
+          "emitted_fact_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "l2_hint": "# when_to_use\n核对图纸上点名构件的参数方案写没写、写得对不对时调用（审查流程第 4 步）。先用 extract.slab_extractor（result_kind: instances）或 extract.column_extractor 取构件，把返回的 fact_ref（最多 4 个）连同方案的 inbox_entry_id 传入；也可只给 mark（如 KZ-1，可加 drawing_id 如 03/12），取提取器已写入 Ground 的同号构件，Ground 里还没有时先调提取器。编号板查板厚、板底标高、强度、抗渗、垫层强度与厚度、所在区域与轴范围；柱查截面、标高段、强度（取图纸强度说明里标高段覆盖该柱的那条）。每项的 evidence 可直接照抄进 review.findings.record（图号、fact_ref、handle）；plan 列出方案里的说法（said 取值、object 对象词、tie 绑定方式、quote 与 section_path，来自图片转写的标“图片转写·待核对”和图片位置）。\n- not_mentioned：正文和已转写的图片里都没写，每项记“方案未写”（missing_in_plan）；note 提到图片未转写或转写未开启的，照 review.findings.record 的图片规则记。\n- stated_same：方案写了相同取值；note 写“作用域未绑定”的（方案只写泛称如“基础”，或只写构件类别），按口径未声明（scope_mismatch）考虑，不当作方案已写明该构件。\n- stated_different：方案点到本构件或同类构件而取值不同；先用 plan.read 读原文、确认同一对象再记冲突。\n- needs_review：图纸本身有两种说法、方案对本构件有不同写法，或只有泛称、混写（某标高以下的取值只用于另一部位之类）的取值与图纸不同；按 note 读原文判断，不直接记冲突。\nderived 列出的推算值（如由板底标高加板厚推出的板面标高）不单独记缺项。只读，可同轮并行。\n\n# do_not\n不要编造 fact_ref，不要用 plan.cross_check 代替逐项核对；对象或标高段对不上的方案说法本工具已不计入，不要拿别的构件、别的标高段的取值硬比。转写内容写进 reason 并标“图片转写·待核对”和图片位置，plan_anchor.quote 仍抄方案正文（可用 plan_mentions 里点到该构件的原句）。复述时用中文说清参数与取值，不照抄 verdict、tie 等字段名或英文。",
+      "timeout_seconds": 60,
+      "read_only": true,
+      "concurrency_safe": true,
+      "idempotent": true,
+      "concurrency": "parallel"
+    },
+    {
+      "capability_id": "review.plan_overview_check",
+      "purpose": "逐条核对方案“工程概况”里的声明（只读，不调模型）：读概况类章节的正文、表格和已存图片转写（标“图片转写·待核对”），抽出层数（地上/地下/局部）、层高与各层标高、±0.000 绝对标高、建筑高度、面积（总面积与地上/地下/主楼/裙房分项）、结构形式、基础形式、用途；每条对照整套图的标高骨架与总说明原文给结论：consistent（图纸写明且一致）、basis_undeclared（标高链能解释但图纸没写明计数或口径，或只对应局部）、conflict（图纸写明了不同的值，附图纸原文与 handle）、not_checkable_from_structure（面积、用途等结构图纸没有对应事实）、needs_review；另做面积算术闭合（分项之和与总面积不符时给方案内部候选）。每条带方案引文（quote、paragraph_id、section_path）与图纸证据（图号与 handles）；to_record 按主题与结论合并，每项的 finding 可原样放进 review.findings.record 的 findings。section 只核对一章。",
+      "enabled": true,
+      "disposition": "llm",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "inbox_entry_id"
+        ],
+        "properties": {
+          "inbox_entry_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "方案的 inbox_entry_id"
+          },
+          "section": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "只核对这一章（含下级章节）：章节号如 1.2，或章节标题；缺省读标题含“概况”“概述”“简介”的章节"
+          }
+        }
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "ok",
+          "status",
+          "capability_id",
+          "summary",
+          "data",
+          "counts",
+          "refs",
+          "page",
+          "warnings",
+          "next_hints",
+          "error"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "empty",
+              "truncated",
+              "error"
+            ]
+          },
+          "capability_id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "data": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "inbox_entry_id": {
+                "type": "string"
+              },
+              "digest": {
+                "type": "array"
+              },
+              "items": {
+                "type": "array"
+              },
+              "closure": {
+                "type": "array"
+              },
+              "to_record": {
+                "type": "array"
+              },
+              "not_checked": {
+                "type": "array"
+              },
+              "coverage": {
+                "type": "object"
+              },
+              "scope": {
+                "type": "object"
+              }
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "returned": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "returned",
+              "truncated"
+            ]
+          },
+          "refs": {
+            "type": "object",
+            "required": [
+              "facts",
+              "derivations",
+              "artifacts",
+              "objects",
+              "drafts"
+            ],
+            "properties": {
+              "facts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "derivations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "drafts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "page": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "next": {},
+              "limit": {
+                "type": "integer"
+              },
+              "page": {
+                "type": "integer"
+              }
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_hints": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "required": [
+                "tool",
+                "why"
+              ],
+              "properties": {
+                "tool": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_args",
+                  "not_found",
+                  "scope_denied",
+                  "precondition_missing",
+                  "not_enabled",
+                  "not_authorized",
+                  "repeated_identical_call",
+                  "result_size_exceeded",
+                  "timeout",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "recovery_hint": {
+                "type": "string",
+                "minLength": 1
+              },
+              "details": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "recovery_hint"
+            ]
+          },
+          "provenance": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "producer": {
+                "type": "string"
+              },
+              "producer_version": {
+                "type": "string"
+              }
+            }
+          },
+          "emitted_fact_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "l2_hint": "# when_to_use\n审查方案“工程概况”（层数、层高、标高、建筑高度、面积、结构与基础形式、用途）时先调本能力，给 inbox_entry_id；概况不在标题含“概况/概述/简介”的章节里时用 section 指定。只读、不调模型，可与其他只读工具同轮并行。\n每条声明一个结论：consistent（图纸写明且一致）不记问题；basis_undeclared（标高链能解释但图纸没写明计数或取值口径，或只对应局部）记 scope_mismatch，理由写“口径未声明”；not_checkable_from_structure（面积、用途等结构图纸没有对应事实）记 scope_mismatch，理由写“结构图无法核对”；conflict（图纸原文写明了不同的值，附原文与 handle）才记 drawing_conflict；needs_review 先读 evidence 与 plan.read 原文再定，仍拿不准记 needs_confirmation。\nclosure 是面积算术闭合：分项之和与总面积不符时记 plan_internal。\n记录时把 to_record 每项的 finding 原样放进 review.findings.record 的 findings（标题、类别、严重程度、理由、plan_anchor、evidence 都已按结论填好），可一次记多条。\n要追查某个标高的全部出处或某段高度怎么来，再调 extract.project_skeleton。\n\n# do_not\n不要把 basis_undeclared、not_checkable_from_structure 或 needs_review 升级成 drawing_conflict 或 high；按柱分段、按每个楼面标高计层得到不同层数时，是口径未声明，不是冲突。\n不要把仅房间、构件或局部轴线范围的标高当整层楼面，不要用它们或相邻楼面标高之差当层高、地下层高。\n标“图片转写·待核对”的声明只在理由里引用转写，quote 用 plan_anchor 给的正文；转写来的数不判冲突，需要时用 plan.read_images 看原图。\ncoverage 与 not_checked 列出没核对的内容（防水、耐火、装饰、单位工期等，立面剖面详图里的标高）；没核对不等于没有问题，也不等于图纸缺项。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
