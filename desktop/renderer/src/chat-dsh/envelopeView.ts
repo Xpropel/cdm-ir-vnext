@@ -1502,6 +1502,7 @@ const TOOL_TITLES: Readonly<Record<string, string>> = {
   "plan.search": "方案检索",
   "plan.locate": "方案对应图纸",
   "plan.cross_check": "方案参数核对",
+  "plan.consistency_scan": "方案一致性扫描",
   "plan.annotate_review": "生成批注版",
   "plan.intake": "方案入库",
   "review.full_plan_against_drawings": "全方案对图审查",

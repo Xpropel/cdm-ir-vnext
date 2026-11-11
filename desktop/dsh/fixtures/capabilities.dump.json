@@ -15757,6 +15757,272 @@
       "concurrency": "exclusive"
     },
     {
+      "capability_id": "plan.consistency_scan",
+      "purpose": "扫描一份方案的内部一致性，只给候选不下结论：同一参数（同一对象、同一工况）在不同段落写了不同数值，表格合计与分项相加不符，“某工程”“XX”等占位名称，与方案自身工程概况不符的用语（用途、层数、地名），钢筋露出或锚固长度超过直径 100 倍；每条带原文、paragraph_id 与章节；section 只看一章，topic 只看相关候选；最多返回 30 条",
+      "enabled": true,
+      "disposition": "llm",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "inbox_entry_id"
+        ],
+        "properties": {
+          "inbox_entry_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "方案的 inbox_entry_id"
+          },
+          "section": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "只看涉及这一章（含下级章节）的候选：章节号如 7.7，或章节标题"
+          },
+          "topic": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "description": "只看说明里含这个词的候选，如“温度”“合计”“地名”（不搜原文引文）"
+          }
+        }
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "ok",
+          "status",
+          "capability_id",
+          "summary",
+          "data",
+          "counts",
+          "refs",
+          "page",
+          "warnings",
+          "next_hints",
+          "error"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "empty",
+              "truncated",
+              "error"
+            ]
+          },
+          "capability_id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "data": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "inbox_entry_id": {
+                "type": "string"
+              },
+              "candidates": {
+                "type": "array"
+              },
+              "coverage": {
+                "type": "object"
+              },
+              "scope": {
+                "type": "object"
+              }
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "returned": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "returned",
+              "truncated"
+            ]
+          },
+          "refs": {
+            "type": "object",
+            "required": [
+              "facts",
+              "derivations",
+              "artifacts",
+              "objects",
+              "drafts"
+            ],
+            "properties": {
+              "facts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "derivations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "drafts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "page": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "next": {},
+              "limit": {
+                "type": "integer"
+              },
+              "page": {
+                "type": "integer"
+              }
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_hints": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "required": [
+                "tool",
+                "why"
+              ],
+              "properties": {
+                "tool": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_args",
+                  "not_found",
+                  "scope_denied",
+                  "precondition_missing",
+                  "not_enabled",
+                  "not_authorized",
+                  "repeated_identical_call",
+                  "result_size_exceeded",
+                  "timeout",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "recovery_hint": {
+                "type": "string",
+                "minLength": 1
+              },
+              "details": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "recovery_hint"
+            ]
+          },
+          "provenance": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "producer": {
+                "type": "string"
+              },
+              "producer_version": {
+                "type": "string"
+              }
+            }
+          },
+          "emitted_fact_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "l2_hint": "# when_to_use\n审查方案本身是否前后一致时调用（审查/校核方案、查方案内部矛盾或模板残留）。给 inbox_entry_id；可选 section（章节号如 7.7 或章节标题，只看涉及该章的候选）、topic（如“温度”“合计”“地名”，只看说明里含该词的候选，不搜原文引文）。确定性扫描五类候选：同一参数多个取值（同一对象、同一工况、同类限值在不同段落写了不同数值）、表格合计与分项不符（合计/小计/总计行逐项复算；合计写成范围时，复算结果须落在范围内）、占位名称（某工程、XX 等）、与工程概况不符的用语（住宅/学校/医院用语、高层、外省地名，依据取自方案自己的工程概况）、数值或单位存疑（钢筋露出、锚固、搭接长度超过直径 100 倍）。返回 candidates[{kind, statement, …, places[{section_path, section, paragraph_id, quote}]}] 和 coverage（扫描范围、概况里读到的用途/层数/地点、不比较的情形），最多 30 条。只读可同轮并行。\n\n# do_not\n候选不是结论：先用 plan.read 读候选所在原文，确认是同一对象、同一工况、同一适用小节再记录；对象或工况不同，或一处是条件、一处是要求的，不算矛盾。没有候选不代表方案内部一致：只覆盖上述规则，图片里的表格和文字没有扫描。复述时用中文说清候选内容，不照抄 kind、字段名或英文。记录用 review.findings.record，plan_anchor 用候选的 paragraph_id 与 quote。",
+      "timeout_seconds": 30,
+      "read_only": true,
+      "concurrency_safe": true,
+      "idempotent": true,
+      "concurrency": "parallel"
+    },
+    {
       "capability_id": "plan.cross_check",
       "purpose": "recompute plan-versus-drawing findings (plan-side vs drawing)",
       "enabled": true,

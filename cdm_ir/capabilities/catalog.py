@@ -23,6 +23,10 @@ from cdm_ir.capabilities.paging import (
     REGION_MAX_LIMIT,
     page_policy,
 )
+from cdm_ir.capabilities.plan_consistency_tools import (
+    executors as plan_consistency_executors,
+    plan_consistency_scan_spec,
+)
 from cdm_ir.capabilities.plan_documents_tools import (
     CATALOG_DOCUMENTS_INPUT,
     DOCUMENTS_DATA_PROPERTIES,
@@ -494,6 +498,7 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "plan.sections",
     "plan.search",
     "plan.cross_check",
+    "plan.consistency_scan",
     "review.full_plan_against_drawings",
     "review.drawing_evidence_for_plan",
     "plan.annotate_review",
@@ -574,6 +579,7 @@ def build_full_catalog(
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
         ),
+        **plan_consistency_executors(plan_inbox=plan_inbox),
         **assist_executors(assist),
         **dict(executors or {}),
     }
@@ -670,6 +676,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((_plan_sections_spec(page_policy(CARD_LIMIT)), "llm", True))
     rows.append((_plan_search_spec(page_policy(CARD_LIMIT)), "llm", True))
     rows.append((_plan_cross_check_spec(plan_policy), "llm", True))
+    rows.append((plan_consistency_scan_spec(), "llm", True))
     rows.append((_full_plan_review_spec(page_policy(MAX_FINDING_CARDS)), "llm", True))
     rows.append((_drawing_evidence_for_plan_spec(page_policy(MAX_EVIDENCE_CARDS)), "llm", True))
     rows.append((_plan_annotation_spec(review_policy), "llm", True))

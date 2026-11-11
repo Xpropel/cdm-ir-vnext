@@ -1,0 +1,714 @@
+"""plan.consistency_scan：方案内部一致性候选（unittest；合成方案在内存中生成，不写 .runtime / outputs）。
+
+覆盖：同一参数多值的配对与不配对（对象、子标题、工况、同段、条件句、无对象、相对值），
+表格合计/小计/范围复算，占位名称，与工程概况不符的用语（依据取自方案自己的概况，无概况不查），
+钢筋长度量级，执行器（错误、section、topic、截断与字节预算、图片提示、引文可回查），
+审查反例里不该报的常见写法（条件、段内标题与引导语、表头、千分位、周边环境、多栋楼层数、
+地名子串、地址栏空、拉结筋）与仍须报的写法，单条候选的取值与分项行封顶，
+注册（目录、宪章、DSH 清单、L2 提示），以及能找到原文时两份真实方案的金样
+（混凝土方案对应审查批注 22、25～30；原文按内容哈希在运行时项目收件箱与仓库所在目录里找）。
+
+运行::
+    python -m unittest tests.test_plan_consistency -v
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from docx import Document
+
+from cdm_ir.capabilities import plan_consistency_tools as tools
+from cdm_ir.capabilities.envelope import host_rendered_bytes
+from cdm_ir.capabilities.plan_consistency_tools import CONSISTENCY_ID, make_plan_consistency_executor
+from cdm_ir.capabilities.review_findings_tools import find_quote, plan_text_rows
+from cdm_ir.plan.consistency import (
+    KIND_MAGNITUDE,
+    KIND_OVERVIEW,
+    KIND_PLACEHOLDER,
+    KIND_TOTAL,
+    KIND_VALUES,
+    PLACES_PER_VALUE,
+    QUOTE_LIMIT,
+    ROW_TEXT_MAX,
+    ROWS_PER_CANDIDATE,
+    VALUES_PER_CANDIDATE,
+    scan_plan_consistency,
+)
+from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox, parse_inbox_document_cached
+from cdm_ir.plan.parse_docx import parse_docx_bytes
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ENTRY_ID = "inbox:reference:c0c0c0c0c0c0c0c0"
+CONCRETE_SHA256 = "793e43a0987e9adf29ff5ae2eaf31648cf00df6ddfd1ffe4433a4571303b923e"
+REBAR_SHA256 = "3be08dcd019e97a406100fc057efbcba28f9056188d54a6c47a19ff5dd08ea51"
+
+OVERVIEW = [
+    ("h", 1, "一、工程概况"),
+    ("t", [["工程名称", "某工程综合厂房"], ["建设地点", "江苏省南通市崇川区"], ["使用功能", "车间"]]),
+    ("p", "本工程地上3层，局部4层，框架结构，建筑高度15.6m。"),
+    ("h", 1, "二、编制依据"),
+    ("p", "《沈阳市建筑工程冬期施工规程》"),
+]
+METHODS = [
+    ("h", 1, "三、施工方法"),
+    ("h", 2, "3.1混凝土浇筑"),
+    ("p", "混凝土入模温度不应低于10°C。"),
+    ("p", "入模温度不应低于8°C。"),
+    ("p", "条形基础分层浇筑厚度不大于300mm。"),
+    ("p", "混凝土养护时间不少于7d，掺缓凝剂的混凝土养护时间不少于14d。"),
+    ("p", "受拉钢筋搭接长度不小于35d。"),
+    ("p", "受拉钢筋搭接长度不小于300mm。"),
+    ("p", "Φ12钢筋外露250mm，Φ12钢筋各露250cm。"),
+    ("h", 2, "3.2冬期施工"),
+    ("p", "混凝土出罐温度不低于10°C。"),
+    ("p", "混凝土出罐温度控制在+15°C以上。"),
+    ("p", "当混凝土出罐温度不低于5°C时，可直接浇筑。"),
+    ("p", "混凝土入模温度不得低于5°C。"),
+    ("p", "筏板分层浇筑厚度不大于500mm。"),
+    ("p", "受拉钢筋搭接长度不小于1.2倍锚固长度。"),
+    ("h", 2, "3.3基础施工"),
+    ("p", "1、条形基础"),
+    ("p", "分层浇筑厚度不大于250mm。"),
+    ("p", "2、筏板"),
+    ("p", "分层浇筑厚度不大于600mm。"),
+]
+LABOUR = [
+    ("h", 1, "四、劳动力安排"),
+    ("t", [["序号", "工种", "人数"], ["1", "木工", "8"], ["2", "钢筋工", "6~8"], ["3", "混凝土工", "4"],
+           ["合计", "合计", "20"]]),
+    ("t", [["工种", "人数"], ["木工", "3"], ["钢筋工", "4"], ["小计", "7"], ["混凝土工", "5"], ["架子工", "2"],
+           ["小计", "8"], ["合计", "15"]]),
+    ("t", [["工种", "人数"], ["木工", "4-6"], ["钢筋工", "4-8"], ["合计", "8~14人"]]),
+    ("t", [["工种", "人数"], ["木工", "8"], ["钢筋工", "13"], ["合计", "8~14人"]]),
+]
+SITE = [
+    ("h", 1, "五、质量与安全"),
+    ("p", "每户进户门处设置标识，校内道路保持畅通，户外作业注意防暑。"),
+    ("p", "本工程属高层建筑，应提高层间协调。"),
+    ("p", "参照沈阳地区经验，南京供应商的材料由上海建工集团有限公司运输，经东南通道进场，加大连接部位检查。"),
+    ("p", "XX路一侧设置围挡。"),
+]
+PLAN = [*OVERVIEW, *METHODS, *LABOUR, *SITE]
+EXPECTED = {
+    (KIND_VALUES, "分层厚度", "条形基础", "", ("不大于300mm", "不大于250mm")),
+    (KIND_VALUES, "出罐温度", "混凝土", "冬期", ("不低于10°C", "控制在+15°C以上")),
+    (KIND_TOTAL, "8", "7"),
+    (KIND_TOTAL, "8~14人", "21人"),
+    (KIND_PLACEHOLDER, "某工程"),
+    (KIND_PLACEHOLDER, "XX"),
+    (KIND_OVERVIEW, "每户"),
+    (KIND_OVERVIEW, "校内"),
+    (KIND_OVERVIEW, "高层"),
+    (KIND_OVERVIEW, "沈阳"),
+    (KIND_MAGNITUDE, "250cm"),
+}
+ENGLISH_CODES = re.compile(r"[A-Za-z]+_[A-Za-z]+|\b(?:lower|upper|exact|range|true|false|none|null)\b", re.I)
+
+
+def build_docx(blocks: list[tuple], *, picture: bool = False) -> bytes:
+    document = Document()
+    document.add_heading("混凝土工程施工方案", 0)
+    for block in blocks:
+        if block[0] == "h":
+            document.add_heading(block[2], block[1])
+        elif block[0] == "p":
+            document.add_paragraph(block[1])
+        else:
+            rows = block[1]
+            # table.cell() rescans the whole grid on every call; long tables are built row by row.
+            table = document.add_table(rows=0, cols=max(len(row) for row in rows))
+            for row in rows:
+                for cell, text in zip(table.add_row().cells, row):
+                    cell.text = text
+    if picture:
+        from PIL import Image
+
+        image = io.BytesIO()
+        Image.new("RGB", (4, 4), "white").save(image, "PNG")
+        image.seek(0)
+        document.add_picture(image)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def inbox_document(data: bytes, *, entry_id: str = ENTRY_ID) -> InboxDocument:
+    return InboxDocument(
+        entry_id=entry_id,
+        stored_name="file.docx",
+        title="混凝土工程施工方案",
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        sha256=hashlib.sha256(data).hexdigest(),
+        bytes=len(data),
+        original_name="混凝土工程施工方案.docx",
+        suffix=".docx",
+        data=data,
+    )
+
+
+def gold_plan(sha256: str) -> Path | None:
+    """A real plan found by its content: in a runtime project's inbox, or in the folder holding
+    this repository or the repository a runtime project was compiled from."""
+
+    from cdm_ir.vnext.server import resolve_runtime_dir
+
+    projects = resolve_runtime_dir() / "desktop-projects"
+    folders = [*sorted(projects.glob("*/inbox/references")), REPO_ROOT.parent]
+    for manifest in sorted(projects.glob("*/project.json")):
+        try:
+            outputs = json.loads(manifest.read_text(encoding="utf-8")).get("compiler_outputs_ref")
+        except (OSError, ValueError):
+            continue
+        if isinstance(outputs, str) and len(Path(outputs).parents) > 1:
+            folders.append(Path(outputs).parents[1].parent)
+    for folder in dict.fromkeys(folders):
+        for path in sorted(folder.glob("*.docx")):
+            if hashlib.sha256(path.read_bytes()).hexdigest() == sha256:
+                return path
+    return None
+
+
+def scan(blocks: list[tuple]):
+    return scan_plan_consistency(parse_docx_bytes(build_docx(blocks), entry_id=ENTRY_ID))
+
+
+def statements(blocks: list[tuple]) -> list[str]:
+    return [item["statement"] for item in scan(blocks).candidates]
+
+
+def signature(candidate: dict) -> tuple:
+    kind = candidate["kind"]
+    if kind == KIND_VALUES:
+        values = tuple(item["value"] for item in candidate["values"])
+        return kind, candidate["parameter"], candidate["object"], candidate.get("condition", ""), values
+    if kind == KIND_TOTAL:
+        return kind, candidate["written"], candidate["recomputed"]
+    if kind == KIND_PLACEHOLDER:
+        return kind, candidate["text"]
+    if kind == KIND_OVERVIEW:
+        return kind, candidate["word"]
+    return kind, re.search(r"中 (\S+) 合", candidate["statement"]).group(1)
+
+
+def places(candidate: dict) -> list[dict]:
+    found = list(candidate.get("places") or ())
+    for value in candidate.get("values") or ():
+        found.extend(value["places"])
+    return found
+
+
+class SyntheticPlanScanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.plan = parse_docx_bytes(build_docx(PLAN), entry_id=ENTRY_ID)
+        cls.result = scan_plan_consistency(cls.plan)
+        cls.by_signature = {signature(item): item for item in cls.result.candidates}
+
+    def test_exactly_the_planted_candidates(self) -> None:
+        self.assertEqual(set(self.by_signature), EXPECTED)
+        self.assertEqual(len(self.result.candidates), len(EXPECTED))
+
+    def test_pairs_need_same_parameter_objects_conditions_and_bound(self) -> None:
+        parameters = [item["parameter"] for item in self.result.candidates if item["kind"] == KIND_VALUES]
+        # 入模温度: general vs 冬期; 筏板: 冬期 vs none; 养护时间: one paragraph; 搭接长度: 35d / 1.2倍 are relative.
+        self.assertEqual(sorted(parameters), ["出罐温度", "分层厚度"])
+        thickness = self.by_signature[(KIND_VALUES, "分层厚度", "条形基础", "", ("不大于300mm", "不大于250mm"))]
+        self.assertIn("上限", thickness["statement"])
+        self.assertEqual([item["places"][0]["section"] for item in thickness["values"]], ["3.1混凝土浇筑", "3.3基础施工"])
+
+    def test_condition_values_and_object_less_values_are_not_compared(self) -> None:
+        tapping = self.by_signature[(KIND_VALUES, "出罐温度", "混凝土", "冬期", ("不低于10°C", "控制在+15°C以上"))]
+        self.assertNotIn("当混凝土出罐温度", json.dumps(tapping, ensure_ascii=False))
+        self.assertEqual(self.result.coverage["parameter_values"], 11)
+        quotes = [place["quote"] for item in self.result.candidates for place in places(item)]
+        self.assertFalse([quote for quote in quotes if "8°C" in quote])
+
+    def test_table_totals_with_subtotals_and_ranges(self) -> None:
+        subtotal = self.by_signature[(KIND_TOTAL, "8", "7")]
+        self.assertIn("“小计”一行写“8”", subtotal["statement"])
+        self.assertIn("与所写合计不同", subtotal["statement"])
+        self.assertEqual(subtotal["rows"], ["混凝土工 5", "架子工 2"])
+        ranged = self.by_signature[(KIND_TOTAL, "8~14人", "21人")]
+        self.assertIn("不在 8～14人 之内", ranged["statement"])
+        self.assertEqual(ranged["places"][0]["quote"], "合计 8~14人")
+        writtens = {item["written"] for item in self.result.candidates if item["kind"] == KIND_TOTAL}
+        self.assertNotIn("20", writtens)
+        self.assertNotIn("15", writtens)
+
+    def test_placeholders_name_the_overview_field(self) -> None:
+        project = self.by_signature[(KIND_PLACEHOLDER, "某工程")]
+        self.assertIn("工程概况“工程名称”一栏写的就是“某工程”", project["statement"])
+        self.assertEqual(project["places"][0]["section"], "一、工程概况")
+        self.assertIn("XX路一侧设置围挡", self.by_signature[(KIND_PLACEHOLDER, "XX")]["places"][0]["quote"])
+
+    def test_overview_words_are_judged_against_the_plans_own_overview(self) -> None:
+        household = self.by_signature[(KIND_OVERVIEW, "每户")]
+        self.assertEqual(household["statement"], "正文用了住宅用语“每户”（1 处）；工程概况写用途为“车间”。")
+        self.assertEqual(household["basis"]["section"], "一、工程概况")
+        self.assertIn("车间", household["basis"]["quote"])
+        self.assertIn("层数为“地上3层,局部4层”、建筑高度 15.6m", self.by_signature[(KIND_OVERVIEW, "高层")]["statement"])
+        shenyang = self.by_signature[(KIND_OVERVIEW, "沈阳")]
+        self.assertIn("（辽宁，1 处）", shenyang["statement"])
+        self.assertIn("工程地址为“江苏省南通市崇川区”", shenyang["statement"])
+        self.assertEqual([place["section"] for place in shenyang["places"]], ["五、质量与安全"])
+        words = {item["word"] for item in self.result.candidates if item["kind"] == KIND_OVERVIEW}
+        self.assertFalse(words & {"户外", "南京", "上海", "南通", "大连"})
+        self.assertEqual(self.result.coverage["overview"]["use"], "车间")
+
+    def test_overview_that_allows_the_words_raises_nothing(self) -> None:
+        overview = [
+            ("h", 1, "一、工程概况"),
+            ("t", [["建设地点", "辽宁省沈阳市浑南区"], ["使用功能", "住宅"]]),
+            ("p", "本工程为高层住宅，地上18层，建筑高度54m。"),
+        ]
+        words = {item["word"] for item in scan([*overview, *SITE]).candidates if item["kind"] == KIND_OVERVIEW}
+        self.assertEqual(words, {"校内"})
+
+    def test_without_an_overview_nothing_is_judged_against_it(self) -> None:
+        result = scan([*METHODS, *SITE])
+        self.assertFalse([item for item in result.candidates if item["kind"] == KIND_OVERVIEW])
+        self.assertFalse(result.coverage["overview"]["found"])
+        self.assertIn((KIND_PLACEHOLDER, "XX"), {signature(item) for item in result.candidates})
+
+    def test_rebar_length_over_a_hundred_diameters(self) -> None:
+        magnitude = self.by_signature[(KIND_MAGNITUDE, "250cm")]
+        self.assertEqual(magnitude["statement"], "“Φ12钢筋各露250cm”中 250cm 合 2500mm，是钢筋直径 12mm 的 208 倍。")
+
+    def test_candidates_are_chinese_sentences_with_verbatim_quotes(self) -> None:
+        paragraphs = {item.paragraph_id: item for item in self.plan.paragraphs}
+        rows = plan_text_rows(self.plan)
+        for candidate in self.result.candidates:
+            self.assertTrue(re.fullmatch(r"[\u4e00-\u9fff]+", candidate["kind"]))
+            self.assertIsNone(ENGLISH_CODES.search(candidate["statement"]), candidate["statement"])
+            self.assertTrue(places(candidate), candidate["statement"])
+            for place in places(candidate):
+                self.assertLessEqual(len(place["quote"]), QUOTE_LIMIT)
+                self.assertIn(place["quote"], paragraphs[place["paragraph_id"]].text)
+                found = find_quote(rows, place["quote"], place["paragraph_id"])
+                self.assertEqual(found[0].paragraph_id, place["paragraph_id"])
+
+
+class ExecutorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.document = inbox_document(build_docx(PLAN, picture=True))
+        cls.execute = staticmethod(make_plan_consistency_executor(MemoryPlanInbox([cls.document])))
+
+    def run_tool(self, **parameters) -> dict:
+        return self.execute({"inbox_entry_id": ENTRY_ID, **parameters}, None)
+
+    def test_full_scan_envelope(self) -> None:
+        output = self.run_tool()
+        self.assertEqual(output["status"], "ok")
+        data = output["data"]
+        total = len(EXPECTED)
+        self.assertEqual(output["counts"], {"total": total, "returned": total, "truncated": False})
+        self.assertEqual({signature(item) for item in data["candidates"]}, EXPECTED)
+        self.assertEqual(
+            output["summary"],
+            f"《混凝土工程施工方案》扫出 {total} 条候选（参数多值 2、合计不符 2、占位名称 2、与概况不符 4、数值存疑 1），"
+            "均需读原文确认。",
+        )
+        self.assertEqual([hint["tool"] for hint in output["next_hints"]], ["plan.read", "review.findings.record"])
+        self.assertIn("不比较", data["coverage"]["not_compared"])
+        self.assertTrue(any(re.search(r"1 处图片；图片里的表格和文字不在扫描范围内", item) for item in output["warnings"]))
+        rows = plan_text_rows(parse_inbox_document_cached(self.document))
+        for candidate in data["candidates"]:
+            for place in places(candidate):
+                found = find_quote(rows, place["quote"], place["paragraph_id"])
+                self.assertEqual(found[0].paragraph_id, place["paragraph_id"])
+
+    def test_section_keeps_candidates_touching_it(self) -> None:
+        output = self.run_tool(section="3.2")
+        self.assertEqual(output["data"]["scope"], {"section_path": "3.2", "section": "3.2冬期施工"})
+        self.assertEqual({item["parameter"] for item in output["data"]["candidates"]}, {"出罐温度"})
+        self.assertTrue(output["summary"].startswith("《混凝土工程施工方案》“3.2冬期施工”部分扫出 1 条候选"))
+        chapter = self.run_tool(section="三、施工方法")
+        self.assertEqual(
+            {signature(item)[0] for item in chapter["data"]["candidates"]}, {KIND_VALUES, KIND_MAGNITUDE},
+        )
+
+    def test_topic_matches_the_description_not_the_quotes(self) -> None:
+        temperature = self.run_tool(topic="温度")["data"]["candidates"]
+        self.assertEqual([item["parameter"] for item in temperature], ["出罐温度"])
+        place = self.run_tool(topic="地名")["data"]["candidates"]
+        self.assertEqual([item["word"] for item in place], ["沈阳"])
+        totals = self.run_tool(topic="合计")["data"]["candidates"]
+        self.assertEqual({item["kind"] for item in totals}, {KIND_TOTAL})
+        self.assertEqual(self.run_tool(topic="围挡")["status"], "empty")
+
+    def test_errors(self) -> None:
+        missing = make_plan_consistency_executor(None)({"inbox_entry_id": ENTRY_ID}, None)
+        self.assertEqual(missing["error"]["code"], "precondition_missing")
+        unknown = self.execute({"inbox_entry_id": "inbox:reference:ffffffffffffffff"}, None)
+        self.assertEqual(unknown["error"]["code"], "not_found")
+        section = self.run_tool(section="9.9")
+        self.assertEqual(section["error"]["code"], "not_found")
+        self.assertIn("plan.sections", section["error"]["recovery_hint"])
+        self.assertEqual(self.run_tool(limit=5)["error"]["code"], "invalid_args")
+        self.assertEqual(self.run_tool(topic="温" * 21)["error"]["code"], "invalid_args")
+
+    def test_empty_result_does_not_claim_consistency(self) -> None:
+        document = inbox_document(build_docx([("h", 1, "一、施工方法"), ("p", "混凝土入模温度不应低于10°C。")]))
+        output = make_plan_consistency_executor(MemoryPlanInbox([document]))({"inbox_entry_id": ENTRY_ID}, None)
+        self.assertEqual(output["status"], "empty")
+        self.assertIn("不代表方案内部一致", output["summary"])
+        self.assertFalse(output["data"]["coverage"]["overview"]["found"])
+
+    def test_candidate_cap_and_byte_budget_truncate_with_a_warning(self) -> None:
+        with mock.patch.object(tools, "CANDIDATE_LIMIT", 3):
+            capped = self.run_tool()
+        self.assertEqual(capped["status"], "truncated")
+        self.assertEqual(capped["counts"], {"total": len(EXPECTED), "returned": 3, "truncated": True})
+        self.assertIn(f"候选共 {len(EXPECTED)} 条，只返回前 3 条", " ".join(capped["warnings"]))
+        with mock.patch.object(tools, "RESPONSE_BUDGET", 6_000):
+            fitted = self.run_tool()
+        returned = fitted["counts"]["returned"]
+        self.assertTrue(1 <= returned < len(EXPECTED))
+        self.assertLessEqual(host_rendered_bytes(fitted), 6_000)
+        self.assertIn(f"只返回前 {returned} 条", " ".join(fitted["warnings"]))
+
+
+FACTORY = [
+    ("h", 1, "一、工程概况"),
+    ("t", [["工程名称", "综合厂房"], ["建设地点", "江苏省南通市崇川区"], ["使用功能", "车间"]]),
+    ("p", "本工程地上3层，框架结构，建筑高度15.6m。"),
+]
+
+
+class ReviewedWordingTests(unittest.TestCase):
+    """Common plan wordings from the review that are not inconsistencies, next to ones that still are."""
+
+    def assertNothing(self, blocks: list[tuple]) -> None:
+        self.assertEqual(statements(blocks), [])
+
+    def test_threshold_and_method_conditions_belong_to_the_parameter(self) -> None:
+        self.assertNothing([
+            ("h", 1, "一、混凝土浇筑"),
+            ("p", "混凝土搅拌时间不少于90s。"),
+            ("p", "混凝土搅拌时间不少于135s（冬期施工）。"),
+        ])
+        self.assertNothing([
+            ("h", 1, "一、冬期施工"),
+            ("p", "采用综合蓄热法时，混凝土入模温度不得低于10°C。"),
+            ("p", "采用负温养护法时，混凝土入模温度不得低于5°C。"),
+        ])
+        self.assertNothing([
+            ("h", 1, "一、混凝土运输"),
+            ("p", "（1）当气温不高于25°C时，混凝土从搅拌机卸出到浇筑完毕的延续时间不宜超过90min。"),
+            ("p", "（2）当气温高于25°C时，混凝土从搅拌机卸出到浇筑完毕的延续时间不宜超过60min。"),
+        ])
+        self.assertNothing([
+            ("h", 1, "一、混凝土浇筑"),
+            ("p", "当粗骨料粒径大于25mm时，混凝土倾落高度不宜超过3m。"),
+            ("p", "当粗骨料粒径不大于25mm时，混凝土倾落高度不宜超过6m。"),
+        ])
+        same = scan([
+            ("h", 1, "一、冬期施工"),
+            ("p", "采用综合蓄热法时，混凝土入模温度不得低于10°C。"),
+            ("p", "采用综合蓄热法时，混凝土入模温度不得低于5°C。"),
+        ]).candidates
+        self.assertEqual([(item["parameter"], item["when"]) for item in same], [("入模温度", "采用综合蓄热法时")])
+        self.assertIn("条件：采用综合蓄热法时", same[0]["statement"])
+
+    def test_run_in_titles_and_lead_ins_end_at_the_next_member(self) -> None:
+        self.assertNothing([
+            ("h", 1, "一、基础施工"),
+            ("p", "1、条形基础：浇筑前清理基槽内杂物。"),
+            ("p", "混凝土分层浇筑厚度不大于500mm。"),
+            ("p", "2、筏板基础：采用斜面分层、薄层浇筑。"),
+            ("p", "混凝土分层浇筑厚度不大于300mm。"),
+        ])
+        self.assertNothing([
+            ("h", 1, "一、基础施工"),
+            ("p", "条形基础施工应符合下列要求:"),
+            ("p", "混凝土分层浇筑厚度不大于500mm。"),
+            ("p", "筏板施工采用斜面分层。"),
+            ("p", "混凝土分层浇筑厚度不大于300mm。"),
+        ])
+
+    def test_header_rows_of_months_storeys_and_years_are_not_summed(self) -> None:
+        self.assertNothing([("h", 1, "一、进度"), ("t", [
+            ["项目", "2024年", "2025年"], ["混凝土(m3)", "100", "200"], ["钢筋(t)", "10", "20"], ["合计", "110", "220"],
+        ])])
+        self.assertNothing([("h", 1, "一、劳动力计划"), ("t", [
+            ["工种", "3月", "4月", "5月"], ["木工", "10", "20", "15"], ["钢筋工", "8", "12", "10"], ["合计", "18", "32", "25"],
+        ])])
+        self.assertNothing([("h", 1, "一、工程量"), ("t", [
+            ["构件", "1层", "2层", "3层"], ["柱", "20", "20", "18"], ["梁", "30", "30", "28"], ["合计", "50", "50", "46"],
+        ])])
+        self.assertNothing([("h", 1, "一、进度"), ("t", [
+            ["工序", "第1周", "第2周"], ["支模", "5", "3"], ["浇筑", "2", "4"], ["合计", "7", "7"],
+        ])])
+        wrong = scan([("h", 1, "一、劳动力计划"), ("t", [
+            ["工种", "3月", "4月"], ["木工", "10", "20"], ["钢筋工", "8", "12"], ["合计", "18", "30"],
+        ])]).candidates
+        self.assertEqual([(item["column"], item["written"], item["recomputed"]) for item in wrong], [("4月", "30", "32")])
+        wrong_total = scan([("h", 1, "一、劳动力"), ("t", [["工种", "人数"], ["木工", "10"], ["钢筋工", "20"], ["合计", "35"]])])
+        self.assertEqual([signature(item) for item in wrong_total.candidates], [(KIND_TOTAL, "35", "30")])
+
+    def test_totals_with_thousands_separators_keep_their_place(self) -> None:
+        def quantities(total: str) -> list[tuple]:
+            return [("h", 1, "一、工程量"), ("t", [
+                ["项目", "数量"], ["C30混凝土", "1,200"], ["C35混凝土", "2,000"], ["合计", total],
+            ])]
+
+        self.assertNothing(quantities("3,200"))
+        plan = parse_docx_bytes(build_docx(quantities("3,600")), entry_id=ENTRY_ID)
+        (total,) = scan_plan_consistency(plan).candidates
+        self.assertEqual((total["written"], total["recomputed"]), ("3,600", "3200"))
+        self.assertEqual(total["places"][0]["quote"], "合计 3,600")
+        found = find_quote(plan_text_rows(plan), total["places"][0]["quote"], total["places"][0]["paragraph_id"])
+        self.assertEqual(found[0].paragraph_id, total["places"][0]["paragraph_id"])
+
+    def test_surroundings_and_equipment_words_are_not_the_buildings_use(self) -> None:
+        self.assertNothing([
+            ("h", 1, "一、工程概况"),
+            ("t", [["工程名称", "某大学3号学生宿舍楼"], ["建设地点", "江苏省南京市栖霞区"], ["使用功能", "学生宿舍"]]),
+            ("p", "本工程地上6层，框架结构，建筑高度21.6m。"),
+            ("h", 1, "二、文明施工"),
+            ("p", "校内道路保持畅通，施工期间注意师生安全。"),
+        ])
+        self.assertNothing([
+            ("h", 1, "一、工程概况"),
+            ("t", [["建设地点", "江苏省南京市江宁区"], ["使用功能", "住宅"]]),
+            ("p", "本工程地上18层，剪力墙结构，建筑高度54m，为高层住宅。"),
+            ("h", 1, "二、文明施工"),
+            ("p", "工地北侧紧邻小学，上下学时段注意学生通行安全。"),
+        ])
+        self.assertNothing([
+            ("h", 1, "一、工程概况"),
+            ("t", [["建设地点", "江苏省南通市崇川区"], ["使用功能", "厂房"]]),
+            ("p", "本工程地上2层，钢结构，建筑高度12m。"),
+            ("h", 1, "二、临时用电"),
+            ("p", "配电箱采用户内型，室外给水管入户处设阀门井。"),
+        ])
+        site = [
+            *FACTORY,
+            ("h", 1, "二、文明施工"),
+            ("p", "夜间施工避开周边住户休息时间。"),
+            ("p", "场地东侧为已建高层住宅，基坑开挖时加强监测。"),
+            ("p", "门口设专人指挥，保证过往师生安全。"),
+        ]
+        self.assertNothing(site)
+        own = scan([*site, ("p", "3、周边道路的清洁:运输车辆出场前冲洗轮胎，以保证校内交通道路的清洁。")]).candidates
+        self.assertEqual([signature(item) for item in own], [(KIND_OVERVIEW, "校内")])
+
+    def test_storeys_are_the_tallest_building_named(self) -> None:
+        result = scan([
+            ("h", 1, "一、工程概况"),
+            ("t", [["建设地点", "江苏省南通市崇川区"], ["使用功能", "住宅"]]),
+            ("p", "本工程由1#、2#楼组成，1#楼地上6层；2#楼地上18层，剪力墙结构。"),
+            ("h", 1, "二、施工部署"),
+            ("p", "高层部分混凝土采用泵送。"),
+        ])
+        self.assertEqual(result.candidates, [])
+        self.assertEqual(result.coverage["overview"]["storeys"], "地上18层")
+
+    def test_place_names_inside_other_words_are_not_places(self) -> None:
+        lines = [
+            "模板支撑应遵循稳固、牢固原则。",
+            "沿河北侧设置施工围挡。",
+            "场地位于湖南岸，地下水位较高。",
+            "沿江西侧布置临时道路。",
+            "土方堆放在山东侧坡顶以外5m。",
+            "基坑以西安全通道保持畅通。",
+            "加固原有结构后再拆除旧楼板。",
+            "沿河南侧设置排水沟。",
+            "场地沿河北部设置截水沟。",
+        ]
+        self.assertNothing([*FACTORY, ("h", 1, "二、施工部署"), *(("p", line) for line in lines)])
+        named = scan([
+            *FACTORY,
+            ("h", 1, "二、施工部署"),
+            ("p", "参照西安地区经验组织施工。"),
+            ("p", "以西安市地方标准为准。"),
+            ("p", "材料由河南省运来。"),
+        ]).candidates
+        self.assertEqual({signature(item) for item in named}, {(KIND_OVERVIEW, "西安"), (KIND_OVERVIEW, "河南")})
+        self.assertIn("（陕西，2 处）", next(item for item in named if item["word"] == "西安")["statement"])
+
+    def test_an_empty_address_falls_back_to_where_the_plan_says_it_is(self) -> None:
+        overview = [
+            ("h", 1, "一、工程概况"),
+            ("t", [["工程名称", "浑南产业园厂房"], ["工程地址", "/"], ["施工单位", "江苏南通建工集团有限公司"],
+                   ["使用功能", "车间"]]),
+            ("p", "本工程地上3层，框架结构。"),
+            ("h", 1, "二、施工部署"),
+            ("p", "本工程位于沈阳市浑南区，冬期较长，应提前做好冬施准备。"),
+        ]
+        result = scan(overview)
+        self.assertEqual(result.candidates, [])
+        location = "工程概况的工程地址一栏未填，“二、施工部署”写工程位于“沈阳市浑南区”"
+        self.assertEqual(result.coverage["overview"]["location"], location)
+        (foreign,) = scan([*overview, ("p", "参照洛阳地区经验组织施工。")]).candidates
+        self.assertEqual(foreign["word"], "洛阳")
+        self.assertTrue(foreign["statement"].endswith(f"；{location}。"))
+
+    def test_tie_bars_reaching_a_metre_are_not_length_errors(self) -> None:
+        self.assertNothing([
+            ("h", 1, "一、砌体"),
+            ("p", "填充墙与柱之间设2Φ6@500拉结筋伸出1000mm。"),
+            ("p", "构造柱预留2Φ6拉结钢筋伸入长度1000mm。"),
+        ])
+
+    def test_values_that_differ_still_pair(self) -> None:
+        units = scan([
+            ("h", 1, "一、混凝土"),
+            ("p", "混凝土分层浇筑厚度不大于500mm。"),
+            ("p", "混凝土分层浇筑厚度不大于40cm。"),
+            ("p", "混凝土入模温度不低于10℃。"),
+            ("p", "混凝土入模温度不低于5°C。"),
+        ]).candidates
+        self.assertEqual(sorted(item["parameter"] for item in units), ["入模温度", "分层厚度"])
+        bounds = scan([
+            ("h", 1, "一、混凝土"),
+            ("p", "混凝土入模温度不低于5°C。"),
+            ("p", "混凝土入模温度不高于35°C。"),
+            ("p", "混凝土入模温度不宜高于30°C。"),
+        ]).candidates
+        self.assertEqual([[value["value"] for value in item["values"]] for item in bounds], [["不高于35°C", "不宜高于30°C"]])
+        joined = scan([
+            ("h", 1, "一、混凝土"),
+            ("p", "混凝土入模温度不低于5°C，且不高于35°C。"),
+            ("p", "混凝土入模温度不高于30°C。"),
+        ]).candidates
+        self.assertEqual([[value["value"] for value in item["values"]] for item in joined], [["不高于35°C", "不高于30°C"]])
+
+
+class CandidateVolumeTests(unittest.TestCase):
+    FILLER = "，浇筑前应对模板、钢筋、预埋件进行检查，清除模板内杂物并浇水湿润，确保混凝土浇筑质量符合设计及规范要求"
+
+    def run_tool(self, blocks: list[tuple]) -> dict:
+        document = inbox_document(build_docx(blocks))
+        return make_plan_consistency_executor(MemoryPlanInbox([document]))({"inbox_entry_id": ENTRY_ID}, None)
+
+    def test_a_parameter_with_many_values_lists_a_few_and_counts_the_rest(self) -> None:
+        heading = "一、冬期施工及混凝土浇筑养护测温保温覆盖与拆模的各项要求和相关的质量控制措施"
+        blocks = [("h", 1, heading)]
+        blocks += [("p", f"第{index}段混凝土入模温度不低于{index}°C{self.FILLER}。") for index in range(1, 121)]
+        blocks += [("p", f"混凝土入模温度不低于1°C{self.FILLER}。") for _ in range(5)]
+        output = self.run_tool(blocks)
+        self.assertEqual(output["status"], "ok")
+        self.assertLessEqual(host_rendered_bytes(output), tools.RESPONSE_BUDGET)
+        (candidate,) = output["data"]["candidates"]
+        hidden = 120 - VALUES_PER_CANDIDATE
+        self.assertEqual(len(candidate["values"]), VALUES_PER_CANDIDATE)
+        self.assertEqual(candidate["values_not_listed"], hidden)
+        self.assertIn(f"；另有 {hidden} 个取值未列出。", candidate["statement"])
+        first = candidate["values"][0]
+        self.assertEqual(first["value"], "不低于1°C")
+        self.assertEqual(len(first["places"]), PLACES_PER_VALUE)
+        self.assertEqual(first["more_places"], f"另有 {6 - PLACES_PER_VALUE} 处未列出")
+        self.assertIn("有 1 条候选的取值、位置或表格分项较多，只列出一部分", " ".join(output["warnings"]))
+
+    def test_a_long_table_lists_the_first_rows_and_counts_the_rest(self) -> None:
+        rows = [["名称", "规格型号说明", "一层", "二层"]]
+        rows += [[f"构件{index}号钢筋混凝土预制构件" * 3, f"规格KZ-{index}-600×600-C30" * 3, "10", "11"]
+                 for index in range(1, 301)]
+        rows.append(["合计", "", "1", "2"])
+        output = self.run_tool([("h", 1, "一、工程量"), ("t", rows)])
+        self.assertEqual(output["status"], "ok")
+        self.assertLessEqual(host_rendered_bytes(output), tools.RESPONSE_BUDGET)
+        hidden = 300 - ROWS_PER_CANDIDATE
+        for candidate in output["data"]["candidates"]:
+            self.assertEqual(len(candidate["rows"]), ROWS_PER_CANDIDATE)
+            self.assertEqual(candidate["rows_not_listed"], hidden)
+            self.assertIn(f"分项只列出前 {ROWS_PER_CANDIDATE} 行，另有 {hidden} 行未列出。", candidate["statement"])
+            self.assertLessEqual(max(len(row) for row in candidate["rows"]), ROW_TEXT_MAX)
+        self.assertEqual(len(output["data"]["candidates"]), 2)
+
+    def test_short_lists_carry_no_abridgement(self) -> None:
+        output = self.run_tool(PLAN)
+        for candidate in output["data"]["candidates"]:
+            self.assertFalse({"values_not_listed", "rows_not_listed", "more_places"} & set(candidate))
+            for value in candidate.get("values") or ():
+                self.assertNotIn("more_places", value)
+        self.assertNotIn("只列出一部分", " ".join(output["warnings"]))
+
+
+class RegistrationTests(unittest.TestCase):
+    def test_registered_as_a_read_only_plan_tool(self) -> None:
+        from cdm_ir.capabilities.catalog import CONSTITUTION_CAPABILITY_IDS, _catalog_specs
+        from cdm_ir.capabilities.concurrency import suggested_concurrency
+        from cdm_ir.vnext.desktop_bridge.sessions import capability_disposition, load_l2_hint
+        from cdm_ir.vnext.ports import build_capability_registry
+
+        rows = {spec.capability_id: (spec, disposition, enabled) for spec, disposition, enabled in _catalog_specs()}
+        spec, disposition, enabled = rows[CONSISTENCY_ID]
+        self.assertEqual((disposition, enabled), ("llm", True))
+        self.assertTrue(spec.read_only and spec.deterministic and spec.idempotent)
+        self.assertEqual(suggested_concurrency(spec), "parallel")
+        self.assertEqual(spec.result_size_policy.max_items, tools.CANDIDATE_LIMIT)
+        registry = build_capability_registry(None, plan_inbox=MemoryPlanInbox([]))
+        self.assertTrue(registry.is_enabled(CONSISTENCY_ID))
+        self.assertEqual(capability_disposition(registry, CONSISTENCY_ID), "llm")
+        self.assertIn(CONSISTENCY_ID, CONSTITUTION_CAPABILITY_IDS)
+        constitution = json.loads(
+            (REPO_ROOT / "cdm_ir" / "skills" / "specs" / "constitution.grounded.json").read_text(encoding="utf-8")
+        )["allowed_capabilities"]
+        self.assertIn(CONSISTENCY_ID, constitution)
+        dsh = (REPO_ROOT / "desktop" / "dsh" / "plugins" / "cad-tools" / "src" / "catalog.ts").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(f"'{CONSISTENCY_ID}',", dsh)
+        hint = load_l2_hint(CONSISTENCY_ID)
+        when_to_use, do_not = hint.split("# do_not", 1)
+        self.assertIn("# when_to_use", when_to_use)
+        self.assertIn(f"最多 {tools.CANDIDATE_LIMIT} 条", when_to_use)
+        for phrase in ("候选不是结论", "plan.read", "不代表方案内部一致", "review.findings.record"):
+            self.assertIn(phrase, do_not)
+
+
+class RealConcretePlanGoldTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = gold_plan(CONCRETE_SHA256)
+        if cls.source is None:
+            raise unittest.SkipTest("real concrete plan is not in the runtime inboxes or next to the repository")
+
+    def test_review_comments_22_and_25_to_30_and_nothing_else(self) -> None:
+        result = scan_plan_consistency(parse_docx_bytes(self.source.read_bytes(), entry_id="inbox:reference:793e43a0987e9adf"))
+        self.assertEqual({signature(item) for item in result.candidates}, {
+            (KIND_VALUES, "出罐温度", "混凝土", "冬期", ("不低于10°C", "控制在+15°C以上")),
+            (KIND_VALUES, "入模温度", "混凝土", "冬期", ("不低于5°C", "不应低于10°C")),
+            (KIND_VALUES, "搅拌时间", "混凝土", "冬期", ("不得少于135s", "不少于180s")),
+            (KIND_TOTAL, "8-14人", "21人"),
+            (KIND_PLACEHOLDER, "某工程"),
+            (KIND_OVERVIEW, "沈阳"),
+            (KIND_OVERVIEW, "高层"),
+            (KIND_OVERVIEW, "每户"),
+            (KIND_OVERVIEW, "校内"),
+            (KIND_MAGNITUDE, "250cm"),
+        })
+        self.assertEqual(len(result.candidates), 10)
+        self.assertEqual(result.coverage["overview"]["use"], "车间")
+        self.assertEqual(result.coverage["overview"]["storeys"], "地上 3层 局部6层")
+
+
+class RealRebarPlanGoldTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = gold_plan(REBAR_SHA256)
+        if cls.source is None:
+            raise unittest.SkipTest("real rebar plan is not in the runtime inboxes or next to the repository")
+
+    def test_lap_length_placeholder_and_foreign_city(self) -> None:
+        result = scan_plan_consistency(parse_docx_bytes(self.source.read_bytes(), entry_id="inbox:reference:rebarannotated01"))
+        self.assertEqual({signature(item) for item in result.candidates}, {
+            (KIND_VALUES, "搭接长度", "受压钢筋", "", ("不小于300mm", "在任何情况下不得小于200mm")),
+            (KIND_PLACEHOLDER, "某工程"),
+            (KIND_OVERVIEW, "洛阳"),
+        })
+        self.assertEqual(len(result.candidates), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

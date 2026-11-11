@@ -79,6 +79,7 @@ export const CONSTITUTION_CAPABILITY_IDS: readonly string[] = [
   'plan.sections',
   'plan.search',
   'plan.cross_check',
+  'plan.consistency_scan',
   'review.full_plan_against_drawings',
   'review.drawing_evidence_for_plan',
   'plan.annotate_review',
