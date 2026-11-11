@@ -36,6 +36,7 @@ from cdm_ir.capabilities.plan_documents_tools import (
     plan_documents_executors,
 )
 from cdm_ir.capabilities.plan_tools import CARD_LIMIT, PLAN_READ_LIMIT_MAX, plan_executors
+from cdm_ir.capabilities.plan_image_tools import plan_image_executors, plan_image_reads, plan_read_images_spec
 from cdm_ir.capabilities.review_findings_tools import (
     LIST_DATA_PROPERTIES,
     LIST_LIMIT_MAX,
@@ -508,6 +509,7 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "ui.catalog.documents",
     "plan.locate",
     "assist.resolve",
+    "plan.read_images",
 )
 
 _EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
@@ -565,7 +567,7 @@ def build_full_catalog(
             assist_overlay=assist.overlay(index=index) if assist is not None else None,
         ),
         **compute_executors(),
-        **plan_executors(index, plan_inbox=plan_inbox),
+        **plan_executors(index, plan_inbox=plan_inbox, image_reads=plan_image_reads(assist)),
         **review_executors(index, compiler_outputs_dir=compiler_outputs_dir),
         **findings_executors(
             findings_store=findings_store,
@@ -581,6 +583,7 @@ def build_full_catalog(
         ),
         **plan_consistency_executors(plan_inbox=plan_inbox),
         **assist_executors(assist),
+        **plan_image_executors(assist, plan_inbox=plan_inbox),
         **dict(executors or {}),
     }
     for spec, disposition, enabled_hint in _catalog_specs():
@@ -685,6 +688,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((_catalog_documents_spec(review_policy), "llm", True))
     rows.append((_plan_locate_spec(page_policy(LOCATE_LIMIT_MAX)), "llm", True))
     rows.append((assist_resolve_spec(), "llm", True))
+    rows.append((plan_read_images_spec(), "llm", True))
     return tuple(rows)
 
 

@@ -894,7 +894,7 @@ class RegistryAndRuntimeTests(ReviewFixture):
         self.assertEqual(specs["review.findings.record"].emits, ("ReviewFinding",))
         self.assertIn("ui.reveal_findings", UI_CAPABILITY_IDS)
         tail = CONSTITUTION_CAPABILITY_IDS[CONSTITUTION_CAPABILITY_IDS.index("plan.annotate_review"):]
-        self.assertEqual(tail, ("plan.annotate_review", *NEW_TOOL_IDS, "assist.resolve"))
+        self.assertEqual(tail, ("plan.annotate_review", *NEW_TOOL_IDS, "assist.resolve", "plan.read_images"))
         constitution = json.loads(
             (REPO_ROOT / "cdm_ir" / "skills" / "specs" / "constitution.grounded.json").read_text(encoding="utf-8")
         )["allowed_capabilities"]

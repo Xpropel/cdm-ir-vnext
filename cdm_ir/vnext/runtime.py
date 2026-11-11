@@ -849,6 +849,7 @@ class ProjectRuntime:
             if self.layout.ground.is_file():
                 self.refresh_ground_index()
             self.rebuild_digest()
+            self.prewarm_plan_images([search_text] if search_text else None)
         return result
 
     def capability_registry(
@@ -906,9 +907,27 @@ class ProjectRuntime:
         if not assist_prewarm_enabled():
             return None
         try:
-            return self.assist_services().prewarm()
+            thread = self.assist_services().prewarm()
         except Exception:  # noqa: BLE001 - prewarming never fails startup or intake
             logger.warning("assist prewarm failed for %s", self.project_ref, exc_info=True)
+            thread = None
+        self.prewarm_plan_images()
+        return thread
+
+    def prewarm_plan_images(self, entry_ids: Iterable[str] | None = None) -> Any:
+        """Background transcription jobs for the plans' pictures still to read (every plan, or
+        ``entry_ids``); the prewarm thread or None. Gated as ``prewarm_assist``; the task's own
+        switch, off by default, decides the rest. Never raises: called by ``prewarm_assist``
+        and after a plan intake."""
+
+        if not assist_prewarm_enabled():
+            return None
+        try:
+            from cdm_ir.capabilities.plan_image_tools import prewarm_plan_images
+
+            return prewarm_plan_images(self.assist_services(), self.plan_inbox(), entry_ids=entry_ids)
+        except Exception:  # noqa: BLE001 - prewarming never fails startup or intake
+            logger.warning("plan image prewarm failed for %s", self.project_ref, exc_info=True)
             return None
 
     def close(self, timeout: float | None = None) -> None:

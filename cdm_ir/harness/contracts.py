@@ -12,8 +12,13 @@ from cdm_ir.kernel import RecordScope, canonical_hash, normalize_refs
 _CONTENT_KINDS = frozenset(
     {"system_instruction", "structured_text", "fact_refs", "tool_result"}
 )
+# The keys and part types a multimodal message carries media under. Text about a picture is
+# not media: a tool's image transcript, an ``images`` list of positions, ``image_ids``.
 _MEDIA_KEYS = frozenset(
-    {"image", "images", "image_url", "input_image", "output_image", "audio", "video"}
+    {"image_url", "input_image", "output_image", "audio", "video"}
+)
+_MEDIA_PART_TYPES = frozenset(
+    {"image_url", "input_image", "output_image", "input_audio", "output_audio"}
 )
 _HIDDEN_REASONING_KEYS = frozenset(
     {"reasoning", "thought", "thoughts", "chain_of_thought", "internal_monologue"}
@@ -33,7 +38,8 @@ def _plain(value: Any) -> Any:
 
 
 def reject_media(value: Any) -> None:
-    """Reject media-bearing model inputs and outputs at the shared boundary."""
+    """Reject media-bearing model inputs and outputs at the shared boundary: bytes, data:
+    URLs of images, audio or video, and multimodal content parts (by key or part type)."""
 
     if isinstance(value, (bytes, bytearray, memoryview)):
         raise ValueError("binary or image model content is forbidden")
@@ -42,9 +48,11 @@ def reject_media(value: Any) -> None:
     ):
         raise ValueError("image, audio, and video model content is forbidden")
     if isinstance(value, Mapping):
+        part_type = value.get("type")
+        if isinstance(part_type, str) and part_type.strip().lower() in _MEDIA_PART_TYPES:
+            raise ValueError("image input and output are forbidden")
         for key, item in value.items():
-            normalized = str(key).strip().lower()
-            if normalized in _MEDIA_KEYS or normalized.startswith("image_"):
+            if str(key).strip().lower() in _MEDIA_KEYS:
                 raise ValueError("image input and output are forbidden")
             reject_media(item)
     elif isinstance(value, (tuple, list)):

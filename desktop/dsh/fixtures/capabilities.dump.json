@@ -17817,12 +17817,281 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n模型需要阅读已入库技术方案原文时调用。先用 plan.list 或 ui.catalog.documents 取得 inbox_entry_id，再按 offset 分页读取，直到 data.page.next_offset 为 null；每页 limit 最多 50（传更大值按 50 返回）。只读某一章时传 section（章节号如 \"3\" 或 \"3.1\"，也可传章节标题如 \"3.1混凝土质量要求\"），章包含其下各小节。每段（data.chunks）返回 paragraph_id、section_path（章节号）、section（所在章节标题，记录问题时原样填 plan_anchor.section）和原文 text（含表格行；plan.annotate_review 的 anchor_text 从 text 中原样摘取）；data.sections 给出本页章节的完整路径（如 \"三、施工部署/3.1混凝土质量要求\"）。这些是文档阅读内容，不是图纸事实或预先抽取的方案参数。\n\n# do_not\n不要把方案原文写入图纸 Ground，不要从方案值推断图纸参数。reading_coverage.embedded_images=not_transcribed 时，若模型没有直接获得原始文档的视觉输入，必须声明图片内容未覆盖。",
+      "l2_hint": "# when_to_use\n模型需要阅读已入库技术方案原文时调用。先用 plan.list 或 ui.catalog.documents 取得 inbox_entry_id，再按 offset 分页读取，直到 data.page.next_offset 为 null；每页 limit 最多 50（传更大值按 50 返回）。只读某一章时传 section（章节号如 \"3\" 或 \"3.1\"，也可传章节标题如 \"3.1混凝土质量要求\"），章包含其下各小节。每段（data.chunks）返回 paragraph_id、section_path（章节号）、section（所在章节标题，记录问题时原样填 plan_anchor.section）和原文 text（含表格行；plan.annotate_review 的 anchor_text 从 text 中原样摘取）；data.sections 给出本页章节的完整路径（如 \"三、施工部署/3.1混凝土质量要求\"）。这些是文档阅读内容，不是图纸事实或预先抽取的方案参数。\n本页的嵌入图片列在 data.images（image_id、章节、紧前段落 paragraph_id；“详见下表”后的表常是图片）。开启方案图片转写后，已转写的图带 transcript（label 为“图片转写·待核对”，rows 为表格逐格，free_text 为图中文字）；transcript_status=not_run 或 omitted 的图要用时调 plan.read_images（next_hints 给出参数）；skipped_decorative、unsupported_format 的图不转写。\nWord 图形（文本框、组合图形，如带标注的示意图）既不是图片也不在正文里：data.figures 列出本页的图形（figure_id、章节、紧前段落）和其中文本框的逐字文字（label 为“图形内文本框文字”，是方案原文，但图形本身未读，引用时注明出自 Word 图形和 figure_id）；figure_kind 为 chart、diagram 的图表和 SmartArt，文字也未读。有图形时 reading_coverage.embedded_images 至多为 partially_transcribed。\n\n# do_not\n不要把方案原文写入图纸 Ground，不要从方案值推断图纸参数。引用图片转写时必须注明“图片转写·待核对”和 image_id，不得说成方案原文或“已核对”“校验通过”。reading_coverage.embedded_images 为 not_transcribed 或 partially_transcribed 时，若模型没有直接获得原始文档的视觉输入，必须声明未转写图片的内容未覆盖。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
       "idempotent": true,
       "concurrency": "parallel"
+    },
+    {
+      "capability_id": "plan.read_images",
+      "purpose": "方案图片转写：读方案里嵌入图片（表格、示意图、组织图等）的内容，image_ids 抄自 plan.read 的 data.images（至多 8 个）；已转写的直接返回，没转写的提交后台模型任务，没跑完时返回 running，稍后用同样的参数再调；结果标注“图片转写·待核对”，是模型读图的转写，不是方案原文，也没有经过核对；未开启或额度用完时返回 empty",
+      "enabled": true,
+      "disposition": "llm",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "inbox_entry_id",
+          "image_ids"
+        ],
+        "properties": {
+          "inbox_entry_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "方案的 inbox_entry_id，抄自 plan.list 或 plan.read"
+          },
+          "image_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^img:[0-9a-f]{16}$"
+            },
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true,
+            "description": "要读的图片 image_id，抄自 plan.read 的 data.images，至多 8 个"
+          }
+        }
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "ok",
+          "status",
+          "capability_id",
+          "summary",
+          "data",
+          "counts",
+          "refs",
+          "page",
+          "warnings",
+          "next_hints",
+          "error"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "empty",
+              "truncated",
+              "error"
+            ]
+          },
+          "capability_id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "data": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "inbox_entry_id": {
+                "type": "string"
+              },
+              "images": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "assist": {
+                "type": "object"
+              },
+              "recovery_hint": {
+                "type": "string"
+              }
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "returned": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "returned",
+              "truncated"
+            ]
+          },
+          "refs": {
+            "type": "object",
+            "required": [
+              "facts",
+              "derivations",
+              "artifacts",
+              "objects",
+              "drafts"
+            ],
+            "properties": {
+              "facts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "derivations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "drafts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "page": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "next": {},
+              "limit": {
+                "type": "integer"
+              },
+              "page": {
+                "type": "integer"
+              }
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_hints": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "required": [
+                "tool",
+                "why"
+              ],
+              "properties": {
+                "tool": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_args",
+                  "not_found",
+                  "scope_denied",
+                  "precondition_missing",
+                  "not_enabled",
+                  "not_authorized",
+                  "repeated_identical_call",
+                  "result_size_exceeded",
+                  "timeout",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "recovery_hint": {
+                "type": "string",
+                "minLength": 1
+              },
+              "details": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "recovery_hint"
+            ]
+          },
+          "provenance": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "producer": {
+                "type": "string"
+              },
+              "producer_version": {
+                "type": "string"
+              }
+            }
+          },
+          "emitted_fact_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "l2_hint": "# when_to_use\n方案里的表格、示意图、组织图常是嵌入图片（“详见下表”后的表多半是图片）；plan.read 的 data.images 列出每张图的 image_id、所在章节和紧前段落 paragraph_id。问题要用到图片里的内容时调用：传 inbox_entry_id 和 image_ids（抄自 data.images 或 next_hints，一次至多 8 个，只传与问题相关的图）。已转写的直接返回存档，不再请求模型；没转写的提交到后台读图（深度思考，有字的图独立读两遍再比对，单张常要几分钟），本次调用最多等几十秒。没等到时 data.assist.status 为 running；带 poll_after_s 时稍后用同样的参数再调取回结果，期间可以先做别的（这样的重复调用是允许的）；running 却不带 poll_after_s，表示本会话的等待额度已用完，转写完成后会出现在 plan.read 和 plan.search 里。data.images 中已转写的图带 transcript：image_kind（table/drawing/photo/logo/other）、rows（表格逐行逐格，合并单元格的文字在左上格、其余为空串）、free_text（图中其余文字逐条）、illegible、uncertain（看不清或两遍读得不一样的位置：格子如 r3c2，free_text 条目如 t4，从 1 起）、read_check（两遍的比对：places 有字的位置数，agreed 两遍一致的数；all_uncertain=true 表示两遍出入大或第二遍没读成，整张图都列入 uncertain）、proposal_ref，label 固定为“图片转写·待核对”。没有 transcript 的图看 transcript_status：skipped_decorative / unsupported_format 不转写，disabled 未开启，unavailable 暂不能转写，omitted 因篇幅未列出（少传几个 image_ids 再读）。\n\n# do_not\n转写是模型读图的结果，不是方案原文，也没有经过核对：引用时必须注明“图片转写·待核对”和 image_id，不得写成“已核对”“校验通过”或方案原文；uncertain 列出的格子和 illegible=true 的图，相关结论要说明看不清、需人工核对；两遍读得一致也只是转写，不等于核对过。不要为装饰性或格式不支持的图片调用；running 时不要换参数重提，也不要在 poll_after_s 之前反复轮询，不带 poll_after_s 时不要再调本工具。返回 empty 且没有 running（未开启、额度用完、模型不可用或转写失败）时不要重试，按方案文字继续，并说明图片内容未核对。不要把转写写入图纸 Ground，也不要据此推断图纸参数。",
+      "timeout_seconds": 60,
+      "read_only": false,
+      "concurrency_safe": false,
+      "idempotent": false,
+      "concurrency": "exclusive"
     },
     {
       "capability_id": "plan.search",
@@ -18194,7 +18463,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n按中文原词、数值或构件号检索施工方案（须 quote）。先查抽出的参数（match=param），再查方案正文（match=body：正文段落、表格行、标题的逐字原文，与 plan.read 同源）。「方案里写了什么/写多少」「方案和图纸分别怎么说」走本工具（图纸侧另走 extract.*），不是一致性核对。答复引用 hit.quote 与 section_path；body 命中另给 section 和 paragraph_id，可原样填 plan_anchor。构件号放 member_id，按编号边界匹配（BPB01 也认 BPB-1、bpb01，不认 BPB010）；text 按连续原文匹配（忽略空格、大小写、全半角），不看编号边界。同时给 member_id 和 text 时是“或”：每条命中的 matched_by 标明是构件号还是原文匹配上的，摘要分开计数。空格或逗号、顿号分开的多个词整句搜不到时，改为同段同时含各词（data.body_match=all_terms）；hit.outside_quote 列出同段命中、但不在 quote 里的词，要引用它们先用 plan.read 读该段。param_type 只筛参数命中。limit 最多 20（传更大值按 20 返回）。只读可同轮并行。\nhit.images_after=true：该段后紧跟未转写的嵌入图片（如“详见下表”的表是图片），data.reading_coverage.images 列出图片位置。摘要写「查过参数和正文，方案中没有「X」」才可答方案未写；写「方案文字中没有「X」」并提图片未转写时，答“方案文字未写，图片内容未核对”；摘要说正文未检索或未读全时不得说方案未写。空命中可换更短的同义词再搜一次。\n\n# do_not\n不要把 body 命中当成抽出的参数或图纸事实；matched_by 不含 member_id 的命中不得说成方案写到了该构件；不要因参数为 0 就说方案未写；不要就近猜号；不要把 empty 当成可以编造或补全方案内容；图纸参数先走提取器；比对一致性才用 plan.cross_check。",
+      "l2_hint": "# when_to_use\n按中文原词、数值或构件号检索施工方案（须 quote）。先查抽出的参数（match=param），再查方案正文（match=body：正文段落、表格行、标题的逐字原文，与 plan.read 同源）。「方案里写了什么/写多少」「方案和图纸分别怎么说」走本工具（图纸侧另走 extract.*），不是一致性核对。答复引用 hit.quote 与 section_path；body 命中另给 section 和 paragraph_id，可原样填 plan_anchor。构件号放 member_id，按编号边界匹配（BPB01 也认 BPB-1、bpb01，不认 BPB010）；text 按连续原文匹配（忽略空格、大小写、全半角），不看编号边界。同时给 member_id 和 text 时是“或”：每条命中的 matched_by 标明是构件号还是原文匹配上的，摘要分开计数。空格或逗号、顿号分开的多个词整句搜不到时，改为同段同时含各词（data.body_match=all_terms）；hit.outside_quote 列出同段命中、但不在 quote 里的词，要引用它们先用 plan.read 读该段。param_type 只筛参数命中。limit 最多 20（传更大值按 20 返回）。只读可同轮并行。\nhit.images_after=true：该段后紧跟还没有转写的嵌入图片或 Word 图形（如“详见下表”的表是图片），data.reading_coverage.images 列出图片位置。开启方案图片转写后还查已存的图片转写（match=image_transcript，带 image_id、place 和 label“图片转写·待核对”）：它是模型读图结果，不是方案原文，引用时注明“图片转写·待核对”和 image_id，不得说已核对。Word 图形（文本框、示意图）里的文字也查（match=figure_text，带 figure_id，label“图形内文本框文字”）：是方案原文，但图形本身未读，引用时注明出自 Word 图形。摘要写「查过参数和正文，方案中没有「X」」才可答方案未写；写「方案文字中没有「X」」并提图片未转写或图形未读时，答“方案文字未写，图片或图形内容未核对”；摘要说正文未检索或未读全时不得说方案未写。空命中可换更短的同义词再搜一次。\n\n# do_not\n不要把 body 命中当成抽出的参数或图纸事实；matched_by 不含 member_id 的命中不得说成方案写到了该构件；不要因参数为 0 就说方案未写；不要就近猜号；不要把 empty 当成可以编造或补全方案内容；图纸参数先走提取器；比对一致性才用 plan.cross_check。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,

@@ -23,6 +23,7 @@ from .headings import (
     parse_heading_number,
     toc_entry_text,
 )
+from .images import ImageRef, image_anchors
 from .normalize import looks_like_plan_name, normalize_plan_text
 
 
@@ -50,6 +51,12 @@ _SKIP_HEADERS = ("序号", "编号")
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 _GRAPHIC_TAGS = (f"{_W}drawing", f"{_W}pict", f"{_W}object")
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_V = "{urn:schemas-microsoft-com:vml}"
+_WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+# Parse warnings reach plan.read as they stand, so this one is a sentence.
+IMAGES_UNREADABLE_WARNING = "方案里的嵌入图片无法读取，图片的位置和内容都未列出。"
 _HEADING_STYLE_RE = re.compile(r"^(?:heading|标题)\s*(\d)$")
 _TOC_STYLE_DIGIT_RE = re.compile(r"(\d)\s*$")
 _TOC_ENTRY_TAIL_RE = re.compile(r"(?:\t|[.…·_]{2,})\s*\d+\s*$")
@@ -79,6 +86,8 @@ class _Table:
 @dataclass
 class _Media:
     count: int
+    images: tuple[ImageRef, ...] = ()
+    figures: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass
@@ -107,7 +116,7 @@ def parse_docx_bytes(data: bytes, *, entry_id: str) -> ParsedPlan:
     first_preamble = ""
     for position, item in enumerate(items):
         if isinstance(item, _Media):
-            builder.add_media(item.count)
+            builder.add_media(item.count, item.images, item.figures)
             continue
         if isinstance(item, _Table):
             _emit_table(builder, item.rows)
@@ -143,10 +152,15 @@ def parse_docx_bytes(data: bytes, *, entry_id: str) -> ParsedPlan:
         isinstance(item, _Table) or (isinstance(item, _Para) and not item.toc and item.text)
         for item in items
     )
-    return builder.build(
+    plan = builder.build(
         title=(title or first_preamble)[:80],
         parse_status="ok" if has_text else "partial",
     )
+    try:
+        plan.image_anchors = image_anchors(document, plan.media)
+    except Exception:  # noqa: BLE001 - a damaged image part must not fail the text parse
+        plan.warnings.append(IMAGES_UNREADABLE_WARNING)
+    return plan
 
 
 def parse_docx_path(path: str | Path, *, entry_id: str) -> ParsedPlan:
@@ -193,7 +207,7 @@ def _read_body(document: Any) -> Iterator[_Para | _Table | _Media]:
                 graphics = 0 if in_toc else _graphic_count(child)
                 if not text:
                     if graphics:
-                        yield _Media(graphics)
+                        yield _media(child, graphics)
                     continue
                 name, outline = _style_of(child, styles)
                 toc_level = _toc_style_level(name)
@@ -209,7 +223,7 @@ def _read_body(document: Any) -> Iterator[_Para | _Table | _Media]:
                     title_style=name.casefold() == "title",
                 )
                 if graphics and not toc:
-                    yield _Media(graphics)
+                    yield _media(child, graphics)
             elif tag == f"{_W}tbl":
                 table = Table(child, document)
                 rows = [
@@ -219,7 +233,7 @@ def _read_body(document: Any) -> Iterator[_Para | _Table | _Media]:
                 yield _Table(rows)
                 graphics = 0 if in_toc else _graphic_count(child)
                 if graphics:
-                    yield _Media(graphics)
+                    yield _media(child, graphics)
             elif tag == f"{_W}sdt":
                 content = child.find(f"{_W}sdtContent")
                 if content is not None:
@@ -233,7 +247,74 @@ def _read_body(document: Any) -> Iterator[_Para | _Table | _Media]:
 def _graphic_count(element: Any) -> int:
     """Outermost pictures / drawn shapes; Word's VML fallback copy of a drawing is not counted again."""
 
-    count = 0
+    return sum(1 for _graphic in _outermost_graphics(element))
+
+
+def _graphic_images(element: Any) -> tuple[ImageRef, ...]:
+    """The embedded pictures of the outermost graphics, in document order."""
+
+    found: list[ImageRef] = []
+    for graphic in _outermost_graphics(element):
+        rel_ids = [
+            rel_id
+            for node in graphic.iter(f"{_A}blip", f"{_V}imagedata")
+            if not _below_fallback(node, graphic)
+            and (rel_id := node.get(f"{_R}embed" if node.tag == f"{_A}blip" else f"{_R}id"))
+        ]
+        # A group's extent is the whole group's, not one picture's.
+        long_edge = _display_long_edge(graphic) if len(rel_ids) == 1 else None
+        found.extend(ImageRef(rel_id, long_edge) for rel_id in rel_ids)
+    return tuple(found)
+
+
+def _media(element: Any, count: int) -> _Media:
+    return _Media(count, _graphic_images(element), _graphic_figures(element))
+
+
+def _graphic_figures(element: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """(kind, text lines) of the outermost graphics holding text no picture transcript
+    covers: Word shapes and text boxes ("shapes", their lines), charts and SmartArt
+    diagrams ("chart", "diagram": their text is in another part and not read)."""
+
+    found: list[tuple[str, tuple[str, ...]]] = []
+    for graphic in _outermost_graphics(element):
+        uri = next((
+            str(node.get("uri") or "") for node in graphic.iter(f"{_A}graphicData")
+            if not _below_fallback(node, graphic)
+        ), "")
+        tail = uri.rsplit("/", 1)[-1].casefold()
+        if tail.startswith("chart") or tail == "diagram":
+            found.append(("chart" if tail.startswith("chart") else "diagram", ()))
+            continue
+        lines = _figure_lines(graphic)
+        if lines:
+            found.append(("shapes", lines))
+    return tuple(found)
+
+
+def _figure_lines(graphic: Any) -> tuple[str, ...]:
+    """The text-box paragraphs (and VML WordArt strings) of one graphic, in document order;
+    a nested text box's paragraphs are its own lines."""
+
+    paragraphs: dict[Any, list[str]] = {}
+    for node in graphic.iter(f"{_W}t"):
+        if _below_fallback(node, graphic):
+            continue
+        holder = node.getparent()
+        while holder is not None and holder is not graphic and holder.tag != f"{_W}p":
+            holder = holder.getparent()
+        if holder is not None and holder is not graphic:
+            paragraphs.setdefault(holder, []).append(node.text or "")
+    texts = ["".join(parts) for parts in paragraphs.values()]
+    texts.extend(
+        str(node.get("string") or "") for node in graphic.iter(f"{_V}textpath")
+        if not _below_fallback(node, graphic)
+    )
+    lines = (collapse_whitespace(normalize_plan_text(text)) for text in texts)
+    return tuple(line for line in lines if line)
+
+
+def _outermost_graphics(element: Any) -> Iterator[Any]:
     for node in element.iter(*_GRAPHIC_TAGS):
         ancestor = node.getparent()
         while ancestor is not None and ancestor is not element:
@@ -241,8 +322,30 @@ def _graphic_count(element: Any) -> int:
                 break
             ancestor = ancestor.getparent()
         else:
-            count += 1
-    return count
+            yield node
+
+
+def _below_fallback(node: Any, graphic: Any) -> bool:
+    ancestor = node.getparent()
+    while ancestor is not None and ancestor is not graphic:
+        if ancestor.tag == _MC_FALLBACK:
+            return True
+        ancestor = ancestor.getparent()
+    return False
+
+
+def _display_long_edge(graphic: Any) -> int | None:
+    """Long edge (EMU) a DrawingML picture is drawn at; None for VML or a missing extent."""
+
+    for holder in (f"{_WP}inline", f"{_WP}anchor"):
+        extent = graphic.find(f"{holder}/{_WP}extent")
+        if extent is None:
+            continue
+        try:
+            return max(int(extent.get("cx") or 0), int(extent.get("cy") or 0)) or None
+        except ValueError:
+            return None
+    return None
 
 
 def _classify_headings(items: list[_Para | _Table | _Media]) -> dict[int, _Decision]:

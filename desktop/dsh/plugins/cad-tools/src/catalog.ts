@@ -89,6 +89,7 @@ export const CONSTITUTION_CAPABILITY_IDS: readonly string[] = [
   'ui.catalog.documents',
   'plan.locate',
   'assist.resolve',
+  'plan.read_images',
 ]
 
 /** task.axis_analysis allowed_capabilities — skill grant, not a tool mask. */

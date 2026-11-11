@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -37,6 +38,18 @@ from cdm_ir.plan.chapter_tree import PLAN_PARSE_VERSION, section_trails
 from cdm_ir.plan.extractors import extract_plan_params
 from cdm_ir.plan.claims import extract_structure_plan_claims
 from cdm_ir.plan.headings import compact_text, parse_heading_number
+from cdm_ir.plan.image_transcripts import (
+    DISABLED,
+    MAX_IMAGE_IDS,
+    NOT_RUN,
+    OMITTED,
+    READ_IMAGES_ID,
+    TRANSCRIBE_TASK_ID,
+    TRANSCRIPT_LABEL,
+    TRANSCRIPTS_WARNING,
+    UNAVAILABLE,
+)
+from cdm_ir.plan.images import ELIGIBLE, SKIPPED_DECORATIVE, UNSUPPORTED_FORMAT, anchor_block, unique_images
 from cdm_ir.plan.inbox import (
     InboxDocument,
     LayoutPlanInbox,
@@ -64,6 +77,16 @@ _SENTENCE_BREAKS = "。；;！!？?"
 _TERM_BREAKS = re.compile(r"[\s,、;:/]+")
 _MEMBER_SHAPE = re.compile(r"([A-Za-z]+)-?0*(\d+)([A-Za-z]?)")
 PICTURES_UNCHECKED_ANSWER = "方案文字未写，图片内容未核对"
+# plan.read warnings: the agent repeats them as they stand, so sentences rather than codes.
+IMAGES_NOT_READ_WARNING = "方案中的嵌入图片或图形未转写，本次只读了文字和表格，图中内容未核对。"
+IMAGES_PARTLY_READ_WARNING = "方案中的嵌入图片或图形未全部转写，未转写部分的内容未核对。"
+# Text-box lines of a drawn figure: plan text, read as written, the drawing around it not read.
+FIGURE_TEXT_LABEL = "图形内文本框文字"
+FIGURE_PAGE_LINES = 40  # lines one plan.read figure block carries; plan.search reads them all
+# Rendered bytes of image transcripts one plan.read page carries; the rest are omitted.
+TRANSCRIPT_PAGE_BYTES = 16_000
+TRANSCRIPT_HEADER_CHARS = 120
+ASSIST_NOT_WIRED = "assist_not_wired"
 _BODY_HIT_HINTS = (
     {"tool": "plan.read", "why": "按 section_path 读命中段的上下文"},
     {"tool": "plan.locate", "why": "为命中段落找图纸候选证据"},
@@ -100,21 +123,29 @@ def plan_executors(
     index: Any | None = None,
     *,
     plan_inbox: PlanInboxPort | None = None,
+    image_reads: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
+    """``image_reads``: the stored image transcripts and their switch (``PlanImageReads``),
+    read only; without it plan.read and plan.search show no transcript."""
+
     inbox = plan_inbox if plan_inbox is not None else PlanInboxPort()
     return {
         INTAKE_ID: make_plan_intake_executor(inbox),
         "plan.list": make_plan_list_executor(index),
-        "plan.read": make_plan_read_executor(inbox),
+        "plan.read": make_plan_read_executor(inbox, image_reads=image_reads),
         "plan.sections": make_plan_sections_executor(index),
-        "plan.search": make_plan_search_executor(index, plan_inbox=inbox),
+        "plan.search": make_plan_search_executor(index, plan_inbox=inbox, image_reads=image_reads),
         "plan.cross_check": make_plan_cross_check_executor(index),
         "plan.annotate_review": make_plan_annotation_executor(index, inbox),
     }
 
 
-def make_plan_read_executor(inbox: PlanInboxPort):
-    """Let the model read verbatim plan paragraphs without semantic extraction."""
+def make_plan_read_executor(inbox: PlanInboxPort, *, image_reads: Any | None = None):
+    """Let the model read verbatim plan paragraphs without semantic extraction.
+
+    The page's pictures come as image blocks in ``data.images`` (§3.9). While
+    plan.image_transcribe is on, each carries its stored transcript, labelled
+    图片转写·待核对; plan.read never calls a model."""
 
     def execute_plan_read(
         parameters: Mapping[str, Any], context: Any,
@@ -165,7 +196,11 @@ def make_plan_read_executor(inbox: PlanInboxPort):
         next_offset = offset + len(page_rows)
         if next_offset >= len(paragraphs):
             next_offset = None
-        images_after = _images_after(parsed)
+        opening = offset == 0 and in_section is None
+        images = _page_images(parsed, page_rows, opening=opening, image_reads=image_reads)
+        figures = list(getattr(parsed, "figures", None) or ())
+        page_figures = _page_figures(parsed, page_rows, opening=opening)
+        images_after = _images_after(parsed, images.transcribed)
         chunks = []
         for item in page_rows:
             chunk = {
@@ -182,74 +217,97 @@ def make_plan_read_executor(inbox: PlanInboxPort):
                 chunk["images_after"] = True
             chunks.append(chunk)
         embedded_media_count = _embedded_media_count(document)
-        reading_warnings = [
-            *limit_warnings(
-                requested_limit, PLAN_READ_LIMIT_MAX,
-                more=f"继续读请用 offset = {next_offset}。" if next_offset is not None else "",
-            ),
-            *parsed.warnings,
-        ]
-        if embedded_media_count:
-            reading_warnings.append("embedded_images_not_transcribed_by_plan_read")
         trails = section_trails(parsed)
         page_paths = list(dict.fromkeys(item.section_path for item in page_rows if item.section_path))
-        data = {
-            "inbox_entry_id": inbox_entry_id,
-            "stored_name": document.stored_name,
-            "original_name": document.original_name,
-            "parse_status": parsed.parse_status,
-            "chunks": chunks,
-            "sections": [{"path": path, "trail": trails.get(path, path)} for path in page_paths],
-            "page": {
-                "offset": offset,
-                "limit": limit,
-                "returned": len(chunks),
-                "next_offset": next_offset,
-                "total": len(paragraphs),
-            },
-            "reading_policy": "source_grounded_document_text_not_structured_plan_facts",
-            "reading_coverage": {
-                "text_and_tables": parsed.parse_status,
-                "embedded_media_count": embedded_media_count,
-                "embedded_images": (
-                    "not_transcribed"
-                    if embedded_media_count
-                    else "none_detected"
-                ),
-            },
-        }
-        summary = (
-            f"模型原文阅读：{document.original_name} 共 {len(paragraphs)} 个文本段，"
-            f"本轮返回 {len(chunks)} 个。"
-        )
         counts = empty_counts(
             total=len(paragraphs),
             returned=len(chunks),
             truncated=next_offset is not None,
         )
-        if not chunks:
-            if paragraphs:
-                summary = (
-                    f"模型原文阅读：{document.original_name} 共 {len(paragraphs)} 个文本段，"
-                    f"offset {offset} 已超出末尾，本轮没有内容。"
+
+        def respond() -> dict[str, Any]:
+            embedded_images = images.coverage(embedded_media_count, len(figures))
+            reading_warnings = [
+                *limit_warnings(
+                    requested_limit, PLAN_READ_LIMIT_MAX,
+                    more=f"继续读请用 offset = {next_offset}。" if next_offset is not None else "",
+                ),
+                *parsed.warnings,
+            ]
+            if (embedded_media_count or figures) and embedded_images != "transcribed_by_model":
+                reading_warnings.append(
+                    IMAGES_PARTLY_READ_WARNING if embedded_images == "partially_transcribed" else IMAGES_NOT_READ_WARNING
                 )
-            return wrap_empty(
-                "plan.read", summary, data, total=len(paragraphs), warnings=reading_warnings,
-            )
-        if next_offset is not None:
-            return wrap_truncated(
-                "plan.read", summary, data, counts=counts,
-                page={
-                    "page": (offset // limit) + 1,
+            if images.shown():
+                reading_warnings.append(TRANSCRIPTS_WARNING)
+            reading_coverage: dict[str, Any] = {
+                "text_and_tables": parsed.parse_status,
+                "embedded_media_count": embedded_media_count,
+                "embedded_images": embedded_images,
+            }
+            if images.counts:
+                reading_coverage["image_counts"] = dict(images.counts)
+            if figures:
+                reading_coverage["figure_counts"] = _figure_counts(figures)
+            data: dict[str, Any] = {
+                "inbox_entry_id": inbox_entry_id,
+                "stored_name": document.stored_name,
+                "original_name": document.original_name,
+                "parse_status": parsed.parse_status,
+                "chunks": chunks,
+                "sections": [{"path": path, "trail": trails.get(path, path)} for path in page_paths],
+                "page": {
+                    "offset": offset,
                     "limit": limit,
-                    "next": next_offset,
+                    "returned": len(chunks),
+                    "next_offset": next_offset,
+                    "total": len(paragraphs),
                 },
-                warnings=reading_warnings,
+                "reading_policy": "source_grounded_document_text_not_structured_plan_facts",
+                "reading_coverage": reading_coverage,
+            }
+            if images.blocks:
+                data["images"] = images.blocks
+            if page_figures:
+                data["figures"] = page_figures
+            assist = images.assist_block()
+            if assist is not None:
+                data["assist"] = assist
+            summary = (
+                f"模型原文阅读：{document.original_name} 共 {len(paragraphs)} 个文本段，"
+                f"本轮返回 {len(chunks)} 个。{images.summary()}{_figures_summary(page_figures)}"
             )
-        return wrap_ok(
-            "plan.read", summary, data, counts=counts,
-            warnings=reading_warnings,
-        )
+            next_hints = images.hints(inbox_entry_id)
+            if not chunks:
+                if paragraphs:
+                    summary = (
+                        f"模型原文阅读：{document.original_name} 共 {len(paragraphs)} 个文本段，"
+                        f"offset {offset} 已超出末尾，本轮没有内容。"
+                    )
+                return wrap_empty(
+                    "plan.read", summary, data, total=len(paragraphs), warnings=reading_warnings,
+                )
+            if next_offset is not None:
+                return wrap_truncated(
+                    "plan.read", summary, data, counts=counts,
+                    page={
+                        "page": (offset // limit) + 1,
+                        "limit": limit,
+                        "next": next_offset,
+                    },
+                    warnings=reading_warnings,
+                    next_hints=next_hints,
+                )
+            return wrap_ok(
+                "plan.read", summary, data, counts=counts,
+                warnings=reading_warnings,
+                next_hints=next_hints,
+            )
+
+        envelope = respond()
+        while host_rendered_bytes(envelope) > INLINE_BUDGET and images.omit_last():
+            envelope = respond()
+        return envelope
 
     execute_plan_read.capability_id = "plan.read"
     execute_plan_read.enabled = True
@@ -304,14 +362,233 @@ def _embedded_media_count(document: InboxDocument) -> int:
         return 0
 
 
-def _images_after(parsed: Any) -> set[str]:
-    """Paragraphs directly followed by an embedded picture or figure the parse did not transcribe."""
+def _image_switch(image_reads: Any | None) -> str | None:
+    """None while stored image transcripts are shown, else why not."""
 
+    return ASSIST_NOT_WIRED if image_reads is None else image_reads.switch()
+
+
+def _section_labels(parsed: Any) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for section in parsed.sections:
+        labels.setdefault(section.path, section.label or section.path)
+    return labels
+
+
+@dataclass
+class _PageImages:
+    """The pictures one plan.read page places (§3.9): a position block each and, while the
+    transcription task is on (``switch`` None), its stored transcript. ``counts`` are the
+    whole document's distinct pictures."""
+
+    switch: str | None
+    blocks: list[dict[str, Any]] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+    # sha256 of the document's pictures with a stored transcript (shown on this page or not).
+    transcribed: set[str] = field(default_factory=set)
+    # Why plan.read_images can have nothing transcribed now (e.g. real_llm_disabled).
+    blocked: str | None = None
+
+    def shown(self) -> list[dict[str, Any]]:
+        return [block for block in self.blocks if block.get("transcript")]
+
+    def coverage(self, media_count: int, figures: int = 0) -> str:
+        """``figures``: drawn figures holding text no transcript covers; with any, the
+        pictures' transcripts are never the whole of what the plan shows."""
+
+        if self.switch is None and self.counts:
+            transcribed = self.counts.get("transcribed", 0)
+            if (
+                transcribed and transcribed >= self.counts[ELIGIBLE]
+                and not self.counts[UNSUPPORTED_FORMAT] and not figures
+            ):
+                return "transcribed_by_model"
+            if transcribed:
+                return "partially_transcribed"
+        return "not_transcribed" if media_count or figures else "none_detected"
+
+    def to_read(self) -> list[str]:
+        """Page images plan.read_images can transcribe (not_run) or show in full (omitted)."""
+
+        wanted = (NOT_RUN, OMITTED)
+        ids = [block["image_id"] for block in self.blocks if block.get("transcript_status") in wanted]
+        return list(dict.fromkeys(ids))
+
+    def omit_last(self) -> bool:
+        """Leave out the page's last shown transcript; False when none is left."""
+
+        for block in reversed(self.blocks):
+            if block.get("transcript"):
+                block.update(transcript=None, transcript_status=OMITTED, reason="response_size")
+                return True
+        return False
+
+    def assist_block(self) -> dict[str, Any] | None:
+        if self.switch is not None or not (self.shown() or self.to_read()):
+            return None
+        refs = [block["transcript"]["proposal_ref"] for block in self.shown()]
+        block: dict[str, Any] = {
+            "status": "applied" if refs else NOT_RUN,
+            "task": TRANSCRIBE_TASK_ID,
+            "label": TRANSCRIPT_LABEL,
+        }
+        if refs:
+            block["proposal_refs"] = list(dict.fromkeys(refs))
+        return block
+
+    def summary(self) -> str:
+        if self.switch is not None:
+            return ""
+        parts = []
+        shown = len(self.shown())
+        if shown:
+            parts.append(f"本页 {shown} 张图片附模型转写（{TRANSCRIPT_LABEL}，非方案原文，不作校验）")
+        by_status = [block.get("transcript_status") for block in self.blocks]
+        if by_status.count(NOT_RUN):
+            parts.append(f"{by_status.count(NOT_RUN)} 张图片尚未转写")
+        if by_status.count(UNAVAILABLE):
+            parts.append(f"{by_status.count(UNAVAILABLE)} 张图片尚未转写，现在调不了模型")
+        if by_status.count(OMITTED):
+            parts.append(f"{by_status.count(OMITTED)} 张图片的转写因篇幅未列出")
+        if not parts:
+            return ""
+        tail = f"，可用 {READ_IMAGES_ID}" if self.to_read() else ""
+        return "；".join(parts) + tail + "。"
+
+    def hints(self, inbox_entry_id: str) -> list[dict[str, Any]] | None:
+        ids = self.to_read() if self.switch is None else []
+        if not ids:
+            return None
+        return [{
+            "tool": READ_IMAGES_ID,
+            "why": f"本页图片内容需要时转写或读全（结果为{TRANSCRIPT_LABEL}）",
+            "args": {"inbox_entry_id": inbox_entry_id, "image_ids": ids[:MAX_IMAGE_IDS]},
+        }]
+
+
+def _page_images(parsed: Any, page_rows: list[Any], *, opening: bool, image_reads: Any | None) -> _PageImages:
+    """The image blocks of the pictures after ``page_rows``; ``opening`` adds those before
+    the first paragraph (the page starts the document)."""
+
+    anchors = list(getattr(parsed, "image_anchors", None) or ())
+    found = _PageImages(switch=_image_switch(image_reads) if anchors else ASSIST_NOT_WIRED)
+    if not anchors:
+        return found
+    distinct = unique_images(anchors)
+    counts = {"body": len(distinct), ELIGIBLE: 0, SKIPPED_DECORATIVE: 0, UNSUPPORTED_FORMAT: 0}
+    for anchor in distinct:
+        counts[anchor.status] = counts.get(anchor.status, 0) + 1
+    transcripts: dict[str, Any] = {}
+    if found.switch is None:
+        found.blocked = image_reads.transcription_blocked()
+        for anchor in distinct:
+            if anchor.status == ELIGIBLE and (stored := image_reads.transcript(anchor.sha256)) is not None:
+                transcripts[anchor.sha256] = stored
+        counts["transcribed"] = len(transcripts)
+    found.counts = counts
+    found.transcribed = set(transcripts)
+    labels = _section_labels(parsed)
+    page_ids = {item.paragraph_id for item in page_rows}
+    room = TRANSCRIPT_PAGE_BYTES
+    for anchor in anchors:
+        if not (anchor.after_paragraph_id in page_ids or (opening and not anchor.after_paragraph_id)):
+            continue
+        block = anchor_block(anchor, labels.get(anchor.section_path, ""))
+        stored = transcripts.get(anchor.sha256)
+        if anchor.status != ELIGIBLE:
+            block.update(transcript=None, transcript_status=anchor.status, reason=anchor.reason)
+        elif found.switch is not None:
+            block.update(transcript=None, transcript_status=DISABLED, reason=found.switch)
+        elif stored is None and found.blocked is not None:
+            block.update(transcript=None, transcript_status=UNAVAILABLE, reason=found.blocked)
+        elif stored is None:
+            block.update(transcript=None, transcript_status=NOT_RUN)
+        else:
+            transcript = stored.block()
+            size = len(json.dumps(transcript, ensure_ascii=False).encode("utf-8"))
+            if size <= room:
+                block["transcript"] = transcript
+                room -= size
+            else:
+                block.update(transcript=None, transcript_status=OMITTED, reason="page_budget")
+        found.blocks.append(block)
+    return found
+
+
+def _images_after(parsed: Any, transcribed: set[str] | frozenset[str] = frozenset()) -> set[str]:
+    """Paragraphs directly followed by a graphic no transcript covers: a picture whose sha256
+    is not in ``transcribed`` (stored transcripts shown), a drawn figure or a shape."""
+
+    pictures: dict[str, int] = {}
+    found: set[str] = set()
+    for media in getattr(parsed, "media", None) or ():
+        paragraph = media.after_paragraph_id
+        if not paragraph:
+            continue
+        pictures[paragraph] = pictures.get(paragraph, 0) + len(media.images)
+        if getattr(media, "figures", ()) or len(media.images) < media.count:
+            found.add(paragraph)
+    read: dict[str, int] = {}
+    for anchor in getattr(parsed, "image_anchors", None) or ():
+        if anchor.sha256 in transcribed:
+            read[anchor.after_paragraph_id] = read.get(anchor.after_paragraph_id, 0) + 1
+    found.update(paragraph for paragraph, count in pictures.items() if read.get(paragraph, 0) < count)
+    return found
+
+
+def _transcribed(parsed: Any, image_reads: Any | None) -> set[str]:
+    """sha256 of the plan's pictures with a stored transcript, while transcripts are shown."""
+
+    if _image_switch(image_reads) is not None:
+        return set()
     return {
-        media.after_paragraph_id
-        for media in getattr(parsed, "media", None) or ()
-        if media.after_paragraph_id
+        anchor.sha256
+        for anchor in unique_images(getattr(parsed, "image_anchors", None) or ())
+        if anchor.status == ELIGIBLE and image_reads.transcript(anchor.sha256) is not None
     }
+
+
+def _figure_counts(figures: list[Any]) -> dict[str, int]:
+    return {"body": len(figures), "text_read": sum(1 for figure in figures if figure.kind == "shapes")}
+
+
+def _page_figures(parsed: Any, page_rows: list[Any], *, opening: bool) -> list[dict[str, Any]]:
+    """A block per drawn figure after ``page_rows`` (``opening``: and before the first
+    paragraph): its text-box lines as written, or that its text was not read."""
+
+    labels = _section_labels(parsed)
+    page_ids = {item.paragraph_id for item in page_rows}
+    blocks: list[dict[str, Any]] = []
+    for figure in getattr(parsed, "figures", None) or ():
+        if not (figure.after_paragraph_id in page_ids or (opening and not figure.after_paragraph_id)):
+            continue
+        block: dict[str, Any] = {
+            "kind": "figure", "figure_id": figure.figure_id, "figure_kind": figure.kind,
+            "section_path": figure.section_path,
+        }
+        if labels.get(figure.section_path):
+            block["section"] = labels[figure.section_path]
+        if figure.after_paragraph_id:
+            block["paragraph_id"] = figure.after_paragraph_id
+        if figure.kind == "shapes":
+            block.update(label=FIGURE_TEXT_LABEL, texts=list(figure.texts[:FIGURE_PAGE_LINES]))
+            if len(figure.texts) > FIGURE_PAGE_LINES:
+                block["texts_clipped"] = True
+        else:
+            block.update(texts=[], text_status="not_read")
+        block["drawing"] = "not_read"
+        blocks.append(block)
+    return blocks
+
+
+def _figures_summary(blocks: list[dict[str, Any]]) -> str:
+    shapes = sum(1 for block in blocks if block["figure_kind"] == "shapes")
+    parts = []
+    if shapes:
+        parts.append(f"本页 {shapes} 处 Word 图形的文字已列出，图形未读")
+    if len(blocks) > shapes:
+        parts.append(f"{len(blocks) - shapes} 处图表或 SmartArt 的文字未读")
+    return "；".join(parts) + "。" if parts else ""
 
 
 def _image_anchors(parsed: Any) -> list[dict[str, Any]]:
@@ -713,8 +990,11 @@ def make_plan_search_executor(
     bound_index: Any | None = None,
     *,
     plan_inbox: PlanInboxPort | None = None,
+    image_reads: Any | None = None,
 ):
-    """Extracted plan_param facts (match=param), then the plan text plan.read serves (match=body)."""
+    """Extracted plan_param facts (match=param), then the plan text plan.read serves (match=body),
+    then, while plan.image_transcribe is on, the stored transcripts of the plan's pictures
+    (match=image_transcript, labelled 图片转写·待核对)."""
 
     def execute_plan_search(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         text = str(parameters.get("text") or "").strip()
@@ -793,6 +1073,7 @@ def make_plan_search_executor(
             text=text,
             member_id=member_id,
             member_norm=member_norm,
+            image_reads=image_reads,
         )
         if inbox_entry_id and inbox_entry_id not in known and not body.searched:
             return wrap_error(
@@ -838,10 +1119,49 @@ class _BodySearch:
     cover_media: bool = False
     images: list[dict[str, Any]] = field(default_factory=list)
     all_terms: bool = False
+    image_hits: list[dict[str, Any]] = field(default_factory=list)
+    # The searched plans' distinct pictures by status, and how many have a transcript;
+    # None while transcripts are not shown (task off, assist not wired).
+    image_counts: dict[str, int] | None = None
+    # (inbox_entry_id, image_id) of pictures the task may read that have no transcript yet.
+    untranscribed: list[tuple[str, str]] = field(default_factory=list)
+    # Why plan.read_images can have nothing transcribed now (e.g. real_llm_disabled).
+    transcription_blocked: str | None = None
+    # Drawn figures holding text (cdm_ir.plan.chapter_tree.PlanFigure), and those whose
+    # text-box lines were searched ("shapes"); the others' text is not read.
+    figures: int = 0
+    figure_texts: int = 0
+    figure_hits: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
         return bool(self.searched) and not self.unsearched and not self.incomplete
+
+    def embedded_images(self) -> str:
+        counts = self.image_counts
+        if counts:
+            transcribed = counts["transcribed"]
+            if transcribed and not self.untranscribed and not counts[UNSUPPORTED_FORMAT] and not self.figures:
+                return "transcribed_by_model"
+            if transcribed:
+                return "partially_transcribed"
+        return "not_transcribed"
+
+    def figures_unread(self) -> str:
+        """What of the drawn figures no search covered, as a clause ("" without figures)."""
+
+        parts = []
+        if self.figure_texts:
+            parts.append(f"{self.figure_texts} 处 Word 图形只读了其中的文字，图形未读")
+        if self.figures > self.figure_texts:
+            parts.append(f"{self.figures - self.figure_texts} 处图表或 SmartArt 的文字未读")
+        return "；".join(parts)
+
+    def unread_images(self) -> int:
+        """Pictures that may hold text no transcript covers: no transcript yet or a format the model does not take."""
+
+        counts = self.image_counts or {}
+        return len(self.untranscribed) + counts.get(UNSUPPORTED_FORMAT, 0)
 
     def coverage(self) -> dict[str, Any]:
         if self.searched:
@@ -857,9 +1177,18 @@ class _BodySearch:
             row["unsearched_count"] = len(self.unsearched)
         if self.incomplete:
             row["incomplete_entries"] = self.incomplete[:UNSEARCHED_LIST_LIMIT]
-        if self.media_count:
+        if self.figures:
+            row["figure_counts"] = {"body": self.figures, "text_read": self.figure_texts}
+        if self.media_count or self.figures:
             row["embedded_media_count"] = self.media_count
-            row["embedded_images"] = "not_transcribed"
+            row["embedded_images"] = self.embedded_images()
+            if self.image_counts is not None:
+                row["image_transcripts"] = {
+                    "searched": self.image_counts["transcribed"],
+                    "untranscribed": len(self.untranscribed),
+                    "unsupported_format": self.image_counts[UNSUPPORTED_FORMAT],
+                    "label": TRANSCRIPT_LABEL,
+                }
             if self.images:
                 row["images"] = self.images
         return row
@@ -872,11 +1201,13 @@ def _search_plan_body(
     text: str,
     member_id: str,
     member_norm: str,
+    image_reads: Any | None = None,
 ) -> _BodySearch:
-    """Every paragraph of the plans plan.read serves that mentions the member mark or the text.
+    """Every paragraph of the plans plan.read serves that mentions the member mark or the text,
+    then every row and line of their pictures' stored transcripts that does (while shown).
 
     The text matches as one string first; only when no paragraph holds it do its words, split
-    at spaces or , 、 ; : /, have to share a paragraph (all_terms).
+    at spaces or , 、 ; : /, have to share a paragraph (all_terms); transcripts likewise.
     """
 
     found = _BodySearch()
@@ -904,35 +1235,200 @@ def _search_plan_body(
         found.images = _image_anchors(documents[0][1])
     rows = []
     for entry, parsed in documents:
-        pictured = _images_after(parsed)
+        pictured = _images_after(parsed, _transcribed(parsed, image_reads))
         for paragraph, body, label in _body_rows(parsed):
-            rows.append((entry, paragraph, body, label, paragraph.paragraph_id in pictured, *_folded(body)))
-    pattern = _member_pattern(member_norm) if member_norm else None
-    member_needle = _folded(member_id)[0] if member_id and pattern is None else ""
-    needle = _folded(normalize_plan_text(text))[0] if text else ""
-    by_member: dict[int, list[tuple[str, tuple[int, int]]]] = {}
-    by_text: dict[int, list[tuple[str, tuple[int, int]]]] = {}
-    for at, (_entry, _paragraph, body, _label, _picture, folded, origins) in enumerate(rows):
-        span = _member_span(pattern, body) or _find_folded(folded, origins, member_needle)
-        if span is not None:
-            by_member[at] = [(member_norm, span)]
-        span = _find_folded(folded, origins, needle)
-        if span is not None:
-            by_text[at] = [(text, span)]
-    terms = _query_terms(text) if text and not by_text else {}
-    if len(terms) >= 2:
-        for at, (*_row, folded, origins) in enumerate(rows):
-            spans = [(word, _find_folded(folded, origins, key)) for key, word in terms.items()]
-            if all(span is not None for _word, span in spans):
-                by_text[at] = spans
-        found.all_terms = bool(by_text)
+            rows.append((entry, paragraph, body, label, paragraph.paragraph_id in pictured))
+    by_member, by_text, found.all_terms = _match_texts(
+        [row[2] for row in rows], text=text, member_id=member_id, member_norm=member_norm,
+    )
     for at in sorted(by_member.keys() | by_text.keys()):
-        entry, paragraph, body, label, picture, *_folding = rows[at]
+        entry, paragraph, body, label, picture = rows[at]
         card = _body_card(entry, paragraph, body, label, [*by_member.get(at, ()), *by_text.get(at, ())], picture)
         if member_id and text:
             card["matched_by"] = _matched_by(at in by_member, at in by_text)
         found.hits.append(card)
+    _search_figures(found, documents, text=text, member_id=member_id, member_norm=member_norm)
+    if documents and _image_switch(image_reads) is None:
+        _search_transcripts(found, documents, image_reads, text=text, member_id=member_id, member_norm=member_norm)
     return found
+
+
+Matches = dict[int, list[tuple[str, tuple[int, int]]]]
+
+
+def _match_texts(
+    texts: list[str], *, text: str, member_id: str, member_norm: str,
+) -> tuple[Matches, Matches, bool]:
+    """(by_member, by_text, all_terms): which of ``texts`` mention the member mark, which the text,
+    each with the matched word and its span; all_terms when the text matched word by word."""
+
+    folded = [_folded(body) for body in texts]
+    pattern = _member_pattern(member_norm) if member_norm else None
+    member_needle = _folded(member_id)[0] if member_id and pattern is None else ""
+    needle = _folded(normalize_plan_text(text))[0] if text else ""
+    by_member: Matches = {}
+    by_text: Matches = {}
+    for at, (body, (letters, origins)) in enumerate(zip(texts, folded)):
+        span = _member_span(pattern, body) or _find_folded(letters, origins, member_needle)
+        if span is not None:
+            by_member[at] = [(member_norm, span)]
+        span = _find_folded(letters, origins, needle)
+        if span is not None:
+            by_text[at] = [(text, span)]
+    all_terms = False
+    terms = _query_terms(text) if text and not by_text else {}
+    if len(terms) >= 2:
+        for at, (letters, origins) in enumerate(folded):
+            spans = [(word, _find_folded(letters, origins, key)) for key, word in terms.items()]
+            if all(span is not None for _word, span in spans):
+                by_text[at] = spans
+        all_terms = bool(by_text)
+    return by_member, by_text, all_terms
+
+
+def _search_transcripts(
+    found: _BodySearch,
+    documents: list[tuple[str, Any]],
+    image_reads: Any,
+    *,
+    text: str,
+    member_id: str,
+    member_norm: str,
+) -> None:
+    """Rows (cells joined by " | ") and lines of the stored transcripts that match, as
+    match=image_transcript cards; counts what was and was not searched."""
+
+    counts = {ELIGIBLE: 0, SKIPPED_DECORATIVE: 0, UNSUPPORTED_FORMAT: 0, "transcribed": 0}
+    found.transcription_blocked = image_reads.transcription_blocked()
+    units: list[tuple[str, Any, str, Any, str, bool, str]] = []
+    for entry, parsed in documents:
+        labels = _section_labels(parsed)
+        for anchor in unique_images(getattr(parsed, "image_anchors", None) or ()):
+            counts[anchor.status] = counts.get(anchor.status, 0) + 1
+            if anchor.status != ELIGIBLE:
+                continue
+            stored = image_reads.transcript(anchor.sha256)
+            if stored is None:
+                found.untranscribed.append((entry, anchor.image_id))
+                continue
+            counts["transcribed"] += 1
+            label = labels.get(anchor.section_path, "")
+            unsure = set(stored.uncertain)
+            for row_number, row in enumerate(stored.rows, start=1):
+                if any(row):
+                    places = {f"r{row_number}c{column}" for column in range(1, len(row) + 1)}
+                    units.append((entry, anchor, label, stored, f"r{row_number}", bool(places & unsure), " | ".join(row)))
+            for line_number, line in enumerate(stored.free_text, start=1):
+                if line:
+                    place = f"t{line_number}"
+                    units.append((entry, anchor, label, stored, place, place in unsure, line))
+    found.image_counts = counts
+    by_member, by_text, _all_terms = _match_texts(
+        [unit[-1] for unit in units], text=text, member_id=member_id, member_norm=member_norm,
+    )
+    for at in sorted(by_member.keys() | by_text.keys()):
+        card = _transcript_card(*units[at], [*by_member.get(at, ()), *by_text.get(at, ())])
+        if member_id and text:
+            card["matched_by"] = _matched_by(at in by_member, at in by_text)
+        found.image_hits.append(card)
+
+
+def _search_figures(
+    found: _BodySearch,
+    documents: list[tuple[str, Any]],
+    *,
+    text: str,
+    member_id: str,
+    member_norm: str,
+) -> None:
+    """The text-box lines of the plans' drawn figures that match, as match=figure_text cards
+    (one per distinct line of a figure); counts the figures."""
+
+    units: list[tuple[str, Any, str, int, str]] = []
+    for entry, parsed in documents:
+        labels = _section_labels(parsed)
+        for figure in getattr(parsed, "figures", None) or ():
+            found.figures += 1
+            if figure.kind != "shapes":
+                continue
+            found.figure_texts += 1
+            for number, line in enumerate(figure.texts, start=1):
+                units.append((entry, figure, labels.get(figure.section_path, ""), number, line))
+    if not units:
+        return
+    by_member, by_text, _all_terms = _match_texts(
+        [unit[-1] for unit in units], text=text, member_id=member_id, member_norm=member_norm,
+    )
+    seen: set[tuple[str, str, str]] = set()
+    for at in sorted(by_member.keys() | by_text.keys()):
+        entry, figure, label, number, line = units[at]
+        if (entry, figure.figure_id, line) in seen:
+            continue
+        seen.add((entry, figure.figure_id, line))
+        matched = [*by_member.get(at, ()), *by_text.get(at, ())]
+        start = min(span[0] for _word, span in matched)
+        end = max(span[1] for _word, span in matched)
+        if end - start > BODY_QUOTE_LIMIT:
+            start, end = matched[0][1]
+        left, right = _quote_window(line, start, end)
+        card: dict[str, Any] = {
+            "match": "figure_text",
+            "source": "figure_text",
+            "label": FIGURE_TEXT_LABEL,
+            "section_path": figure.section_path,
+        }
+        if label:
+            card["section"] = label
+        card["quote"] = line[left:right].strip()
+        if len(line) > BODY_QUOTE_LIMIT:
+            card["quote_clipped"] = True
+        card.update(place=f"t{number}", figure_id=figure.figure_id)
+        if figure.after_paragraph_id:
+            card["after_paragraph_id"] = figure.after_paragraph_id
+        card["inbox_entry_id"] = entry
+        if member_id and text:
+            card["matched_by"] = _matched_by(at in by_member, at in by_text)
+        found.figure_hits.append(card)
+
+
+def _transcript_card(
+    entry: str,
+    anchor: Any,
+    label: str,
+    stored: Any,
+    place: str,
+    uncertain: bool,
+    body: str,
+    matched: list[tuple[str, tuple[int, int]]],
+) -> dict[str, Any]:
+    """One transcript row or line hit; never a plan quote: the label says it is a model reading."""
+
+    start = min(span[0] for _word, span in matched)
+    end = max(span[1] for _word, span in matched)
+    if end - start > BODY_QUOTE_LIMIT:
+        start, end = matched[0][1]
+    left, right = _quote_window(body, start, end)
+    card: dict[str, Any] = {
+        "match": "image_transcript",
+        "source": "image_transcript",
+        "label": TRANSCRIPT_LABEL,
+        "section_path": anchor.section_path,
+    }
+    if label:
+        card["section"] = label
+    card["quote"] = body[left:right].strip()
+    if len(body) > BODY_QUOTE_LIMIT:
+        card["quote_clipped"] = True
+    card["place"] = place
+    if place.startswith("r") and place != "r1" and stored.rows and any(stored.rows[0]):
+        card["header"] = " | ".join(stored.rows[0])[:TRANSCRIPT_HEADER_CHARS]
+    if uncertain:
+        card["uncertain"] = True
+    card["image_id"] = anchor.image_id
+    if anchor.after_paragraph_id:
+        card["after_paragraph_id"] = anchor.after_paragraph_id
+    card.update({"inbox_entry_id": entry, "proposal_ref": stored.record_id})
+    return card
 
 
 def _query_terms(text: str) -> dict[str, str]:
@@ -1068,9 +1564,14 @@ def _search_envelope(
 ) -> dict[str, Any]:
     """The plan.search envelope, holding back trailing hits until it renders within INLINE_BUDGET."""
 
-    found = [*params, *body_hits]
+    found = [*params, *body_hits, *body.figure_hits, *body.image_hits]
     total = len(found)
     coverage = body.coverage()
+    match_counts = {"param": len(params), "body": len(body_hits)}
+    if body.figures:
+        match_counts["figure_text"] = len(body.figure_hits)
+    if body.image_counts is not None:
+        match_counts["image_transcript"] = len(body.image_hits)
 
     def build(count: int) -> dict[str, Any]:
         shown = found[:count]
@@ -1078,7 +1579,7 @@ def _search_envelope(
         data: dict[str, Any] = {
             "hits": shown,
             "items": shown,
-            "match_counts": {"param": len(params), "body": len(body_hits)},
+            "match_counts": dict(match_counts),
             "reading_coverage": coverage,
         }
         if body.all_terms:
@@ -1100,6 +1601,15 @@ def _search_envelope(
             hints = list(_BODY_HIT_HINTS)
             if params:
                 hints.append({"tool": "plan.cross_check", "why": "对命中参数做对账"})
+        pictures = [card for card in shown if card.get("match") == "image_transcript"]
+        if pictures:
+            entry = str(pictures[0]["inbox_entry_id"])
+            ids = list(dict.fromkeys(card["image_id"] for card in pictures if card["inbox_entry_id"] == entry))
+            hints = [*(hints or ()), {
+                "tool": READ_IMAGES_ID,
+                "why": f"读命中图片的整张转写（{TRANSCRIPT_LABEL}），引用时标注 image_id",
+                "args": {"inbox_entry_id": entry, "image_ids": ids[:MAX_IMAGE_IDS]},
+            }]
         counts = empty_counts(total=total, returned=len(shown), truncated=truncated)
         wrap = wrap_truncated if truncated else wrap_ok
         return wrap(
@@ -1119,8 +1629,10 @@ def _empty_search_hints(body: _BodySearch) -> list[dict[str, str]] | None:
     """Next steps for an empty plan.search; None keeps the catalogue default."""
 
     if body.complete:
-        if not body.media_count:
+        if not body.media_count and not body.figures:
             return None
+        if body.image_counts is not None:
+            return _transcript_search_hints(body)
         where = "读 reading_coverage.images 所列位置前后的原文" if body.images else "逐段读方案原文"
         return [
             {"tool": "plan.read", "why": f"{where}；图片内容未核对，答“{PICTURES_UNCHECKED_ANSWER}”"},
@@ -1129,6 +1641,23 @@ def _empty_search_hints(body: _BodySearch) -> list[dict[str, str]] | None:
     if body.searched or body.unsearched:
         return list(_UNSEARCHED_HINTS)
     return None
+
+
+def _transcript_search_hints(body: _BodySearch) -> list[dict[str, Any]]:
+    """Next steps when neither the text nor the stored transcripts hold the query."""
+
+    if body.untranscribed and body.transcription_blocked is None:
+        entry = body.untranscribed[0][0]
+        ids = [image_id for owner, image_id in body.untranscribed if owner == entry]
+        return [
+            {
+                "tool": READ_IMAGES_ID,
+                "why": f"转写尚未转写的图片后再搜（结果为{TRANSCRIPT_LABEL}）",
+                "args": {"inbox_entry_id": entry, "image_ids": ids[:MAX_IMAGE_IDS]},
+            },
+            {"tool": "plan.search", "why": "可换更短的同义词再搜一次"},
+        ]
+    return [{"tool": "plan.search", "why": "可换更短的同义词再搜一次"}]
 
 
 def _search_summary(
@@ -1147,7 +1676,9 @@ def _search_summary(
 
     quoted = "或".join(f"「{_summary_label(label)}」" for label in (member, text) if label)
     if found:
-        body_hits = len(found) - params
+        pictures = len(body.image_hits)
+        drawn = len(body.figure_hits)
+        body_hits = len(found) - params - pictures - drawn
         if member and text:
             by_member = sum("member_id" in card.get("matched_by", ()) for card in found)
             by_text = sum("text" in card.get("matched_by", ()) for card in found)
@@ -1158,22 +1689,39 @@ def _search_summary(
                 kinds = f"抽出参数 {params} 条、正文 {body_hits} 段（match=body）"
             elif params:
                 kinds = f"抽出参数 {params} 条"
-            else:
+            elif body_hits:
                 kinds = f"正文 {body_hits} 段（match=body 原文，非抽出参数）"
+            else:
+                kinds = ""
         else:
             head = quoted
             if params and body_hits:
                 kinds = f"命中 {params} 条抽出参数、{body_hits} 段正文（match=body）"
             elif params:
                 kinds = f"命中 {params} 条抽出参数"
-            elif body.all_terms:
+            elif body_hits and body.all_terms:
                 kinds = f"整句未命中，各词同段出现的正文 {body_hits} 段（match=body 原文，非抽出参数）"
-            else:
+            elif body_hits:
                 kinds = f"正文命中 {body_hits} 段（match=body 原文，非抽出参数）"
+            else:
+                kinds = ""
+        extra = []
+        if drawn:
+            extra.append(f"{FIGURE_TEXT_LABEL} {drawn} 条（match=figure_text，方案原文，图形未读）")
+        if pictures:
+            extra.append(f"图片转写 {pictures} 条（match=image_transcript，{TRANSCRIPT_LABEL}，非方案原文）")
+        if extra and kinds:
+            kinds += "，另有" + "、".join(extra)
+        elif extra and member and text:
+            kinds = "、".join(extra)
+        elif extra:
+            kinds = ("正文未命中，命中" if drawn else "方案文字未命中，命中") + "、".join(extra)
         if len(shown) < len(found):
             kinds += f"，只返回前 {len(shown)} 条"
         images = sum(1 for card in shown if card.get("images_after"))
         note = f"{images} 段后接未转写图片（images_after）。" if images else ""
+        if any(card.get("match") == "image_transcript" for card in shown):
+            note += f"图片转写的命中引用时须标注“{TRANSCRIPT_LABEL}”与 image_id，不得说已核对。"
         return f"施工方案侧：{head}{kinds}。引用 quote 与 section_path，不得当图纸事实。{note}"
     if not body.searched:
         if not body.unsearched:
@@ -1181,13 +1729,30 @@ def _search_summary(
         return f"施工方案侧：抽出的参数里没有{quoted}；方案原文未能读取，正文未检索，不能据此说方案未写。"
     if not body.complete:
         return f"施工方案侧：参数和已读正文里没有{quoted}；有方案原文未读全（见 reading_coverage），不能据此说方案未写。"
-    if body.media_count:
-        cover = "（含封面）" if body.cover_media else ""
-        where = "（位置见 reading_coverage.images）" if body.images else ""
+    # Summaries are clipped at SUMMARY_MAX characters: what was not read is said briefly.
+    figures = body.figures_unread()
+    searched_figures = f"、{FIGURE_TEXT_LABEL}" if body.figure_texts else ""
+    if body.media_count and body.image_counts is not None and body.image_counts["transcribed"]:
+        searched = body.image_counts["transcribed"]
+        unread = body.unread_images()
+        tails = [f"另有 {unread} 张图片没有转写，其内容未核对"] if unread else []
+        if figures:
+            tails.append(figures)
+        tail = "；".join(tails) or "转写可能有遗漏，不能据此断言图片里没有"
         return (
-            f"施工方案侧：查过参数和正文，方案文字中没有{quoted}；另有 {body.media_count} 张嵌入图片未转写{cover}，"
-            f"图片内容未核对{where}。"
+            f"施工方案侧：查过参数、正文{searched_figures}和 {searched} 张图片的模型转写（{TRANSCRIPT_LABEL}），"
+            f"都没有{quoted}；{tail}。"
         )
+    if body.media_count or body.figures:
+        tails = []
+        if body.media_count:
+            cover = "（含封面）" if body.cover_media else ""
+            where = "（位置见 reading_coverage.images）" if body.images and not figures else ""
+            tails.append(f"另有 {body.media_count} 张嵌入图片未转写{cover}，图片内容未核对{where}")
+        if figures:
+            tails.append(figures)
+        searched = f"参数、正文和{FIGURE_TEXT_LABEL}" if body.figure_texts else "参数和正文"
+        return f"施工方案侧：查过{searched}，方案文字中没有{quoted}；{'；'.join(tails)}。"
     return f"施工方案侧：查过参数和正文，方案中没有{quoted}。"
 
 

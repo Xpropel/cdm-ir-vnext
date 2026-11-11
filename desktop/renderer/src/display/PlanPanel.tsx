@@ -6,6 +6,13 @@ import { loadPlanDocs, selectPlanDocument, useApp } from "../state/store";
 const EMPTY_GUIDE =
   "还没有方案文档。请经 inbox 上传 docx / txt / pdf（文件名或标题含「方案」「施工组织」或「专项」），等待 plan_intake 完成后即可在此查看目录。";
 
+/** What a plan.search hit that is not an extracted parameter quotes. */
+const MENTION_LABELS: Readonly<Record<string, string>> = {
+  body: "正文原文",
+  image_transcript: "图片转写·待核对",
+  figure_text: "图形内文本框文字",
+};
+
 function documentLabel(doc: {
   original_name?: string | null;
   title?: string | null;
@@ -97,15 +104,17 @@ export function PlanPanel() {
             {planMentions.length ? (
               <section className="cdm-plan-block" aria-label="点图反查">
                 <header className="cdm-panel-head">点图命中</header>
-                {planMentions.map((hit) => (
+                {planMentions.map((hit, index) => (
                   <div
                     key={hit.match === "body"
                       ? `${hit.inbox_entry_id}#${hit.paragraph_id}`
-                      : `${hit.fact_ref}-${hit.param_type}`}
+                      : hit.match && hit.match !== "param"
+                        ? `${hit.match}#${index}`
+                        : `${hit.fact_ref}-${hit.param_type}`}
                     className="cdm-plan-mention"
                   >
                     <strong>
-                      {hit.match === "body" ? "正文原文" : <>{hit.member_id_norm} · {hit.param_type}</>}
+                      {MENTION_LABELS[hit.match ?? ""] ?? <>{hit.member_id_norm} · {hit.param_type}</>}
                     </strong>
                     <small>
                       {hit.section || hit.section_path}

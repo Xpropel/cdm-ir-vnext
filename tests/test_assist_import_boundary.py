@@ -2,14 +2,15 @@
 §6.3: deterministic tools never reach a model). Sources are read with ``ast``; nothing
 checked is imported.
 
-- Deterministic modules, ``cdm_ir/capabilities/**`` (``assist_*.py`` aside) and
-  ``cdm_ir/vnext/desktop_bridge/**``, import nothing of ``cdm_ir.llm``: not at module
+- Deterministic modules, ``cdm_ir/capabilities/**`` (``assist_*.py`` and
+  ``plan_image_tools.py`` aside) and ``cdm_ir/vnext/desktop_bridge/**``, import nothing of
+  ``cdm_ir.llm``: not at module
   level, not inside a function or under ``TYPE_CHECKING``, not relatively
   (``from ..llm import``), not as ``from cdm_ir import llm``, not through
   ``importlib.import_module`` / ``__import__`` with a literal name. They read assist
   results through the read-only overlay protocol only.
-- The model side (``MODEL_SIDE``: the assist services, background and tool, and
-  ``cdm_ir.llm.assist.runner`` / ``jobs``, also by a name the ``cdm_ir.llm.assist``
+- The model side (``MODEL_SIDE``: the assist services, background and tool,
+  ``plan.read_images``, and ``cdm_ir.llm.assist.runner`` / ``jobs``, also by a name the ``cdm_ir.llm.assist``
   package re-exports from those two) is imported only from ``MODEL_SIDE_IMPORTERS``.
 
 The compiler modules that use the older ``cdm_ir.llm`` provider are under neither rule.
@@ -28,19 +29,28 @@ ROOT = Path(__file__).resolve().parents[1]
 LLM = "cdm_ir.llm"
 ASSIST = "cdm_ir.llm.assist"
 DETERMINISTIC_DIRS = ("cdm_ir/capabilities", "cdm_ir/vnext/desktop_bridge")
-DETERMINISTIC_EXCEPT = ("cdm_ir/capabilities/assist_*.py",)
+DETERMINISTIC_EXCEPT = (
+    "cdm_ir/capabilities/assist_*.py",
+    # plan.read_images is a model-side tool like assist.resolve: it submits plan.image_transcribe
+    # jobs and runs them on the assist runner. Being in MODEL_SIDE, it is imported only from
+    # MODEL_SIDE_IMPORTERS; plan.read and plan.search (plan_tools.py) stay deterministic and see
+    # transcripts through cdm_ir.plan.image_transcripts, which only reads the stored stream.
+    "cdm_ir/capabilities/plan_image_tools.py",
+)
 MODEL_SIDE = (
     "cdm_ir.capabilities.assist_support",
     "cdm_ir.capabilities.assist_background",
     "cdm_ir.capabilities.assist_tools",
+    "cdm_ir.capabilities.plan_image_tools",
     "cdm_ir.llm.assist.runner",
     "cdm_ir.llm.assist.jobs",
 )
 MODEL_SIDE_IMPORTERS = (
     "cdm_ir/llm/**",
     "cdm_ir/capabilities/assist_*.py",
+    "cdm_ir/capabilities/plan_image_tools.py",
     "cdm_ir/vnext/runtime.py",  # builds the project's AssistServices
-    "cdm_ir/capabilities/catalog.py",  # INT-0 registers assist.resolve there (assist_tools)
+    "cdm_ir/capabilities/catalog.py",  # registers assist.resolve (assist_tools, INT-0) and plan.read_images (plan_image_tools)
 )
 
 

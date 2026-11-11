@@ -11,7 +11,7 @@
 图纸事实须引用 allowed_fact_refs 或 unknown。其余 chat 可零引用直出。
 
 # no_media
-不接收、不产出图像；不要求 png_url / bytes / data:。
+不接收、不产出图像；不要求 png_url / bytes / data:。工具返回的图片文字转写不属媒体。
 
 # no_paths
 arguments 禁止 path / file / shell / python / 七个 scope 键。

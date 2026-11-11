@@ -265,7 +265,7 @@ class RunnerHolderTests(unittest.TestCase):
         self.assertIsNotNone(self.services.jobs)
         self.assertIsNotNone(self.services.background)
         catalog = int0_catalog(self.runtime, self.services)
-        self.assertEqual(model_holders(catalog), {ASSIST_RESOLVE_ID})
+        self.assertEqual(model_holders(catalog), {ASSIST_RESOLVE_ID, "plan.read_images"})
         for capability_id in APPROVED_GROUND_WRITERS & {spec.capability_id for spec in catalog.specs()}:
             with self.subTest(capability_id):
                 self.assertFalse(reaches_model(catalog.resolve(capability_id, "1.0.0")[1]))
@@ -317,7 +317,7 @@ class RunnerHolderTests(unittest.TestCase):
         self.assertTrue(reaches(jobs, (AssistServices,)))
         overlay = services.overlay(index=self.runtime.ground_index())
         self.assertFalse(reaches_model(overlay))
-        self.assertEqual(model_holders(catalog), {ASSIST_RESOLVE_ID})
+        self.assertEqual(model_holders(catalog), {ASSIST_RESOLVE_ID, "plan.read_images"})
 
     def test_background_jobs_and_prewarm_never_write_ground(self) -> None:
         task = side_task("structure.test_project")
@@ -359,7 +359,7 @@ class RunnerHolderTests(unittest.TestCase):
 
     def test_the_project_catalog_hands_the_runner_to_assist_resolve_at_most(self) -> None:
         catalog = self.runtime.capability_registry()
-        self.assertLessEqual(model_holders(catalog), {ASSIST_RESOLVE_ID})
+        self.assertLessEqual(model_holders(catalog), {ASSIST_RESOLVE_ID, "plan.read_images"})
 
     def test_the_overlay_of_the_runtimes_own_services_reaches_no_model(self) -> None:
         services = self.runtime.assist_services()

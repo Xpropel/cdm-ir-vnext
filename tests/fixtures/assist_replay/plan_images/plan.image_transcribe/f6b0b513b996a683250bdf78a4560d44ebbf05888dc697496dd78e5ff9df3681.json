@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.2.0",
+  "record_type": "AssistReplaySample",
+  "task": "plan.image_transcribe",
+  "prompt_version": "pit-2",
+  "request_hash": "sha256:f6b0b513b996a683250bdf78a4560d44ebbf05888dc697496dd78e5ff9df3681",
+  "model": "deepseek-flash",
+  "backend": "deepseek",
+  "reasoning_effort": "max",
+  "request_params": {},
+  "base_url": "https://api.deepseek.com",
+  "image_preparation": {
+    "version": 2,
+    "background": "white",
+    "max_edge_px": 1600,
+    "resample": "lanczos",
+    "jpeg_quality": 90,
+    "high_bit_depth": "scaled-to-8-bit"
+  },
+  "image_sha256": [
+    "5041ad9c4442389b5507e0b39504bbac39066fb4f22d53a2cb69cb58192a27ba"
+  ],
+  "call": {
+    "thinking": "max",
+    "max_tokens": 131072
+  },
+  "request_identity": {
+    "wire": "chat-completions/1",
+    "base_url": "https://api.deepseek.com",
+    "params": {
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "max",
+      "stream": false,
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "max_tokens": 131072,
+    "json_instruction": "sha256:1eb6f5ab6851332d64ab419e8442f6c8dce35abf4cbeee378e20309d59cb8f14",
+    "image_preparation": {
+      "version": 2,
+      "background": "white",
+      "max_edge_px": 1600,
+      "resample": "lanczos",
+      "jpeg_quality": 90,
+      "high_bit_depth": "scaled-to-8-bit"
+    }
+  },
+  "recorded_at": "2026-11-11T09:48:55.185292+00:00",
+  "note": "WP1-1 plan image sample: a real deepseek-flash answer on a made-up table (no project content)",
+  "prompt": "请执行下面的受控方案图片转写任务，并严格按输出Schema返回JSON：\n{\n  \"task\": \"plan.image_transcribe\",\n  \"prompt_version\": \"pit-2\",\n  \"instructions\": \"附图 i1 是一份施工方案（Word 文档）里嵌入的一张图片。按图片上实际看得到的内容逐字转写；不要推断、补全、纠正、换算或总结任何内容。你的转写会标注“图片转写·待核对”，由人工对照原图核对。\",\n  \"rules\": [\n    \"kind：table=表格（有格线或明显按行列排列）；drawing=图纸、平面布置图、示意图、流程图、组织结构图；photo=照片、效果图；logo=标志、印章、公司名牌等装饰图；other=其他。\",\n    \"table：rows 按图上从上到下的行、每行从左到右的格逐格转写，一行一个数组，各行格数相同，按表格最细的列划分计格。合并单元格的文字只写在它左上角那一格，被它覆盖的其余格写空字符串；空白格、画斜线的格也写空字符串。表格外的标题和表下的注释写进 free_text。\",\n    \"drawing、other：rows 写空数组；图上看得清的文字从上到下、从左到右逐条写进 free_text，一个文字块（一行字或一个框里的字）一条；看不清的小字不写。\",\n    \"photo、logo：rows 和 free_text 都写空数组，不转写照片和标志里的字。\",\n    \"逐字照抄：数字、单位、强度等级、抗渗等级、标高、符号（±、Φ、≥、%）、标点和书名号都照原样写，不改写成规范写法，不合并、不拆分、不增删条目，不写图上没有的字。一个格子里分几行写的字，按原来的顺序连起来写在同一格里。\",\n    \"有字但看不清或没有把握的格子和条目（字小、字迹重叠、压线或残缺的都算）：照样写出你读到的部分，不要按常见说法猜补（一个字也读不出就写空字符串），并把位置写进 uncertain：格子写 r行号c列号（从 1 起，如 r3c2），free_text 的条目写 t序号（从 1 起，如 t4）。\",\n    \"整张图大部分文字读不出时 illegible 写 true，只写能确定的部分；否则写 false。\"\n  ],\n  \"candidates\": {\n    \"image_id\": \"i1\"\n  },\n  \"images\": [\n    {\n      \"image_id\": \"i1\",\n      \"media_type\": \"image/png\"\n    }\n  ],\n  \"output_example\": {\n    \"task\": \"plan.image_transcribe\",\n    \"kind\": \"table\",\n    \"rows\": [\n      [\n        \"〈表头1〉\",\n        \"〈表头2〉\",\n        \"〈表头3〉\"\n      ],\n      [\n        \"〈第2行第1格〉\",\n        \"\",\n        \"〈第2行第3格〉\"\n      ]\n    ],\n    \"free_text\": [\n      \"〈表下注释〉\"\n    ],\n    \"illegible\": false,\n    \"uncertain\": [\n      \"r2c3\"\n    ]\n  }\n}",
+  "response": {
+    "text": "{\"task\":\"plan.image_transcribe\",\"kind\":\"table\",\"rows\":[[\"部位\",\"\",\"混凝土强度等级\",\"\",\"抗渗等级\"],[\"\",\"\",\"主体结构\",\"二次结构\",\"\"],[\"基础\",\"垫层\",\"C20\",\"\",\"P6仅用于水池底板\"],[\"\",\"承台\",\"C30\",\"\",\"P6\"],[\"主体\",\"柱、墙\",\"C30\",\"\",\"\"],[\"\",\"梁、板\",\"C30\",\"\",\"\"],[\"构造柱、圈梁\",\"\",\"\",\"C20\",\"\"]],\"free_text\":[\"注：抗渗混凝土应按设计要求掺外加剂。\"],\"illegible\":false,\"uncertain\":[]}",
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 1968,
+      "completion_tokens": 2143,
+      "total_tokens": 4111,
+      "prompt_cache_hit_tokens": 256,
+      "prompt_cache_miss_tokens": 1712,
+      "reasoning_tokens": 2012
+    },
+    "latency_ms": 11225
+  }
+}

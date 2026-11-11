@@ -779,6 +779,10 @@ const PLAN_CAPABILITIES = new Set([
 
 export const PLAN_EMPTY_COPY = "方案未写该内容";
 export const PLAN_IMAGES_UNCHECKED_COPY = "方案文字未写，图片内容未核对";
+export const PLAN_FIGURES_UNCHECKED_COPY = "方案文字未写，图片或图形内容未核对";
+export const PLAN_TRANSCRIBED_EMPTY_COPY = "方案文字和图片转写里都没有（图片转写待核对）";
+export const IMAGE_TRANSCRIPT_LABEL = "图片转写·待核对";
+export const FIGURE_TEXT_LABEL = "图形内文本框文字";
 export const PLAN_TEXT_UNSEARCHED_COPY = "方案正文未查全，不能据此说方案未写";
 export const PLAN_NOT_RECONCILED_COPY = "未做对账";
 export const PLAN_NO_PARAMS_COPY = "未做对账：方案没有抽出可对账的参数，请改用审查流程";
@@ -800,7 +804,8 @@ const FILTERED_TOTAL: Readonly<Record<string, (data: Record<string, unknown>) =>
 };
 
 /**
- * An empty plan.search says "未写" only after the whole plan text was searched; embedded pictures stay unchecked.
+ * An empty plan.search says "未写" only after the whole plan text was searched; embedded pictures stay unchecked,
+ * and so do Word figures (text boxes, charts), whose drawing no transcript covers.
  * A cross-check that reconciled nothing says so: param_count is the plan's parameter total, and a plan-check
  * refusal carries summary_counts but no display_state (no pane was opened). A page past the end, the plan list,
  * the section tree and the drawing-side review tools never say "未写".
@@ -822,6 +827,8 @@ function planEmptyCopy(capabilityId: string, data: Record<string, unknown> | nul
   const coverage = asRecord(data?.reading_coverage);
   if (capabilityId !== "plan.search" || !Object.keys(coverage).length) return PLAN_EMPTY_COPY;
   if (coverage.body_text !== "searched") return PLAN_TEXT_UNSEARCHED_COPY;
+  if (coverage.figure_counts) return PLAN_FIGURES_UNCHECKED_COPY;
+  if (coverage.embedded_images === "transcribed_by_model") return PLAN_TRANSCRIBED_EMPTY_COPY;
   return coverage.embedded_media_count ? PLAN_IMAGES_UNCHECKED_COPY : PLAN_EMPTY_COPY;
 }
 
@@ -926,6 +933,8 @@ export function formatPlanHitLines(
       const anchor = formatPlanAnchor(hit.section_path, quote);
       if (!quote) return clause ? `${clause}：${PLAN_EMPTY_COPY}` : PLAN_EMPTY_COPY;
       const line = clause ? `${clause} · ${anchor}` : anchor;
+      if (hit.match === "image_transcript") return `${line}（${IMAGE_TRANSCRIPT_LABEL}）`;
+      if (hit.match === "figure_text") return `${line}（${FIGURE_TEXT_LABEL}）`;
       return hit.images_after === true ? `${line}（后接未转写图片）` : line;
     });
   }
@@ -940,11 +949,16 @@ export function formatPlanHitLines(
     });
   }
   if (capabilityId === "plan.read") {
-    return asObjectList(data, ["chunks", "items"]).map((chunk) => {
+    const chunks = asObjectList(data, ["chunks", "items"]).map((chunk) => {
       const section = String(chunk.section_path || "").trim();
       const text = String(chunk.text || "").trim();
       return [section, text ? `「${text}」` : ""].filter(Boolean).join(" ") || PLAN_EMPTY_COPY;
     });
+    return [
+      ...chunks,
+      ...formatPlanImageLines(asObjectList(data, ["images"]), { transcribedOnly: true }),
+      ...formatPlanFigureLines(asObjectList(data, ["figures"])),
+    ];
   }
   if (capabilityId === "plan.list") {
     return asObjectList(data, ["documents", "items"]).map((doc) => {
@@ -1156,6 +1170,7 @@ const WARNING_LABELS: Readonly<Record<string, string>> = {
   renderer_unavailable: "界面无法显示这张图",
   unknown_region: "图纸区域未知",
   embedded_images_not_transcribed_by_plan_read: "方案中的图片未转写，本次只读了文字和表格",
+  contains_image_transcripts: "含模型的图片转写（图片转写·待核对），不是方案原文",
   some_annotations_unmatched: "部分批注没对上方案原文",
   parse_failed: "方案解析失败",
   partial_not_found: "部分引用在图纸事实中找不到",
@@ -1532,6 +1547,7 @@ const TOOL_TITLES: Readonly<Record<string, string>> = {
   "governance.validate": "规则校验",
   "workspace.compose": "组装构件草稿",
   "assist.resolve": "模型辅助判读",
+  "plan.read_images": "方案图片转写",
   "view.2d.descriptor": "视图：二维就绪",
   "view.3d.readiness": "视图：三维就绪",
   "view.answer.citations": "视图：回答引用",
@@ -1652,6 +1668,10 @@ export function summarizeToolArgs(name: string, argsRaw: string): string {
       refs ? `${refs} 个候选` : assistTaskLabel(args.task) || "辅助任务",
       args.drawing_id && `图纸 ${String(args.drawing_id)}`,
     );
+  }
+  if (capabilityId === PLAN_READ_IMAGES_ID) {
+    const images = listLength(args.image_ids);
+    return images ? `${images} 张图片` : "";
   }
   return "";
 }
@@ -1879,8 +1899,139 @@ function formatAssistOut(parsed: ParsedEnvelope): string {
   return lines.join("\n");
 }
 
+const PLAN_READ_IMAGES_ID = "plan.read_images";
+const IMAGE_ROWS_SHOWN = 8;
+const IMAGE_LINE_MAX = 80;
+
+const IMAGE_KIND_LABELS: Readonly<Record<string, string>> = {
+  table: "表格",
+  drawing: "示意图",
+  photo: "照片",
+  logo: "标志",
+  other: "其他图片",
+};
+
+/** Why a picture has no transcript, by its transcript_status. */
+const IMAGE_STATUS_TEXTS: Readonly<Record<string, string>> = {
+  not_run: "尚未转写",
+  running: "正在后台转写",
+  disabled: "图片转写未开启",
+  unavailable: "暂不能转写",
+  omitted: "转写因篇幅未列出",
+  skipped_decorative: "装饰性图片，不转写",
+  unsupported_format: "格式不支持，不转写",
+};
+
+const READ_IMAGES_CHIP_LABELS: Readonly<Record<string, string>> = {
+  running: "转写中",
+  partial: "部分完成",
+  disabled: "未开启",
+  unavailable: "不可用",
+  budget_exhausted: "额度用完",
+};
+
+/** Said in the card's own lines, so not repeated from the warnings. */
+const READ_IMAGES_COVERED_WARNING = /^图片转写(正在|仍在)后台进行（/;
+
+function imagePlace(image: Record<string, unknown>): string {
+  const section = String(image.section ?? image.section_path ?? "").trim();
+  const ordinal = String(image.ordinal ?? "").trim();
+  return joined(section || "方案开头", ordinal && `图 ${ordinal}`);
+}
+
+const UNCERTAIN_MARK = "※";
+
+/**
+ * A transcript's first rows (cells joined by " | ") and lines, clipped. Cells and lines in `uncertain` (unclear,
+ * or read otherwise the second time) carry ※, said once above; a transcript whose two reads mostly differed is
+ * said to be unclear as a whole instead.
+ */
+function transcriptLines(transcript: Record<string, unknown>): string[] {
+  const uncertain = new Set(textList(transcript.uncertain));
+  const whole = asRecord(transcript.read_check).all_uncertain === true;
+  let marks = 0;
+  const marked = (text: string, place: string): string => {
+    if (whole || !uncertain.has(place)) return text;
+    marks += 1;
+    return `${UNCERTAIN_MARK}${text}`;
+  };
+  const rows = (Array.isArray(transcript.rows) ? transcript.rows : [])
+    .map((row, r) => (Array.isArray(row) ? row.map((cell, c) => marked(String(cell ?? "").trim(), `r${r + 1}c${c + 1}`)) : []))
+    .filter((cells) => cells.some(Boolean))
+    .map((cells) => cells.join(" | "));
+  const texts = (Array.isArray(transcript.free_text) ? transcript.free_text : [])
+    .map((line, t) => [String(line ?? "").trim(), `t${t + 1}`] as const)
+    .filter(([text]) => text)
+    .map(([text, place]) => marked(text, place));
+  const lines = [...rows, ...texts];
+  const shown = lines.slice(0, IMAGE_ROWS_SHOWN).map((line) => detailLine(clip(line, IMAGE_LINE_MAX)));
+  if (lines.length > IMAGE_ROWS_SHOWN) shown.push(detailLine(`…共 ${lines.length} 行`));
+  const doubt = whole
+    ? "两遍读图出入大或第二遍没读成，整张按看不清对待，需人工核对"
+    : marks ? `${UNCERTAIN_MARK} 为看不清或两遍读得不一样的格或条（${marks} 处），需人工核对` : "";
+  return doubt ? [detailLine(doubt), ...shown] : shown;
+}
+
+const FIGURE_KIND_LABELS: Readonly<Record<string, string>> = {
+  shapes: "Word 图形",
+  chart: "Word 图表",
+  diagram: "SmartArt 图形",
+};
+
+/** A plan.read page's Word figures: where each sits, then its text-box text (plan text; the drawing is not read). */
+function formatPlanFigureLines(figures: Record<string, unknown>[]): string[] {
+  const lines: string[] = [];
+  for (const figure of figures) {
+    const texts = textList(figure.texts);
+    lines.push(joined(
+      String(figure.section ?? figure.section_path ?? "").trim() || "方案开头",
+      ownLabel(FIGURE_KIND_LABELS, figure.figure_kind) || "Word 图形",
+      texts.length ? `${FIGURE_TEXT_LABEL}，图形未读` : "文字和图形未读",
+    ));
+    lines.push(...texts.slice(0, IMAGE_ROWS_SHOWN).map((text) => detailLine(clip(text, IMAGE_LINE_MAX))));
+    if (texts.length > IMAGE_ROWS_SHOWN) lines.push(detailLine(`…共 ${texts.length} 条`));
+  }
+  return lines;
+}
+
+/** Image blocks: where each picture sits, then its transcript (always labelled 图片转写·待核对) or why there is none. */
+function formatPlanImageLines(
+  images: Record<string, unknown>[],
+  options: { transcribedOnly?: boolean } = {},
+): string[] {
+  const lines: string[] = [];
+  for (const image of images) {
+    const transcript = asRecord(image.transcript);
+    if (Object.keys(transcript).length) {
+      lines.push(joined(
+        imagePlace(image),
+        ownLabel(IMAGE_KIND_LABELS, transcript.image_kind),
+        IMAGE_TRANSCRIPT_LABEL,
+        transcript.illegible === true && "部分看不清",
+      ));
+      lines.push(...transcriptLines(transcript));
+    } else if (!options.transcribedOnly) {
+      lines.push(joined(imagePlace(image), ownLabel(IMAGE_STATUS_TEXTS, image.transcript_status) || "未转写"));
+    }
+  }
+  return lines;
+}
+
+/** The plan.read_images card under its backend summary: each picture's place and transcript, labelled. */
+function formatReadImagesOut(parsed: ParsedEnvelope): string {
+  const lines: string[] = [];
+  if (parsed.errorCode) lines.push(errorCodeLabel(parsed.errorCode));
+  if (parsed.recoveryHint) lines.push(parsed.recoveryHint);
+  lines.push(...formatPlanImageLines(asObjectList(parsed.data, ["images"])));
+  const calls = Number(asRecord(parsed.data?.assist).model_calls ?? 0);
+  if (calls > 0) lines.push(`本次请求模型 ${calls} 次`);
+  lines.push(...parsed.warnings.filter((warning) => !READ_IMAGES_COVERED_WARNING.test(warning)).map(warningText));
+  return lines.join("\n");
+}
+
 export function formatEnvelopeOut(parsed: ParsedEnvelope): string {
   if (parsed.capabilityId === ASSIST_RESOLVE_ID) return formatAssistOut(parsed);
+  if (parsed.capabilityId === PLAN_READ_IMAGES_ID) return formatReadImagesOut(parsed);
   const resolveLines = parsed.capabilityId === "ui.selection.resolve"
     ? formatSelectionHitLines(parsed.data)
     : [];
@@ -1990,6 +2141,10 @@ export function statusChipLabel(status: string, parsed: ParsedEnvelope | null = 
   // A job still running comes back as an empty envelope; "无结果" would say it found nothing.
   if (parsed?.capabilityId === ASSIST_RESOLVE_ID && parsed.status !== "error") {
     const chip = ownLabel(ASSIST_CHIP_LABELS, asRecord(parsed.data?.assist).status);
+    if (chip) return chip;
+  }
+  if (parsed?.capabilityId === PLAN_READ_IMAGES_ID && parsed.status !== "error") {
+    const chip = ownLabel(READ_IMAGES_CHIP_LABELS, asRecord(parsed.data?.assist).status);
     if (chip) return chip;
   }
   if (key === "truncated") return truncatedLabel(parsed?.nextPage === true);

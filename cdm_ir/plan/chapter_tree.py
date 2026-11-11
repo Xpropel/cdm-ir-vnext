@@ -63,6 +63,31 @@ class PlanMedia:
     # Paragraph just before the graphic; "" when the graphic opens the document.
     after_paragraph_id: str
     count: int
+    # The embedded pictures among them (``images.ImageRef``); drawn shapes have none.
+    images: tuple[Any, ...] = ()
+    # (kind, text lines) of the drawn figures among them that hold text (see PlanFigure).
+    figures: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
+@dataclass(frozen=True)
+class PlanFigure:
+    """A drawn figure holding text that no picture transcript covers. ``kind`` "shapes":
+    Word shapes and text boxes, their text-box lines in ``texts`` (plan text, read as
+    written); "chart" or "diagram" (SmartArt): their text sits in another part of the file
+    and is not read (``texts`` empty). The drawing itself (lines, arrows, layout) is never read."""
+
+    figure_id: str
+    section_path: str
+    # Paragraph just before the figure; "" when it opens the document.
+    after_paragraph_id: str
+    kind: str
+    texts: tuple[str, ...] = ()
+
+
+def figure_id_for(entry_id: str, ordinal: int) -> str:
+    """``fig:`` and 16 hex digits, by the figure's place among the plan's figures."""
+
+    return "fig:" + section_stable_id(entry_id, f"figure:{ordinal}")
 
 
 @dataclass
@@ -76,6 +101,10 @@ class ParsedPlan:
     parse_status: str
     drawing_mentions: list[str]
     media: list[PlanMedia] = field(default_factory=list)
+    # ``images.PlanImageAnchor`` per embedded body picture, in reading order (.docx only).
+    image_anchors: list[Any] = field(default_factory=list)
+    # The body's drawn figures that hold text, in reading order (.docx only).
+    figures: list[PlanFigure] = field(default_factory=list)
 
 
 @dataclass
@@ -117,7 +146,7 @@ class PlanTreeBuilder:
         self._headings: list[_Heading] = []
         self._blocks: list[_Block] = []
         self._tables: list[tuple[int, list[list[str]]]] = []
-        self._media: list[tuple[int, int, int]] = []
+        self._media: list[tuple[int, int, int, tuple[Any, ...], tuple[tuple[str, tuple[str, ...]], ...]]] = []
 
     def add_heading(
         self,
@@ -146,9 +175,16 @@ class PlanTreeBuilder:
     def add_table(self, rows: list[list[str]]) -> None:
         self._tables.append((len(self._headings) - 1, rows))
 
-    def add_media(self, count: int) -> None:
+    def add_media(
+        self,
+        count: int,
+        images: tuple[Any, ...] = (),
+        figures: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    ) -> None:
         if count > 0:
-            self._media.append((len(self._headings) - 1, len(self._blocks) - 1, int(count)))
+            self._media.append(
+                (len(self._headings) - 1, len(self._blocks) - 1, int(count), tuple(images), tuple(figures))
+            )
 
     @property
     def heading_count(self) -> int:
@@ -183,8 +219,22 @@ class PlanTreeBuilder:
                 section_path=paths[owner] if owner >= 0 else "",
                 after_paragraph_id=plan.paragraphs[block].paragraph_id if block >= 0 else "",
                 count=count,
+                images=images,
+                figures=figures,
             )
-            for owner, block, count in self._media
+            for owner, block, count, images, figures in self._media
+        ]
+        plan.figures = [
+            PlanFigure(
+                figure_id=figure_id_for(self.entry_id, ordinal),
+                section_path=media.section_path,
+                after_paragraph_id=media.after_paragraph_id,
+                kind=kind,
+                texts=texts,
+            )
+            for ordinal, (media, (kind, texts)) in enumerate(
+                (media, figure) for media in plan.media for figure in media.figures
+            )
         ]
         return plan
 
