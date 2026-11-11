@@ -40,6 +40,8 @@ from cdm_ir.capabilities.plan_documents_tools import (
 )
 from cdm_ir.capabilities.plan_tools import CARD_LIMIT, PLAN_READ_LIMIT_MAX, plan_executors
 from cdm_ir.capabilities.plan_image_tools import plan_image_executors, plan_image_reads, plan_read_images_spec
+from cdm_ir.capabilities.requirement_plan_tools import executors as requirement_plan_executors
+from cdm_ir.capabilities.requirement_plan_tools import requirements_against_plan_spec
 from cdm_ir.capabilities.review_findings_tools import (
     LIST_DATA_PROPERTIES,
     LIST_LIMIT_MAX,
@@ -514,6 +516,7 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "review.full_plan_against_drawings",
     "review.drawing_evidence_for_plan",
     "review.member_against_plan",
+    "review.requirements_against_plan",
     "plan.annotate_review",
     "review.findings.record",
     "review.findings.list",
@@ -601,6 +604,12 @@ def build_full_catalog(
             image_reads=plan_image_reads(assist),
         ),
         **member_plan_executors(
+            plan_inbox=plan_inbox,
+            compiler_outputs_dir=compiler_outputs_dir,
+            index=index,
+            image_reads=plan_image_reads(assist),
+        ),
+        **requirement_plan_executors(
             plan_inbox=plan_inbox,
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
@@ -710,6 +719,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((_full_plan_review_spec(page_policy(MAX_FINDING_CARDS)), "llm", True))
     rows.append((_drawing_evidence_for_plan_spec(page_policy(MAX_EVIDENCE_CARDS)), "llm", True))
     rows.append((member_against_plan_spec(), "llm", True))
+    rows.append((requirements_against_plan_spec(), "llm", True))
     rows.append((_plan_annotation_spec(review_policy), "llm", True))
     rows.append((_findings_record_spec(review_policy), "llm", True))
     rows.append((_findings_list_spec(page_policy(LIST_LIMIT_MAX)), "llm", True))

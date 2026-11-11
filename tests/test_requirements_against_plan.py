@@ -1,0 +1,458 @@
+"""review.requirements_against_plan (unittest, in-memory Ground and plans only).
+
+Drawing requirements by category against the plan's clauses of the same category. For every topic at least
+three cases the tool must report (written differently, written for part of the scope only, the plan's value
+bound to no member, not written) and three it must not: the plan agrees while a trap sits next to it (another
+quantity in the same sentence, another member's value, a fallback default, a condition, site works, a pump
+pipe's chair, an old class name). Then: the length a seismic grade gives the beam ends and plan values for
+other grades; a stored picture transcript and transcripts switched off; drawing values that disagree; paging,
+the response budget and input checks; and the registration in catalog, constitution, DSH, renderer and the
+review flow.
+
+Run::
+    python -m unittest tests.test_requirements_against_plan -v
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
+from unittest import mock
+
+from docx import Document
+from PIL import Image
+
+from cdm_ir.capabilities import requirement_plan_tools
+from cdm_ir.capabilities.catalog import _catalog_specs
+from cdm_ir.capabilities.envelope import host_rendered_bytes
+from cdm_ir.capabilities.requirement_plan_tools import (
+    NEEDS_REVIEW,
+    NOT_MENTIONED,
+    PLAN_COVERS_SUBSET,
+    PLAN_SCOPE_UNBOUND,
+    RECORD_AS,
+    REQUIREMENTS_AGAINST_PLAN_ID,
+    STATED_DIFFERENT,
+    STATED_SAME,
+    TOPICS,
+    make_requirements_against_plan_executor,
+)
+from cdm_ir.disciplines.structure.extractors.contracts import make_candidate, make_source, make_subject
+from cdm_ir.kernel import RecordScope
+from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL, StoredTranscript
+from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox
+from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
+from cdm_ir.vnext.ports import build_capability_registry
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_REF = "project:requirement-plan"
+SCOPE = RecordScope(project_ref=PROJECT_REF)
+ENTRY_ID = "inbox:reference:fedcba9876543210"
+SHEETS = {"D1": "01/20", "D2": "02/20"}
+REPORTED = (STATED_DIFFERENT, PLAN_COVERS_SUBSET, PLAN_SCOPE_UNBOUND, NOT_MENTIONED)
+
+
+def picture_png() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (360, 240), (235, 235, 235)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+PNG = picture_png()
+
+
+def plan_docx(*paragraphs: str, picture: bool = False) -> bytes:
+    document = Document()
+    document.add_paragraph("某工程施工方案", style="Title")
+    document.add_paragraph("一、施工要求", style="Heading 1")
+    document.add_paragraph("1.1 一般规定", style="Heading 2")
+    if picture:
+        document.add_paragraph("各部位钢筋保护层厚度详见下表:")
+        document.add_picture(io.BytesIO(PNG))
+    for text in paragraphs:
+        document.add_paragraph(text)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def inbox_document(data: bytes) -> InboxDocument:
+    return InboxDocument(
+        entry_id=ENTRY_ID, stored_name="file.docx", title="某工程施工方案",
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), original_name="某工程施工方案.docx",
+        suffix=".docx", data=data, received_at="2026-11-12T00:00:00+00:00",
+    )
+
+
+def stored_table(rows) -> StoredTranscript:
+    return StoredTranscript(
+        record_id="assist:plan.image_transcribe:test@1", revision=1, sha256=hashlib.sha256(PNG).hexdigest(),
+        image_kind="table", rows=tuple(tuple(row) for row in rows), free_text=(), illegible=False,
+        uncertain=(), prompt_version="test", model=None, call_ref=None, flags=(), transcribed_at=None,
+    )
+
+
+class Reads:
+    """The stored-transcript reader: shown while ``off`` is None."""
+
+    def __init__(self, *stored: StoredTranscript, off: str | None = None) -> None:
+        self.stored = {item.sha256: item for item in stored}
+        self.off = off
+
+    def switch(self) -> str | None:
+        return self.off
+
+    def transcript(self, sha256: str) -> StoredTranscript | None:
+        return self.stored.get(sha256)
+
+
+class GroundRows:
+    def __init__(self, records: list[dict]) -> None:
+        self.records = {row["record_id"]: row for row in records}
+
+    def get(self, record_id: str):
+        row = self.records.get(record_id)
+        return json.loads(json.dumps(row)) if row is not None else None
+
+    def query(self, *, fact_kinds=(), project_ref=None, limit=100, **_ignored):
+        rows = [
+            self.get(key) for key, row in self.records.items()
+            if row["fact_kind"] in fact_kinds and (project_ref is None or row["scope"].get("project_ref") == project_ref)
+        ]
+        return rows[:limit]
+
+
+def record_id(number: int) -> str:
+    return f"ground.structure-extraction-candidate:{number:032d}@1"
+
+
+def note(number: int, text: str, drawing: str = "D1") -> dict:
+    made = make_candidate(
+        "structure_general_rules", record_kind="rule", subject=make_subject("general"), property_name="note.general",
+        value=None, raw_text=text,
+        source=make_source(
+            drawing_id=f"sheet:{drawing}", drawing_number=drawing, source_refs=[record_id(number)], handle=f"H{number}",
+            locator={"title_block_drawing_number": SHEETS[drawing], "clause_text": text},
+        ),
+    )
+    return {
+        "record_id": record_id(number), "stable_key": record_id(number).rsplit("@", 1)[0], "revision": 1,
+        "fact_kind": "structure_extraction_candidate", "scope": {"project_ref": PROJECT_REF},
+        "value": {"candidate": made, "publication_status": "active"},
+    }
+
+
+def notes(*texts: str) -> list[dict]:
+    return [note(number, text) for number, text in enumerate(texts, 1)]
+
+
+class Case(NamedTuple):
+    topic: str
+    name: str
+    drawing: tuple[str, ...]
+    plan: tuple[str, ...]
+    facet: str
+    shown: str  # a piece of the item's requirement text, or "" for the facet's only item
+    verdict: str
+
+
+CASES = (
+    # ----- concrete cover: by member kind, environment and face
+    Case("concrete_cover", "梁柱取值不同", ("梁、柱的混凝土保护层厚度为25mm。",), ("梁、柱的钢筋保护层厚度按20mm控制。",),
+         "保护层厚度", "", STATED_DIFFERENT),
+    Case("concrete_cover", "方案只写了板", ("板、墙的混凝土保护层厚度为15mm。",), ("板的保护层厚度为15mm。",),
+         "保护层厚度", "", PLAN_COVERS_SUBSET),
+    Case("concrete_cover", "方案取值没绑定构件", ("楼梯的混凝土保护层厚度为20mm。",), ("钢筋的保护层厚度为20mm。",),
+         "保护层厚度", "", PLAN_SCOPE_UNBOUND),
+    Case("concrete_cover", "方案没写迎土面", ("基础底板迎土面钢筋保护层厚度为40mm。",), ("钢筋绑扎前应清除表面油污。",),
+         "保护层厚度", "", NOT_MENTIONED),
+    Case("concrete_cover", "同句垫层厚度不当保护层", ("基础的混凝土保护层厚度为40mm。",),
+         ("基础的保护层厚度为40mm,基础垫层厚度为100mm。",), "保护层厚度", "", STATED_SAME),
+    Case("concrete_cover", "楼梯板取值不碰外墙迎水面", ("地下室外墙迎水面钢筋保护层厚度为50mm。",),
+         ("地下室外墙迎水面钢筋保护层厚度为50mm;楼梯板的保护层厚度为20mm。",), "保护层厚度", "", STATED_SAME),
+    Case("concrete_cover", "设计未注明时的默认值不算", ("板的混凝土保护层厚度为15mm。",),
+         ("设计未注明时,板的保护层厚度取20mm。", "板的保护层厚度为15mm。"), "保护层厚度", "", STATED_SAME),
+    # ----- connection by member and diameter, joint position
+    Case("rebar_connection", "柱纵筋连接方式不同", ("框架柱纵向钢筋采用机械连接。",), ("框架柱纵向钢筋采用绑扎搭接。",),
+         "连接方式", "", STATED_DIFFERENT),
+    Case("rebar_connection", "方案没写接头位置", ("梁上部钢筋的接头应设在跨中1/3范围内。",), ("钢筋下料前应核对配料单。",),
+         "接头位置", "", NOT_MENTIONED),
+    Case("rebar_connection", "连接方式没绑定构件", ("剪力墙竖向钢筋采用电渣压力焊。",), ("钢筋连接采用电渣压力焊。",),
+         "连接方式", "", PLAN_SCOPE_UNBOUND),
+    Case("rebar_connection", "直螺纹属于机械连接", ("框架梁纵向钢筋采用机械连接。",),
+         ("框架梁纵向钢筋采用直螺纹套筒连接,接头按验收批取样送检。",), "连接方式", "", STATED_SAME),
+    Case("rebar_connection", "条件句不当要求", ("轴心受拉构件的纵向钢筋不得采用绑扎搭接。",),
+         ("轴心受拉构件的纵向钢筋严禁采用绑扎搭接。", "当采用绑扎搭接时,搭接长度范围内箍筋应加密。"), "连接方式", "", STATED_SAME),
+    Case("rebar_connection", "接头设在支座不违反不得设在跨中", ("板下部钢筋接头不得设在跨中。",),
+         ("板下部钢筋的接头设在支座处。",), "接头位置", "", STATED_SAME),
+    # ----- lap and anchorage lengths and their basis
+    Case("lap_anchorage", "图集版本不同", ("纵向受拉钢筋的锚固长度按22G101-1取值。",), ("纵向受拉钢筋的锚固长度按16G101-1取值。",),
+         "锚固长度取值依据", "", STATED_DIFFERENT),
+    Case("lap_anchorage", "搭接长度偏小", ("受压钢筋的搭接长度不应小于200mm。",), ("受压钢筋的搭接长度不应小于150mm。",),
+         "搭接长度", "", STATED_DIFFERENT),
+    Case("lap_anchorage", "方案没写外墙搭接", ("地下室外墙水平钢筋的搭接长度为1.2laE。",), ("钢筋进场应附出厂合格证。",),
+         "搭接长度", "", NOT_MENTIONED),
+    Case("lap_anchorage", "伸入支座的锚固", ("梁纵向钢筋的锚固长度不小于laE。",), ("梁纵向钢筋伸入支座的锚固长度不小于laE。",),
+         "锚固长度", "", STATED_SAME),
+    Case("lap_anchorage", "同句箍筋间距不当搭接长度", ("受压钢筋的搭接长度不应小于200mm。",),
+         ("受压钢筋的搭接长度不应小于200mm,搭接范围内箍筋间距不大于100mm。",), "搭接长度", "", STATED_SAME),
+    Case("lap_anchorage", "卷材搭接不是钢筋搭接", ("钢筋的搭接长度不应小于300mm。",),
+         ("钢筋的搭接长度不应小于300mm。", "防水卷材的搭接长度不小于100mm。"), "搭接长度", "", STATED_SAME),
+    # ----- opening reinforcement
+    Case("opening_reinforcement", "补强筋规格不同", ("洞口两侧各设2Φ16补强钢筋。",), ("洞口两侧各设2Φ14补强钢筋。",),
+         "洞口补强钢筋", "", STATED_DIFFERENT),
+    Case("opening_reinforcement", "方案只写了板洞", ("墙、板洞口每边加设2Φ14补强钢筋。",), ("板洞口每边加设2Φ14补强钢筋。",),
+         "洞口补强钢筋", "", PLAN_COVERS_SUBSET),
+    Case("opening_reinforcement", "方案没写小洞口绕过", ("洞口尺寸不大于300mm时,钢筋绕过洞边,不得截断。",), ("洞口位置按图纸预留。",),
+         "小洞口钢筋绕过", "", NOT_MENTIONED),
+    Case("opening_reinforcement", "窗台梁配筋不当补强筋", ("洞口两侧各设2Φ16补强钢筋。",),
+         ("洞口两侧各设2Φ16补强钢筋。", "窗台梁位于洞口下方,纵筋为2Φ12。"), "洞口补强钢筋", "", STATED_SAME),
+    Case("opening_reinforcement", "洞边构造柱阈值一致", ("宽度不小于2.4m的门窗洞口两侧应设构造柱。",),
+         ("门窗洞口宽度不小于2.4m时,洞口两侧设构造柱。",), "洞边构造柱", "", STATED_SAME),
+    Case("opening_reinforcement", "补强筋距洞边一致", ("补强钢筋距洞边50mm设置。",), ("补强钢筋距洞边50mm设置,并伸过洞边锚固。",),
+         "补强筋距洞边", "", STATED_SAME),
+    # ----- seismic grade and the values that follow it
+    Case("seismic_values", "抗震等级不同", ("本工程框架抗震等级为二级。",), ("本工程框架抗震等级为三级。",),
+         "抗震等级", "", STATED_DIFFERENT),
+    Case("seismic_values", "方案没写设防烈度", ("本工程抗震设防烈度为7度。",), ("钢筋加工在加工棚内集中进行。",),
+         "抗震设防烈度", "", NOT_MENTIONED),
+    Case("seismic_values", "加密区长度不是三级的取值", ("本工程框架抗震等级为三级。",), ("框架梁箍筋加密区长度为2hb。",),
+         "箍筋加密区长度", "1.5hb", STATED_DIFFERENT),
+    Case("seismic_values", "设防类别一致", ("本工程抗震设防类别为丙类。",), ("本工程抗震设防类别为丙类,钢筋加工按规范执行。",),
+         "抗震设防类别", "", STATED_SAME),
+    Case("seismic_values", "一级时的取值不当本工程等级", ("本工程框架抗震等级为三级。",),
+         ("抗震等级为一级时,框架梁箍筋加密区长度取2hb且不小于500mm。", "本工程框架抗震等级为三级。"), "抗震等级", "", STATED_SAME),
+    Case("seismic_values", "实测强屈比一致",
+         ("抗震等级为一、二、三级的框架,纵向受力钢筋抗拉强度实测值与屈服强度实测值的比值不应小于1.25。",),
+         ("纵向受力钢筋的抗拉强度实测值与屈服强度实测值的比值不小于1.25。",), "抗震钢筋实测性能", "", STATED_SAME),
+    # ----- supports and locators, bound to a member
+    Case("bar_supports", "厚底板支架类型不同", ("厚度大于1m的底板上层钢筋采用角钢支架。",),
+         ("厚度大于1m的底板上层钢筋采用钢筋马凳支撑。",), "马凳与钢筋支架", "", STATED_DIFFERENT),
+    Case("bar_supports", "马凳间距偏大", ("马凳筋间距不大于1000mm。",), ("马凳筋间距为1500mm。",),
+         "马凳与钢筋支架", "间距", STATED_DIFFERENT),
+    Case("bar_supports", "马凳只写间距不说构件", ("楼板上层钢筋下设马凳筋,间距1000mm。",), ("马凳筋间距1000mm。",),
+         "马凳与钢筋支架", "间距", PLAN_SCOPE_UNBOUND),
+    Case("bar_supports", "方案没写梯子筋", ("剪力墙竖向钢筋设置梯子筋。",), ("钢筋绑扎完成后报监理验收。",),
+         "梯子筋", "", NOT_MENTIONED),
+    Case("bar_supports", "梯子筋一致", ("剪力墙竖向钢筋设置梯子筋。",), ("剪力墙竖向钢筋设置梯子筋,间距1500mm。",),
+         "梯子筋", "", STATED_SAME),
+    Case("bar_supports", "泵管铁马凳不算", ("楼板上层钢筋采用马凳筋支撑。",),
+         ("楼板上层钢筋采用马凳筋支撑。", "泵管下设铁马凳支撑。"), "马凳与钢筋支架", "", STATED_SAME),
+    Case("bar_supports", "马凳直径一致", ("马凳筋采用Φ12钢筋。",), ("马凳筋采用Φ12钢筋制作。",),
+         "马凳与钢筋支架", "Φ12", STATED_SAME),
+    # ----- rebar grades
+    Case("rebar_grade", "材料表少了E", ("框架梁纵向受力钢筋采用HRB400E钢筋。",), ("钢筋材料:HRB400、HPB300。",),
+         "钢筋牌号", "HRB400E", STATED_DIFFERENT),
+    Case("rebar_grade", "材料表缺HPB300", ("图中未注明的钢筋为HPB300。",), ("主要钢筋采用HRB400E。",),
+         "钢筋牌号", "HPB300", NOT_MENTIONED),
+    Case("rebar_grade", "方案没写牌号", ("吊环采用HPB300钢筋。",), ("钢筋进场后分类堆放。",),
+         "钢筋牌号", "HPB300", NOT_MENTIONED),
+    Case("rebar_grade", "材料表一致", ("框架梁纵向受力钢筋采用HRB400E钢筋。",), ("本工程钢筋采用HRB400E、HPB300。",),
+         "钢筋牌号", "HRB400E", STATED_SAME),
+    Case("rebar_grade", "加工规定写了牌号", ("箍筋采用HPB300钢筋。",), ("HPB300钢筋末端应作180°弯钩。",),
+         "钢筋牌号", "HPB300", STATED_SAME),
+    Case("rebar_grade", "旧称不碍材料表", ("图中未注明的钢筋为HPB300。",), ("钢筋材料:HRB400E、HPB300。", "Ⅰ级钢筋末端作180°弯钩。"),
+         "钢筋牌号", "HPB300", STATED_SAME),
+    # ----- concrete strength and impermeability
+    Case("concrete_grade", "柱墙强度不同", ("柱、墙混凝土强度等级为C40。",), ("柱、墙混凝土强度等级为C35。",),
+         "混凝土强度等级", "", STATED_DIFFERENT),
+    Case("concrete_grade", "方案没写抗渗", ("地下室外墙抗渗等级为P8。",), ("混凝土浇筑前清理模板内杂物。",),
+         "抗渗等级", "", NOT_MENTIONED),
+    Case("concrete_grade", "方案只写了基础", ("基础及地下室外墙混凝土强度等级为C35。",), ("基础混凝土强度等级为C35。",),
+         "混凝土强度等级", "", PLAN_COVERS_SUBSET),
+    Case("concrete_grade", "梁板一致", ("梁、板混凝土强度等级为C30。",), ("梁、板采用C30混凝土。",),
+         "混凝土强度等级", "", STATED_SAME),
+    Case("concrete_grade", "临时道路垫层不算", ("垫层混凝土强度等级为C15。",),
+         ("垫层采用C15混凝土。", "临时道路垫层采用C25混凝土。"), "混凝土强度等级", "", STATED_SAME),
+    Case("concrete_grade", "条件句的等级不算", ("梁、板混凝土强度等级为C30。",),
+         ("梁、板混凝土强度等级为C30。", "当梁、板混凝土强度等级不大于C25时,保护层厚度增加5mm。"), "混凝土强度等级", "", STATED_SAME),
+)
+
+
+def run_tool(parameters: dict, *, drawing=(), plan: bytes | None = None, reads=None, records=None) -> dict:
+    execute = make_requirements_against_plan_executor(
+        plan_inbox=MemoryPlanInbox([inbox_document(plan if plan is not None else plan_docx())]),
+        bound_index=GroundRows(records if records is not None else notes(*drawing)),
+        image_reads=reads if reads is not None else Reads(),
+    )
+    context = SimpleNamespace(scope=SCOPE, index=None, session_ref="s", action=None)
+    return execute({"inbox_entry_id": ENTRY_ID, **parameters}, context)
+
+
+def found(result: dict, facet: str, shown: str = "") -> dict:
+    matched = [item for item in result["data"]["items"] if item["facet"] == facet and shown in item["requirement"]]
+    if len(matched) != 1:
+        raise AssertionError(f"{len(matched)} items for {facet} {shown!r}: {listed(result)}")
+    return matched[0]
+
+
+def listed(result: dict) -> list[tuple]:
+    return [(item["facet"], item["requirement"], item["scope"], item["verdict"], item["note"])
+            for item in result.get("data", {}).get("items", ())]
+
+
+class RequirementsAgainstPlanTests(unittest.TestCase):
+    def test_each_topic_reports_and_holds_back(self) -> None:
+        for topic in TOPICS:
+            cases = [case for case in CASES if case.topic == topic]
+            self.assertGreaterEqual(sum(case.verdict in REPORTED for case in cases), 3, topic)
+            self.assertGreaterEqual(sum(case.verdict == STATED_SAME for case in cases), 3, topic)
+        for case in CASES:
+            with self.subTest(topic=case.topic, case=case.name):
+                result = run_tool({"topic": case.topic}, drawing=case.drawing, plan=plan_docx(*case.plan))
+                self.assertEqual(result["status"], "ok", result)
+                item = found(result, case.facet, case.shown)
+                self.assertEqual(item["verdict"], case.verdict, listed(result))
+                self.assertEqual(item.get("record_as"), RECORD_AS.get(case.verdict))
+                self.assertEqual(item["evidence"][0]["drawing_id"], "01/20")
+                self.assertEqual(item["evidence"][0]["fact_refs"], [record_id(1)])
+                if case.verdict not in (NOT_MENTIONED,):
+                    self.assertTrue(item["plan"][0]["quote"] and item["plan"][0]["section_path"], item)
+
+    def test_plan_card_quotes_the_clause_and_the_section(self) -> None:
+        result = run_tool(
+            {"topic": "concrete_grade"}, drawing=("柱、墙混凝土强度等级为C40。",), plan=plan_docx("柱、墙混凝土强度等级为C35。"),
+        )
+        card = found(result, "混凝土强度等级")["plan"][0]
+        self.assertEqual((card["said"], card["tie"], card["source"]), ("C35", "exact", "body"))
+        self.assertIn("柱、墙混凝土强度等级为C35", card["quote"])
+        self.assertEqual((card["section_path"], card["section"]), ("1.1", "1.1一般规定"))
+        self.assertEqual(result["refs"]["facts"], [record_id(1)])
+
+    def test_seismic_grade_gives_the_beam_end_length(self) -> None:
+        result = run_tool({"topic": "seismic_values"}, drawing=("本工程框架抗震等级为三级。",), plan=plan_docx())
+        lengths = [item for item in result["data"]["items"] if item["facet"] == "箍筋加密区长度"]
+        self.assertEqual(sorted(item["requirement"] for item in lengths), ["1.5hb", "≥500mm"])
+        for item in lengths:
+            self.assertEqual(item["verdict"], NOT_MENTIONED)
+            self.assertIn("GB 50011", item["basis"])
+            self.assertEqual(item["evidence"][0]["fact_refs"], [record_id(1)])
+        self.assertTrue(any("basis" in warning for warning in result["warnings"]))
+        stated = run_tool(
+            {"topic": "seismic_values"}, drawing=("本工程框架抗震等级为三级。", "框架梁箍筋加密区长度为2hb。"), plan=plan_docx(),
+        )
+        self.assertFalse(any(item.get("basis") for item in stated["data"]["items"]), listed(stated))
+        other_grades = run_tool(
+            {"topic": "seismic_values"}, drawing=("本工程框架抗震等级为三级。",),
+            plan=plan_docx("抗震等级为一级时,框架梁箍筋加密区长度取2hb且不小于600mm。"),
+        )
+        for item in other_grades["data"]["items"]:
+            self.assertNotEqual(item["verdict"], STATED_DIFFERENT, listed(other_grades))
+        matching = run_tool(
+            {"topic": "seismic_values"}, drawing=("本工程框架抗震等级为三级。",),
+            plan=plan_docx("抗震等级为二~四级时,框架梁箍筋加密区长度取1.5hb且不小于500mm。"),
+        )
+        self.assertEqual({found(matching, "箍筋加密区长度", shown)["verdict"] for shown in ("1.5hb", "500")}, {STATED_SAME})
+
+    def test_diameter_and_condition_scopes_are_not_compared_across(self) -> None:
+        result = run_tool(
+            {"topic": "rebar_connection"}, drawing=("直径不小于22mm的纵向钢筋采用机械连接。",),
+            plan=plan_docx("直径小于22mm的纵向钢筋采用绑扎搭接。"),
+        )
+        self.assertNotEqual(found(result, "连接方式")["verdict"], STATED_DIFFERENT, listed(result))
+        wall = run_tool(
+            {"topic": "concrete_cover"}, drawing=("地下室外墙迎水面钢筋保护层厚度为50mm。",),
+            plan=plan_docx("地下室外墙背水面钢筋保护层厚度为20mm。"),
+        )
+        self.assertNotEqual(found(wall, "保护层厚度")["verdict"], STATED_DIFFERENT, listed(wall))
+
+    def test_drawing_values_that_disagree_need_review(self) -> None:
+        records = [note(1, "梁的混凝土保护层厚度为25mm。"), note(2, "梁的混凝土保护层厚度为20mm。", "D2")]
+        result = run_tool({"topic": "concrete_cover"}, records=records, plan=plan_docx("梁的保护层厚度为20mm。"))
+        verdicts = {item["verdict"] for item in result["data"]["items"]}
+        self.assertEqual(verdicts, {NEEDS_REVIEW}, listed(result))
+
+    def test_picture_transcript_and_transcripts_off(self) -> None:
+        table = stored_table((("构件", "保护层厚度(mm)"), ("梁", "25"), ("板", "15")))
+        drawing = ("梁的混凝土保护层厚度为25mm。", "板的混凝土保护层厚度为15mm。")
+        plan = plan_docx(picture=True)
+        shown = run_tool({"topic": "concrete_cover"}, drawing=drawing, plan=plan, reads=Reads(table))
+        for shown_value in ("25mm", "15mm"):
+            item = found(shown, "保护层厚度", shown_value)
+            self.assertEqual(item["verdict"], STATED_SAME, listed(shown))
+            self.assertEqual((item["plan"][0]["source"], item["plan"][0]["label"]), ("image_transcript", TRANSCRIPT_LABEL))
+        self.assertTrue(any(TRANSCRIPT_LABEL in warning for warning in shown["warnings"]))
+        off = run_tool({"topic": "concrete_cover"}, drawing=drawing, plan=plan, reads=Reads(table, off="未开启"))
+        self.assertEqual({item["verdict"] for item in off["data"]["items"]}, {NOT_MENTIONED}, listed(off))
+        self.assertTrue(any("转写未开启" in warning for warning in off["warnings"]), off["warnings"])
+
+    def test_no_drawing_requirement(self) -> None:
+        result = run_tool({"topic": "opening_reinforcement"}, drawing=("梁的混凝土保护层厚度为25mm。",))
+        self.assertEqual((result["status"], result["data"]["items"]), ("ok", []))
+        self.assertIn("已提取的图纸事实里没有这类要求", result["summary"])
+
+    def test_paging(self) -> None:
+        drawing = ("梁的混凝土保护层厚度为25mm。", "柱的混凝土保护层厚度为30mm。", "板的混凝土保护层厚度为15mm。")
+        first = run_tool({"topic": "concrete_cover", "limit": 2}, drawing=drawing)
+        self.assertEqual((first["status"], first["counts"]["returned"], first["data"]["next_offset"]), ("truncated", 2, 2))
+        rest = run_tool({"topic": "concrete_cover", "offset": 2}, drawing=drawing)
+        self.assertEqual((rest["status"], rest["counts"]["returned"], rest["data"].get("next_offset")), ("ok", 1, None))
+        self.assertEqual(rest["data"]["items"][0]["item"], 3)
+        seen = [item["requirement"] for item in first["data"]["items"] + rest["data"]["items"]]
+        self.assertEqual(sorted(seen), ["15mm", "25mm", "30mm"])
+
+    def test_budget_drops_sayings_then_items(self) -> None:
+        drawing = ("梁的混凝土保护层厚度为25mm。", "柱的混凝土保护层厚度为30mm。", "板的混凝土保护层厚度为15mm。")
+        plan = plan_docx(*(f"{member}的保护层厚度为{value}mm,第{n}遍复述。" for n in range(1, 4)
+                           for member, value in (("梁", 25), ("柱", 30), ("板", 15))))
+        whole = run_tool({"topic": "concrete_cover"}, drawing=drawing, plan=plan)
+        self.assertEqual((whole["status"], whole["counts"]["returned"]), ("ok", 3))
+        self.assertLessEqual(host_rendered_bytes(whole), requirement_plan_tools.RESPONSE_BUDGET)
+        self.assertEqual({len(item["plan"]) for item in whole["data"]["items"]}, {3})
+        one = run_tool({"topic": "concrete_cover", "limit": 1}, drawing=drawing, plan=plan)
+        budget = host_rendered_bytes(one) + 200
+        with mock.patch.object(requirement_plan_tools, "RESPONSE_BUDGET", budget):
+            cut = run_tool({"topic": "concrete_cover"}, drawing=drawing, plan=plan)
+        self.assertEqual(cut["status"], "truncated")
+        self.assertLess(cut["counts"]["returned"], 3)
+        self.assertEqual(cut["data"]["next_offset"], cut["counts"]["returned"])
+        self.assertEqual({len(item["plan"]) for item in cut["data"]["items"]}, {1})
+        self.assertLessEqual(host_rendered_bytes(cut), budget)
+
+    def test_input_checks(self) -> None:
+        for parameters in ({}, {"topic": "weather"}, {"topic": "concrete_cover", "mark": "KZ1"},
+                           {"topic": "concrete_cover", "offset": -1}, {"topic": "concrete_cover", "limit": 0}):
+            self.assertEqual(run_tool(parameters)["error"]["code"], "invalid_args", parameters)
+        unknown = make_requirements_against_plan_executor(
+            plan_inbox=MemoryPlanInbox([]), bound_index=GroundRows([]), image_reads=Reads(),
+        )({"inbox_entry_id": ENTRY_ID, "topic": "concrete_cover"}, None)
+        self.assertEqual(unknown["error"]["code"], "not_found")
+        no_index = make_requirements_against_plan_executor(
+            plan_inbox=MemoryPlanInbox([inbox_document(plan_docx())]), image_reads=Reads(),
+        )({"inbox_entry_id": ENTRY_ID, "topic": "concrete_cover"}, SimpleNamespace(scope=SCOPE, index=None))
+        self.assertEqual(no_index["error"]["code"], "precondition_missing")
+
+    def test_registered_read_only_with_hints(self) -> None:
+        (spec,) = [spec for spec, _disposition, _enabled in _catalog_specs()
+                   if spec.capability_id == REQUIREMENTS_AGAINST_PLAN_ID]
+        self.assertTrue(spec.read_only and spec.deterministic)
+        self.assertEqual(spec.input_schema["properties"]["topic"]["enum"], list(TOPICS))
+        resolved, executor = build_capability_registry(None).resolve(REQUIREMENTS_AGAINST_PLAN_ID, "1.0.0")
+        self.assertEqual(resolved.capability_id, REQUIREMENTS_AGAINST_PLAN_ID)
+        self.assertTrue(getattr(executor, "read_only", False))
+        constitution = json.loads((REPO_ROOT / "cdm_ir" / "skills" / "specs" / "constitution.grounded.json").read_text("utf-8"))
+        self.assertIn(REQUIREMENTS_AGAINST_PLAN_ID, json.dumps(constitution, ensure_ascii=False))
+        dsh = (REPO_ROOT / "desktop" / "dsh" / "plugins" / "cad-tools" / "src" / "catalog.ts").read_text("utf-8")
+        self.assertIn(f"'{REQUIREMENTS_AGAINST_PLAN_ID}'", dsh)
+        renderer = (REPO_ROOT / "desktop" / "renderer" / "src" / "chat-dsh" / "envelopeView.ts").read_text("utf-8")
+        self.assertIn(f'"{REQUIREMENTS_AGAINST_PLAN_ID}": "图纸要求对方案"', renderer)
+        hint = load_l2_hint(REQUIREMENTS_AGAINST_PLAN_ID)
+        self.assertIn("# do_not", hint)
+        for phrase in ("plan_scope_unbound", "scope_mismatch", "plan_covers_subset", "图片转写·待核对", "不直接记冲突", "basis"):
+            self.assertIn(phrase, hint)
+        flow = load_l2_hint("review.full_plan_against_drawings").split("# do_not", 1)[0]
+        drawing_to_plan = flow[flow.index("\n3) "):flow.index("\n4) ")]
+        self.assertIn("review.requirements_against_plan", drawing_to_plan)
+        self.assertIn("plan_scope_unbound 记 scope_mismatch", drawing_to_plan)
+        record = load_l2_hint("review.findings.record")
+        self.assertIn("review.requirements_against_plan 的结论按其 record_as 记", record)
+
+
+if __name__ == "__main__":
+    unittest.main()

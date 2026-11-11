@@ -1531,6 +1531,7 @@ const TOOL_TITLES: Readonly<Record<string, string>> = {
   "review.full_plan_against_drawings": "全方案对图审查",
   "review.drawing_evidence_for_plan": "方案相关图纸证据",
   "review.member_against_plan": "构件参数对方案",
+  "review.requirements_against_plan": "图纸要求对方案",
   "review.findings.record": "记录审查问题",
   "review.findings.list": "审查问题列表",
   "ui.catalog.documents": "已上传资料",
