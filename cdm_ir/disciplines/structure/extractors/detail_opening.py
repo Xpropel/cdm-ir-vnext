@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .contracts import make_coverage
+from .general_rules import comma_part_bounds
 
 from ._p1_common import (
     decimal,
@@ -22,6 +23,7 @@ from ._p1_common import (
     infer_scope,
     iter_records,
     local_clause,
+    local_clause_bounds,
     record_source_refs,
     record_text,
     same_local_clause,
@@ -39,7 +41,10 @@ MANIFEST = {
     "consumes": ("documents", "table_extractor", "annotation_extractor"),
     "emits": "structure_detail_relationship_candidate",
     "emits_artifact": "detail_opening_candidates",
-    "code_paths": ("cdm_ir/disciplines/structure/extractors/detail_opening.py",),
+    "code_paths": (
+        "cdm_ir/disciplines/structure/extractors/detail_opening.py",
+        "cdm_ir/disciplines/structure/extractors/general_rules.py",
+    ),
     "overlay": None,
     "in_default_pipeline": False,
     "frozen_if_discipline": (),
@@ -136,6 +141,15 @@ _EMBEDDED_ANCHOR_RE = re.compile(
     r"(?:预埋件|预埋钢板|锚筋|预埋锚栓)[^，。；;]{0,30}?"
     r"(?P<count>\d{1,3})\s*(?:%%13[12]|[ΦφØ])\s*(?P<diameter>\d{1,3}(?:\.\d+)?)"
 )
+_MEMBER_WORDS: tuple[tuple[str, str], ...] = (
+    ("梁", "beam"),
+    ("板", "slab"),
+    ("柱", "column"),
+    ("墙", "wall"),
+    ("基础", "foundation"),
+    ("楼梯", "stair"),
+)
+JOINED_UNCERTAIN = "joined_clause_association_uncertain"
 
 
 def extract_detail_opening_facts(
@@ -205,7 +219,8 @@ def _reference_candidates(
     results: list[dict[str, Any]] = []
     for match in _REFERENCE_RE.finditer(text):
         context = local_clause(text, match.start(), match.end())
-        subject_value = _subject_from_text(context)
+        member_text, unresolved = _member_text(record, text, match.start(), match.end())
+        subject_value = _subject_from_text(member_text)
         target = re.sub(r"\s+", "", match.group("target")).replace("－", "-")
         results.append(
             fact_candidate(
@@ -222,7 +237,8 @@ def _reference_candidates(
                 match=match,
                 scope=scope,
                 conditions=conditions,
-                confidence=_confidence(record, False, base=0.96),
+                confidence=_confidence(record, bool(unresolved), base=0.96),
+                unresolved=unresolved,
                 context=context,
             )
         )
@@ -242,7 +258,8 @@ def _opening_candidates(
     for mark_match in mark_matches:
         mark = _normalise_mark(mark_match.group("mark"))
         context = local_clause(text, mark_match.start(), mark_match.end())
-        object_class = _opening_class(context)
+        member_text, unresolved = _member_text(record, text, mark_match.start(), mark_match.end())
+        object_class = _opening_class(member_text)
         results.append(
             fact_candidate(
                 record,
@@ -255,7 +272,8 @@ def _opening_candidates(
                 match=mark_match,
                 scope=scope,
                 conditions=conditions,
-                confidence=_confidence(record, False, base=0.98),
+                confidence=_confidence(record, bool(unresolved), base=0.98),
+                unresolved=unresolved,
                 context=context,
             )
         )
@@ -265,7 +283,9 @@ def _opening_candidates(
         mark, unresolved = _bound_opening_mark(
             mark_matches, text, match.start(), match.end()
         )
-        object_class = _opening_class(context)
+        member_text, member_unresolved = _member_text(record, text, match.start(), match.end())
+        unresolved = [*unresolved, *member_unresolved]
+        object_class = _opening_class(member_text)
         results.append(
             fact_candidate(
                 record,
@@ -303,7 +323,8 @@ def _opening_candidates(
         mark, mark_unresolved = _bound_opening_mark(
             mark_matches, text, match.start(), match.end()
         )
-        object_class = _opening_class(context)
+        member_text, member_unresolved = _member_text(record, text, match.start(), match.end())
+        object_class = _opening_class(member_text)
         parsed = {
             "count": int(match.group("count")),
             "diameter_mm": decimal(match.group("diameter")),
@@ -311,7 +332,7 @@ def _opening_candidates(
             "distribution": "each_side" if match.group("each") or "每边" in match.group(0) else None,
             "layers": _opening_layers(match.group(0)),
         }
-        unresolved: list[dict[str, str]] = list(mark_unresolved)
+        unresolved: list[dict[str, str] | str] = [*mark_unresolved, *member_unresolved]
         if parsed["distribution"] is None:
             unresolved.append({"field": "value.distribution", "reason": "distribution_not_explicit"})
         if not parsed["layers"]:
@@ -338,7 +359,8 @@ def _opening_candidates(
         match = _OPENING_RE.search(text)
         assert match is not None
         context = local_clause(text, match.start(), match.end())
-        object_class = _opening_class(context)
+        member_text, member_unresolved = _member_text(record, text, match.start(), match.end())
+        object_class = _opening_class(member_text)
         results.append(
             fact_candidate(
                 record,
@@ -353,7 +375,8 @@ def _opening_candidates(
                 conditions=conditions,
                 confidence=_confidence(record, True, base=0.85),
                 unresolved=[
-                    {"field": "subject.object_mark", "reason": "opening_mark_not_explicit_in_source"}
+                    {"field": "subject.object_mark", "reason": "opening_mark_not_explicit_in_source"},
+                    *member_unresolved,
                 ],
                 context=context,
             )
@@ -692,17 +715,47 @@ def _subject_from_text(text: str) -> dict[str, Any]:
         return subject("construction_joint")
     if _EMBEDDED_RE.search(text):
         return subject(_embedded_type(_EMBEDDED_RE.search(text).group(0)))  # type: ignore[union-attr]
-    for raw, normalized in (
-        ("梁", "beam"),
-        ("板", "slab"),
-        ("柱", "column"),
-        ("墙", "wall"),
-        ("基础", "foundation"),
-        ("楼梯", "stair"),
-    ):
+    for raw, normalized in _MEMBER_WORDS:
         if raw in text:
             return subject(normalized, raw=raw)
     return subject("structural_detail")
+
+
+def _member_text(record: Mapping[str, Any], text: str, start: int, end: int) -> tuple[str, list[str]]:
+    """The text the member of the hit ``text[start:end]`` is read from, and why that reading is uncertain.
+
+    A sentence ``note_layout`` joined over lines can name several members, and the first by priority is not the
+    hit's: there the member comes from the hit's own comma-delimited part, or from the sentence where the part
+    names none and the sentence one. A part naming several, a sentence naming several around a part that names
+    none, or a comma just after another member word (``墙,板上预留洞`` lists members) leave it unresolved."""
+
+    sentence = local_clause(text, start, end)
+    if not _joined_record(record):
+        return sentence, []
+    left, right = local_clause_bounds(text, start, end)
+    clause = text[left:right]
+    part_left, part_right = comma_part_bounds(clause, start - left, end - left)
+    part = clause[part_left:part_right]
+    part_kinds = _member_kinds(part)
+    before = clause[: max(0, part_left - 1)].rstrip()
+    listed = {kind for raw, kind in _MEMBER_WORDS if before.endswith(raw)}
+    if len(part_kinds) == 1 and listed <= part_kinds:
+        return part, []
+    if not part_kinds and len(_member_kinds(clause)) <= 1:
+        return sentence, []
+    return (part if part_kinds else sentence), [JOINED_UNCERTAIN]
+
+
+def _member_kinds(text: str) -> set[str]:
+    return {kind for raw, kind in _MEMBER_WORDS if raw in text}
+
+
+def _joined_record(record: Mapping[str, Any]) -> bool:
+    handles = record.get("handles")
+    return (
+        record.get("source_kind") in {"joined_annotation", "table_footer"}
+        and isinstance(handles, (list, tuple)) and len(handles) > 1
+    )
 
 
 def _opening_class(text: str) -> str:

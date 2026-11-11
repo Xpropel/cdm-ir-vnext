@@ -3,6 +3,15 @@
 覆盖混凝土强度、抗渗等级、环境类别、保护层、外加剂和防水混凝土。
 本模块只解析输入文本中明确出现的声明；没有构件或范围时以
 ``unresolved`` 显式保留，不用当前测试图纸补值。
+
+说明页表格的单元格记录（带 ``table_context``，由 ``note_layout`` 按表格线
+归行归列）走表格通道：强度、抗渗、保护层只从本格文字取值，表名与列头
+只作为判断依据，表头里的等级从不当作取值；主体先看本格文字，再看行头，
+行头认不出构件时保留原文并标为未解出。一格里同一属性有两个以上的值、
+而本格没有逐值点名不同构件时，这些值都标为未解出。
+
+值带面别（迎水面、迎土面、内侧……；表格看表名、行头、列头与本格，正文看
+值所在的逗号分句）时只属于构件的那一面；结构化范围还没有面别，标为未解出。
 """
 
 from __future__ import annotations
@@ -12,6 +21,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .contracts import make_coverage
+from .general_rules import FACE_QUALIFIER_RE, FACE_QUALIFIER_REASON
 
 from ._p1_common import (
     decimal,
@@ -40,6 +50,7 @@ MANIFEST = {
     "emits_artifact": "concrete_durability_candidates",
     "code_paths": (
         "cdm_ir/disciplines/structure/extractors/concrete_durability.py",
+        "cdm_ir/disciplines/structure/extractors/general_rules.py",
     ),
     "overlay": None,
     "in_default_pipeline": False,
@@ -89,6 +100,14 @@ _ADMIXTURE_NAMED_RE = re.compile(
     r"(?P<name>[^，。；;]{1,32}?)(?=$|，|。|；|;)"
 )
 _WATERPROOF_CONCRETE_RE = re.compile(r"(?:采用|使用|应为|均为|为)?\s*防水混凝土")
+_TABLE_STRENGTH_CUE_RE = re.compile(r"强度等级|混凝土|砼")
+_TABLE_NOT_CONCRETE_RE = re.compile(r"砌体|砂浆|砖|砌块|钢筋|焊")
+_TABLE_COVER_VALUE_RE = re.compile(r"(?P<value>\d{1,3}(?:\.\d+)?)\s*(?P<unit>mm|毫米)?")
+# 保护层表格的裸数按毫米读（与正文保护层同一约定）；超出此范围的数不当保护层。
+TABLE_COVER_RANGE_MM = (10.0, 100.0)
+_ROW_ITEM_SPLIT_RE = re.compile(r"[,，、/;；]|及|和|与")
+# ``%%P0``、``%%C12`` 是 CAD 的 ±、直径转义，不是等级；按原长遮住后再匹配，位置不变。
+_CAD_ESCAPE_RE = re.compile(r"%%[A-Za-z]")
 
 _SUBJECT_TERMS: tuple[tuple[str, str], ...] = (
     ("地下室外墙", "basement_wall"),
@@ -124,13 +143,82 @@ def extract_concrete_durability_facts(
             continue
         scope = infer_scope(text)
         conditions = infer_conditions(text)
-        candidates.extend(_strength_candidates(record, text, scope, conditions))
-        candidates.extend(_impermeability_candidates(record, text, scope, conditions))
-        candidates.extend(_environment_candidates(record, text, scope, conditions))
-        candidates.extend(_cover_candidates(record, text, scope, conditions))
-        candidates.extend(_admixture_candidates(record, text, scope, conditions))
-        candidates.extend(_waterproof_candidates(record, text, scope, conditions))
+        table = record.get("table_context")
+        found: list[dict[str, Any]] = []
+        if isinstance(table, Mapping):
+            found.extend(_table_cell_candidates(record, text, table))
+        else:
+            found.extend(_strength_candidates(record, text, scope, conditions))
+            found.extend(_impermeability_candidates(record, text, scope, conditions))
+        found.extend(_environment_candidates(record, text, scope, conditions))
+        if not isinstance(table, Mapping):
+            found.extend(_cover_candidates(record, text, scope, conditions))
+        found.extend(_admixture_candidates(record, text, scope, conditions))
+        found.extend(_waterproof_candidates(record, text, scope, conditions))
+        if isinstance(table, Mapping):
+            if _table_face_qualified(table, text):
+                for candidate in found:
+                    _add_reason(candidate, FACE_QUALIFIER_REASON)
+        else:
+            _flag_face_qualifiers(text, found)
+        if _joined_record(record):
+            _flag_joined_operators(text, found)
+        candidates.extend(found)
     return dedupe_candidates(candidates)
+
+
+def _flag_face_qualifiers(text: str, candidates: list[dict[str, Any]]) -> None:
+    for candidate in candidates:
+        span = (candidate.get("source") or {}).get("locator", {}).get("span")
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            continue
+        if FACE_QUALIFIER_RE.search(_clause_at(text, int(span[0]), int(span[1]))):
+            _add_reason(candidate, FACE_QUALIFIER_REASON)
+
+
+def _table_face_qualified(table: Mapping[str, Any], text: str) -> bool:
+    labels = [
+        str(item)
+        for pair in table.get("row_labels") or ()
+        if isinstance(pair, (list, tuple))
+        for item in pair
+    ]
+    parts = [
+        str(table.get("caption") or ""),
+        *(str(item) for item in table.get("row_headers") or ()),
+        *(str(item) for item in table.get("column_headers") or ()),
+        *labels,
+        text,
+    ]
+    return any(FACE_QUALIFIER_RE.search(part) for part in parts)
+
+
+def _add_reason(candidate: dict[str, Any], reason: str) -> None:
+    if reason not in candidate["unresolved"]:
+        candidate["unresolved"].append(reason)
+
+
+def _joined_record(record: Mapping[str, Any]) -> bool:
+    """A sentence ``note_layout`` read over several drawn texts."""
+
+    handles = record.get("handles")
+    return (
+        record.get("source_kind") in {"joined_annotation", "table_footer"}
+        and isinstance(handles, (list, tuple)) and len(handles) > 1
+    )
+
+
+def _flag_joined_operators(text: str, candidates: list[dict[str, Any]]) -> None:
+    """In a sentence joined over lines, an operator read from the whole sentence must be the one the value's own
+    comma-delimited part gives (a 不应低于 on cement grade is not the admixture's), else it is left unresolved."""
+
+    for candidate in candidates:
+        span = (candidate.get("source") or {}).get("locator", {}).get("span")
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            continue
+        start, end = int(span[0]), int(span[1])
+        if infer_operator(_clause_at(text, start, end)) != infer_operator(local_clause(text, start, end)):
+            _add_reason(candidate, "joined_clause_association_uncertain")
 
 
 def extract(
@@ -409,6 +497,208 @@ def _waterproof_candidates(
             )
         )
     return results
+
+
+def _table_cell_candidates(
+    record: Mapping[str, Any],
+    text: str,
+    table: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """说明页表格的一个单元格：值只取本格文字，表名与列头只作依据。
+
+    候选的原文是整行上下文（表名 | 行头 | 列头: 本格），命中位置落在末尾的本格文字上。
+    """
+
+    context = str(table.get("context") or "")
+    if not text or not context.endswith(text):
+        return []
+    offset = len(context) - len(text)
+    shown = {**record, "raw_text": context, "text": context}
+    column_headers = [str(item) for item in table.get("column_headers") or ()]
+    cue = _compact(" ".join([str(table.get("caption") or ""), *column_headers]))
+    header_cue = _compact(" ".join(column_headers))
+    row_headers = [str(item) for item in table.get("row_headers") or () if str(item).strip()]
+    environment = _row_environment(table.get("row_labels"))
+    scope = {"environment": environment} if environment else None
+    results: list[dict[str, Any]] = []
+
+    masked = _CAD_ESCAPE_RE.sub(lambda item: "%%" + "_" * (len(item.group(0)) - 2), text)
+    concrete_table = bool(_TABLE_STRENGTH_CUE_RE.search(cue)) and not _TABLE_NOT_CONCRETE_RE.search(cue)
+    named: list[tuple[dict[str, Any], bool]] = []
+    for match in _CONCRETE_STRENGTH_RE.finditer(masked):
+        clause = _grade_context(masked, match, _CONCRETE_STRENGTH_RE)
+        if not (concrete_table or re.search(r"混凝土|砼", clause)):
+            continue
+        shifted = _shifted(_CONCRETE_STRENGTH_RE, context, offset, match)
+        if shifted is None:
+            continue
+        subject_value, unresolved = _table_subject(clause, row_headers)
+        results.append(
+            fact_candidate(
+                shown,
+                domain="concrete_durability",
+                fact_kind="property_fact",
+                subject_value=subject_value,
+                property_name="concrete_strength_grade",
+                operator=_table_operator(local_clause(masked, match.start(), match.end()), header_cue),
+                value_value=value(match.group(0).upper(), f"C{int(match.group('grade'))}"),
+                match=shifted,
+                scope=scope,
+                confidence=_confidence(record, unresolved, base=0.96),
+                unresolved=unresolved,
+                context=context,
+            )
+        )
+        named.append((results[-1], _names_member(clause)))
+
+    impermeability_table = "抗渗" in cue
+    for match in _IMPERMEABILITY_RE.finditer(masked):
+        clause = _grade_context(masked, match, _IMPERMEABILITY_RE)
+        if not (impermeability_table or re.search(r"抗渗|防水混凝土|防水砼", clause)):
+            continue
+        shifted = _shifted(_IMPERMEABILITY_RE, context, offset, match)
+        if shifted is None:
+            continue
+        subject_value, unresolved = _table_subject(clause, row_headers)
+        results.append(
+            fact_candidate(
+                shown,
+                domain="concrete_durability",
+                fact_kind="property_fact",
+                subject_value=subject_value,
+                property_name="impermeability_grade",
+                operator=_table_operator(local_clause(masked, match.start(), match.end()), header_cue),
+                value_value=value(match.group(0).upper(), f"P{int(match.group('grade'))}"),
+                match=shifted,
+                scope=scope,
+                confidence=_confidence(record, unresolved, base=0.97),
+                unresolved=unresolved,
+                context=context,
+            )
+        )
+        named.append((results[-1], _names_member(clause)))
+    _flag_unaligned_grades(named)
+
+    cover = _TABLE_COVER_VALUE_RE.fullmatch(text)
+    if (
+        cover is not None and "保护层" in cue
+        and TABLE_COVER_RANGE_MM[0] <= float(cover.group("value")) <= TABLE_COVER_RANGE_MM[1]
+    ):
+        shifted = _shifted(_TABLE_COVER_VALUE_RE, context, offset, cover)
+        if shifted is not None:
+            subject_value, unresolved = _row_subject(row_headers)
+            results.append(
+                fact_candidate(
+                    shown,
+                    domain="concrete_durability",
+                    fact_kind="property_fact",
+                    subject_value=subject_value,
+                    property_name="nominal_concrete_cover",
+                    operator=_table_operator(text, header_cue),
+                    value_value=value(cover.group("value"), decimal(cover.group("value")), unit="mm"),
+                    match=shifted,
+                    scope=scope,
+                    confidence=_confidence(record, unresolved, base=0.95),
+                    unresolved=unresolved,
+                    context=context,
+                )
+            )
+    return results
+
+
+def _shifted(
+    regex: re.Pattern[str], context: str, offset: int, match: re.Match[str],
+) -> re.Match[str] | None:
+    shifted = regex.match(context, offset + match.start())
+    if shifted is None or shifted.end() != offset + match.end():
+        return None
+    return shifted
+
+
+def _table_operator(clause: str, header_cue: str) -> str:
+    operator = infer_operator(clause)
+    if operator != "eq":
+        return operator
+    if re.search(r"最低|最小", header_cue):
+        return "min"
+    if re.search(r"最高|最大", header_cue):
+        return "max"
+    return operator
+
+
+def _table_subject(
+    clause: str, row_headers: list[str],
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    if _names_member(clause):
+        return _subject_from_context(clause)
+    return _row_subject(row_headers)
+
+
+def _names_member(clause: str) -> bool:
+    return any(raw in clause for raw, _kind in _SUBJECT_TERMS)
+
+
+def _flag_unaligned_grades(named: list[tuple[dict[str, Any], bool]]) -> None:
+    """一格里同一属性的两个以上等级（``C30/C35``、``C30(C25)``、``C25~C30``）只有在本格逐个点名
+    不同构件时（``柱、剪力墙C40,梁板C35``）才各归其主；否则哪个都不归。"""
+
+    by_property: dict[str, list[tuple[dict[str, Any], bool]]] = {}
+    for candidate, member_named in named:
+        by_property.setdefault(str(candidate["property"]), []).append((candidate, member_named))
+    for items in by_property.values():
+        if len(items) < 2:
+            continue
+        subjects = [
+            (item["subject"].get("object_class"), item["subject"].get("object_mark")) for item, _named in items
+        ]
+        if all(member_named for _item, member_named in items) and len(set(subjects)) == len(subjects):
+            continue
+        for item, _named in items:
+            _add_reason(item, "multiple_values_require_subject_alignment")
+
+
+def _row_subject(row_headers: list[str]) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """最内层行头逐项读构件：每项须以构件名开头且余下部分不再含构件名，否则保留原文、不猜类别。"""
+
+    if not row_headers:
+        return (
+            subject("structural_member"),
+            [{"field": "subject.scope", "reason": "member_not_explicit_in_source"}],
+        )
+    header = row_headers[-1].strip()
+    items = [item.strip() for item in _ROW_ITEM_SPLIT_RE.split(header) if item.strip()]
+    terms: list[tuple[str, str]] = []
+    partial = False
+    for item in items:
+        term = next((pair for pair in _SUBJECT_TERMS if item.startswith(pair[0])), None)
+        rest = item[len(term[0]) :] if term else ""
+        if term is None or any(raw in rest for raw, _kind in _SUBJECT_TERMS):
+            return (
+                subject("structural_member", raw=header),
+                [{"field": "subject.object_class", "reason": "row_header_member_not_recognised"}],
+            )
+        terms.append(term)
+        partial = partial or "等" in rest
+    unresolved = (
+        [{"field": "subject.scope", "reason": "row_header_lists_more_members"}] if partial else []
+    )
+    return _subject_for_terms(terms), unresolved
+
+
+def _row_environment(row_labels: Any) -> str | None:
+    if not isinstance(row_labels, (list, tuple)):
+        return None
+    grades = {
+        _normalise_environment_grade(str(pair[1]))
+        for pair in row_labels
+        if isinstance(pair, (list, tuple)) and len(pair) == 2
+        and "环境" in _compact(str(pair[0])) and str(pair[1]).strip()
+    }
+    return grades.pop() if len(grades) == 1 else None
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", text)
 
 
 def _subject_from_context(

@@ -37,6 +37,17 @@ class Component:
     description: str
 
 
+# Units that read drawing notes and notes-page tables as laid out on the sheet go through note_layout;
+# fingerprints hash only declared code, so they list note_layout and what it loads.
+_NOTE_READING_PATHS = (
+    "disciplines/structure/extractors/note_layout.py",
+    "spatial/text_layout.py",
+    "disciplines/structure/extractors/readers/entities.py",
+    "disciplines/structure/extractors/readers/subviews.py",
+    "capabilities/sheet_entities.py",
+)
+
+
 def _unit_from_manifest(manifest: object) -> PipelineUnit:
     """从 ExtractorManifest 生成执行单元。embedded 不进默认全量链，以免改 --from。"""
 
@@ -80,16 +91,16 @@ def _structure_specialist_units() -> list[PipelineUnit]:
     bridge = "disciplines/structure/extractors/specialist_projection.py"
     for extractor_id in STRUCTURE_SPECIALIST_EXTRACTOR_IDS:
         manifest = get_manifest(extractor_id)
-        paths = tuple(dict.fromkeys((bridge, *pipeline_code_paths(manifest.code_paths))))
+        paths = tuple(dict.fromkeys((bridge, *_NOTE_READING_PATHS, *pipeline_code_paths(manifest.code_paths))))
         units.append(
             PipelineUnit(
                 id=extractor_id,
                 title=manifest.title,
                 group="specialist_extractor",
-                depends_on=("L2_document_graph",),
+                depends_on=("L2_document_graph", "presenter_view"),
                 invalidates=(),
                 code_paths=paths,
-                input_keys=("documents",),
+                input_keys=("documents", "presenter_view"),
                 output_keys=("components",),
                 param_keys=(),
                 in_default_pipeline=False,
@@ -290,13 +301,14 @@ _DEFAULT: list[PipelineUnit] = [
         code_paths=(
             "spatial/table_extractor.py",
             "spatial/table_lattice.py",
+            *_NOTE_READING_PATHS,
             "spatial/exclusion.py",
             "spatial/sheet_regions/axis_main.py",
             "spatial/sheet_regions/geometry.py",
             "core/io.py",
             "core/revision.py",
         ),
-        input_keys=("documents", "sheet_packages", "source_libredwg", "axis_extractor"),
+        input_keys=("documents", "sheet_packages", "source_libredwg", "axis_extractor", "presenter_view"),
         output_keys=("table_extractor",),
         param_keys=(),
         in_default_pipeline=True,

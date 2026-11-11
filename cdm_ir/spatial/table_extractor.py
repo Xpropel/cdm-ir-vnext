@@ -3,7 +3,9 @@
 格子表 = 横竖格 + 短字。附注先证等长横格（竖格不够三列），再用
 附注/说明头或条列长句确认；没有横格时，左齐的大块条列长句也可
 成栏。都不是热力成团，不是就近文字。产物是本页图纸毫米矩形
-（及世界坐标）。图名含 说明 / 清单 / 目录 的页跳过。
+（及世界坐标）。图名含 说明 / 清单 / 目录 的页不证格子表；其中
+读图底座认作说明页的，按表格线读出文字表（``text_tables``：行列带、
+有证据的表头、斜线不适用格），见 ``note_layout.text_table_payload``。
 不解析层高 / 柱表语义，不替代 L2 ``tables.jsonl`` / ``reading.schedules``。
 """
 
@@ -266,6 +268,40 @@ def extract_sheet_tables(
     }
 
 
+def notes_page_tables(row: Mapping[str, Any], port: Any) -> dict[str, Any]:
+    """A sheet skipped by title: with its text tables when the reader base reads it as a notes page.
+
+    ``tables`` stays empty (a notes page publishes no rectangle to subtract); the tables come as
+    ``text_tables`` and the row turns ``ok``. Unchanged when ``port`` is None, the sheet is not a notes
+    page, or no table is read on it.
+    """
+
+    if port is None:
+        return dict(row)
+    from cdm_ir.disciplines.structure.extractors.note_layout import note_sheet, text_table_payload
+
+    note = note_sheet(port, str(row.get("drawing_number") or ""))
+    if note is None or not note.notes_page or not note.tables:
+        return dict(row)
+    tables = text_table_payload(note)
+    out = {key: value for key, value in row.items() if key != "reason"}
+    out.update({
+        "status": "ok",
+        "lattice_skipped": row.get("reason"),
+        "text_tables": tables,
+        "text_table_count": len(tables),
+    })
+    return out
+
+
+def _notes_port(destination: Path) -> Any:
+    from cdm_ir.disciplines.structure.extractors.note_layout import project_sheet_port
+    from cdm_ir.evidence.compat import project_root_from_output_dir
+
+    root = project_root_from_output_dir(destination)
+    return project_sheet_port(root) if root is not None else None
+
+
 def run_project_table_extraction(
     *,
     documents_dir: str | Path,
@@ -290,6 +326,7 @@ def run_project_table_extraction(
     axes = load_axis_by_drawing(axis_extraction_dir)
     titles = _title_blocks(documents)
     source_texts = _load_source_texts(source_dir / "source_records.jsonl")
+    notes_port = _notes_port(destination)
 
     observations: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -303,6 +340,8 @@ def run_project_table_extraction(
             axis_observation=axes.get(drawing),
             title_block=titles.get(sheet_id),
         )
+        if row.get("status") == "skipped_title":
+            row = notes_page_tables(row, notes_port)
         if row.get("status") != "ok":
             skipped.append(
                 {
@@ -320,6 +359,7 @@ def run_project_table_extraction(
             "sheet_id": item.get("sheet_id"),
             "status": item.get("status"),
             "table_count": item.get("table_count") or 0,
+            **({"text_table_count": item["text_table_count"]} if "text_table_count" in item else {}),
         }
         for item in observations
     ]
@@ -332,6 +372,7 @@ def run_project_table_extraction(
             "observation_count": sum(1 for item in observations if item.get("status") == "ok"),
             "skipped_count": len(skipped),
             "table_count": sum(item["table_count"] for item in compact),
+            "text_table_count": sum(int(item.get("text_table_count") or 0) for item in observations),
         },
         "sheets": compact,
         "skipped": skipped,
@@ -369,6 +410,7 @@ def run_project_table_extraction(
 
 __all__ = [
     "extract_sheet_tables",
+    "notes_page_tables",
     "load_sheet_tables",
     "load_table_exclusion_boxes",
     "load_table_observations",

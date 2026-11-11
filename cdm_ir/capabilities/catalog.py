@@ -366,6 +366,7 @@ DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
                 "properties": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
+                    "description": "按卡片 property 筛选；通则 note.general 只在这里列出时返回",
                 },
                 "object_classes": {
                     "type": "array",
@@ -1301,7 +1302,9 @@ def _drawing_evidence_for_plan_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         "read drawing-parsed facts for a model comparing the original plan document; "
         "先用 filters 缩小范围，"
         f"每页 filters.limit 最多 {MAX_EVIDENCE_CARDS}，超出按 {MAX_EVIDENCE_CARDS} 返回，翻页用 filters.offset；"
-        "不能直接判定的卡片带 decision_eligibility_reasons",
+        "不能直接判定的卡片带 decision_eligibility_reasons；"
+        "没有取值的通则（note.general）默认不返回，filters.properties 写 note.general 才返回，"
+        "也可用 ground.search_text 按原文检索",
         DRAWING_EVIDENCE_FOR_PLAN_INPUT,
         policy,
         category="ground_query",

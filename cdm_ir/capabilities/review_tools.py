@@ -36,6 +36,7 @@ from cdm_ir.disciplines.structure.extractors.contracts import (
     make_source,
     validate_candidate,
 )
+from cdm_ir.disciplines.structure.extractors.general_rules import GENERAL_NOTE_PROPERTY
 from cdm_ir.plan.claims import _operator_modality, _scope_from_text, _subject_from_text
 from cdm_ir.review.evidence_boxes import (
     DrawingInfo,
@@ -238,6 +239,9 @@ def make_drawing_evidence_executor(
             str(item).strip() for item in (filters.get("review_routes") or ())
         }
         filtered: list[dict[str, Any]] = []
+        # General notes carry no value and outnumber the decidable facts; they would push those
+        # to the last pages, so they are served only when filters.properties names note.general.
+        withheld_general_notes = 0
         for candidate in candidates:
             subject = candidate.get("subject") if isinstance(candidate.get("subject"), Mapping) else {}
             source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
@@ -249,6 +253,9 @@ def make_drawing_evidence_executor(
             if drawings and _source_drawing(source).upper() not in drawings:
                 continue
             if review_routes and str(metadata.get("review_route") or "") not in review_routes:
+                continue
+            if not properties and candidate.get("property") == GENERAL_NOTE_PROPERTY:
+                withheld_general_notes += 1
                 continue
             filtered.append(candidate)
         filtered.sort(key=lambda item: (
@@ -281,6 +288,10 @@ def make_drawing_evidence_executor(
             "source_counts": {
                 "drawing_candidates_total": len(candidates),
                 "drawing_candidates_filtered": len(filtered),
+                "general_notes_total": sum(
+                    1 for item in candidates if item.get("property") == GENERAL_NOTE_PROPERTY
+                ),
+                "general_notes_withheld": withheld_general_notes,
             },
             "page": {
                 "offset": offset,
@@ -293,6 +304,11 @@ def make_drawing_evidence_executor(
             f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(filtered)} 条，"
             f"本轮返回 {len(cards)} 条；未读取或结构化方案参数。"
         )
+        if withheld_general_notes:
+            summary += (
+                f"另有通则 {withheld_general_notes} 条未返回"
+                f"（filters.properties 写 {GENERAL_NOTE_PROPERTY} 才返回）。"
+            )
         counts = empty_counts(
             total=len(filtered), returned=len(cards), truncated=next_offset is not None,
         )

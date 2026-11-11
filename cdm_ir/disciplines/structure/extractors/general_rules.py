@@ -10,6 +10,12 @@ unresolved instead of being aligned to members by proximity.
 Input may be a sequence of note/text records or a table mapping with ``cells``.
 Every candidate uses the common structure extraction contract and retains the
 raw clause, source refs, drawing address, bbox and a character span locator.
+
+Records of notes-page table cells (``table_context``, from ``note_layout``) are
+left to the specialist table passes: a cell read without its headers is not a
+rule. With ``general_notes``, a clause of a numbered drawing note (a record
+whose ``note_paragraph`` has an ``item``) no family recognises is kept as a
+``note.general`` rule with no value, so the note stays addressable for review.
 """
 
 from __future__ import annotations
@@ -62,6 +68,12 @@ PROPERTY_FAMILIES = (
     "seismic.grade",
     "seismic.detailing",
 )
+GENERAL_NOTE_PROPERTY = "note.general"
+GENERAL_NOTE_MIN_CHARS = 4
+# A face (迎水面, 非迎水面, 迎土面, 内侧, ...) narrows a value to one side of the member; the structured scope
+# has no field for it, so such a value is left for review rather than read as the whole member's.
+FACE_QUALIFIER_RE = re.compile(r"迎水面|迎土面|背水面|背土面|内侧|外侧")
+FACE_QUALIFIER_REASON = "scope.position:face_qualifier_not_structured"
 
 _CONCRETE_GRADE_RE = re.compile(r"(?<![A-Za-z0-9])C\s*\d{2,3}(?![A-Za-z0-9])", re.IGNORECASE)
 _IMPERMEABILITY_GRADE_RE = re.compile(r"(?<![A-Za-z0-9])P\s*\d{1,2}(?![A-Za-z0-9])", re.IGNORECASE)
@@ -140,34 +152,53 @@ _RECOMMENDED_RE = re.compile(r"宜|建议")
 _PERMITTED_RE = re.compile(r"可采用|允许|可使用|可以")
 _PREFERRED_RE = re.compile(r"优先")
 _REFERENCE_RE = re.compile(r"参见|按.+(?:执行|选用|采用)|详见")
+_ITEM_PREFIX_RE = re.compile(
+    r"\s*(?:注\s*[:：]\s*)?(?:\d{1,2}\s*[.．、)）]|[(（]\s*\d{1,2}\s*[)）]|[a-hA-H]\s*[.．、])\s*"
+)
+_NOTE_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
 
 def extract_general_rules(
     observations: Sequence[Mapping[str, Any]] | Mapping[str, Any],
     *,
     project_zone_catalog: Sequence[Any] = (),
+    general_notes: bool = False,
 ) -> dict[str, Any]:
     """Extract evidence-grounded general rules from notes and rule tables."""
 
-    sources = list(_iter_source_records(observations))
+    indexed = list(_indexed_source_records(observations))
+    sources = [record for _index, record in indexed]
     candidates: list[dict[str, Any]] = []
-    for source_index, record in enumerate(sources):
+    for source_index, record in indexed:
+        if isinstance(record.get("table_context"), Mapping):
+            continue
         text = _record_text(record)
         if not text:
             continue
+        numbered = general_notes and _numbered_note(record)
         for clause_match in _CLAUSE_RE.finditer(text):
             raw = clause_match.group(0).strip()
             if not raw:
                 continue
-            candidates.extend(
-                _rules_from_clause(
-                    raw,
-                    record,
-                    source_index=source_index,
-                    char_span=(clause_match.start(), clause_match.end()),
-                    project_zone_catalog=project_zone_catalog,
-                )
+            char_span = (clause_match.start(), clause_match.end())
+            rules = _rules_from_clause(
+                raw,
+                record,
+                source_index=source_index,
+                char_span=char_span,
+                project_zone_catalog=project_zone_catalog,
             )
+            if not rules and numbered and _note_body_size(raw) >= GENERAL_NOTE_MIN_CHARS:
+                rules = [
+                    _general_note(
+                        raw,
+                        record,
+                        source_index=source_index,
+                        char_span=char_span,
+                        project_zone_catalog=project_zone_catalog,
+                    )
+                ]
+            candidates.extend(rules)
 
     candidates = _deduplicate_candidates(candidates)
     unresolved = [
@@ -187,7 +218,7 @@ def extract_general_rules(
         EXTRACTOR_ID,
         status=status,
         object_classes=_unique(item["subject"]["object_class"] for item in candidates),
-        parameter_families=PROPERTY_FAMILIES,
+        parameter_families=(*PROPERTY_FAMILIES, GENERAL_NOTE_PROPERTY) if general_notes else PROPERTY_FAMILIES,
         candidate_count=len(candidates),
         unresolved_count=len(unresolved),
         evidence_refs=source_refs,
@@ -240,10 +271,17 @@ def _rules_from_clause(
         source_index=source_index,
         char_span=char_span,
     )
+    joined = _joined_record(source_record)
     rules: list[dict[str, Any]] = []
     for property_name, values, unit, unresolved in findings:
         reasons = list(unresolved)
         operator = _operator(clause, values, property_name=property_name)
+        if joined and values and not _local_reading_agrees(
+            clause, values, property_name=property_name, member_kinds=member_kinds, subject=subject, operator=operator,
+        ):
+            reasons.append("joined_clause_association_uncertain")
+        if values and _face_qualified(clause, values):
+            reasons.append(FACE_QUALIFIER_REASON)
         if not base_source["source_refs"] and not base_source.get("handle"):
             reasons.append("missing_source_reference")
         if len(values) > 1 and len(member_kinds) > 1:
@@ -281,6 +319,150 @@ def _rules_from_clause(
             )
         )
     return rules
+
+
+def _general_note(
+    clause: str,
+    source_record: Mapping[str, Any],
+    *,
+    source_index: int,
+    char_span: tuple[int, int],
+    project_zone_catalog: Sequence[Any],
+) -> dict[str, Any]:
+    member_kinds = _subject_kinds(clause)
+    source = _source(source_record, source_index=source_index, char_span=char_span)
+    reasons = ["note_property_not_recognised"]
+    if not source["source_refs"] and not source.get("handle"):
+        reasons.append("missing_source_reference")
+    return make_candidate(
+        EXTRACTOR_ID,
+        record_kind="rule",
+        subject=_subject(clause, member_kinds),
+        property_name=GENERAL_NOTE_PROPERTY,
+        value=None,
+        raw_text=clause,
+        source=source,
+        scope=parse_structural_scope(
+            clause,
+            member_kinds=member_kinds,
+            project_zone_catalog=project_zone_catalog,
+        ),
+        conditions=_conditions(clause),
+        modality=_modality(clause),
+        confidence=0.9,
+        unresolved=reasons,
+    )
+
+
+def _joined_record(record: Mapping[str, Any]) -> bool:
+    """A sentence ``note_layout`` read over several drawn texts."""
+
+    handles = record.get("handles")
+    return (
+        record.get("source_kind") in {"joined_annotation", "table_footer"}
+        and isinstance(handles, (list, tuple)) and len(handles) > 1
+    )
+
+
+def _local_reading_agrees(
+    clause: str,
+    values: Sequence[Any],
+    *,
+    property_name: str,
+    member_kinds: Sequence[str],
+    subject: Mapping[str, Any],
+    operator: str,
+) -> bool:
+    """The members, subject and operator read from the comma-delimited part holding ``values`` are the ones the
+    whole clause gives: in a sentence joined over lines, a cue elsewhere in the sentence (a 平板 vibrator, a
+    不得大于 on aggregate size) must not become the value's subject or operator."""
+
+    span = _values_part(clause, values)
+    if span is None:
+        return False
+    part = clause[span[0] : span[1]]
+    kinds = _subject_kinds(part)
+    return (
+        set(kinds) == set(member_kinds)
+        and _subject(part, kinds) == dict(subject)
+        and _operator(part, values, property_name=property_name) == operator
+    )
+
+
+def _values_part(clause: str, values: Sequence[Any]) -> tuple[int, int] | None:
+    """The comma-delimited part of ``clause`` holding ``values`` (``comma_part_bounds``)."""
+
+    folded = clause.casefold()
+    starts: list[int] = []
+    ends: list[int] = []
+    for item in values:
+        raw = str(item.get("raw") or "") if isinstance(item, Mapping) else str(item)
+        start = folded.find(raw.casefold()) if raw else -1
+        if start < 0:
+            return None
+        starts.append(start)
+        ends.append(start + len(raw))
+    return comma_part_bounds(clause, min(starts), max(ends))
+
+
+def comma_part_bounds(clause: str, start: int, end: int) -> tuple[int, int]:
+    """The comma-delimited part of ``clause`` holding ``clause[start:end]``, with the bare member names listed
+    just before it ("顶板,梁混凝土抗渗等级P6"). Commas inside brackets or a ``<<…>>`` title do not delimit; a
+    lone ``<`` or ``>`` is a comparison ("板厚h<150mm时"), not a bracket."""
+
+    cuts = _top_level_commas(clause)
+    left = max((cut for cut in cuts if cut < start), default=-1) + 1
+    right = min((cut for cut in cuts if cut >= end), default=len(clause))
+    while left > 0:
+        before = max((cut for cut in cuts if cut < left - 1), default=-1) + 1
+        if not _only_member_names(clause[before : left - 1]):
+            break
+        left = before
+    return left, right
+
+
+def _top_level_commas(clause: str) -> list[int]:
+    cuts: list[int] = []
+    depth = 0
+    index = 0
+    while index < len(clause):
+        pair = clause[index : index + 2]
+        if pair in ("<<", ">>"):
+            depth = depth + 1 if pair == "<<" else max(0, depth - 1)
+            index += 2
+            continue
+        char = clause[index]
+        if char in "(（《":
+            depth += 1
+        elif char in ")）》":
+            depth = max(0, depth - 1)
+        elif char in ",，" and depth == 0:
+            cuts.append(index)
+        index += 1
+    return cuts
+
+
+def _face_qualified(clause: str, values: Sequence[Any]) -> bool:
+    span = _values_part(clause, values)
+    part = clause if span is None else clause[span[0] : span[1]]
+    return bool(FACE_QUALIFIER_RE.search(part))
+
+
+def _only_member_names(text: str) -> bool:
+    rest = _ITEM_PREFIX_RE.sub("", text, count=1)
+    for _kind, pattern in _SUBJECT_PATTERNS:
+        rest = pattern.sub("", rest)
+    return bool(text.strip()) and not re.sub(r"[\s、及和与]", "", rest)
+
+
+def _numbered_note(record: Mapping[str, Any]) -> bool:
+    paragraph = record.get("note_paragraph")
+    return isinstance(paragraph, Mapping) and bool(paragraph.get("item"))
+
+
+def _note_body_size(clause: str) -> int:
+    body = _ITEM_PREFIX_RE.sub("", clause, count=1)
+    return len(_NOTE_CHAR_RE.findall(body))
 
 
 def _property_findings(
@@ -569,6 +751,31 @@ def _source(
     )
 
 
+def _indexed_source_records(
+    value: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+) -> Iterable[tuple[int, Mapping[str, Any]]]:
+    """Source records with their ``source_index``: their position in the flattened input, or, for a top-level
+    record stamped with an integer ``source_index`` (its position before ``note_layout`` joined or dropped
+    records), the position it had then: the stamp plus the rows every stamped table before it added."""
+
+    if isinstance(value, Mapping):
+        yield from enumerate(_iter_source_records(value))
+        return
+    position = 0
+    added = 0
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        rows = list(_iter_source_records(item))
+        stamp = item.get("source_index")
+        stamped = isinstance(stamp, int) and not isinstance(stamp, bool)
+        for offset, row in enumerate(rows):
+            yield (stamp + added + offset if stamped else position), row
+            position += 1
+        if stamped:
+            added += len(rows) - 1
+
+
 def _iter_source_records(
     value: Sequence[Mapping[str, Any]] | Mapping[str, Any],
 ) -> Iterable[Mapping[str, Any]]:
@@ -839,6 +1046,7 @@ def _unique(values: Iterable[Any]) -> list[str]:
 
 __all__ = [
     "EXTRACTOR_ID",
+    "GENERAL_NOTE_PROPERTY",
     "MANIFEST",
     "PROPERTY_FAMILIES",
     "collect_general_rules",

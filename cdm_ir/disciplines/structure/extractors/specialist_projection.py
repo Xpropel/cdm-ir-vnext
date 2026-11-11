@@ -4,6 +4,11 @@ This is a deliberately read-only projection bridge.  It consumes document
 annotations, recovered table fields, and (for reinforcement only) explicitly
 bound semantic observations.  It writes candidates and coverage receipts below
 ``components/<extractor_id>/``; it never writes Ground or assertion layers.
+
+When the project has a presenter view, the annotations of drawing notes are
+read as written first (:func:`note_layout.layout_records`): wrapped lines of a
+clause as one record per sentence, the tables of notes pages as one record per
+body cell with its headers.
 """
 
 from __future__ import annotations
@@ -20,7 +25,8 @@ from cdm_ir.disciplines.structure.extractors.contracts import (
     CANDIDATE_SCHEMA_VERSION,
     COVERAGE_SCHEMA_VERSION,
 )
-from cdm_ir.evidence.compat import sha256_file, write_artifact_manifest
+from cdm_ir.disciplines.structure.extractors.note_layout import layout_records, project_sheet_port
+from cdm_ir.evidence.compat import consumed_presenter_fingerprint, sha256_file, write_artifact_manifest
 from cdm_ir.extractors.manifests import STRUCTURE_SPECIALIST_EXTRACTOR_IDS
 
 
@@ -39,6 +45,8 @@ def run_project_specialist_projection(
     root = Path(project_root)
     documents = root / "documents"
     records, input_stats, source_paths = load_document_text_records(documents)
+    sheet_port = project_sheet_port(root)
+    records, layout_stats = layout_records(records, sheet_port)
     semantic_records = _read_jsonl_optional(documents / "semantic_observations.jsonl")
     input_stats["semantic_observation_count"] = len(semantic_records)
     input_stats["source_record_count"] = (
@@ -49,6 +57,7 @@ def run_project_specialist_projection(
         records,
         semantic_records=semantic_records,
     )
+    details = {**details, "note_layout": {"presenter_view": sheet_port is not None, **layout_stats}}
     if not observations:
         observations = [
             _projection_receipt(
@@ -79,6 +88,8 @@ def run_project_specialist_projection(
         for path in source_paths
         if path.is_file()
     }
+    if sheet_port is not None:
+        consumed.update(consumed_presenter_fingerprint(root))
     combined_hash = _combined_source_hash(source_paths)
     summary = {
         "id": extractor_id,
@@ -179,7 +190,7 @@ def _dispatch(
     if extractor_id == "structure_general_rules":
         from .general_rules import extract_general_rules
 
-        result = extract_general_rules(records)
+        result = extract_general_rules(records, general_notes=True)
         rows = list(result.get("rules") or ())
         return rows, dict(result["coverage"]), _details(rows, result.get("unresolved"))
 
