@@ -9,8 +9,9 @@ looked up in the plan: paragraphs, the text boxes of its figures and, while tran
 shown, the stored transcripts of its pictures. A value counts only next to words naming an
 object: the member's mark, its kind (with or without its zone, axes or level band), a generic
 word such as 基础, or another member. Each parameter ends as stated_same, stated_different
-(the member or its kind named, never a generic word or another object), not_mentioned or
-needs_review. Read only: no model, nothing written.
+(the member or its kind named, never a generic word or another object), plan_scope_unbound (the
+drawing's value under a generic word only), not_mentioned or needs_review. Read only: no model,
+nothing written.
 """
 
 from __future__ import annotations
@@ -71,9 +72,10 @@ LENGTH_TOLERANCE_MM = 0.5
 
 STATED_SAME = "stated_same"
 STATED_DIFFERENT = "stated_different"
+PLAN_SCOPE_UNBOUND = "plan_scope_unbound"
 NOT_MENTIONED = "not_mentioned"
 NEEDS_REVIEW = "needs_review"
-VERDICTS = (NOT_MENTIONED, STATED_DIFFERENT, NEEDS_REVIEW, STATED_SAME)
+VERDICTS = (NOT_MENTIONED, STATED_DIFFERENT, NEEDS_REVIEW, PLAN_SCOPE_UNBOUND, STATED_SAME)
 
 # How a plan statement is tied to the member, closest first.
 NAMED = "named"  # the member's mark
@@ -138,8 +140,8 @@ _VALIDATOR = Draft202012Validator(MEMBER_AGAINST_PLAN_INPUT)
 NEXT_HINTS = [
     {
         "tool": "review.findings.record",
-        "why": "not_mentioned 的每项记“方案未写”（missing_in_plan），evidence 照抄该项的 evidence；"
-               "stated_different 读 plan 原文确认后再记冲突；needs_review 先看 note",
+        "why": "not_mentioned 的每项记“方案未写”（missing_in_plan），plan_scope_unbound 记口径未声明（scope_mismatch），"
+               "evidence 照抄该项的 evidence；stated_different 读 plan 原文确认后再记冲突；needs_review 先看 note",
     },
     {"tool": "plan.read", "why": "按 section_path 读方案原文核对 stated_same / stated_different 的说法"},
 ]
@@ -169,7 +171,7 @@ _SENTENCE_END = re.compile(r"(?<=[。;；!！?？\n])")
 _CLAUSE_END = re.compile(r"(?<=[,，])")
 _MINUS = "-−－–—"
 _GRADE = re.compile(r"(?<![A-Za-z0-9])[Cc]\s?(\d{2})(?![0-9])")
-_IMPERMEABILITY = re.compile(r"(?<![A-Za-z0-9.])[Pp]\s?(\d{1,2})(?![0-9.])")
+_IMPERMEABILITY = re.compile(r"(?<![A-Za-z0-9.])[Pp]\s?(\d{1,2})(?![0-9]|\.\d)")  # 抗渗等级P6.顶板…: a full stop
 _SECTION = re.compile(r"(?<![\d.])(\d{3,4})\s*[x×X*]\s*(\d{3,4})(?![\d])")
 _UNIT_MM = {"mm": 1.0, "毫米": 1.0, "cm": 10.0, "厘米": 10.0, "m": 1000.0, "米": 1000.0}
 _THICKNESS = (
@@ -1093,7 +1095,7 @@ def _verdict(
     if generic_same and not unsure:
         said = generic_same[0]
         scope = f"{member.mark}（{where}）" if where else member.mark
-        return STATED_SAME, f"方案只写泛称“{said.word}”，{_UNBOUND}到 {scope}", generic_same
+        return PLAN_SCOPE_UNBOUND, f"方案只写泛称“{said.word}”，{_UNBOUND}到 {scope}", generic_same
     if unsure:
         said = unsure[0]
         if said.tie == MIXED:
@@ -1252,18 +1254,15 @@ def _mentions(member: _Member, plan: _PlanText) -> list[dict[str, Any]]:
 def _summary(cards: Sequence[Mapping[str, Any]], tally: Mapping[str, int]) -> str:
     marks = "、".join(dict.fromkeys(_text(card.get("mark")) or "构件" for card in cards))
     total = sum(tally.values())
-    unbound = sum(
-        1 for card in cards for item in card.get("items", ())
-        if item.get("verdict") == STATED_SAME and _UNBOUND in _text(item.get("note"))
-    )
     parts = [
-        f"{label} {tally[verdict]}" + (f"（{unbound} 项{_UNBOUND}）" if verdict == STATED_SAME and unbound else "")
+        f"{label} {tally[verdict]}"
         for verdict, label in ((NOT_MENTIONED, "方案未写"), (STATED_DIFFERENT, "写法不同"), (NEEDS_REVIEW, "需核对"),
-                               (STATED_SAME, "写法相同"))
+                               (PLAN_SCOPE_UNBOUND, _UNBOUND), (STATED_SAME, "写法相同"))
         if tally.get(verdict)
     ]
     asks = [said for said, wanted in (("未写的每项记“方案未写”", tally.get(NOT_MENTIONED)),
-                                      (f"{_UNBOUND}的按口径未声明考虑", unbound)) if wanted]
+                                      (f"{_UNBOUND}的记口径未声明（scope_mismatch）", tally.get(PLAN_SCOPE_UNBOUND)))
+            if wanted]
     text = f"{marks}：{total} 项参数，{'、'.join(parts)}" + (f"；{'，'.join(asks)}" if asks else "")
     return text if len(text) <= 120 else f"{len(cards)} 个构件：{total} 项参数，{'、'.join(parts)}"[:120]
 
@@ -1340,7 +1339,8 @@ def member_against_plan_spec() -> CapabilitySpec:
         purpose=(
             "逐项核对图纸上一个构件的参数方案写没写：取柱、板提取器写入的构件事实（编号板：板厚、板底与板面标高、"
             "强度、抗渗、垫层强度与厚度、所在区域与轴范围；柱：截面、标高段、强度），在方案正文、图形文本框和已存的"
-            "图片转写里找同一对象附近的取值，每项给 stated_same / stated_different / not_mentioned / needs_review；"
+            "图片转写里找同一对象附近的取值，每项给 stated_same / stated_different / plan_scope_unbound（只有泛称写到）/ "
+            "not_mentioned / needs_review；"
             "图纸侧给图号、fact_ref 与 handle，可直接作 evidence；转写里的说法标“图片转写·待核对”；"
             f"对象对不上不判不同；一次最多 {MEMBERS_MAX} 个构件，不调用模型"
         ),
@@ -1598,6 +1598,7 @@ __all__ = [
     "MEMBER_AGAINST_PLAN_INPUT",
     "NEEDS_REVIEW",
     "NOT_MENTIONED",
+    "PLAN_SCOPE_UNBOUND",
     "STATED_DIFFERENT",
     "STATED_SAME",
     "executors",

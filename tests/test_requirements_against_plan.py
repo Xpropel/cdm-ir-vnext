@@ -4,10 +4,14 @@ Drawing requirements by category against the plan's clauses of the same category
 three cases the tool must report (written differently, written for part of the scope only, the plan's value
 bound to no member, not written) and three it must not: the plan agrees while a trap sits next to it (another
 quantity in the same sentence, another member's value, a fallback default, a condition, site works, a pump
-pipe's chair, an old class name). Then: the length a seismic grade gives the beam ends and plan values for
-other grades; a stored picture transcript and transcripts switched off; drawing values that disagree; paging,
-the response budget and input checks; and the registration in catalog, constitution, DSH, renderer and the
-review flow.
+pipe's chair, an old class name). Then, rule by rule with at least three of each kind: every clause keeps its
+own scope and a line going on from the one before takes that one's subject; a grade bound to members is
+answered by a sentence binding them, a material list or a legend settles nothing; one agreement does not hide
+another place, an added condition or an unnamed part; a drawing condition is tried against the extracted
+members and the seismic grade, and a template sheet's note waits for applicability. Then: the length a seismic
+grade gives the beam ends and plan values for other grades; a stored picture transcript and transcripts
+switched off; drawing values that disagree; paging, the response budget and input checks; and the
+registration in catalog, constitution, DSH, renderer and the review flow.
 
 Run::
     python -m unittest tests.test_requirements_against_plan -v
@@ -29,9 +33,12 @@ from PIL import Image
 
 from cdm_ir.capabilities import requirement_plan_tools
 from cdm_ir.capabilities.catalog import _catalog_specs
+from cdm_ir.capabilities.column_slab_tools import SLAB_INSTANCE_KIND, SLAB_PANEL_KIND
 from cdm_ir.capabilities.envelope import host_rendered_bytes
 from cdm_ir.capabilities.requirement_plan_tools import (
+    CHECK_APPLICABILITY,
     NEEDS_REVIEW,
+    NOT_APPLICABLE,
     NOT_MENTIONED,
     PLAN_COVERS_SUBSET,
     PLAN_SCOPE_UNBOUND,
@@ -53,8 +60,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_REF = "project:requirement-plan"
 SCOPE = RecordScope(project_ref=PROJECT_REF)
 ENTRY_ID = "inbox:reference:fedcba9876543210"
-SHEETS = {"D1": "01/20", "D2": "02/20"}
+SHEETS = {"D1": "01/20", "D2": "02/20", "D3": "03/20"}
 REPORTED = (STATED_DIFFERENT, PLAN_COVERS_SUBSET, PLAN_SCOPE_UNBOUND, NOT_MENTIONED)
+TEMPLATE = "危险性较大的分部分项工程专项设计说明"
+PART_SHEET = "人防区筏板基础平面图"
 
 
 def picture_png() -> bytes:
@@ -132,13 +141,13 @@ def record_id(number: int) -> str:
     return f"ground.structure-extraction-candidate:{number:032d}@1"
 
 
-def note(number: int, text: str, drawing: str = "D1") -> dict:
+def note(number: int, text: str, drawing: str = "D1", *, handle: str = "", title: str | None = None) -> dict:
     made = make_candidate(
         "structure_general_rules", record_kind="rule", subject=make_subject("general"), property_name="note.general",
         value=None, raw_text=text,
         source=make_source(
-            drawing_id=f"sheet:{drawing}", drawing_number=drawing, source_refs=[record_id(number)], handle=f"H{number}",
-            locator={"title_block_drawing_number": SHEETS[drawing], "clause_text": text},
+            drawing_id=f"sheet:{drawing}", drawing_number=drawing, drawing_title=title, source_refs=[record_id(number)],
+            handle=handle or f"H{number}", locator={"title_block_drawing_number": SHEETS[drawing], "clause_text": text},
         ),
     )
     return {
@@ -150,6 +159,24 @@ def note(number: int, text: str, drawing: str = "D1") -> dict:
 
 def notes(*texts: str) -> list[dict]:
     return [note(number, text) for number, text in enumerate(texts, 1)]
+
+
+def lines(*texts: str, step: int = 1) -> list[dict]:
+    """Text lines of one sheet with consecutive handles (``step`` 1) as a drawing writes a split paragraph."""
+
+    return [note(number, text, handle=f"{0x1A0 + (number - 1) * step:X}") for number, text in enumerate(texts, 1)]
+
+
+def slab(number: int, kind: str, thickness: float, mark: str = "", *, panel: bool = False) -> dict:
+    """A slab fact as the column-slab extractor writes it: an instance (raft BPB1) or a floor panel."""
+
+    if panel:
+        fact_kind, value = SLAB_PANEL_KIND, {"classification": {"value": kind}, "thickness_mm": {"value": thickness}}
+    else:
+        fact_kind, value = SLAB_INSTANCE_KIND, {"slab_kind": kind, "thickness_mm": thickness, "mark": mark}
+    key = f"ground.{fact_kind.replace('_', '-')}:{number:032d}"
+    return {"record_id": f"{key}@1", "stable_key": key, "revision": 1, "fact_kind": fact_kind,
+            "scope": {"project_ref": PROJECT_REF}, "value": value}
 
 
 class Case(NamedTuple):
@@ -248,14 +275,14 @@ CASES = (
          "马凳与钢筋支架", "Φ12", STATED_SAME),
     # ----- rebar grades
     Case("rebar_grade", "材料表少了E", ("框架梁纵向受力钢筋采用HRB400E钢筋。",), ("钢筋材料:HRB400、HPB300。",),
-         "钢筋牌号", "HRB400E", STATED_DIFFERENT),
+         "钢筋牌号", "HRB400E", PLAN_SCOPE_UNBOUND),
     Case("rebar_grade", "材料表缺HPB300", ("图中未注明的钢筋为HPB300。",), ("主要钢筋采用HRB400E。",),
          "钢筋牌号", "HPB300", NOT_MENTIONED),
     Case("rebar_grade", "方案没写牌号", ("吊环采用HPB300钢筋。",), ("钢筋进场后分类堆放。",),
          "钢筋牌号", "HPB300", NOT_MENTIONED),
-    Case("rebar_grade", "材料表一致", ("框架梁纵向受力钢筋采用HRB400E钢筋。",), ("本工程钢筋采用HRB400E、HPB300。",),
-         "钢筋牌号", "HRB400E", STATED_SAME),
-    Case("rebar_grade", "加工规定写了牌号", ("箍筋采用HPB300钢筋。",), ("HPB300钢筋末端应作180°弯钩。",),
+    Case("rebar_grade", "构件绑定的牌号一致", ("框架梁纵向受力钢筋采用HRB400E钢筋。",),
+         ("框架梁纵向受力钢筋采用HRB400E,箍筋采用HPB300。",), "钢筋牌号", "HRB400E", STATED_SAME),
+    Case("rebar_grade", "加工规定写了默认牌号", ("图中未注明的钢筋为HPB300。",), ("HPB300钢筋末端应作180°弯钩。",),
          "钢筋牌号", "HPB300", STATED_SAME),
     Case("rebar_grade", "旧称不碍材料表", ("图中未注明的钢筋为HPB300。",), ("钢筋材料:HRB400E、HPB300。", "Ⅰ级钢筋末端作180°弯钩。"),
          "钢筋牌号", "HPB300", STATED_SAME),
@@ -272,6 +299,104 @@ CASES = (
          ("垫层采用C15混凝土。", "临时道路垫层采用C25混凝土。"), "混凝土强度等级", "", STATED_SAME),
     Case("concrete_grade", "条件句的等级不算", ("梁、板混凝土强度等级为C30。",),
          ("梁、板混凝土强度等级为C30。", "当梁、板混凝土强度等级不大于C25时,保护层厚度增加5mm。"), "混凝土强度等级", "", STATED_SAME),
+)
+
+
+class Rule(NamedTuple):
+    rule: str
+    name: str
+    topic: str
+    records: list
+    plan: tuple[str, ...]
+    facet: str
+    shown: str
+    verdict: str
+    scope: str = ""  # the item's scope, where the case is about it
+    then: str = ""  # check_applicability: the verdict should the note apply
+
+
+SPLIT = "基础、外墙等与土壤接触处混凝土抗渗等级P8，顶板、梁混凝土抗渗等级P6。"
+LEAD, GOES_ON = "受拉钢筋绑扎搭接长度为1.2laE,", "且不应小于300mm。"
+LABELLED = "楼梯间设构造柱,截面240x240,集水坑:抗渗等级P8。"
+THICK_RAFT = "厚度大于1500mm的底板上层钢筋采用角钢支架。"
+NOTHING = ("钢筋进场应验收。",)
+HELD_BACK = (STATED_SAME, NOT_APPLICABLE)
+
+RULES = (
+    # ----- every clause keeps its own scope; a line going on from the one before takes that one's subject
+    Rule("clauses", "前半句的范围不丢", "concrete_grade", notes(SPLIT), ("顶板、梁混凝土抗渗等级为P6。",),
+         "抗渗等级", "P8", NOT_MENTIONED, "基础、外墙；迎水（土）面"),
+    Rule("clauses", "句末句点不吞等级", "concrete_grade", notes("地下室外墙混凝土抗渗等级P8."), NOTHING,
+         "抗渗等级", "P8", NOT_MENTIONED),
+    Rule("clauses", "续行带上一行的范围", "lap_anchorage", lines(LEAD, GOES_ON), ("受拉钢筋绑扎搭接长度为1.2laE。",),
+         "搭接长度", "300", NOT_MENTIONED, "受拉钢筋；绑扎搭接接头"),
+    Rule("clauses", "标签子句不沾前句构件", "concrete_grade", notes(LABELLED), NOTHING, "抗渗等级", "P8", NOT_MENTIONED, "集水坑"),
+    Rule("clauses", "两半句都写了", "concrete_grade", notes(SPLIT),
+         ("基础、外墙等与土壤接触处混凝土抗渗等级为P8。", "顶板、梁混凝土抗渗等级为P6。"), "抗渗等级", "P8", STATED_SAME),
+    Rule("clauses", "续行的下限写了", "lap_anchorage", lines(LEAD, GOES_ON), ("受拉钢筋绑扎搭接长度为1.2laE,且不得小于300mm。",),
+         "搭接长度", "300", STATED_SAME),
+    Rule("clauses", "新起一句不并入上一行", "lap_anchorage", lines(LEAD, "受压钢筋绑扎搭接长度不应小于200mm。"),
+         ("受压钢筋绑扎搭接长度不应小于200mm。",), "搭接长度", "200", STATED_SAME),
+    Rule("clauses", "标签部位写到了", "concrete_grade", notes(LABELLED), ("集水坑混凝土抗渗等级为P8。",), "抗渗等级", "P8", STATED_SAME),
+    # ----- a grade bound to members is answered by a sentence binding them; a list or a legend settles nothing
+    Rule("grades", "材料表列了牌号没绑定构件", "rebar_grade", notes("仅框架柱纵向钢筋采用HRB500E。"),
+         ("钢筋材料:HRB400E、HRB500E、HPB300。",), "钢筋牌号", "HRB500E", PLAN_SCOPE_UNBOUND),
+    Rule("grades", "材料表无E也没绑定构件", "rebar_grade", notes("框架梁、框架柱的纵向受力钢筋采用带E的钢筋。"),
+         ("钢筋材料:HRB400、HPB300。",), "钢筋牌号", "带E", PLAN_SCOPE_UNBOUND),
+    Rule("grades", "加工规定不算绑定", "rebar_grade", notes("箍筋采用HPB300钢筋。"), ("HPB300钢筋末端应作180°弯钩。",),
+         "钢筋牌号", "HPB300", PLAN_SCOPE_UNBOUND),
+    Rule("grades", "图纸只有符号约定", "rebar_grade", notes("Φ为HRB335级钢筋，fy=300N/mm²。"), ("钢筋材料:HRB400E。",),
+         "钢筋牌号", "HRB335", NEEDS_REVIEW),
+    Rule("grades", "带E对E牌号", "rebar_grade", notes("框架柱纵向钢筋采用带E的钢筋。"), ("框架柱纵向钢筋采用HRB400E。",),
+         "钢筋牌号", "带E", STATED_SAME),
+    Rule("grades", "全部钢筋一个牌号", "rebar_grade", notes("框架梁纵向受力钢筋采用HRB400E钢筋。"), ("本工程钢筋均采用HRB400E。",),
+         "钢筋牌号", "HRB400E", STATED_SAME),
+    Rule("grades", "表注并入范围句", "rebar_grade", notes("抗震框架梁纵筋采用带E钢筋。", "表中Φ为HRB400E钢筋，fy=360N/mm²。"),
+         ("框架梁纵筋采用HRB400E。",), "钢筋牌号", "", STATED_SAME),
+    # ----- one agreement does not hide another place, an added condition or a part the plan does not name
+    Rule("agreement", "方案另一处写法不同", "rebar_connection", notes("钢筋机械连接应采用A级接头。"),
+         ("钢筋机械连接应采用A级接头。", "上述接头等级为Ⅰ级。"), "机械连接接头等级", "", NEEDS_REVIEW),
+    Rule("agreement", "方案另设直径条件", "rebar_connection", notes("框架梁纵向钢筋采用机械连接。"),
+         ("框架梁纵向钢筋直径≥18mm时采用直螺纹套筒连接。",), "连接方式", "", NEEDS_REVIEW),
+    Rule("agreement", "方案一律不分条件", "rebar_connection", notes("直径不小于25mm的框架柱纵筋采用机械连接。"),
+         ("框架柱纵筋一律采用机械连接。",), "连接方式", "", NEEDS_REVIEW),
+    Rule("agreement", "部位图的值方案没写到部位", "concrete_grade", [note(1, "筏板混凝土强度等级为C30。", title=PART_SHEET)],
+         ("地下室基础混凝土强度等级为C30。",), "混凝土强度等级", "", PLAN_SCOPE_UNBOUND, "筏板；人防"),
+    Rule("agreement", "方案自相矛盾", "concrete_cover", notes("柱的混凝土保护层厚度为30mm。", "梁的混凝土保护层厚度为25mm。"),
+         ("柱的保护层厚度为30mm。", "梁、柱的保护层厚度为25mm。"), "保护层厚度", "30mm", NEEDS_REVIEW),
+    Rule("agreement", "两处都一致", "rebar_connection", notes("框架梁纵向钢筋采用机械连接。"),
+         ("框架梁纵向钢筋采用机械连接。", "框架梁纵向钢筋接头采用直螺纹套筒连接。"), "连接方式", "", STATED_SAME),
+    Rule("agreement", "条件与图纸相同", "rebar_connection", notes("直径不小于25mm的框架柱纵筋采用机械连接。"),
+         ("框架柱纵筋直径不小于25mm时采用机械连接。",), "连接方式", "", STATED_SAME),
+    Rule("agreement", "一般与例外分开写", "concrete_cover", notes("屋面板的混凝土保护层厚度为20mm。", "板的混凝土保护层厚度为15mm。"),
+         ("屋面板的保护层厚度为20mm,板的保护层厚度为15mm。",), "保护层厚度", "20mm", STATED_SAME),
+    Rule("agreement", "图纸没条件时一律无妨", "rebar_connection", notes("框架柱纵筋采用机械连接。"),
+         ("框架柱纵筋一律采用机械连接。",), "连接方式", "", STATED_SAME),
+    Rule("agreement", "写到了部位", "concrete_grade", [note(1, "筏板混凝土强度等级为C30。", title=PART_SHEET)],
+         ("人防区筏板混凝土强度等级为C30。",), "混凝土强度等级", "", STATED_SAME),
+    Rule("agreement", "默认规定的条件不算另设", "opening_reinforcement", notes("洞口补强筋净距30mm。"),
+         ("设计未注明时,边长大于300mm小于1000mm的洞口补强钢筋之间的净距为30mm。",), "补强筋净距", "", STATED_SAME),
+    # ----- a drawing condition against the extracted members and grade; a template sheet's note waits
+    Rule("applicability", "通用说明方案未写", "rebar_connection",
+         [note(1, "夹芯保温外墙板连接节点的钢筋不得采用焊接连接。", "D3", title=TEMPLATE)], NOTHING,
+         "连接方式", "", CHECK_APPLICABILITY, then=NOT_MENTIONED),
+    Rule("applicability", "通用说明取值不同", "concrete_cover", [note(1, "地下连续墙钢筋保护层厚度为70mm。", "D3", title=TEMPLATE)],
+         ("地下连续墙钢筋保护层厚度为50mm。",), "保护层厚度", "", CHECK_APPLICABILITY, then=STATED_DIFFERENT),
+    Rule("applicability", "底板够厚照常比", "bar_supports",
+         [note(1, "厚度大于1000mm的底板上层钢筋采用角钢支架。"), slab(1, "raft", 1200, "BPB1")], NOTHING,
+         "马凳与钢筋支架", "", NOT_MENTIONED),
+    Rule("applicability", "没有构件事实照常比", "bar_supports", notes(THICK_RAFT), NOTHING, "马凳与钢筋支架", "", NOT_MENTIONED),
+    Rule("applicability", "底板都不够厚", "bar_supports", [note(1, THICK_RAFT), slab(1, "raft", 600, "BPB1")], NOTHING,
+         "马凳与钢筋支架", "", NOT_APPLICABLE),
+    Rule("applicability", "楼板都不够厚", "bar_supports",
+         [note(1, "厚度不小于300mm的楼板上层钢筋下设马凳筋。"), slab(1, "slab", 120, panel=True),
+          slab(2, "slab", 250, panel=True)], NOTHING, "马凳与钢筋支架", "", NOT_APPLICABLE),
+    Rule("applicability", "别的抗震等级", "seismic_values",
+         notes("本工程框架抗震等级为三级。", "抗震等级为一级时,框架梁箍筋加密区长度取2hb且不小于500mm。"), NOTHING,
+         "箍筋加密区长度", "2hb", NOT_APPLICABLE),
+    Rule("applicability", "通用说明的条件也按事实排除", "bar_supports",
+         [note(1, THICK_RAFT, "D3", title=TEMPLATE), slab(1, "raft", 600, "BPB1")], NOTHING,
+         "马凳与钢筋支架", "", NOT_APPLICABLE),
 )
 
 
@@ -314,6 +439,42 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
                 self.assertEqual(item["evidence"][0]["fact_refs"], [record_id(1)])
                 if case.verdict not in (NOT_MENTIONED,):
                     self.assertTrue(item["plan"][0]["quote"] and item["plan"][0]["section_path"], item)
+
+    def test_each_rule_reports_and_holds_back(self) -> None:
+        for rule in dict.fromkeys(case.rule for case in RULES):
+            cases = [case for case in RULES if case.rule == rule]
+            self.assertGreaterEqual(sum(case.verdict not in HELD_BACK for case in cases), 3, rule)
+            self.assertGreaterEqual(sum(case.verdict in HELD_BACK for case in cases), 3, rule)
+        for case in RULES:
+            with self.subTest(rule=case.rule, case=case.name):
+                result = run_tool({"topic": case.topic}, records=case.records, plan=plan_docx(*case.plan))
+                self.assertEqual(result["status"], "ok", result)
+                item = found(result, case.facet, case.shown)
+                self.assertEqual(item["verdict"], case.verdict, listed(result))
+                self.assertEqual(item.get("record_as"), RECORD_AS.get(case.verdict))
+                if case.scope:
+                    self.assertEqual(item["scope"], case.scope, listed(result))
+                if case.then:
+                    then = {"verdict": case.then, **({"record_as": RECORD_AS[case.then]} if case.then in RECORD_AS else {})}
+                    self.assertEqual(item["if_applicable"], then)
+                    self.assertIn(TEMPLATE, item["note"])
+                    self.assertIn("check_applicability", result["summary"])
+                if case.verdict == NOT_APPLICABLE:
+                    self.assertIn("按此不适用", item["note"])
+                    self.assertIn("not_applicable 不记", result["summary"])
+
+    def test_a_line_goes_on_only_from_its_neighbour(self) -> None:
+        for records in (lines(LEAD, GOES_ON, step=5), [note(1, LEAD, handle="1A0"), note(2, GOES_ON, "D2", handle="1A1")]):
+            result = run_tool({"topic": "lap_anchorage"}, records=records, plan=plan_docx())
+            alone = [item for item in result["data"]["items"] if "300" in item["requirement"]]
+            self.assertFalse(any("受拉" in item["scope"] for item in alone), listed(result))
+
+    def test_a_label_on_a_part_sheet_names_the_part_only_by_the_title(self) -> None:
+        result = run_tool({"topic": "concrete_grade"}, records=[note(1, "混凝土:C30;", title=PART_SHEET)],
+                          plan=plan_docx("人防区筏板混凝土强度等级为C30。"))
+        item = found(result, "混凝土强度等级")
+        self.assertEqual((item["verdict"], item["scope"]), (NEEDS_REVIEW, "人防"), listed(result))
+        self.assertIn("只有图名点到人防", item["note"])
 
     def test_plan_card_quotes_the_clause_and_the_section(self) -> None:
         result = run_tool(
@@ -444,14 +605,22 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
         self.assertIn(f'"{REQUIREMENTS_AGAINST_PLAN_ID}": "图纸要求对方案"', renderer)
         hint = load_l2_hint(REQUIREMENTS_AGAINST_PLAN_ID)
         self.assertIn("# do_not", hint)
-        for phrase in ("plan_scope_unbound", "scope_mismatch", "plan_covers_subset", "图片转写·待核对", "不直接记冲突", "basis"):
+        for phrase in ("plan_scope_unbound", "scope_mismatch", "plan_covers_subset", "图片转写·待核对", "不直接记冲突", "basis",
+                       "check_applicability", "if_applicable", "not_applicable", "符号约定"):
             self.assertIn(phrase, hint)
         flow = load_l2_hint("review.full_plan_against_drawings").split("# do_not", 1)[0]
         drawing_to_plan = flow[flow.index("\n3) "):flow.index("\n4) ")]
         self.assertIn("review.requirements_against_plan", drawing_to_plan)
         self.assertIn("plan_scope_unbound 记 scope_mismatch", drawing_to_plan)
+        for topic in TOPICS:
+            self.assertIn(topic, drawing_to_plan)
+        self.assertIn("保护层组必翻", drawing_to_plan)
+        members = flow[flow.index("\n4) "):]
+        self.assertIn("编号构件", members)
+        self.assertIn("必须调 review.member_against_plan", members)
         record = load_l2_hint("review.findings.record")
         self.assertIn("review.requirements_against_plan 的结论按其 record_as 记", record)
+        self.assertIn("check_applicability", record)
 
 
 if __name__ == "__main__":

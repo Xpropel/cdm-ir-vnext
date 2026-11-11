@@ -2,7 +2,8 @@
 
 A member's drawing parameters looked up in the plan: not_mentioned when no statement near the
 member's words gives the value (a length without 厚 is no thickness, a value next to another
-member is that member's); stated_same with "作用域未绑定" for a generic word; the cushion from the
+member is that member's); plan_scope_unbound (作用域未绑定) for the same value under a generic word, while
+the member's kind, mark or part names it (three of each); the cushion from the
 drawing notes against a stored picture transcript (labelled 图片转写·待核对) and transcripts
 switched off; needs_review for a drawing stating two values, a generic phrase restricted to
 another part or the member's kind said two ways; stated_different only next to the member's mark
@@ -34,6 +35,7 @@ from cdm_ir.capabilities.member_plan_tools import (
     MEMBER_AGAINST_PLAN_ID,
     NEEDS_REVIEW,
     NOT_MENTIONED,
+    PLAN_SCOPE_UNBOUND,
     STATED_DIFFERENT,
     STATED_SAME,
     make_member_against_plan_executor,
@@ -258,7 +260,7 @@ class MemberAgainstPlanTests(unittest.TestCase):
         found = items(result)
         verdicts = {name: item["verdict"] for name, item in found.items()}
         self.assertEqual(verdicts, {
-            "板厚": NOT_MENTIONED, "板底标高": NOT_MENTIONED, "混凝土强度等级": STATED_SAME,
+            "板厚": NOT_MENTIONED, "板底标高": NOT_MENTIONED, "混凝土强度等级": PLAN_SCOPE_UNBOUND,
             "抗渗等级": NEEDS_REVIEW, "垫层强度等级": STATED_SAME, "垫层厚度": NOT_MENTIONED,
             "所在区域与轴范围": NOT_MENTIONED,
         })
@@ -289,11 +291,12 @@ class MemberAgainstPlanTests(unittest.TestCase):
         self.assertTrue(impermeability["note"].startswith("图纸本身有不同说法：P6（04/12 B2）／P8（04/12 B3）"))
         (mixed,) = impermeability["plan"]
         self.assertEqual((mixed["tie"], mixed["uncertain"]), ("mixed", True))
-        self.assertEqual(result["data"]["verdict_counts"], {NOT_MENTIONED: 4, NEEDS_REVIEW: 1, STATED_SAME: 2})
+        self.assertEqual(result["data"]["verdict_counts"],
+                         {NOT_MENTIONED: 4, NEEDS_REVIEW: 1, PLAN_SCOPE_UNBOUND: 1, STATED_SAME: 1})
         self.assertEqual(
             result["summary"],
-            "FB1：7 项参数，方案未写 4、需核对 1、写法相同 2（1 项作用域未绑定）；"
-            "未写的每项记“方案未写”，作用域未绑定的按口径未声明考虑",
+            "FB1：7 项参数，方案未写 4、需核对 1、作用域未绑定 1、写法相同 1；"
+            "未写的每项记“方案未写”，作用域未绑定的记口径未声明（scope_mismatch）",
         )
         self.assertIn("基础筏板属大体积混凝土", member["plan_mentions"][0]["quote"])
         self.assertTrue(member["plan_mentions"][0]["paragraph_id"])
@@ -326,6 +329,25 @@ class MemberAgainstPlanTests(unittest.TestCase):
         self.assertEqual((named_first["verdict"], named_first["plan"][0]["tie"]), (STATED_DIFFERENT, "named"))
         self.assertEqual(named_first["plan"][1]["tie"], "kind")
         self.assertIn("另有不分部位的“筏板”写 厚度600mm", named_first["note"])
+
+    def test_same_value_under_a_generic_word_is_unbound(self) -> None:
+        off = Reads(off="assist_off")
+        for sentence, verdict, tie in (
+            ("基础混凝土强度等级C35。", PLAN_SCOPE_UNBOUND, "generic"),
+            ("地下构件混凝土强度等级C35。", PLAN_SCOPE_UNBOUND, "generic"),
+            ("±0.000以下混凝土强度等级为C35。", PLAN_SCOPE_UNBOUND, "generic"),
+            ("筏板混凝土强度等级C35。", STATED_SAME, "kind"),
+            ("FB1混凝土强度等级C35。", STATED_SAME, "named"),
+            ("泵房筏板混凝土强度等级C35。", STATED_SAME, "scoped"),
+        ):
+            with self.subTest(sentence=sentence):
+                result = self.run_tool({"fact_refs": [SLAB_REF]}, plan=plan_docx(sentence), reads=off)
+                grade = items(result)["混凝土强度等级"]
+                self.assertEqual((grade["verdict"], grade["plan"][0]["tie"]), (verdict, tie))
+                if verdict == PLAN_SCOPE_UNBOUND:
+                    self.assertIn("作用域未绑定到 FB1", grade["note"])
+                    self.assertIn("作用域未绑定 1", result["summary"])
+                    self.assertNotIn("写法相同", result["summary"])
 
     def test_generic_or_mixed_statements_never_differ(self) -> None:
         off = Reads(off="assist_off")

@@ -11,7 +11,12 @@ is aligned with the plan's statements of the same facet and ends as stated_same,
 aligned and both values written), plan_scope_unbound (the plan names no member or part), plan_covers_subset
 (the plan answers part of the requirement only: some of its members, or one cell of a table by environment
 class), not_mentioned or needs_review (a scope or value that cannot be aligned is never called different).
-Read only: no model, nothing written.
+A plan agreeing in one place does not hide another place that differs or adds a condition of its own. A
+drawing condition the extracted facts rule out (厚度>1.5m against the slabs' thickness, another seismic grade)
+ends as not_applicable; a requirement written only on a template sheet of notes (危大工程专项设计说明) ends as
+check_applicability with the verdict it would have if it applies. A sheet's title names the part its notes
+are about (人防区底板…), and a rebar grade is judged by the sentence binding it to members, a symbol legend
+alone settling nothing. Read only: no model, nothing written.
 """
 
 from __future__ import annotations
@@ -32,7 +37,9 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
+from cdm_ir.capabilities.column_slab_tools import SLAB_INSTANCE_KIND, SLAB_PANEL_KIND
 from cdm_ir.capabilities.member_plan_tools import (
+    _FOUNDATION_SLABS,
     _GRADE,
     _IMPERMEABILITY,
     _band_equal,
@@ -41,6 +48,7 @@ from cdm_ir.capabilities.member_plan_tools import (
     _candidate_text,
     _candidates,
     _column_headers,
+    _record_value,
     _relation,
     _text,
 )
@@ -52,6 +60,7 @@ from cdm_ir.capabilities.plan_tools import (
     _body_rows,
     _context_scope,
     _image_switch,
+    _latest_facts,
     _resolve_index,
 )
 from cdm_ir.capabilities.review_findings_tools import image_places, schema_error, section_labels
@@ -77,7 +86,12 @@ PLAN_SCOPE_UNBOUND = "plan_scope_unbound"
 PLAN_COVERS_SUBSET = "plan_covers_subset"
 NOT_MENTIONED = "not_mentioned"
 NEEDS_REVIEW = "needs_review"
-VERDICTS = (STATED_DIFFERENT, PLAN_COVERS_SUBSET, PLAN_SCOPE_UNBOUND, NOT_MENTIONED, NEEDS_REVIEW, STATED_SAME)
+CHECK_APPLICABILITY = "check_applicability"
+NOT_APPLICABLE = "not_applicable"
+VERDICTS = (
+    STATED_DIFFERENT, PLAN_COVERS_SUBSET, PLAN_SCOPE_UNBOUND, NOT_MENTIONED, NEEDS_REVIEW, CHECK_APPLICABILITY,
+    STATED_SAME, NOT_APPLICABLE,
+)
 RECORD_AS = {
     STATED_DIFFERENT: "drawing_conflict",
     PLAN_COVERS_SUBSET: "missing_in_plan",
@@ -136,7 +150,8 @@ NEXT_HINTS = [
     {
         "tool": "review.findings.record",
         "why": "按每项 record_as 记：not_mentioned 与 plan_covers_subset 记 missing_in_plan，plan_scope_unbound 记 "
-               "scope_mismatch，stated_different 读原文确认后记 drawing_conflict；evidence 照抄该项 evidence",
+               "scope_mismatch，stated_different 读原文确认后记 drawing_conflict；check_applicability 先确认本工程有此"
+               "构件或工况再按 if_applicable 记，not_applicable 不记；evidence 照抄该项 evidence",
     },
     {"tool": "plan.read", "why": "按 section_path 读方案原文核对 stated_different 与 needs_review"},
 ]
@@ -177,6 +192,20 @@ _PATH_CUT = re.compile(r"\s+\|\s+")
 
 def _pieces(text: str, pattern: re.Pattern[str]) -> list[str]:
     return [piece for piece in pattern.split(text) if piece.strip()]
+
+
+# A sentence opening with 且/并且/但/同时 goes on with the one before it: …搭接长度为1.2laE.且不得小于300mm.
+_CONTINUED = re.compile(r"\s*(?:且|并且|而且|但|同时|并(?=应|须|不|且|在))")
+
+
+def _sentences(text: str) -> list[str]:
+    sentences: list[str] = []
+    for piece in _pieces(text, _SENTENCE_END):
+        if sentences and _CONTINUED.match(piece):
+            sentences[-1] += piece
+        else:
+            sentences.append(piece)
+    return sentences
 
 
 def _clauses(sentence: str) -> list[str]:
@@ -258,6 +287,8 @@ _ZONE_WORDS: dict[str, str] = {
 }
 _ZONE_PARENTS: dict[str, tuple[str, ...]] = {"地下室": ("地下",), "电梯基坑": ("地下",), "集水坑": ("地下",)}
 _ZONE_PATTERN = _alternation(_ZONE_WORDS)
+# Parts with requirements of their own: the plan's 地下 (a table's row group) does not name them.
+_PART_ZONES = frozenset({"水池", "人防", "后浇带", "电梯基坑", "集水坑", "电梯井"})
 
 _ROLE_WORDS: dict[str, str] = {
     "纵向受拉钢筋": "tension", "受拉钢筋": "tension", "钢筋受拉": "tension",
@@ -1160,6 +1191,9 @@ _STEEL_OLD = re.compile(r"(?<![A-Za-z同第])(Ⅰ|Ⅱ|Ⅲ|III|II|I|一|二|三)\
 _STEEL_OLD_NAMES = {"Ⅰ": "HPB300", "I": "HPB300", "一": "HPB300", "Ⅱ": "HRB335", "II": "HRB335", "二": "HRB335",
                     "Ⅲ": "HRB400", "III": "HRB400", "三": "HRB400"}
 _MATERIAL_LIST = re.compile(r"钢筋与焊条|钢筋(?:采用|选用|使用|种类|级别|牌号|品种|规格)|材料|主要钢筋|钢材")
+# 带E钢筋, 带“E”的钢筋, 区分带E抗震钢筋: the seismic suffix without a grade, answered by any grade carrying it
+_E_FAMILY = re.compile(r"带\s*[“\"'‘]?\s*E(?![A-Za-z])\s*[”\"'’]?(?:\s*的)?(?:\s*抗震)?(?:\s*钢筋|\s*钢)?")
+_E_SHOWN = "带E钢筋"
 
 
 def _read_rebar_grade(clause: str, header: str) -> list[_Found]:
@@ -1170,6 +1204,8 @@ def _read_rebar_grade(clause: str, header: str) -> list[_Found]:
     for match in _STEEL_OLD.finditer(clause):
         token = _STEEL_OLD_NAMES[match.group(1)]
         found.append(("钢筋牌号", _Value("steel", token, f"{match.group(0)}（旧称，按 {token} 对）", "old"), match.span()))
+    for match in _E_FAMILY.finditer(clause):
+        found.append(("钢筋牌号", _Value("steel", "E", _E_SHOWN, "family"), match.span()))
     return found
 
 
@@ -1248,7 +1284,8 @@ _TOPICS: dict[str, _Topic] = {
                ("抗震等级", "抗震构造措施等级", "抗震设防烈度", "抗震设防类别", "箍筋加密区长度", "抗震钢筋实测性能")),
         _Topic("bar_supports", TOPICS["bar_supports"], _read_supports, re.compile(r"马凳|马镫|铁马|支架|撑筋|梯子筋|梯形筋|定位|定距"),
                ("马凳与钢筋支架", "梯子筋", "定位筋与定距框"), spots=True, size_label="厚度"),
-        _Topic("rebar_grade", TOPICS["rebar_grade"], _read_rebar_grade, re.compile(r"HPB|HRB|RRB|CRB|级钢"), ("钢筋牌号",)),
+        _Topic("rebar_grade", TOPICS["rebar_grade"], _read_rebar_grade,
+               re.compile(r"HPB|HRB|RRB|CRB|级钢|带\s*[“\"'‘]?\s*E(?![A-Za-z])"), ("钢筋牌号",)),
         _Topic("concrete_grade", TOPICS["concrete_grade"], _read_concrete,
                re.compile(r"[Cc]\s?\d{2}|[Pp]\s?\d|抗渗|强度等级|高一级"), ("混凝土强度等级", "抗渗等级"), levels=True,
                scoped=True, foreign=frozenset({"masonry"})),
@@ -1294,7 +1331,7 @@ def _read_clauses(topic: _Topic, text: str, inherited: _Scope | None, header: st
     (直径d>22的钢筋) does not take the subject's members."""
 
     statements: list[_Stmt] = []
-    for sentence in _pieces(text, _SENTENCE_END):
+    for sentence in _sentences(text):
         subject: _Scope | None = None
         fallback = bool(_FALLBACK.search(sentence))
         context = f"{header} {sentence}".strip()
@@ -1324,11 +1361,12 @@ def _read_clauses(topic: _Topic, text: str, inherited: _Scope | None, header: st
                 if modality is None or modality == "permitted":
                     continue
                 bare = _scope(listed + _blank(clause, span), spots=topic.spots, levels=topic.levels)
-                if not bare.kinds and not (subject and subject.kinds):
+                labelled = _labelled(clause, topic)
+                if not bare.kinds and not (subject and subject.kinds and not labelled):
                     kinds, words = _depth_member(clause)
                     bare = replace(bare, kinds=kinds, words=words)
-                carried = subject
-                if subject is not None and bare.kinds:  # a member of its own: the subject's bars were another's
+                carried = None if labelled else subject  # 集水坑:抗渗等级P8 holds for the part it is labelled with
+                if carried is not None and bare.kinds:  # a member of its own: the subject's bars were another's
                     carried = replace(subject, roles=frozenset(), faces=frozenset(), joint=frozenset())
                 scope = bare.filled_from(carried, kinds=not bare.conditioned())
                 scope = scope.filled_from(inherited, kinds=not scope.conditioned(), conditions=False)
@@ -1348,9 +1386,20 @@ def _read_clauses(topic: _Topic, text: str, inherited: _Scope | None, header: st
                     )
                 statements.append(_Stmt(facet, value, scope, modality, clause.strip(" ,，"), fallback))
             if own.kinds or own.roles or own.zones or own.faces:
-                subject = own if subject is None else own.filled_from(subject, kinds=not own.kinds)
+                labelled = _labelled(clause, topic)
+                subject = own if subject is None or labelled else own.filled_from(subject, kinds=not own.kinds)
             listed = ""
     return statements
+
+
+_LABEL = re.compile(r"^\s*(?:\d{1,2}\s*[.、)）]\s*)?([^:：,，;；。]{1,16})[:：]")
+
+
+def _labelled(clause: str, topic: _Topic) -> bool:
+    """Whether the clause opens with a member or part as its label (集水坑:抗渗等级P8, 地下室外墙：P8)."""
+
+    match = _LABEL.match(clause)
+    return bool(match) and _scope(match.group(1), spots=topic.spots, levels=topic.levels) != _Scope()
 
 
 _LIST_GLUE = re.compile(r"以及|[\s、及和与或,，.。()\d]+")
@@ -1386,6 +1435,7 @@ class _Source:
     fact_ref: str
     handle: str
     raw: str
+    title: str = ""  # the sheet's title
 
 
 @dataclass
@@ -1399,6 +1449,110 @@ class _Requirement:
     cells: dict[str, tuple[_Value, list[_Source]]] = field(default_factory=dict)  # environment class → value
     basis: str = ""  # a value derived from a drawing fact through a code table
     rivals: list[str] = field(default_factory=list)  # other values the drawings give this very scope
+    grade_class: str = ""  # a rebar grade's sentence: scoped (members or bars named), whole, legend
+    legends: list[_Value] = field(default_factory=list)  # symbol legends folded in (Φ为HRB400E级钢筋)
+
+
+# Sheets of notes written for any project: a requirement found only there may not apply to this one.
+_TEMPLATE_SHEET = re.compile(r"危险性较大|危大工程")
+
+
+def _candidate_title(candidate: Mapping[str, Any]) -> str:
+    source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    return _text(source.get("drawing_title") or locator.get("drawing_title") or locator.get("normalized_title")
+                 or locator.get("original_title"))
+
+
+def _title_zones(title: str) -> frozenset[str]:
+    """The part a sheet is about (人防区底板配筋图): its notes hold there unless they name another. Only a
+    part's name counts; a title's 地下室 or 屋面 names the floor drawn, not the reach of the general notes on it."""
+
+    return frozenset(_ZONE_WORDS[match.group(0)] for match in _ZONE_PATTERN.finditer(title)) & _PART_ZONES
+
+
+def _handles(candidate: Mapping[str, Any]) -> list[int]:
+    source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    numbers: list[int] = []
+    for handle in locator.get("handles") or locator.get("paragraph_handles") or [source.get("handle")]:
+        try:
+            numbers.append(int(_text(handle), 16))
+        except ValueError:
+            return []
+    return numbers
+
+
+def _follows(before: Sequence[int], first: int) -> bool:
+    """Whether a text whose first line has handle ``first`` is the next line after ``before``'s last."""
+
+    if len(before) > 1:
+        return first == before[-1] + (-1 if before[0] > before[-1] else 1)
+    return abs(first - before[-1]) == 1
+
+
+def _leads(candidates: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], str]:
+    """(drawing, handle) of a text that goes on from the line before it (且不得小于300mm) → that line's
+    last sentence. A paragraph the drawing split there would otherwise lose its subject."""
+
+    lines: dict[str, list[tuple[list[int], str]]] = {}
+    for candidate in candidates:
+        raw, handles = _candidate_text(candidate), _handles(candidate)
+        if raw and handles:
+            lines.setdefault(_candidate_place(candidate)[0], []).append((handles, _normalized(raw)))
+    leads: dict[tuple[str, str], str] = {}
+    for candidate in candidates:
+        text, handles = _normalized(_candidate_text(candidate)), _handles(candidate)
+        if not handles or not _CONTINUED.match(text):
+            continue
+        drawing, handle = _candidate_place(candidate)
+        before = {line for numbers, line in lines.get(drawing, ()) if line != text and _follows(numbers, handles[0])}
+        if len(before) == 1:
+            leads[(drawing, handle)] = _sentences(next(iter(before)))[-1]
+    return leads
+
+
+_STRENGTH_LEGEND = re.compile(r"f\s*y\s*v?\s*'?\s*=|强度设计值|N/mm|本表|表中|该表")
+_DEFAULT_BARS = re.compile(r"未(?:特别)?(?:注明|说明|标注|注)|其余|其它|其他")
+
+
+def _grade_class(statement: _Stmt, raw: str) -> str:
+    """scoped: the grade bound to members or bars; whole: the project's grades or its default (图中未说明的钢筋为…);
+    legend: a symbol or a table note (Φ为HRB400E级钢筋，fy=360N/mm2) saying nothing of where the grade is used."""
+
+    if statement.scope.kinds or statement.scope.roles:
+        return "scoped"
+    if _DEFAULT_BARS.search(statement.clause):
+        return "whole"
+    if _STRENGTH_LEGEND.search(raw) or re.match(r"\s*(?:\d+\s*[.、)]\s*)?Φ\s*(?:为|表示|代表)", statement.clause):
+        return "legend"
+    return "whole"
+
+
+def _legend_of(legend: _Value, host: _Value) -> bool:
+    if host.op == "family":
+        return _seismic_suffix(legend.key)
+    return legend.key == host.key
+
+
+def _fold_legends(requirements: list[_Requirement]) -> list[_Requirement]:
+    """A legend goes with the sentences stating its grade (仅框架梁…采用带E钢筋 takes Φ为HRB400E级钢筋); a legend
+    no sentence states stays an item of its own."""
+
+    hosts = [item for item in requirements if item.grade_class != "legend"]
+    kept: list[_Requirement] = []
+    for item in requirements:
+        if item.grade_class != "legend":
+            kept.append(item)
+            continue
+        matched = [host for host in hosts if _legend_of(item.value, host.value)]
+        for host in matched:
+            if item.value not in host.legends:
+                host.legends.append(item.value)
+            host.sources.extend(source for source in item.sources if source not in host.sources)
+        if not matched:
+            kept.append(item)
+    return kept
 
 
 def _scope_key(scope: _Scope, *, env: bool = True) -> tuple[Any, ...]:
@@ -1415,31 +1569,45 @@ def _value_key(value: _Value) -> tuple[Any, ...]:
 def _requirements(topic: _Topic, candidates: Sequence[Mapping[str, Any]]) -> list[_Requirement]:
     merged: dict[tuple[Any, ...], _Requirement] = {}
     seen: set[tuple[str, str, str]] = set()
+    leads = _leads(candidates)
     for candidate in candidates:
         raw = _candidate_text(candidate)
         drawing, handle = _candidate_place(candidate)
         if not raw or (drawing, handle, raw) in seen:
             continue
         seen.add((drawing, handle, raw))
-        text = _normalized(raw)
-        if not topic.quick.search(text):
+        text, lead = _normalized(raw), leads.get((drawing, handle), "")
+        if not topic.quick.search(lead + text):
             continue
         scope = candidate.get("scope") if isinstance(candidate.get("scope"), Mapping) else {}
         env = _text(scope.get("environment"))
-        inherited = _Scope(env=frozenset({env})) if re.fullmatch(r"I{1,3}[ab]?|IV|V", env) else None
-        source = _Source(drawing, _text(candidate.get("ground_fact_ref")), handle, raw)
-        for statement in _read_path(topic, text, inherited):
+        title = _candidate_title(candidate)
+        inherited = _Scope(
+            env=frozenset({env}) if re.fullmatch(r"I{1,3}[ab]?|IV|V", env) else frozenset(), zones=_title_zones(title),
+        )
+        source = _Source(drawing, _text(candidate.get("ground_fact_ref")), handle, raw, title)
+        statements = _read_path(topic, text, inherited)
+        if lead:  # what the line before states is its own; only what this line adds to it is kept
+            before = {(item.facet, _value_key(item.value)) for item in _read_path(topic, lead, inherited)}
+            statements = [item for item in _read_path(topic, lead + text, inherited)
+                          if (item.facet, _value_key(item.value)) not in before]
+        for statement in statements:
             if statement.modality == "permitted":
                 continue
-            key = (statement.facet, _scope_key(statement.scope), _value_key(statement.value), statement.modality)
+            grade_class = _grade_class(statement, raw) if statement.value.kind == "steel" else ""
+            key = (statement.facet, _scope_key(statement.scope), _value_key(statement.value), statement.modality,
+                   grade_class)
             requirement = merged.get(key)
             if requirement is None:
                 merged[key] = _Requirement(
                     statement.facet, statement.value, statement.scope, statement.modality, statement.clause, [source],
+                    grade_class=grade_class,
                 )
             elif source not in requirement.sources:
                 requirement.sources.append(source)
     requirements = list(merged.values())
+    if topic.key == "rebar_grade":
+        requirements = _fold_legends(requirements)
     if topic.matrix:
         requirements = _matrices(requirements)
     if topic.key == "seismic_values":
@@ -1617,7 +1785,7 @@ def _plan_side(topic: _Topic, parsed: Any, image_reads: Any | None) -> _PlanSide
             continue
         inherited = _scope(f"{section} {heading}", spots=topic.spots, levels=topic.levels)
         earlier: list[str] = []
-        for sentence in _pieces(text, _SENTENCE_END):
+        for sentence in _sentences(text):
             stripped = sentence.strip()
             if len(stripped) >= 8 and any(seen.endswith(stripped) for seen in earlier):
                 continue  # a merged table cell repeated without its row label
@@ -1733,6 +1901,16 @@ def _set_relation(drawn: frozenset[str], said: frozenset[str], parents: Mapping[
     return "disjoint"
 
 
+def _zone_relation(drawn: frozenset[str], said: frozenset[str]) -> str:
+    # A drawing naming no zone holds everywhere; the plan's 地上/地下 (often a table's row group) narrows nothing.
+    if not drawn:
+        return "eq"
+    relation = _set_relation(drawn, said, _ZONE_PARENTS)
+    if relation == "disjoint" and drawn & _PART_ZONES and said <= {"地下", "地下室"}:
+        return "unstated"  # 水池 against the plan's 地下: the plan names no part
+    return relation
+
+
 def _range_relation(drawn: _Range | None, said: _Range | None) -> str:
     if drawn is None and said is None:
         return "eq"
@@ -1786,8 +1964,7 @@ def _tie(
     relations = {
         "kinds": "eq" if blanket and not said.kinds else _set_relation(drawn.kinds, said.kinds, _KIND_PARENTS),
         "faces": _set_relation(drawn.faces, said.faces, {}),
-        # A drawing naming no zone holds everywhere; the plan's 地上/地下 (often a table's row group) narrows nothing.
-        "zones": _set_relation(drawn.zones, said.zones, _ZONE_PARENTS) if drawn.zones else "eq",
+        "zones": _zone_relation(drawn.zones, said.zones),
         "roles": _set_relation(drawn.roles, said.roles, _ROLE_PARENTS),
         "joint": _set_relation(drawn.joint, said.joint, _METHOD_PARENTS),
         "dia": _range_relation(drawn.dia, said.dia),
@@ -1955,7 +2132,25 @@ def _steel_base(token: str) -> str:
 _STEEL_OLD_ALSO = {"HPB300": ("HPB235",), "HRB400": ("RRB400",)}  # what else an old class name (I级, III级) covered
 
 
+def _seismic_suffix(token: str) -> bool:
+    return bool(re.search(r"\d{3}E", token))
+
+
+def _compare_family(drawn: _Value, said: _Value) -> tuple[str, str] | None:
+    """带E names the suffix only: any grade carrying it answers it, a grade without it does not."""
+
+    if drawn.op == said.op:
+        return "same", ""
+    if drawn.op == "family":
+        if said.op == "old":
+            return "unclear", f"方案用旧称 {said.shown}，看不出是否带E"
+        return ("same", "") if _seismic_suffix(said.key) else ("different", "不带E")
+    return ("same", "方案只写“带E”，没写牌号") if _seismic_suffix(drawn.key) else None
+
+
 def _compare_steel(drawn: _Value, said: _Value) -> tuple[str, str] | None:
+    if "family" in (drawn.op, said.op):
+        return _compare_family(drawn, said)
     if drawn.key == said.key:
         return "same", "方案用旧称" if said.op == "old" else ""
     if said.op == "old":
@@ -1989,17 +2184,29 @@ class _Judged:
     verdict: str
     note: str
     pairs: list[_Pair]
+    if_applicable: str = ""  # check_applicability: the verdict should the requirement apply
 
 
 # Properties every bar of a kind must have: the plan demanding them of all bars covers the members the drawing names.
 _BLANKET_FACETS = frozenset({"抗震钢筋实测性能"})
+# 本工程钢筋均采用HRB400E names one grade for every bar; 本工程钢筋采用HRB400E、HPB300 lists grades, binding none.
+_BLANKET_SAID = re.compile(r"本工程|本项目|全部|所有|一律|均(?:采用|使用|为)")
+
+
+def _one_grade(clause: str) -> bool:
+    return len(_read_rebar_grade(clause, "")) == 1
 
 
 def _pair(requirement: _Requirement, said: _Stmt, place: _Place) -> _Pair | None:
-    tied = _tie(requirement.scope, said.scope, matrix=bool(requirement.cells),
-                blanket=requirement.facet in _BLANKET_FACETS)
+    blanket = requirement.facet in _BLANKET_FACETS or (
+        requirement.value.kind == "steel" and bool(_BLANKET_SAID.search(said.clause)) and _one_grade(said.clause)
+    )
+    tied = _tie(requirement.scope, said.scope, matrix=bool(requirement.cells), blanket=blanket)
     if tied is None:
         return None
+    if (requirement.value.kind == "steel" and not blanket and tied[0] == "exact" and requirement.scope.roles
+            and not said.scope.roles and not said.scope.kinds):  # 箍筋采用HPB300 against HPB300钢筋末端作弯钩
+        tied = ("unbound", (), tied[2])
     pair = _paired(requirement, said, place, *tied)
     if pair is not None:
         pair.open = len(tied[1])
@@ -2019,14 +2226,32 @@ def _paired(
     outcome, why = compared
     if said.fallback and outcome != "same":
         return None
-    if outcome == "same" and tie == "exact" and narrower:
-        why = _join(why, "方案只对" + "、".join(_DIM_NAMES.get(dim, dim) for dim in narrower) + "的一部分写了")
+    if outcome == "same" and tie == "exact":
+        # A default (设计未注明时…) yields to the drawing; its own conditions neither narrow nor widen what is drawn.
+        added = [dim for dim in narrower if dim in _CONDITIONS and not said.fallback]
+        if added:  # 纵筋直径≥18时采用直螺纹 against 纵筋采用机械连接: what the plan does outside it is open
+            shown = _conditions_shown(said.scope, added)
+            return _Pair(said, place, tie, NEEDS_REVIEW, f"方案另设条件（{shown}），图纸此条没有这个条件", narrower)
+        blanket = None if said.fallback else _BLANKET_WORDS.search(said.clause)
+        widened = [dim for dim in unstated if dim in _CONDITIONS]
+        if blanket and widened:
+            shown = _conditions_shown(requirement.scope, widened)
+            return _Pair(said, place, tie, NEEDS_REVIEW, f"方案“{blanket.group(0)}”不分条件，图纸此条只对{shown}", narrower)
+        parts = "、".join(sorted(requirement.scope.zones & _PART_ZONES))
+        if "zones" in unstated and parts:
+            note = f"方案写了 {said.value.shown}，但没写到{parts}（方案写的是“{said.scope.shown()}”）"
+            return _Pair(said, place, tie, PLAN_SCOPE_UNBOUND, note, narrower)
+        if narrower:
+            why = _join(why, "方案只对" + "、".join(_DIM_NAMES.get(dim, dim) for dim in narrower) + "的一部分写了")
     soft = requirement.modality in ("preferred", "avoid") or said.modality == "preferred"
     if tie == "overlap":
         return _Pair(said, place, tie, NEEDS_REVIEW, "适用范围只部分重叠", narrower)
     if tie == "unbound":  # a general rule with another value does not answer this member; kept as context only
         if outcome == "same":
-            return _Pair(said, place, tie, PLAN_SCOPE_UNBOUND, "方案没写用于哪类构件或部位", narrower)
+            return _Pair(said, place, tie, PLAN_SCOPE_UNBOUND, _join(_UNBOUND_NOTE, why), narrower)
+        if outcome == "different" and requirement.value.kind == "steel":  # HRB400 in a material list for HRB400E
+            note = f"方案只泛写 {said.value.shown}，没写{requirement.scope.shown()}用 {requirement.value.shown}"
+            return _Pair(said, place, tie, PLAN_SCOPE_UNBOUND, note, narrower)
         return _Pair(said, place, tie, NOT_MENTIONED, _GENERAL_ONLY, narrower)
     if outcome == "same":
         verdict = STATED_SAME if tie == "exact" else PLAN_COVERS_SUBSET
@@ -2044,6 +2269,16 @@ def _paired(
 
 
 _GENERAL_ONLY = "方案只有泛写（没写用于哪类构件或部位）且取值不同"
+_UNBOUND_NOTE = "方案没写用于哪类构件或部位"
+# Conditions a value holds under; the seismic grade is left out, plan sentences for other grades being dropped.
+_CONDITIONS = ("dia", "size", "band")
+_BLANKET_WORDS = re.compile(r"一律|全部|所有|均(?=采用|使用|为|按|应|须|设|用)")
+
+
+def _conditions_shown(scope: _Scope, dims: Sequence[str]) -> str:
+    shown = {"dia": "直径" + scope.dia.shown("mm") if scope.dia else "",
+             "size": "尺寸" + scope.size.shown("mm") if scope.size else "", "band": scope.band_text}
+    return "、".join(shown[dim] for dim in dims if shown[dim]) or "、".join(_DIM_NAMES[dim] for dim in dims)
 
 
 def _matrix_pair(
@@ -2056,7 +2291,7 @@ def _matrix_pair(
                    if (_compare(value, said.value, requirement.modality, said.modality) or ("",))[0] == "same"]
         if tie == "unbound" and not matches:
             return _Pair(said, place, tie, NOT_MENTIONED, _GENERAL_ONLY, narrower)
-        note = "适用范围只部分重叠" if tie == "overlap" else "方案没写用于哪类构件或部位"
+        note = "适用范围只部分重叠" if tie == "overlap" else _UNBOUND_NOTE
         return _Pair(said, place, tie, verdict, note, narrower)
     envs = said.scope.env
     if envs:
@@ -2104,27 +2339,160 @@ def _covered(requirement: _Requirement, pairs: Sequence[_Pair]) -> bool:
 
 
 _WHOLE_PROJECT = re.compile(r"本工程|本项目|全部|所有")
+_NAMES = {
+    STATED_DIFFERENT: "写法不同", PLAN_COVERS_SUBSET: "只覆盖部分", PLAN_SCOPE_UNBOUND: "作用域未绑定",
+    NOT_MENTIONED: "方案未写", NEEDS_REVIEW: "需复核", CHECK_APPLICABILITY: "需确认是否适用", STATED_SAME: "一致",
+    NOT_APPLICABLE: "按工程事实不适用",
+}
 
 
-def _judge(
-    requirement: _Requirement, plan: _PlanSide, topic: _Topic, grade: frozenset[str] = frozenset(),
-) -> _Judged:
-    """``grade``: the project's seismic grade from the drawings; plan sentences for other grades (a detail's
-    一级 case) do not apply."""
+@dataclass(frozen=True)
+class _Facts:
+    """What the extractors wrote of the project, to test a drawing condition against: slab thickness by group
+    (raft: foundation slabs, slab: floor slabs) as (thinnest, thickest, count, thickest's mark), and the seismic
+    grade the drawings give."""
 
-    if (topic.scoped and requirement.scope == _Scope()
-            and not any(_WHOLE_PROJECT.search(source.raw) for source in requirement.sources)):
-        return _Judged(requirement, NEEDS_REVIEW, "图纸此条没写用于哪类构件或部位（多为详图标注），无法与方案对齐；按图号看原图", [])
-    if requirement.value.kind == "steel":
-        return _judge_steel(requirement, plan)
+    thickness: Mapping[str, tuple[float, float, int, str]] = field(default_factory=dict)
+    grade: frozenset[str] = frozenset()
+
+
+_SLAB_GROUPS = {"raft": frozenset({"raft", "foundation"}),
+                "slab": frozenset({"slab", "top_slab", "floor_slab", "roof_slab"})}
+_GROUP_NAMES = {"raft": "底板", "slab": "楼板"}
+
+
+def _thickness_mm(value: Any) -> float | None:
+    if isinstance(value, Mapping):
+        value = value.get("value") if value.get("value") is not None else value.get("high")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return float(value)
+
+
+def _slab_thickness(index: Any, scope: Any) -> dict[str, tuple[float, float, int, str]]:
+    found: dict[str, list[tuple[float, str]]] = {}
+    for fact_kind in (SLAB_INSTANCE_KIND, SLAB_PANEL_KIND):
+        for record in _latest_facts(index, fact_kind, scope):
+            value = _record_value(record)
+            thickness = _thickness_mm(value.get("thickness_mm"))
+            kind = value.get("slab_kind") or value.get("classification")
+            kind = _text(kind.get("value") if isinstance(kind, Mapping) else kind)
+            if value.get("retired") or thickness is None:
+                continue
+            if kind in _FOUNDATION_SLABS:
+                group = "raft"
+            elif fact_kind == SLAB_INSTANCE_KIND or kind == "slab":
+                group = "slab"
+            else:  # a void or an unresolved panel
+                continue
+            mark = value.get("mark")
+            found.setdefault(group, []).append((thickness, _text(mark.get("value") if isinstance(mark, Mapping) else mark)))
+    return {
+        group: (min(item[0] for item in items), max(item[0] for item in items), len(items),
+                max(items, key=lambda item: (item[0], bool(item[1])))[1])
+        for group, items in found.items()
+    }
+
+
+def _not_applicable(requirement: _Requirement, topic: _Topic, facts: _Facts | None) -> str:
+    """Why the drawing's condition does not hold by the extracted facts (厚度大于1.5m的底板 where every extracted
+    raft is thinner, a detail for 一级 where the drawings give another grade); empty when it may hold or cannot
+    be told."""
+
+    if facts is None:
+        return ""
+    scope = requirement.scope
+    if facts.grade and scope.seismic and not facts.grade & scope.seismic:
+        return (f"图纸此条只对抗震等级{'、'.join(sorted(scope.seismic))}级；图纸写本工程抗震等级"
+                f"{'、'.join(sorted(facts.grade))}级，按此不适用")
+    if scope.size is None or topic.size_label != "厚度" or not scope.kinds:
+        return ""
+    group = next((name for name, kinds in _SLAB_GROUPS.items() if scope.kinds <= kinds), "")
+    known = facts.thickness.get(group)
+    if not known or _Range(known[0], False, known[1], False).meets(scope.size):
+        return ""
+    thinnest, thickest, count, mark = known
+    name = _GROUP_NAMES[group]
+    extent = f"{_num(thinnest)}~{_num(thickest)}mm" if thinnest != thickest else f"{_num(thickest)}mm"
+    return (f"图纸此条只对厚度{scope.size.shown('mm')}的{'、'.join(scope.words) or name}；已提取的{name} {count} 块厚 {extent}"
+            f"{f'（最厚为 {mark}）' if mark else ''}，按此不适用；另有超出的{name}时再核")
+
+
+def _template_only(requirement: _Requirement) -> str:
+    """The template sheet's title when every source of the requirement is on one (危大工程专项设计说明)."""
+
+    titles = sorted({source.title for source in requirement.sources})
+    return titles[0] if titles and all(_TEMPLATE_SHEET.search(title) for title in titles) else ""
+
+
+def _pairs_of(requirement: _Requirement, plan: _PlanSide, grade: frozenset[str] = frozenset()) -> list[_Pair]:
+    """The plan statements answering the requirement. ``grade``: the project's seismic grade from the drawings;
+    plan sentences for other grades (a detail's 一级 case) do not apply. A grade bound to members is answered by
+    a material list, a rule naming the grade or a statement naming members, never by a reference table row."""
+
+    if requirement.value.kind == "steel" and requirement.grade_class != "scoped":
+        return []
     pairs = [
         pair for statement, place in plan.statements
         if statement.facet == requirement.facet
         and not (grade and statement.scope.seismic and not grade & statement.scope.seismic)
+        and (requirement.value.kind != "steel" or statement.scope.kinds or statement.scope.roles
+             or _steel_tier(statement, place) in ("list", "use"))
         for pair in [_pair(requirement, statement, place)] if pair is not None
     ]
     pairs.sort(key=lambda pair: (VERDICTS.index(pair.verdict), pair.rank, _TIES.index(pair.tie)))
-    judged = _verdict(requirement, plan, pairs)
+    return pairs
+
+
+def _echoes(requirements: Sequence[_Requirement], paired: Sequence[Sequence[_Pair]]) -> list[frozenset[int]]:
+    """For each requirement, the plan statements (by id) answering another requirement of another scope word for
+    word. One of the same scope is a rival: the drawings disagree and the plan sentence bears on both."""
+
+    owners: dict[int, set[int]] = {}
+    for number, pairs in enumerate(paired):
+        for pair in pairs:
+            if (pair.verdict == STATED_SAME and pair.tie == "exact" and not pair.narrower
+                    and pair.said.scope.kinds == requirements[number].scope.kinds):
+                owners.setdefault(id(pair.said), set()).add(number)
+    slots = [(requirement.facet, _scope_key(requirement.scope)) for requirement in requirements]
+    return [
+        frozenset(key for key, numbers in owners.items() if any(slots[other] != slots[number] for other in numbers))
+        for number in range(len(paired))
+    ]
+
+
+def _judge(
+    requirement: _Requirement, plan: _PlanSide, topic: _Topic, pairs: list[_Pair],
+    echoes: frozenset[int] = frozenset(), facts: _Facts | None = None,
+) -> _Judged:
+    blocked = _not_applicable(requirement, topic, facts)
+    if blocked:
+        return _Judged(requirement, NOT_APPLICABLE, blocked, [])
+    judged = _judged(requirement, plan, topic, pairs, echoes)
+    template = _template_only(requirement)
+    if template:
+        note = f"通用说明（《{template}》），需确认本工程是否有此构件或工况；适用时为“{_NAMES[judged.verdict]}”"
+        return _Judged(requirement, CHECK_APPLICABILITY, _join(note, judged.note), judged.pairs, judged.verdict)
+    return judged
+
+
+def _judged(
+    requirement: _Requirement, plan: _PlanSide, topic: _Topic, pairs: list[_Pair], echoes: frozenset[int],
+) -> _Judged:
+    titled = frozenset.intersection(*(_title_zones(source.title) for source in requirement.sources)) \
+        if requirement.sources else frozenset()
+    if (topic.scoped and replace(requirement.scope, zones=requirement.scope.zones - titled) == _Scope()
+            and not any(_WHOLE_PROJECT.search(source.raw) for source in requirement.sources)):
+        where = "、".join(sorted(requirement.scope.zones & titled))
+        said = f"图纸此条只有图名点到{where}，没写用于哪类构件" if where else "图纸此条没写用于哪类构件或部位"
+        return _Judged(requirement, NEEDS_REVIEW, f"{said}（多为详图标注），无法与方案对齐；按图号看原图", [])
+    if requirement.value.kind == "steel" and requirement.grade_class == "legend":
+        note = (f"图纸只在符号约定或表注里写了 {requirement.value.shown}（{requirement.clause[:40]}），没写用于哪些构件"
+                "或部位；按原图核对配筋图用没用到、用在哪里，不与方案材料表直接比")
+        return _Judged(requirement, NEEDS_REVIEW, note, [])
+    if requirement.value.kind == "steel" and requirement.grade_class != "scoped":
+        return _judge_steel(requirement, plan)
+    judged = _verdict(requirement, plan, pairs, echoes)
     pairs.sort(key=lambda pair: (pair.verdict != judged.verdict, VERDICTS.index(pair.verdict), pair.rank,
                                  _TIES.index(pair.tie)))
     return judged
@@ -2132,7 +2500,7 @@ def _judge(
 
 # Where a grade is named decides what it says: a material list is the plan's answer to which bars are used, a
 # processing or acceptance rule only shows the plan expects that grade, a reference table row (锚固长度表) neither.
-_STEEL_USE = re.compile(r"弯钩|弯折|弯弧|弯曲|冷拉|调直|加工|下料|末端|采用|选用|使用|进场|复试|复验|焊接|连接")
+_STEEL_USE = re.compile(r"弯钩|弯折|弯弧|弯曲|冷拉|调直|加工|下料|末端|采用|选用|使用|进场|复试|复验|焊接|连接|区分")
 
 
 def _steel_tier(statement: _Stmt, place: _Place) -> str:
@@ -2196,11 +2564,21 @@ def _answers(pair: _Pair) -> bool:
         "exact", "subset")
 
 
-def _verdict(requirement: _Requirement, plan: _PlanSide, pairs: list[_Pair]) -> _Judged:
+def _verdict(
+    requirement: _Requirement, plan: _PlanSide, pairs: list[_Pair], echoes: frozenset[int] = frozenset(),
+) -> _Judged:
+    """``echoes``: plan statements (by id) answering another drawing requirement word for word (板15mm beside
+    屋面板20mm). Such a statement answers that one, not this one, where it reaches only part of this requirement
+    or the plan answers this one word for word too; otherwise it still disagrees with this one."""
+
+    own = any(pair.verdict == STATED_SAME and pair.tie == "exact" and not pair.narrower for pair in pairs)
+    counted = [pair for pair in pairs if not (
+        id(pair.said) in echoes and pair.verdict in (STATED_DIFFERENT, NEEDS_REVIEW, NOT_MENTIONED)
+        and (own or pair.tie != "exact" or pair.narrower))]
     # A plan sentence stating the drawing's qualifiers (直径d>22的钢筋…) answers before one leaving them open.
-    tightest = min((pair.open for pair in pairs if _answers(pair)), default=0)
+    tightest = min((pair.open for pair in counted if _answers(pair)), default=0)
     by_verdict: dict[str, list[_Pair]] = {}
-    for pair in pairs:
+    for pair in counted:
         if not (_answers(pair) and pair.open > tightest):
             by_verdict.setdefault(pair.verdict, []).append(pair)
     rivals = f"；图纸{'，'.join(requirement.rivals[:2])}" if requirement.rivals else ""
@@ -2221,7 +2599,18 @@ def _verdict(requirement: _Requirement, plan: _PlanSide, pairs: list[_Pair]) -> 
         note = f"图纸 {_shown_requirement(requirement)}；方案写 {pair.said.value.shown}，适用范围对得上"
         return _Judged(requirement, STATED_DIFFERENT, _join(note, pair.note, rivals), pairs)
     if by_verdict.get(STATED_SAME):
-        return _Judged(requirement, STATED_SAME, _join("方案写法与图纸一致", by_verdict[STATED_SAME][0].note), pairs)
+        same = by_verdict[STATED_SAME][0]
+        # Agreement in one place does not hide another that differs or adds a condition (A级接头 and 1级).
+        doubts = [pair for pair in by_verdict.get(NEEDS_REVIEW, []) if pair.tie in ("exact", "subset")]
+        read = [pair for pair in doubts if pair.place.source != "image_transcript"]
+        if read or (doubts and all(pair.place.source == "image_transcript" for pair in by_verdict[STATED_SAME])):
+            doubt = (read or doubts)[0]
+            note = (f"方案几处写法不一：一处与图纸一致（{same.said.value.shown}）；"
+                    f"另处写 {doubt.said.value.shown}，{doubt.note}")
+            return _Judged(requirement, NEEDS_REVIEW, _join(note, rivals), pairs)
+        if doubts:
+            rivals = _join(rivals, f"图片转写里另有 {doubts[0].said.value.shown}（转写未核对，以正文为准）")
+        return _Judged(requirement, STATED_SAME, _join("方案写法与图纸一致", same.note, rivals), pairs)
     whole = [pair for pair in by_verdict.get(NEEDS_REVIEW, []) if pair.tie == "exact"]
     if whole:  # a sentence over the drawing's whole scope that cannot be settled outweighs partial agreement
         return _Judged(requirement, NEEDS_REVIEW, _join(whole[0].note, rivals), pairs)
@@ -2234,7 +2623,10 @@ def _verdict(requirement: _Requirement, plan: _PlanSide, pairs: list[_Pair]) -> 
             note = _join(note, f"且只对“{pair.said.scope.shown()}”写了")
         return _Judged(requirement, PLAN_COVERS_SUBSET, _join(note, rivals), pairs)
     if by_verdict.get(PLAN_SCOPE_UNBOUND):
-        note = f"方案写了 {by_verdict[PLAN_SCOPE_UNBOUND][0].said.value.shown}，但没绑定到图纸要求的构件或部位"
+        pair = by_verdict[PLAN_SCOPE_UNBOUND][0]
+        note = pair.note
+        if note.startswith(_UNBOUND_NOTE):
+            note = _join(f"方案写了 {pair.said.value.shown}，但没绑定到图纸要求的构件或部位", note[len(_UNBOUND_NOTE):])
         return _Judged(requirement, PLAN_SCOPE_UNBOUND, _join(note, rivals), pairs)
     if by_verdict.get(NEEDS_REVIEW):
         return _Judged(requirement, NEEDS_REVIEW, _join(by_verdict[NEEDS_REVIEW][0].note, rivals), pairs)
@@ -2331,6 +2723,10 @@ def _item(judged: _Judged, number: int, topic: _Topic, sayings_max: int, numbers
     }
     if judged.verdict in RECORD_AS:
         item["record_as"] = RECORD_AS[judged.verdict]
+    if judged.if_applicable:
+        item["if_applicable"] = {"verdict": judged.if_applicable}
+        if judged.if_applicable in RECORD_AS:
+            item["if_applicable"]["record_as"] = RECORD_AS[judged.if_applicable]
     item["note"] = judged.note
     if requirement.basis:
         item["basis"] = requirement.basis
@@ -2355,7 +2751,7 @@ def _plan_only(topic: _Topic, requirements: Sequence[_Requirement], plan: _PlanS
 
     if topic.key != "rebar_grade":
         return []
-    drawn = {requirement.value.key for requirement in requirements}
+    drawn = {value.key for requirement in requirements for value in (requirement.value, *requirement.legends)}
     bases = {_steel_base(token) for token in drawn}
     found: dict[str, dict[str, Any]] = {}
     for statement, place in plan.statements:
@@ -2374,18 +2770,16 @@ def _plan_only(topic: _Topic, requirements: Sequence[_Requirement], plan: _PlanS
 
 
 def _summary(topic: _Topic, tally: Mapping[str, int], total: int, offset: int, count: int) -> str:
-    names = {
-        STATED_DIFFERENT: "写法不同", PLAN_COVERS_SUBSET: "只覆盖部分", PLAN_SCOPE_UNBOUND: "作用域未绑定",
-        NOT_MENTIONED: "方案未写", NEEDS_REVIEW: "需复核", STATED_SAME: "一致",
-    }
-    counted = "，".join(f"{names[verdict]} {tally[verdict]}" for verdict in VERDICTS if tally.get(verdict))
+    counted = "，".join(f"{_NAMES[verdict]} {tally[verdict]}" for verdict in VERDICTS if tally.get(verdict))
     if not total:
         return f"「{topic.label}」：已提取的图纸事实里没有这类要求，无可对齐项（不是图纸没有，可换主题或用 review.drawing_evidence_for_plan 翻页）。"
     shown = f"本页第 {offset + 1}–{offset + count} 项" if count < total else "全部"
-    return (
-        f"「{topic.label}」图纸要求 {total} 项（{shown}）：{counted}。"
-        "按每项 record_as 记问题，stated_different 先读原文确认；needs_review 按 note 读原文再定。"
-    )
+    asks = [  # the summary is cut at 120 characters: what only some items need goes first
+        *(["check_applicability 先确认适用再按 if_applicable 记"] if tally.get(CHECK_APPLICABILITY) else []),
+        *(["not_applicable 不记"] if tally.get(NOT_APPLICABLE) else []),
+        "按每项 record_as 记问题，stated_different 先读原文确认；needs_review 按 note 读原文再定",
+    ]
+    return f"「{topic.label}」图纸要求 {total} 项（{shown}）：{counted}。{'；'.join(asks)}。"
 
 
 def _respond(
@@ -2466,7 +2860,9 @@ def requirements_against_plan_spec() -> CapabilitySpec:
             "（构件类型、环境类别、迎水面、部位、钢筋类别、直径、尺寸或厚度、抗震等级、标高段），方案侧取正文、"
             "图形文本框和已存图片转写里同类条文，按适用范围对齐后每项给 stated_same / stated_different / "
             "plan_scope_unbound / plan_covers_subset / not_mentioned / needs_review 与 record_as；范围对不上一律 "
-            "needs_review，不判不同；图纸侧给图号、fact_ref 与 handle 可直接作 evidence；不调用模型"
+            "needs_review，不判不同；一处一致而另处不同或另设条件的不判一致；图纸条件按已提取的构件事实不成立的给 "
+            "not_applicable，只见于通用模板说明（危大工程专项设计说明）的给 check_applicability 与 if_applicable；"
+            "图纸侧给图号、fact_ref 与 handle 可直接作 evidence；不调用模型"
         ),
         input_schema=REQUIREMENTS_AGAINST_PLAN_INPUT,
         output_schema=envelope_output_schema(REQUIREMENTS_PLAN_DATA_PROPERTIES),
@@ -2522,8 +2918,9 @@ def make_requirements_against_plan_executor(
                 details={"reason": type(error).__name__},
             )
         topic = _TOPICS[_text(parameters.get("topic"))]
+        scope = _context_scope(context)
         try:
-            candidates = _candidates(index, _context_scope(context))
+            candidates = _candidates(index, scope)
         except IncompletePlanIndexError as error:
             return wrap_error(
                 REQUIREMENTS_AGAINST_PLAN_ID, "precondition_missing", "Ground 索引不支持完整扫描，拒绝返回可能不全的结果。",
@@ -2532,7 +2929,16 @@ def make_requirements_against_plan_executor(
         requirements = _requirements(topic, candidates)
         plan = _plan_side(topic, parsed, image_reads)
         grade = _project_grade(candidates)
-        judged = [_judge(requirement, plan, topic, grade) for requirement in requirements]
+        thickness: dict[str, tuple[float, float, int, str]] = {}
+        if any(item.scope.size is not None for item in requirements) and topic.size_label == "厚度":
+            try:
+                thickness = _slab_thickness(index, scope)
+            except IncompletePlanIndexError:  # facts that cannot be read whole settle no condition
+                thickness = {}
+        facts = _Facts(thickness, grade)
+        paired = [_pairs_of(requirement, plan, grade) for requirement in requirements]
+        judged = [_judge(requirement, plan, topic, pairs, echoes, facts)
+                  for requirement, pairs, echoes in zip(requirements, paired, _echoes(requirements, paired))]
         numbers = _drawing_numbers(drawing_catalog(compiler_outputs_dir), candidates)
         offset = int(parameters.get("offset") or 0)
         limit = int(parameters.get("limit") or ITEMS_MAX)
@@ -2576,8 +2982,10 @@ def executors(
 
 
 __all__ = [
+    "CHECK_APPLICABILITY",
     "ITEMS_MAX",
     "NEEDS_REVIEW",
+    "NOT_APPLICABLE",
     "NOT_MENTIONED",
     "PLAN_COVERS_SUBSET",
     "PLAN_SCOPE_UNBOUND",
