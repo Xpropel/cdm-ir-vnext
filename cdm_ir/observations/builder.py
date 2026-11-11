@@ -174,11 +174,26 @@ PLAN_SCOPE_VIEW_TYPES = {
     "water_drainage_plan",
 }
 PLAN_TITLE_SUFFIX_RE = re.compile(
-    r"(?:柱(?:子)?(?:平面)?布置图|柱平面图|柱(?:平面)?配筋图|"
+    r"(?:柱(?:子)?(?:平面)?布置图|柱平面图|柱(?:平面)?配筋图|(?:墙)?柱(?:平面)?定位图|"
     r"梁(?:平面)?配筋图|"
     r"板(?:平面)?配筋图|结构平面布置图|结构平面图|基础平面布置图|"
     r"承台平面布置图|桩平面布置图|桩布置图|平面布置图|配筋图|布置图|平面图)$"
 )
+# Plan views whose title elevation is a structural one ("标高4.150m处现浇板配筋图": its slab
+# notes say 现浇板面结构标高4.150); only these read "标高X处<subject>" as the elevation X.
+STRUCTURE_SCOPE_VIEW_TYPES = frozenset(
+    {"column_plan", "beam_plan", "slab_plan", "pile_plan", "pile_cap_plan", "structural_plan"}
+)
+_STATED_ELEVATION_AT_RE = re.compile(
+    r"(?P<level>标高[▽▼]?[+＋\-−±]?\d+(?:\.\d+)?(?:m|米)?"
+    r"|[▽▼]?[+＋\-−±]?\d+\.\d+(?:m|米)?(?:标高)?)处(?P<subject>.*)"
+)
+# What follows 处 names the members drawn there (楼面, 现浇, 吊车梁、车档); a number, a range,
+# an open bound or a relative word means the title says more than one elevation.
+_NOT_A_SUBJECT_RE = re.compile(r"\d|~|-|至|到|以上|以下|以内|之间|范围|降|升|抬|高差|相对|低于|高于|标高")
+# Words of a drawing name: a token still holding one after the suffix is cut is a piece of a
+# title ("地下水池墙柱平面定位及"), not the name of a level.
+_TITLE_FRAGMENT_RE = re.compile(r"平面|定位|配筋|布置|模板|大样|详图|示意|施工图|[及和与、]$")
 _NAMED_STOREY_IN_TITLE_RE = re.compile(
     r"(地下[一二三四五六七八九十百零〇两\d]+层|"
     r"地上[一二三四五六七八九十百零〇两\d]+层|"
@@ -826,6 +841,7 @@ def _build_scope_objects(
             context.get("normalized_title") or context.get("original_title") or ""
         )
         preferred_storey = _preferred_storey_from_title(title, named_storeys)
+        structural_view = str(context.get("view_type") or "") in STRUCTURE_SCOPE_VIEW_TYPES
         for source in _context_scope_sources(
             context,
             document_scope_sources.get(drawing_number, ()),
@@ -840,6 +856,11 @@ def _build_scope_objects(
             parsed = _parse_scope_expression(str(source["source_expression"]))
             if parsed is None:
                 continue
+            if structural_view and source["source_kind"] == "sheet_context_title":
+                parsed["level_tokens"] = tuple(
+                    _stated_elevation_token(str(token))
+                    for token in parsed["level_tokens"]
+                )
             level_keys = tuple(
                 str(_level_descriptor(str(token))["key"])
                 for token in parsed["level_tokens"]
@@ -1260,13 +1281,34 @@ def _parse_scope_expression(expression: str) -> dict[str, Any] | None:
     return None
 
 
+def _minus_sign_at(expression: str, index: int) -> bool:
+    """Whether the ``-`` at ``index`` is the sign of the number after it (``标高-0.050m``).
+
+    Titles arrive with ``~`` already turned into ``-``: after a named level (``基础顶标高-4.150``,
+    ``基础顶标高--0.050``) the first ``-`` separates a range. Only a bare 标高 / ▽ / ▼ (nothing,
+    a separator or a qualifier such as 结构 before it) or a bracket signs the number."""
+
+    if not expression[index + 1 : index + 2].isdigit():
+        return False
+    prefix = expression[:index]
+    if prefix.endswith(("(", "（")):
+        return True
+    for marker in ("标高", "▽", "▼"):
+        if prefix.endswith(marker):
+            head = prefix[: -len(marker)]
+            return not head or head.endswith(
+                ("-", "~", "(", "（", "、", "，", ",", "结构", "建筑", "相对", "绝对")
+            )
+    return False
+
+
 def _split_scope_interval(expression: str) -> tuple[str, str] | None:
     if "~" in expression:
         bottom, top = expression.split("~", 1)
         if bottom and top:
             return _clean_level_token(bottom), _clean_level_token(top)
     for index, character in enumerate(expression):
-        if character != "-" or index == 0:
+        if character != "-" or index == 0 or _minus_sign_at(expression, index):
             continue
         bottom = _clean_level_token(expression[:index])
         top = _clean_level_token(expression[index + 1 :])
@@ -1296,6 +1338,8 @@ def _looks_like_level_token(value: str) -> bool:
         return True
     if SEMANTIC_LEVEL_TOKEN_RE.fullmatch(token):
         return True
+    if _TITLE_FRAGMENT_RE.search(token):
+        return False
     return any(
         marker in token
         for marker in (
@@ -1311,6 +1355,18 @@ def _looks_like_level_token(value: str) -> bool:
             "地下",
         )
     )
+
+
+def _stated_elevation_token(value: str) -> str:
+    """``标高4.150m处楼面`` → ``标高4.150m``: a structural plan titled at an elevation is that
+    elevation; anything else is returned unchanged (and stays a level without a number)."""
+
+    token = _clean_level_token(value)
+    match = _STATED_ELEVATION_AT_RE.fullmatch(token)
+    if match is None or _NOT_A_SUBJECT_RE.search(match.group("subject")):
+        return value
+    level = match.group("level")
+    return level if _explicit_elevation(level) is not None else value
 
 
 def _level_descriptor(value: str) -> dict[str, Any]:
