@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from math import isfinite
@@ -499,6 +500,7 @@ def build_capability_registry(
     plan_inbox: Any | None = None,
     compiler_outputs_dir: Any | None = None,
     findings_store: Any | None = None,
+    assist: Any | None = None,
 ) -> CapabilityRegistry:
     registry = CapabilityRegistry()
 
@@ -590,6 +592,7 @@ def build_capability_registry(
         plan_inbox=plan_inbox,
         findings_store=findings_store,
         compiler_outputs_dir=compiler_outputs_dir,
+        **_assist_kwargs(assist),
     )
     if view_service is not None:
         scope = view_scope or _infer_view_scope(view_service)
@@ -610,6 +613,14 @@ def build_capability_registry(
         findings_store=findings_store,
     ).register_into(registry)
     return registry
+
+
+def _assist_kwargs(assist: Any | None) -> dict[str, Any]:
+    """``{"assist": assist}`` once ``build_full_catalog`` takes it (INT-0 adds the parameter)."""
+
+    if assist is None or "assist" not in inspect.signature(build_full_catalog).parameters:
+        return {}
+    return {"assist": assist}
 
 
 def _core_capabilities() -> tuple[CapabilitySpec, ...]:

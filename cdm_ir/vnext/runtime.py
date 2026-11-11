@@ -3,10 +3,31 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
+
+_ASSIST_PREWARM_PID: int | None = None
+
+
+def enable_assist_prewarm(on: bool = True) -> None:
+    """Lets ``ProjectRuntime.prewarm_assist`` submit background assist jobs in this
+    process; off by default. Only a long-lived process turns it on (the desktop bridge,
+    at start): a CLI command or the import worker would end, and abandon the jobs, long
+    before a request at thinking ``max`` comes back. Holds for this process, not a fork."""
+
+    global _ASSIST_PREWARM_PID
+    _ASSIST_PREWARM_PID = os.getpid() if on else None
+
+
+def assist_prewarm_enabled() -> bool:
+    return _ASSIST_PREWARM_PID is not None and _ASSIST_PREWARM_PID == os.getpid()
+
 
 _BUILDING_MODEL_IMPORT_LOCKS: dict[str, threading.Lock] = {}
 _BUILDING_MODEL_IMPORT_LOCKS_GUARD = threading.Lock()
@@ -83,6 +104,21 @@ class ProjectLayout:
     @property
     def workspace(self) -> Path:
         return self.root / "workspace" / "records.jsonl"
+
+    @property
+    def workspace_assist(self) -> Path:
+        """Assist proposals: a Workspace stream of its own, never mixed with records.jsonl."""
+        return self.root / "workspace" / "assist.jsonl"
+
+    @property
+    def assist_calls(self) -> Path:
+        """Assist audit log, one line per model request (no prompt text, no keys)."""
+        return self.root / "assist" / "calls.jsonl"
+
+    @property
+    def assist_jobs(self) -> Path:
+        """Background assist jobs, one line per state change (no prompts, no answers)."""
+        return self.root / "assist" / "jobs.jsonl"
 
     @property
     def ledger(self) -> Path:
@@ -342,6 +378,8 @@ class ProjectRuntime:
         self.answers = GroundedAnswerService(self.views)
         self.descriptors = DescriptorService(self.views)
         self._intake_port: Any | None = None
+        self._assist: Any | None = None
+        self._assist_lock = threading.Lock()
 
     def invalidate(self, changes: Iterable[Change]) -> dict[str, Any]:
         result = InvalidationEngine(self.dependencies).invalidate(tuple(changes))
@@ -794,6 +832,7 @@ class ProjectRuntime:
             )
             if self.layout.ground.is_file():
                 self.refresh_ground_index()
+            self.prewarm_assist()
         if playbook_id == "plan_intake" and (
             result.stop_reason is StopReason.COMPLETED or self._has_plan_doc()
         ):
@@ -834,7 +873,45 @@ class ProjectRuntime:
             plan_inbox=self.plan_inbox(),
             compiler_outputs_dir=compiler_ref,
             findings_store=self.findings_store(),
+            assist=self.assist_services(),
         )
+
+    def assist_services(self) -> Any:
+        """The project's ``AssistServices``: one per runtime, since the catalog is rebuilt per call
+        and the session quotas, provider and task registry must outlive it."""
+
+        with self._assist_lock:
+            if self._assist is None:
+                from cdm_ir.capabilities.assist_support import AssistServices
+
+                self._assist = AssistServices.for_layout(self.layout, project_ref=self.project_ref)
+            return self._assist
+
+    def prewarm_assist(self) -> Any:
+        """Background assist jobs for every enabled project and drawing task still to ask;
+        the prewarm thread or None. Nothing unless ``enable_assist_prewarm`` turned it on in
+        this process, or while assist is off. Never raises: called when the runtime gets its
+        compiler outputs and after an intake completes."""
+
+        if not assist_prewarm_enabled():
+            return None
+        try:
+            return self.assist_services().prewarm()
+        except Exception:  # noqa: BLE001 - prewarming never fails startup or intake
+            logger.warning("assist prewarm failed for %s", self.project_ref, exc_info=True)
+            return None
+
+    def close(self, timeout: float | None = None) -> None:
+        """Stops this runtime's background assist jobs. The job table is shared by the
+        runtimes of one project in the process and stops with the last of them."""
+
+        with self._assist_lock:
+            assist = self._assist
+        if assist is not None:
+            if timeout is None:
+                assist.close()
+            else:
+                assist.close(timeout)
 
     def intake_port(self) -> Any:
         if self._intake_port is not None:
@@ -873,6 +950,7 @@ class ProjectRuntime:
         from cdm_ir.capabilities.intake_tools import CompilerIntakeCatalogPort
         self._intake_port = CompilerIntakeCatalogPort(resolved)
         self._patch_manifest(compiler_outputs_ref=str(resolved))
+        self.prewarm_assist()
         if auto_import:
             self.maybe_import_building_model(resolved)
 
@@ -1204,4 +1282,11 @@ class ProjectRuntime:
         return str(value.to_record()["record_id"])
 
 
-__all__ = ["AssemblyExecution", "PreparedAssembly", "ProjectLayout", "ProjectRuntime"]
+__all__ = [
+    "AssemblyExecution",
+    "PreparedAssembly",
+    "ProjectLayout",
+    "ProjectRuntime",
+    "assist_prewarm_enabled",
+    "enable_assist_prewarm",
+]

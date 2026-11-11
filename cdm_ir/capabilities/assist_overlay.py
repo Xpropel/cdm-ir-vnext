@@ -1,0 +1,186 @@
+"""Read-only overlay of stored assist proposals for deterministic tools
+(docs/llm-assisted-tools-architecture.md §3.8, §6.4).
+
+``AssistOverlay.read(task_id, scope)`` (the ``AssistOverlayReader`` protocol of the
+column and slab tools) and ``read(subject_refs=…)`` return the verified items of the
+live proposals, one mapping per item: the item's payload plus ``assist_ref`` (the
+proposal record id), ``task_id``, ``subject_ref``, ``provenance="llm_assisted"``,
+``dedup_key`` and ``evidence_refs`` (and ``drawing_id`` for drawing runs). It never
+calls a model and never writes.
+
+An item is shown only when
+
+- the project and its task are switched on (``enabled`` is False when the project is off);
+- its record has the task's current prompt and rules version;
+- the task's builder, run on the current inputs, still asks for its fingerprint (or,
+  for items keyed on the candidates, builds the same candidates): a revised drawing
+  hides the proposals made on the old one, and so does a newer revision of the
+  Ground fact a proposal is about;
+- no item before it had the same ``dedup_key``.
+
+Runs that ended in anything but completed or partial stored nothing, so they show
+nothing here. ``value_span`` is turned into UTF-16 code units (``utf16_span``) of the
+text of ``value_ref`` for a JavaScript overlay, and dropped when that text changed.
+A builder that fails hides its task's items and is listed in ``errors``.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any
+
+from cdm_ir.llm.assist import RegisteredTask, utf16_span
+from cdm_ir.llm.assist.contract import sha256_ref
+
+from .assist_support import (
+    PROVENANCE,
+    AssistBuild,
+    AssistReads,
+    GroundView,
+    StoredProposal,
+    candidates_basis,
+    evidence_texts,
+    expected_fingerprints,
+)
+
+
+class AssistOverlay:
+    def __init__(self, reads: AssistReads, *, index: Any = None) -> None:
+        self._reads = reads
+        self._index = index
+        self.errors: list[str] = []
+
+    @property
+    def enabled(self) -> bool:
+        config = self._reads.config()
+        return config.assist_enabled and config.project_error is None and config.project.enabled is True
+
+    def read(
+        self,
+        task_id: str | None = None,
+        scope: Mapping[str, Any] | None = None,
+        *,
+        subject_refs: Iterable[str] | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        if task_id is None and subject_refs is None:
+            raise ValueError("AssistOverlay.read needs a task_id or subject_refs")
+        scope = dict(scope or {})
+        project = scope.get("project_ref")
+        if (project and project != self._reads.project_ref) or not self.enabled:
+            return ()
+        subjects = None if subject_refs is None else {str(ref) for ref in subject_refs}
+        drawing = self._drawing(scope.get("drawing_id"))
+        config = self._reads.config()
+        registry = self._reads.registry()
+        rows: list[dict[str, Any]] = []
+        seen: set[Any] = set()
+        for name in [task_id] if task_id is not None else registry.task_ids():
+            entry = registry.find(name)
+            if entry is None or config.disabled_reason(
+                entry.task_id, enabled_by_default=entry.enabled_by_default,
+                offline_provider=True, needs_vision=entry.vision,
+            ) is not None:
+                continue
+            records = [
+                stored for stored in self._reads.proposals.live(entry.task_id)
+                if stored.prompt_version == entry.prompt_version
+                and stored.rules_version == getattr(entry.task, "rules_version", None)
+                and (drawing is None or stored.drawing_id in (None, drawing))
+                and (subjects is None or any(_subject(stored, item) in subjects for item in stored.items))
+            ]
+            for stored, texts in self._fresh(entry, records):
+                for position, item in enumerate(stored.items):
+                    if subjects is not None and _subject(stored, item) not in subjects:
+                        continue
+                    key = item.get("dedup_key") or (stored.record_id, position)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    rows.append(_row(stored, item, texts))
+        return tuple(rows)
+
+    def _drawing(self, token: Any) -> str | None:
+        if not isinstance(token, str) or not token.strip():
+            return None
+        entities = self._reads.entities()
+        resolve = getattr(entities, "resolve_drawing_id", None)
+        return (resolve(token) if callable(resolve) else None) or token
+
+    def _fresh(
+        self, entry: RegisteredTask, records: list[StoredProposal],
+    ) -> Iterator[tuple[StoredProposal, Mapping[str, str]]]:
+        """The records whose case the current candidates still ask for, with their evidence texts."""
+
+        groups: OrderedDict[tuple[str, str | None], list[StoredProposal]] = OrderedDict()
+        for stored in records:
+            kind = str(stored.scope.get("kind") or "facts")
+            which = stored.drawing_id if kind == "drawing" else None if kind == "project" else stored.subject_ref
+            groups.setdefault((kind, which), []).append(stored)
+        for (kind, which), members in groups.items():
+            build = self._build_for(entry, kind, which)
+            if build is None:
+                continue
+            try:
+                candidates = self._reads.build(entry, build)
+                if not candidates:
+                    continue
+                fingerprints = expected_fingerprints(entry.task, candidates)
+                basis = candidates_basis(entry.task, candidates)
+            except Exception as error:  # noqa: BLE001 - an overlay never fails the deterministic result
+                self.errors.append(f"{entry.task_id}: {type(error).__name__}: {error}"[:200])
+                continue
+            texts = evidence_texts(candidates)
+            for stored in members:
+                if stored.fingerprint in fingerprints or stored.fingerprint == basis:
+                    yield stored, texts
+
+    def _build_for(self, entry: RegisteredTask, kind: str, which: str | None) -> AssistBuild | None:
+        index = self._index if self._index is not None else self._reads.ground_index()
+        ground = GroundView(index)
+        entities = self._reads.entities()
+        project_ref = self._reads.project_ref
+        if kind == "drawing":
+            if entities is None or not which:
+                return None
+            return AssistBuild(entry.task_id, "drawing", project_ref, drawing_id=which, entities=entities, ground=ground)
+        if kind == "project":
+            return AssistBuild(entry.task_id, "project", project_ref, entities=entities, ground=ground)
+        record = ground.get(which or "")
+        if record is None or not ground.is_latest(record):
+            return None
+        return AssistBuild(entry.task_id, "facts", project_ref, records=(record,), entities=entities, ground=ground)
+
+
+def _subject(stored: StoredProposal, item: Mapping[str, Any]) -> str:
+    return str(item.get("subject_ref") or stored.subject_ref)
+
+
+def _row(stored: StoredProposal, item: Mapping[str, Any], texts: Mapping[str, str]) -> dict[str, Any]:
+    payload = dict(item.get("payload") or {})
+    row = {
+        **payload,
+        "assist_ref": stored.record_id,
+        "task_id": stored.task_id,
+        "subject_ref": _subject(stored, item),
+        "provenance": PROVENANCE,
+        "dedup_key": item.get("dedup_key"),
+        "evidence_refs": list(item.get("evidence_refs") or ()),
+    }
+    if stored.drawing_id and not row.get("drawing_id"):
+        row["drawing_id"] = stored.drawing_id
+    span = payload.get("value_span")
+    if span is not None:
+        text = texts.get(str(payload.get("value_ref") or ""))
+        valid = (
+            isinstance(span, (list, tuple)) and len(span) == 2
+            and all(isinstance(part, int) and not isinstance(part, bool) for part in span)
+        )
+        if valid and text is not None and sha256_ref(text) == payload.get("value_ref_sha256"):
+            row["value_span"] = list(utf16_span(text, span[0], span[1]))
+        else:
+            row.pop("value_span")
+    return row
+
+
+__all__ = ["AssistOverlay"]
