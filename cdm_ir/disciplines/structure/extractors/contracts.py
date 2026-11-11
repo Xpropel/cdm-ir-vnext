@@ -109,6 +109,7 @@ def stable_candidate_id(
     property_name: str,
     raw_text: str,
     source: Mapping[str, Any],
+    statement: Mapping[str, Any] | None = None,
 ) -> str:
     payload = {
         "extractor_id": _clean_text(extractor_id),
@@ -118,10 +119,48 @@ def stable_candidate_id(
         "raw_text": _clean_text(raw_text),
         "source": dict(source),
     }
+    if statement is not None:
+        payload["statement"] = dict(statement)
     digest = hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:24]
     return f"structure-candidate:{_clean_text(extractor_id)}:{digest}"
+
+
+_STATEMENT_FIELDS = ("operator", "value", "unit", "scope", "conditions", "modality")
+
+
+def separate_colliding_candidate_ids(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Re-key only the candidates whose shared id stands for different statements.
+
+    The id hashes where a candidate was read, not what it says, so one table
+    row read twice for the same subject and property gives two values one id.
+    Members of such a group get an id that also hashes their statement; every
+    other id is returned unchanged.
+    """
+
+    statements = [{key: item.get(key) for key in _STATEMENT_FIELDS} for item in candidates]
+    variants: dict[str, set[str]] = {}
+    for item, statement in zip(candidates, statements):
+        variants.setdefault(_clean_text(item.get("candidate_id")), set()).add(
+            json.dumps(statement, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        )
+    result: list[dict[str, Any]] = []
+    for item, statement in zip(candidates, statements):
+        record = dict(item)
+        candidate_id = _clean_text(record.get("candidate_id"))
+        if candidate_id and len(variants[candidate_id]) > 1:
+            record["candidate_id"] = stable_candidate_id(
+                _clean_text(record.get("extractor_id")),
+                record_kind=_clean_text(record.get("record_kind")),
+                subject=record.get("subject") or {},
+                property_name=_clean_text(record.get("property")),
+                raw_text=_clean_text(record.get("raw_text")),
+                source=record.get("source") or {},
+                statement=statement,
+            )
+        result.append(record)
+    return result
 
 
 def make_subject(
@@ -473,6 +512,7 @@ __all__ = [
     "make_scope",
     "make_source",
     "make_subject",
+    "separate_colliding_candidate_ids",
     "stable_candidate_id",
     "validate_candidate",
     "validate_coverage",

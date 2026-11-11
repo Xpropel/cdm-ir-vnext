@@ -98,6 +98,16 @@ _PLATE_THICKNESS_ALT_RE = re.compile(
     r"(?P<label>节点板|连接板|加劲板|端板|柱脚底板|底板)"
     r"\s*(?:采用|为)?\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>mm|㎜)\s*厚"
 )
+# 底板 also names a concrete base slab; these words make a thickness belong to concrete work.
+_CONCRETE_CONTEXT_RE = re.compile(
+    r"保护层|垫层|混凝土|砼|钢筋|筏板|承台|基础|地下室|外墙|侧墙|顶板|楼板|"
+    r"防水|迎水|背水|抗渗|找平|面层|砂浆|后浇带|C\d{2}(?!\d)"
+)
+_STEEL_CONTEXT_RE = re.compile(
+    r"钢板|钢柱|钢梁|钢构件|钢结构|柱脚|锚栓|螺栓|焊|加劲|埋件|锚板|"
+    r"Q(?:235|345|355|390|420|460)|(?<![A-Za-z])t\s*[=＝]",
+    re.IGNORECASE,
+)
 _ANCHOR_DIAMETER_RE = re.compile(
     r"(?:(?P<label1>地脚螺栓|预埋锚栓|锚栓)[^；;。\n]{0,24}?"
     r"(?:直径|规格)?\s*(?:为|采用|[:：=])?\s*M\s*(?P<value1>\d+(?:\.\d+)?)|"
@@ -268,6 +278,9 @@ def _extract_fragment(fragment: SourceFragment) -> Iterable[dict[str, Any]]:
 
     for regex in (_PLATE_THICKNESS_RE, _PLATE_THICKNESS_ALT_RE):
         for match in regex.finditer(text):
+            doubts = _plate_thickness_doubts(text, match)
+            if doubts is None:
+                continue
             subject = _explicit_subject(match.group("label"), text, match.start(), subjects)
             yield _candidate(
                 fragment,
@@ -281,6 +294,7 @@ def _extract_fragment(fragment: SourceFragment) -> Iterable[dict[str, Any]]:
                 modality,
                 0.96,
                 "steel.plate_thickness",
+                unresolved=doubts,
             )
 
     for match in _ANCHOR_DIAMETER_RE.finditer(text):
@@ -540,7 +554,37 @@ def _extract_fragment(fragment: SourceFragment) -> Iterable[dict[str, Any]]:
             "referenced",
             0.88,
             "steel.detail_reference",
+            unresolved=_reference_doubts(text, match),
         )
+
+
+def _plate_thickness_doubts(text: str, match: re.Match[str]) -> tuple[str, ...] | None:
+    """``None`` when the thickness belongs to concrete work, else why it stays undecidable."""
+
+    if _CONCRETE_CONTEXT_RE.search(text[match.end("label") : match.start("value")]):
+        return None
+    if match.group("label") != "底板":
+        return ()
+    start = max(text.rfind(mark, 0, match.start()) for mark in "；;。\n") + 1
+    ends = [position for position in (text.find(mark, match.end()) for mark in "；;。\n") if position >= 0]
+    clause = text[start : min(ends, default=len(text))]
+    concrete = _CONCRETE_CONTEXT_RE.search(text[start : match.start()])
+    steel = _STEEL_CONTEXT_RE.search(clause)
+    if concrete and not steel:
+        return None
+    if steel and not concrete:
+        return ()
+    return ("subject:base_plate_not_confirmed_steel",)
+
+
+def _reference_doubts(text: str, match: re.Match[str]) -> tuple[str, ...]:
+    """A recovered table row reads ``header:cell``; a cell naming its own subject before 见 is not about the label."""
+
+    between = re.sub(r"(?:详见|参见|见)\s*$", "", text[match.end("label") : match.start("value")])
+    pieces = re.split(r"[:：]", between)
+    if len(pieces) > 1 and pieces[-1].strip():
+        return ("subject:reference_in_another_cell",)
+    return ()
 
 
 def _candidate(

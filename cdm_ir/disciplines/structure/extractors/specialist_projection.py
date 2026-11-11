@@ -24,6 +24,7 @@ from typing import Any
 from cdm_ir.disciplines.structure.extractors.contracts import (
     CANDIDATE_SCHEMA_VERSION,
     COVERAGE_SCHEMA_VERSION,
+    separate_colliding_candidate_ids,
 )
 from cdm_ir.disciplines.structure.extractors.note_layout import layout_records, project_sheet_port
 from cdm_ir.evidence.compat import consumed_presenter_fingerprint, sha256_file, write_artifact_manifest
@@ -57,6 +58,7 @@ def run_project_specialist_projection(
         records,
         semantic_records=semantic_records,
     )
+    observations = separate_colliding_candidate_ids(observations)
     details = {**details, "note_layout": {"presenter_view": sheet_port is not None, **layout_stats}}
     if not observations:
         observations = [
