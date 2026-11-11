@@ -79,6 +79,12 @@ def read(text: str, context: ScopeContext = ScopeContext(), *, caption: str | No
     return values, read_scope(text, values, context, level=level)
 
 
+def level_ends(level: LevelScope | None):
+    """(kind, source, lower m, upper m) of a level scope; None for none."""
+
+    return None if level is None else (level.kind, level.source, level.lower and level.lower.value_m, level.upper and level.upper.value_m)
+
+
 class ScopeRuleTests(unittest.TestCase):
     """``statement_scope`` on sentences of the set (design 4.1)."""
 
@@ -146,7 +152,7 @@ class ScopeRuleTests(unittest.TestCase):
                 values, scope = read(text)
                 self.assertEqual((scope.level, scope.undetermined), (None, ()))
                 self.assertEqual([(value.number, value.range_role) for value in values], [(22.5, "low"), (23.0, "high")])
-        for text in ("基础顶面-3.550柱C40", "标高3.5-7.750以下柱C35"):
+        for text in ("基础顶面-3.550柱C40", "基础顶面-3.55柱C40", "标高3.5-7.750以下柱C35"):
             with self.subTest(text=text):
                 values, scope = read(text)
                 self.assertEqual((scope.level, scope.undetermined), (None, ("level_phrase_unparsed",)))
@@ -176,6 +182,149 @@ class ScopeRuleTests(unittest.TestCase):
         own = read("3.550-7.750柱混凝土强度等级为C30", context)[1]
         self.assertEqual((own.level.source, own.level.lower.value_m, own.level.upper.value_m, own.undetermined), ("text", 3.55, 7.75, ()))
         self.assertIs(read("柱混凝土强度等级为C30", context)[1].level, context.title_level)
+
+    def titled(self) -> ScopeContext:
+        bound = LevelBound("8.350", 8.35, None)
+        return ScopeContext(view_title="标高8.350m处柱平面图", view_kind="plan",
+                            title_level=LevelScope("at", bound, bound, "标高8.350m处", "view_title"))
+
+    def assert_unparsed(self, text: str, context: ScopeContext, grades: int = 1) -> None:
+        values, scope = read(text, context)
+        self.assertEqual((scope.level, scope.undetermined), (None, ("level_phrase_unparsed",)))
+        self.assertEqual([value.quantity for value in values], [QUANTITY_GRADE] * grades)
+
+    def test_a_floor_is_a_level_phrase_that_is_not_read(self) -> None:
+        for text in ("四层及以上柱混凝土强度等级为C30", "三层以下柱C35", "1~3层混凝土强度等级为C35", "1-3层混凝土C35", "三至五层混凝土C30",
+                     "第三层混凝土C30", "地下一层混凝土强度等级为C35", "二层楼面梁C30", "二层梁C30", "顶层墙体C30", "首层柱C35",
+                     "底层框架柱C35", "标准层梁C30", "屋面层梁C30", "屋顶层柱C30", "机房层梁C30", "夹层梁C30", "转换层梁C40"):
+            for context in (ScopeContext(), self.titled()):
+                with self.subTest(text=text, title=context.view_title):
+                    self.assert_unparsed(text, context)
+        for text in ("见本层现浇板配筋图", "本层无现浇板", "各层柱C30", "上层钢筋保护层C30", "底层钢筋网片", "第二层钢筋网片", "持力层为2-1层粉质黏土",
+                     "地上3层,局部5层", "沥青油毡一层", "每浇筑二层设一道", "双层双向配筋"):
+            with self.subTest(text=text):
+                self.assertEqual(read(text)[1].undetermined, ())
+                self.assertEqual(level_ends(read(text, self.titled())[1].level), ("at", "view_title", 8.35, 8.35))
+
+    def test_a_level_name_without_a_number_is_not_read(self) -> None:
+        for text in ("室外地面以下柱混凝土强度等级为C30", "室外地面标高以下柱C30", "室外地坪以下柱C30", "地面以上柱C30", "基础顶面以上柱C35",
+                     "基础顶以上柱C35", "基础顶面及以上柱C35", "基础底面以上柱C30", "主屋面以上柱C30", "楼电梯屋面以上柱C30",
+                     "嵌固端以下柱C40", "嵌固部位以上柱C40", "地下室顶板以上墙C35"):
+            for context in (ScopeContext(), self.titled()):
+                with self.subTest(text=text, title=context.view_title):
+                    self.assert_unparsed(text, context)
+
+    def test_two_bounds_are_one_range_only_as_its_two_ends(self) -> None:
+        for text in ("标高-3.550以上,22.500以下柱混凝土强度等级为C30", "标高-3.550以上至22.500以下柱C30", "标高-3.550以上到22.500以下柱C30",
+                     "-3.550以上，22.500以下柱C30", "标高-3.550以上~标高22.500以下柱C30", "标高22.500以下,-3.550以上柱C30"):
+            with self.subTest(text=text):
+                values, scope = read(text, self.titled())
+                self.assertEqual((level_ends(scope.level), scope.undetermined), (("range", "text", -3.55, 22.5), ()))
+                self.assertEqual([value.quantity for value in values], [QUANTITY_GRADE])
+        level = read("标高-3.550以上,22.500以下(含22.500)柱C30")[1].level
+        self.assertEqual(level_ends(level), ("range", "text", -3.55, 22.5))
+        self.assertEqual((level.lower.inclusive, level.upper.inclusive, level.text), (None, True, "标高-3.550以上,22.500以下(含22.500)"))
+        for text in ("标高22.500以上,-3.550以下柱C30", "标高-3.550以上,标高7.750以上柱C30", "-3.550以上,7.750以上柱C30",
+                     "标高7.750以上,7.750以下柱C30", "标高-3.550以上及22.500以下柱C30", "标高-3.550以上,22.500以下,30.000以上柱C30",
+                     "标高-3.550至7.750,标高7.750以上柱C30", "标高-3.550至7.750,7.750以上柱C30", "标高7.750以上柱C30,另见标高3.550~7.750",
+                     "标高4.150以上,四层以下柱C30", "标高4.150以上,室外地面以下柱C30", "主屋面-22.500以上,30.000以下柱C30",
+                     "标高7.750以上,主屋面-22.500以下柱C30"):
+            for context in (ScopeContext(), self.titled()):
+                with self.subTest(text=text, title=context.view_title):
+                    self.assert_unparsed(text, context)
+        for text in ("标高-3.550以上柱C30,标高22.500以下梁C35", "3.550-7.750柱C30,7.750-11.500梁C35"):
+            with self.subTest(text=text):
+                self.assert_unparsed(text, self.titled(), grades=2)
+        scope = read("标高7.750以上柱C30,屋面标高为22.500~23.000", self.titled())[1]
+        self.assertEqual((level_ends(scope.level), scope.undetermined), (("above", "text", 7.75, None), ()))
+
+    def test_a_cell_or_row_with_a_level_phrase_not_read_takes_no_level(self) -> None:
+        values, scope = read("C30", ScopeContext(row_headers=("柱", "四层及以上"), column_headers=("强度等级",), table_cell=True))
+        self.assertEqual([value.text for value in values], ["C30"])
+        self.assertEqual((scope.level, scope.undetermined, scope.row_binding, scope.members), (None, ("level_phrase_unparsed",), "used", ("柱",)))
+        for headers in (("柱", "标高7.750以上", "顶层"), ("柱", "除顶层外"), ("柱", "除标高7.750以上外")):
+            with self.subTest(headers=headers):
+                scope = read("C30", ScopeContext(row_headers=headers, table_cell=True))[1]
+                self.assertEqual((scope.level, scope.undetermined), (None, ("level_phrase_unparsed",)))
+        scope = read("顶层C30", ScopeContext(row_headers=("柱", "标高7.750以上"), table_cell=True))[1]
+        self.assertEqual((scope.level, scope.undetermined, scope.row_binding, scope.members), (None, ("level_phrase_unparsed",), "overridden", ()))
+        scope = read("C40", ScopeContext(row_headers=("上部结构", "基础顶面至标高7.750以下(含标高7.750)"), table_cell=True))[1]
+        self.assertEqual((level_ends(scope.level), scope.undetermined, scope.row_binding), (("range", "row_header", None, 7.75), (), "used"))
+
+    def test_a_point_is_the_statement_s_own_level(self) -> None:
+        for text, value_m, said in (
+            ("标高4.150处的梁C35", 4.15, ["C35"]), ("标高 4.150 m 处的梁C35", 4.15, ["C35"]), ("标高-0.050处的圈梁C35", -0.05, ["C35"]),
+            ("标高±0.000处圈梁C35", 0.0, ["C35"]), ("标高4.150处的梁C35,板厚120", 4.15, ["C35", "120"]),
+            ("除注明外, 标高4.150处的梁C35", 4.15, ["C35"]), ("说明:标高4.150处的梁C35", 4.15, ["C35"]),
+            ("标高4.150处的梁,另详配筋图", 4.15, []), ("标高4.150处的梁C35;配筋见图", 4.15, ["C35"]),
+            ("标高4.150处的梁C35。配筋见图", 4.15, ["C35"]), ("标高4.150处的梁C35:配筋见图", 4.15, ["C35"]),
+            ("标高4.150处的梁及板C35", 4.15, ["C35"]),
+        ):
+            for context in (ScopeContext(), self.titled()):
+                with self.subTest(text=text, title=context.view_title):
+                    values, scope = read(text, context)
+                    self.assertEqual((level_ends(scope.level), scope.undetermined, [value.text for value in values]),
+                                     (("at", "text", value_m, value_m), (), said))
+        level = read("标高4.150处的梁C35")[1].level
+        self.assertEqual((level.text, level.lower is level.upper), ("标高4.150处", True))
+        scope = read("C35", ScopeContext(row_headers=("梁", "标高4.150处"), table_cell=True))[1]
+        self.assertEqual((level_ends(scope.level), scope.undetermined, scope.row_binding), (("at", "row_header", 4.15, 4.15), (), "used"))
+
+    def test_a_point_naming_a_drawing_is_no_level_phrase(self) -> None:
+        for text, said in (("标高4.150m处现浇板配筋图", ["4.150"]), (" 标高4.150m处现浇板配筋图", ["4.150"]),
+                           ("标高12.000m处吊车梁、车档布置图", ["12.000"]), ("梁配筋详见标高4.150m处板配筋图中所示,梁C35", ["4.150", "C35"]),
+                           ("板C30,详见标高4.150m处板配筋图", ["C30", "4.150"]), ("板C30,参照标高4.150m处板配筋图施工", ["C30", "4.150"]),
+                           ("以标高4.150m处板配筋图为准,板C30", ["4.150", "C30"]), ("H-0.050处梁C35", ["C35"])):
+            with self.subTest(text=text):
+                values, scope = read(text, self.titled())
+                self.assertEqual((level_ends(scope.level), scope.undetermined, [value.text for value in values]),
+                                 (("at", "view_title", 8.35, 8.35), (), said))
+                self.assertEqual(read(text)[1].undetermined, ())
+
+    def test_a_point_that_is_no_place_of_its_own_is_not_read(self) -> None:
+        for text in ("柱伸至标高4.150处,柱C40", "柱伸到标高4.150处,柱C40", "自标高4.150处柱C40", "从标高4.150处柱C40", "同标高4.150处,梁C35",
+                     "梁与标高4.150处的板C35", "标高4.150处至屋面柱C30", "标高4.150处到屋面柱C30", "标高4.150处~屋面柱C30", "标高4.150处起柱C40",
+                     "标高4.150处向上柱C30", "标高4.150处向下柱C30", "标高4.150处以上的柱C30", "标高4.150处以下的柱C30", "标高4.150处及以上的柱C30",
+                     "标高4.150、11.500处的梁C35", "标高4.150及标高11.500处的梁C35", "标高4.150和标高11.500处的梁C35",
+                     "标高4.150m、标高11.500m处的梁C35", "4.150处的梁C35", "做法详见标高4.150处节点,梁C35",
+                     "标高-0.050以下及标高4.150处的柱C30", "主屋面-22.500以上,标高4.150处的柱C30",
+                     "标高-3.550以上,标高4.150处,7.750以上,11.500以上柱C30"):
+            for context in (ScopeContext(), self.titled()):
+                with self.subTest(text=text, title=context.view_title):
+                    self.assert_unparsed(text, context)
+        self.assert_unparsed("此粗框内的KZ自屋面向上伸至标高23.30m处纵筋箍筋同相邻层,箍筋间距100", self.titled(), grades=0)
+        for text in ("标高4.150处柱C30,标高8.350处梁C35", "标高4.150处的梁C35,标高7.750以上柱C30"):
+            with self.subTest(text=text):
+                self.assert_unparsed(text, self.titled(), grades=2)
+        scope = read("C30", ScopeContext(row_headers=("柱", "自标高4.150处"), table_cell=True))[1]
+        self.assertEqual((scope.level, scope.undetermined), (None, ("level_phrase_unparsed",)))
+
+    def test_a_point_not_in_its_plainest_form_is_not_read(self) -> None:
+        for text in (
+            "4.150m标高处的梁C35", "标高为4.150处的梁C35", "-0.050处设圈梁,混凝土C35", "±0.000处圈梁C35", "标高4.150处的梁C35见图",
+            "板C30,按标高4.150m处板配筋图施工", "按照标高4.150m处板配筋图施工,板C30", "依据标高4.150m处板配筋图执行,板C30",
+            "参考标高4.150m处板配筋图中做法施工,板C30", "根据标高4.150m处板配筋图施工,板C30", "楼梯间板配筋按标高4.150m处板配筋图,板C30",
+            "板C30(标高4.150m处板配筋图)", "板C30,按标高4.150m处板配筋图", "板C30适用于标高4.150m处板配筋图",
+            "板按设计及标高4.150m处板配筋图中所注施工,板C30", "执行标高4.150m处板配筋图中做法,板C30", "柱C35,按标高4.150m处柱平面图施工",
+            "主屋面-22.500处柱C30", "基础顶面-3.550处柱C40", "屋面-0.100处板C30", "地面-0.050处板C30", "主屋面+0.500处柱C30",
+            "楼面-0.050处板C30", "卫生间楼面-0.050处板C30", "降板-0.050处板C30", "板面-0.100处板C30", "板顶-0.100处板C30",
+            "梁顶-0.050处梁C30", "完成面-0.050处板C30", "室外地坪-0.450处板C30", "楼面标高-0.050处板C30", "梁顶标高-0.050处梁C30",
+            "标高4.150处-屋面柱C30", "标高4.150处往上柱C30", "标高4.150处上方的柱C30", "标高4.150处下方的柱C30", "标高4.150处的上方柱C30",
+            "标高4.150处以外的梁C30", "标高4.150处之外的梁C30", "标高4.150处外的梁C30", "标高4.150处附近的梁C30", "标高4.150处左右的梁C30",
+            "标高4.150处周边的梁C30", "标高4.150处及屋面的梁C35", "标高4.150处与屋面的梁C35", "标高4.150处和屋面的梁C35",
+            "标高4.150处或屋面的梁C35", "标高4.150处、屋面的梁C35", "标高4.150处 以外的梁C30", "详见,标高4.150处节点,梁C35",
+        ):
+            for context in (ScopeContext(), self.titled()):
+                with self.subTest(text=text, title=context.view_title):
+                    self.assert_unparsed(text, context)
+        for text, said in (("标高4.150处板厚120详图", ["120"]), ("标高4.150处板配筋图中未注明的板厚为120", ["120"]), ("标高4.150处的梁见图", [])):
+            with self.subTest(text=text):
+                values, scope = read(text, self.titled())
+                self.assertEqual((scope.level, scope.undetermined, [value.text for value in values]), (None, ("level_phrase_unparsed",), said))
+        scope = read("C30", ScopeContext(row_headers=("板", "楼面-0.050处"), table_cell=True))[1]
+        self.assertEqual((scope.level, scope.undetermined), (None, ("level_phrase_unparsed",)))
+        scope = read("标高4.150处除外的梁C30", self.titled())[1]
+        self.assertEqual((level_ends(scope.level), scope.undetermined), (("at", "view_title", 8.35, 8.35), ("exclusion:标高4.150处",)))
 
     def test_default_and_universal_markers(self) -> None:
         _, scope = read("平面图中未特殊注明的现浇板厚均为120")
@@ -909,6 +1058,51 @@ class SyntheticSetTests(unittest.TestCase):
         self.assertEqual((own.source, own.lower.value_m, own.upper.value_m), ("text", 3.55, 7.75))
         self.assertEqual((found["C45"].level.source, found["C45"].level.lower.value_m), ("view_title", 8.35))
 
+    def test_floors_level_names_and_second_bounds_take_no_title_level(self) -> None:
+        draws, _ = synthetic_draws()
+        sheet = Draw("B0005", "07/09", "标高8.350m处楼面梁配筋图")
+        draw_plan(sheet, "标高8.350m处楼面梁配筋图", (
+            "1.室外地面以下柱混凝土强度等级为C30.", "2.四层及以上柱混凝土强度等级为C35.",
+            "3.标高-3.550以上,22.500以下柱混凝土强度等级为C40.", "4.标高-3.550以上,标高7.750以上柱混凝土强度等级为C50.",
+            "5.柱混凝土强度等级为C45.",
+        ))
+        evidence = evidence_from_sheets([draw.sheet() for draw in (*draws, sheet)])
+        found = {value.text: statement for statement in evidence.statements(drawing_id="B0005")
+                 for value in statement.values if value.quantity == QUANTITY_GRADE}
+        self.assertEqual(sorted(found), ["C30", "C35", "C40", "C45", "C50"])
+        for grade in ("C30", "C35", "C50"):
+            with self.subTest(grade=grade):
+                self.assertEqual((found[grade].scope.level, found[grade].scope.undetermined), (None, ("level_phrase_unparsed",)))
+                self.assertEqual([value.quantity for value in found[grade].values], [QUANTITY_GRADE])
+        self.assertEqual(level_ends(found["C40"].scope.level), ("range", "text", -3.55, 22.5))
+        self.assertNotIn("level_phrase_unparsed", found["C40"].scope.undetermined)
+        self.assertEqual(level_ends(found["C45"].scope.level), ("at", "view_title", 8.35, 8.35))
+
+    def test_a_point_in_a_note_is_its_own_level_and_a_drawing_name_is_none(self) -> None:
+        draws, _ = synthetic_draws()
+        sheet = Draw("B0005", "07/09", "标高8.350m处楼面梁配筋图")
+        draw_plan(sheet, "标高8.350m处楼面梁配筋图", (
+            "1.标高4.150处的梁混凝土强度等级为C35.", "2.此粗框内的KZ自屋面向上伸至标高23.30m处,柱混凝土强度等级为C40.",
+            "3.梁配筋详见标高4.150m处楼面梁配筋图中所示,梁混凝土强度等级为C30.", "4.梁混凝土强度等级为C45.",
+            "5.板混凝土强度等级为C25,按标高4.150m处板配筋图施工.", "6.主屋面-22.500处柱混凝土强度等级为C50.",
+            "7.楼面-0.050处楼板混凝土强度等级为C20.",
+        ))
+        evidence = evidence_from_sheets([draw.sheet() for draw in (*draws, sheet)])
+        statements = evidence.statements(drawing_id="B0005")
+        found = {value.text: statement for statement in statements for value in statement.values if value.quantity == QUANTITY_GRADE}
+        self.assertEqual(sorted(found), ["C20", "C25", "C30", "C35", "C40", "C45", "C50"])
+        self.assertEqual((level_ends(found["C35"].scope.level), found["C35"].scope.undetermined), (("at", "text", 4.15, 4.15), ()))
+        for grade in ("C20", "C25", "C40", "C50"):
+            with self.subTest(grade=grade):
+                self.assertEqual((found[grade].scope.level, found[grade].scope.undetermined), (None, ("level_phrase_unparsed",)))
+                self.assertEqual([value.quantity for value in found[grade].values], [QUANTITY_GRADE])
+        for grade in ("C30", "C45"):
+            with self.subTest(grade=grade):
+                self.assertEqual((level_ends(found[grade].scope.level), found[grade].scope.undetermined), (("at", "view_title", 8.35, 8.35), ()))
+        title = [statement for statement in statements if statement.source_kind == SOURCE_TITLE]
+        self.assertEqual([(level_ends(statement.scope.level), [value.text for value in statement.values]) for statement in title],
+                         [(("at", "view_title", 8.35, 8.35), ["8.350"])])
+
     def test_loose_texts_and_repeats(self) -> None:
         found = self.evidence.statements_with_handle(self.made["loose"], "04/09")
         self.assertEqual([(statement.text, statement.source_kind) for statement in found], [("混凝土:C35", SOURCE_LOOSE), ("抗渗等级:P8", SOURCE_LOOSE)])
@@ -991,12 +1185,40 @@ class RealProjectTests(unittest.TestCase):
         self.assertEqual(stats["tier"], {"project": 728, "sheet": 241, "view": 133})
         self.assertEqual(stats["axis_status"], {"known": 13})
         self.assertEqual(stats["undetermined"], {
-            "exclusion": 1, LEVEL_NAME_UNRESOLVED: 5, "level_phrase_unparsed": 2, "restriction_target_unregistered": 1,
+            "exclusion": 1, LEVEL_NAME_UNRESOLVED: 5, "level_phrase_unparsed": 11, "restriction_target_unregistered": 1,
             TITLE_LEVEL_UNRESOLVED: 36,
         })
         self.assertEqual(stats["pointer_status"], {"ambiguous": 2, "in_set": 20, "not_in_set": 60, "same_sheet": 18, "unresolved": 1})
         self.assertEqual(len(self.evidence.sheets), 33)
         self.assertEqual(self.evidence.missing_sheets, ())
+
+    def test_the_level_phrases_not_read(self) -> None:
+        flagged = [statement for statement in self.evidence.all_statements if "level_phrase_unparsed" in statement.scope.undetermined]
+        self.assertEqual(sorted(statement.statement_id.rsplit(":", 1)[1] for statement in flagged), [
+            "5F1C8", "83C93", "93EC2", "93F9F", "94025", "94069~2", "96DD7", "96E0F~2", "96E2D", "A8767", "A9937",
+        ])
+        self.assertEqual([(statement.scope.level, statement.values) for statement in flagged], [(None, ())] * 11)
+        for handle, row in (("96DD7", "二层楼面"), ("96E2D", "三层楼面")):
+            with self.subTest(handle=handle):
+                statement = self.only(handle, "01/33")
+                self.assertEqual((statement.scope.row_binding, statement.table.row_headers[0].text), ("used", row))
+        here = [statement for statement in self.evidence.all_statements if "本层" in statement.text]
+        self.assertEqual(len(here), 9)
+        self.assertEqual([statement for statement in here if statement not in flagged], here)
+
+    def test_the_points_of_the_set_are_drawing_names_but_one(self) -> None:
+        points = [statement for statement in self.evidence.all_statements if re.search(r"标高-?\d+\.\d+m处", statement.text)]
+        names = [statement for statement in points if statement.source_kind == SOURCE_TITLE and not statement.text.startswith("基础顶面至")]
+        self.assertEqual(len(names), 18)
+        for statement in names:
+            with self.subTest(statement=statement.statement_id):
+                self.assertEqual((statement.scope.level.source, statement.scope.undetermined, [value.quantity for value in statement.values]),
+                                 ("view_title", (), [QUANTITY_LEVEL]))
+        others = {statement.statement_id.rsplit(":", 1)[1]: statement for statement in points if statement not in names}
+        self.assertEqual(sorted(others), ["80F73", "A8767"])
+        self.assertEqual(level_ends(others["80F73"].scope.level), ("range", "text", None, -0.05))
+        self.assertEqual((others["A8767"].scope.level, others["A8767"].scope.undetermined, others["A8767"].values),
+                         (None, ("level_phrase_unparsed",), ()))
 
     def test_every_unresolved_level_end_is_marked(self) -> None:
         unresolved = [

@@ -32,11 +32,24 @@ in ``undetermined``:
   ``连墙件``, ``平板式``, ``基础设施``, ``基础顶``); a member word right before ``垫层`` names whose
   cushion it is (``基础垫层`` → 垫层);
 - ``level``: ``X至Y``, ``X~Y``, ``X-Y`` after a number (``标高3.550—7.750之间``), ``X以下``,
-  ``X以上``, ``(含X)``; else the row header's; else the view title's (a range is a level range only
-  when both ends read as levels: ``30m~40m`` is a spacing; ``标高见22.500-23.000`` is a value); two
-  level words joined by ``至`` / ``~`` that do not read as a range, and a level name before ``-`` and
-  a number (``基础顶面-3.550``, ``主屋面-22.500以上``: a minus sign or a dash), are
-  ``level_phrase_unparsed``, and a statement with one takes no view title level;
+  ``X以上``, an ``X以上`` and a ``Y以下`` next to each other (``标高-3.550以上,22.500以下``),
+  ``(含X)``, a point in its plainest form only (``at``: ``标高8.350处的梁``: ``标高`` right before
+  the number, opening its clause, no range, bound or place word after it, no drawing word in the
+  rest of its clause); else the row header's; else
+  the view title's (a range is a level range only when both ends read as levels: ``30m~40m`` is a
+  spacing; ``标高见22.500-23.000`` is a value). A point naming a drawing is no level phrase: a
+  statement that is a drawing's name (the title ``标高4.150m处现浇板配筋图``), a pointer's target
+  that names a document (``详见标高8.350m处板配筋图中所示``). A level phrase
+  that cannot be placed is ``level_phrase_unparsed``, and the statement takes no level from its row
+  or view title: two level words joined by ``至`` / ``~`` that do not read as a range; a level name
+  before ``-`` and a number (``基础顶面-3.550``, ``主屋面-22.500以上``: a minus sign or a dash); a
+  level name with ``以上`` / ``以下`` (``室外地面以下``, ``嵌固端以上``); a floor (``四层及以上``,
+  ``1~3层``, ``第三层``, ``二层楼面``, ``顶层``: the skeleton has no floor numbers); any other
+  point (``伸至标高23.30m处``, ``按标高8.350m处板配筋图施工``, ``标高8.350处以外``,
+  ``主屋面-22.500处``, ``楼面-0.050处``, ``8.350m标高处``, ``4.150处``: :func:`_level_points`); a
+  second level phrase besides the one read
+  (``标高-3.550以上,7.750以上``, ``标高4.150以上,四层以下``); in a table cell, also one in its row
+  header;
 - ``axes``: ``1-2轴``, ``C、E轴``, ``D轴`` (the index checks the labels against the skeleton);
 - ``parts`` / ``rooms``: registered nouns, longest first (``电梯基坑`` is one part, not 电梯 + 基坑),
   from the text, the table row and the view title; ``marks`` (``BPB01``); ``detail`` (the detail
@@ -54,8 +67,8 @@ in ``undetermined``:
   whole statement); a statement without values takes the first one it has;
 - ``tier`` and ``frame_id`` are set by the index.
 
-A table cell with its own scope words (a level phrase, a restriction, a part noun) is read by them
-alone, not by its row (01/33 ``9415B`` "±0.0以下P8仅用于电梯基坑处" sits in the 垫层 row):
+A table cell with its own scope words (a level phrase, read or not, a restriction, a part noun) is
+read by them alone, not by its row (01/33 ``9415B`` "±0.0以下P8仅用于电梯基坑处" sits in the 垫层 row):
 ``row_binding`` is ``overridden`` then, ``used`` when the row's words fill in.
 
 Pointers (:class:`PointerMention`): ``详见``, ``参见``, ``另详``, ``详``, ``见``, ``参照``, ``以…为准``
@@ -78,7 +91,7 @@ from .levels import LevelRange, level_name_key, parse_level_range
 from .marks import find_marks
 
 
-SCOPE_VERSION = "statement-scope/5"
+SCOPE_VERSION = "statement-scope/8"
 """Version of everything this module reads; bump on any change to values, scope or pointers."""
 
 # --------------------------------------------------------------------------- folding
@@ -321,13 +334,46 @@ _LEVEL_WORD = r"(?:" + _LEVEL_NAME + r"|标高\s*[-+]?\d+(?:\.\d+)?|±\s*0(?:\.0
 _NAME_DASH_RE = re.compile(_LEVEL_NAME + r"\s*-\s*$")
 """A level name and ``-`` right before a number (``基础顶面-3.550``, ``主屋面-22.500``): the sign of
 the number is not known, so no bound is read from it."""
+_NAMED_LEVEL = r"(?:" + _LEVEL_NAME + r"|地坪|嵌固端|嵌固部位|地下室顶板)"
+_FLOOR_NUMBER = r"(?:\d{1,3}|[一二三四五六七八九十]{1,3})"
+_NOT_A_FLOOR_AFTER = r"(?!\s*(?:[土岩砂砾粉黏粘淤卵]|钢筋|筋|网))"
+_FLOOR_SCOPE = (
+    r"(?:地下|第)?\s*" + _FLOOR_NUMBER + r"\s*层\s*(?:及\s*)?(?:以上|以下)"
+    r"|" + _FLOOR_NUMBER + r"\s*[~至-]\s*" + _FLOOR_NUMBER + r"\s*层" + _NOT_A_FLOOR_AFTER
+    + r"|(?:地下|第)\s*" + _FLOOR_NUMBER + r"\s*层" + _NOT_A_FLOOR_AFTER
+    + r"|" + _FLOOR_NUMBER + r"\s*层(?=\s*(?:柱|梁|板|墙|楼面|楼板|屋面|顶|底|框架|结构|构件|楼梯))"
+    r"|(?:顶|首|底|标准|屋面|机房|夹|转换)层" + _NOT_A_FLOOR_AFTER
+)
+"""A floor as scope (``四层及以上``, ``1~3层``, ``第三层``, ``地下一层``, ``二层楼面``, ``顶层``): the
+skeleton has no floor numbers, so no level is read from it. A count (``地上3层``, ``每浇筑二层``),
+a soil or bar layer (``2-1层土``, ``底层钢筋``) and 本层 / 各层 / 上层 / 下层 are no floor scope."""
 _LEVEL_HINT_RE = re.compile(
     r"标高[^,，;；。]{0,12}(?:以下|以上|至)|(?:以下|以上)[^,，;；。]{0,4}标高"
     r"|" + _LEVEL_WORD + r"\s*(?:m|米)?\s*[至~～]\s*" + _LEVEL_WORD
     + r"|" + _LEVEL_NAME + r"\s*-\s*[-+]?\d+\.\d{2,3}"
+    + r"|" + _NAMED_LEVEL + r"\s*(?:及\s*)?(?:以上|以下)"
+    + r"|" + _FLOOR_SCOPE
 )
 _VALUE_RANGE_RE = re.compile(r"标高\s*(?:均为|均|为|见|:|：)\s*" + _ELEV + r"\s*(?:m|米)?\s*[-~～]\s*" + _ELEV)
 """A pair of level values (``屋面标高见22.500-23.000``), read by ``LEVEL_VALUE_RE``: no level scope."""
+_POINT_RE = re.compile(
+    r"(?P<lead>标高\s*)?(?<![A-Za-z\d.\-+±~])(?P<x>" + _ELEV + r")"
+    r"(?P<more>(?:\s*(?:m|米)?\s*[、和及]\s*(?:标高\s*)?" + _ELEV + r")*)"
+    r"\s*(?:m|米)?\s*(?P<word>标高\s*)?处"
+)
+"""A level written as a place: ``标高8.350处``, ``8.350m标高处``, ``-0.050处``, ``4.150处``; ``lead``
+is ``标高`` right before the number; ``more`` holds the others of a list (``标高4.150、8.350处``)."""
+_POINT_NAME_RE = re.compile(r"[^\d,，;；。:：见]*图\s*$")
+"""The words after a point when they are a drawing's name to the end (``标高4.150m处现浇板配筋图``):
+no number (a value), no clause mark, no 见 (``标高8.350处的梁见图``)."""
+_POINT_AFTER_RE = re.compile(r"\s*(?:的\s*)?[至到~\-起向往上下以之外附左周及与和或、]")
+"""Right after a point that is no place of its own: a range or a bound (``标高4.150处起``,
+``标高8.350处及以上``, ``处向上``, ``处的上方``), outside it (``标高8.350处以外的梁``, ``处之外``),
+about it (``处附近``, ``处左右``, ``处周边``), one of a list or compared (``标高4.150处、屋面``,
+``处与``); ``标高8.350处除外`` is an exclusion."""
+_POINT_DRAWING_RE = re.compile(r"[^,，;；。:：]*图")
+"""A drawing word after a point in its clause (``标高8.350m处板配筋图中``, ``标高8.350处的梁见图``):
+the point may be the name of a drawing the statement cites."""
 
 # --------------------------------------------------------------------------- axes
 
@@ -988,9 +1034,14 @@ def read_level_scope(text: str) -> tuple[LevelScope | None, tuple[tuple[int, int
     ``A至B`` / ``A~B`` (names or numbers, ``levels.parse_level_range``), ``A-B`` when A is a number
     (``标高3.550—7.750之间``; ``基础顶面-3.550`` may be a minus sign), with an optional ``以下``;
     not a value pair (``屋面标高见22.500-23.000``, ``标高为22.500~23.000``); ``X以下`` /
-    ``X以上`` (X an elevation: ``±0.0``, ``7.750``, ``-3.100``; none after a level name and ``-``,
-    ``主屋面-22.500以上``, nor after it in the text); ``(含X)`` / ``(不含X)`` set ``inclusive`` on the
-    end equal to X. An exclusion (``除标高7.750以上外``) is no level phrase."""
+    ``X以上`` (X an elevation: ``±0.0``, ``7.750``, ``-3.100``; none when one comes after a level
+    name and ``-``, ``主屋面-22.500以上``); an ``X以上`` and a ``Y以下`` next to each other, X below Y,
+    are one range (``标高-3.550以上,22.500以下``, ``-3.550以上至22.500以下``); ``(含X)`` / ``(不含X)``
+    set ``inclusive`` on the end equal to X; else one point, ``at`` X (``标高8.350处``,
+    :func:`_level_points`). None when any other level phrase is left besides the one read (another
+    bound, range or point, a floor, a level name with 以上 / 以下) or the only point is no place of
+    the statement's own: the bounds' and points' spans are taken all the same. An exclusion
+    (``除标高7.750以上外``) is no level phrase."""
 
     source = fold(text)
     return _read_level(_masked(source, (item.span for item in read_exclusions(source))))
@@ -999,6 +1050,49 @@ def read_level_scope(text: str) -> tuple[LevelScope | None, tuple[tuple[int, int
 def _read_level(source: str) -> tuple[LevelScope | None, tuple[tuple[int, int], ...]]:
     scope: LevelScope | None = None
     taken: list[tuple[int, int]] = []
+    ranged = _level_range(source)
+    if ranged is not None:
+        start, end, found = ranged
+        scope = LevelScope("range", _bound_from_end(found.lower), _bound_from_end(found.upper), source[start:end])
+        taken.append((start, end))
+    if scope is None:
+        bounds = list(_BOUND_RE.finditer(source))
+        points = _level_points(source)
+        if not any(_after_name_dash(source, match) for match in bounds):
+            if len(bounds) == 1:
+                scope = _bound_scope(bounds[0])
+            elif len(bounds) == 2:
+                scope = _one_range(source, *bounds)
+            elif not bounds and len(points) == 1:
+                scope = points[0][2]
+        if scope is None:
+            return None, (*(match.span() for match in bounds), *(point[:2] for point in points))
+        taken.append((bounds[0].start(), bounds[-1].end()) if bounds else points[0][:2])
+    for match in _INCLUDE_RE.finditer(source):
+        value = _elevation(match.group("x"))
+        inclusive = not match.group("neg")
+        lower, upper = scope.lower, scope.upper
+        if upper is not None and upper.value_m is not None and abs(upper.value_m - value) < 0.0005:
+            upper = _with_inclusive(upper, inclusive)
+        elif lower is not None and lower.value_m is not None and abs(lower.value_m - value) < 0.0005:
+            lower = _with_inclusive(lower, inclusive)
+        else:
+            continue
+        scope = LevelScope(scope.kind, lower, upper, scope.text + match.group(0), scope.source)
+        taken.append(match.span())
+    rest = _masked(source, [*taken, *(match.span() for match in _VALUE_RANGE_RE.finditer(source))])
+    more = [match.span() for match in _BOUND_RE.finditer(rest)]
+    again = _level_range(rest)
+    places = [point[:2] for point in _level_points(rest)]
+    if more or again is not None or places or _LEVEL_HINT_RE.search(rest):
+        return None, tuple([*taken, *more, *([again[:2]] if again is not None else []), *places])
+    return scope, tuple(taken)
+
+
+def _level_range(source: str) -> tuple[int, int, LevelRange] | None:
+    """The first range of ``source`` (``levels.parse_level_range``) when it is a level range: both
+    ends levels, ``-`` only after a number, not a value pair; its span takes a ``以下`` after it."""
+
     found: LevelRange | None = parse_level_range(source)
     if (
         found is not None and found.kind == "range"
@@ -1011,33 +1105,92 @@ def _read_level(source: str) -> tuple[LevelScope | None, tuple[tuple[int, int], 
             tail = re.match(r"\s*(?:m|米)?\s*(?:及以下|以下)", source[end:])
             if tail is not None:
                 end += tail.end()
-            scope = LevelScope("range", _bound_from_end(found.lower), _bound_from_end(found.upper), source[start:end])
-            taken.append((start, end))
-    if scope is None:
-        for match in _BOUND_RE.finditer(source):
-            minus = match.group("x").startswith("-")
-            if _NAME_DASH_RE.search(source, 0, match.start("x") + minus):
-                break
-            written = match.group("x").replace(" ", "")
-            bound = LevelBound(written=written, value_m=_elevation(written), name=None)
-            below = "以下" in match.group("dir")
-            scope = LevelScope("below" if below else "above", None if below else bound, bound if below else None, match.group(0))
-            taken.append(match.span())
-            break
-    if scope is not None:
-        for match in _INCLUDE_RE.finditer(source):
-            value = _elevation(match.group("x"))
-            inclusive = not match.group("neg")
-            lower, upper = scope.lower, scope.upper
-            if upper is not None and upper.value_m is not None and abs(upper.value_m - value) < 0.0005:
-                upper = _with_inclusive(upper, inclusive)
-            elif lower is not None and lower.value_m is not None and abs(lower.value_m - value) < 0.0005:
-                lower = _with_inclusive(lower, inclusive)
-            else:
-                continue
-            scope = LevelScope(scope.kind, lower, upper, scope.text + match.group(0), scope.source)
-            taken.append(match.span())
-    return scope, tuple(taken)
+            return start, end, found
+    return None
+
+
+def _after_name_dash(source: str, match: re.Match[str]) -> bool:
+    minus = match.group("x").startswith("-")
+    return _NAME_DASH_RE.search(source, 0, match.start("x") + minus) is not None
+
+
+def _bound_of(match: re.Match[str]) -> LevelBound:
+    written = match.group("x").replace(" ", "")
+    return LevelBound(written=written, value_m=_elevation(written), name=None)
+
+
+def _bound_scope(match: re.Match[str]) -> LevelScope:
+    bound = _bound_of(match)
+    below = "以下" in match.group("dir")
+    return LevelScope("below" if below else "above", None if below else bound, bound if below else None, match.group(0))
+
+
+_ENDS_JOINED_RE = re.compile(r"\s*[,，]?\s*(?:至|~|到)?\s*")
+
+
+def _one_range(source: str, first: re.Match[str], second: re.Match[str]) -> LevelScope | None:
+    """Two bounds that are the ends of one range: an ``以上`` and an ``以下`` next to each other (only a
+    comma, 至, ~ or 到 between them), the ``以上`` one lower (``标高-3.550以上,22.500以下``)."""
+
+    if not _ENDS_JOINED_RE.fullmatch(source, first.end(), second.start()):
+        return None
+    first_below, second_below = ("以下" in match.group("dir") for match in (first, second))
+    if first_below == second_below:
+        return None
+    lower, upper = (_bound_of(second), _bound_of(first)) if first_below else (_bound_of(first), _bound_of(second))
+    if lower.value_m >= upper.value_m:
+        return None
+    return LevelScope("range", lower, upper, source[first.start():second.end()])
+
+
+def _level_points(source: str) -> list[tuple[int, int, LevelScope | None]]:
+    """The points of ``source`` (``_POINT_RE``): span and ``at`` scope, None when the point is no
+    place of the statement's own. Only the plainest is: one ``标高X处`` (``lead``, no list) opening
+    its clause, no ``_POINT_AFTER_RE`` word after it, no drawing word in the rest of its clause
+    (``_POINT_DRAWING_RE``). Any other is unsure: cited (``按标高8.350m处板配筋图施工``,
+    ``板C30(标高8.350m处板配筋图)``), a range's end (``伸至标高23.30m处``), compared
+    (``同标高8.350处``), after a name and ``-`` (``主屋面-22.500处``: a minus sign or a dash), a sink
+    below the floor (``楼面-0.050处``), a bare number (``4.150处``: maybe a distance), in a pointer
+    target not naming a document. A drawing's name is no point: a statement that is one
+    (``_POINT_NAME_RE``, the title ``标高4.150m处现浇板配筋图``), a pointer target naming a document
+    (说明/图/表, ``详见标高8.350m处板配筋图中所示``)."""
+
+    found: list[tuple[int, int, LevelScope | None]] = []
+    targets: list[tuple[tuple[int, int], bool]] | None = None
+    for match in _POINT_RE.finditer(source):
+        start, end = match.span()
+        if not source[:start].strip() and _POINT_NAME_RE.match(source, end):
+            continue
+        if targets is None:
+            targets = [(pointer.span, bool(_MISSING_RE.search(pointer.target))) for pointer in find_pointers(source)]
+        document = next((named for (low, high), named in targets if low <= start < high), None)
+        if document:
+            continue
+        own = (
+            document is None and match.group("lead") is not None and not match.group("more")
+            and not source[_clause_start(source, start):start].strip()
+            and _POINT_AFTER_RE.match(source, end) is None and _POINT_DRAWING_RE.match(source, end) is None
+        )
+        found.append((start, end, _point_scope(match) if own else None))
+    return found
+
+
+def _point_scope(match: re.Match[str]) -> LevelScope:
+    bound = _bound_of(match)
+    return LevelScope("at", bound, bound, match.group(0))
+
+
+def _level_unread(words: str) -> bool:
+    """Whether ``words`` (folded), from which :func:`read_level_scope` read no level, write a level
+    phrase all the same (``level_phrase_unparsed``): a hint of ``_LEVEL_HINT_RE``, or a bound, range
+    or point left unread for another level phrase next to it or as no place of the statement's own.
+    A value pair is none. A statement's exclusions are blanked by the caller; a row header's are not
+    (the cell does not take them as its own)."""
+
+    masked = _masked(words, (match.span() for match in _VALUE_RANGE_RE.finditer(words)))
+    return bool(
+        _LEVEL_HINT_RE.search(masked) or _BOUND_RE.search(masked) or _level_range(masked) or _level_points(masked)
+    )
 
 
 def _with_inclusive(bound: LevelBound, inclusive: bool) -> LevelBound:
@@ -1240,8 +1393,9 @@ def read_scope(text: str, values: Sequence[ParsedValue], context: ScopeContext =
         member_source = "subject" if members else None
     part_sources = [(part, "text") for part in own_parts]
     row_binding = None
+    unread = level is None and _level_unread(words)
     if context.table_cell:
-        own_scope_words = level is not None or restriction is not None or bool(own_parts)
+        own_scope_words = level is not None or unread or restriction is not None or bool(own_parts)
         row_text = "，".join(context.row_headers)
         if own_scope_words:
             row_binding = "overridden"
@@ -1253,11 +1407,14 @@ def read_scope(text: str, values: Sequence[ParsedValue], context: ScopeContext =
             if level is None:
                 for header in context.row_headers:
                     found, _ = read_level_scope(header)
-                    if found is not None:
+                    if found is None:
+                        unread = unread or _level_unread(fold(header))
+                    elif level is None:
                         level = LevelScope(found.kind, found.lower, found.upper, found.text, "row_header")
-                        break
+                if unread:
+                    level = None
             part_sources.extend((part, "row_header") for part in find_parts(row_text))
-    if level is None and _LEVEL_HINT_RE.search(_masked(words, (match.span() for match in _VALUE_RANGE_RE.finditer(words)))):
+    if unread:
         undetermined.append("level_phrase_unparsed")
     elif level is None and context.title_level is not None and not context.table_cell:
         level = context.title_level
