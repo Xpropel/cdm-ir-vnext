@@ -720,6 +720,45 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
         )({"inbox_entry_id": ENTRY_ID, "topic": "concrete_cover", "drawing_ids": ["D1"]}, SimpleNamespace(scope=SCOPE, index=None))
         self.assertEqual(no_index["error"]["code"], "precondition_missing")
 
+    def test_foundation_and_members_above_are_not_compared(self) -> None:
+        """A foundation member bends the other way round: the drawing's rule for slabs or beams above says nothing
+        of a raft or a foundation beam, nor the reverse. The plan's sentence on the other class is listed as not
+        compared, never judged; within one class the values are compared as ever."""
+
+        raft_joints = "筏板钢筋接头位置：上铁设在支座1/3范围内，下铁设在跨中1/3范围内。"
+        for drawn, plan, shown, other in (
+            ("楼板上部钢筋接头不应设在支座处。", raft_joints, "不在支座", "上部钢筋"),
+            ("楼板下部钢筋接头不应设在跨中。", raft_joints, "不在跨中", "下部钢筋"),
+            ("梁上部纵筋接头应设在跨中1/3范围内。", "基础梁上部钢筋接头设在支座处。", "跨中", "基础梁"),
+            ("基础梁上部纵筋接头应设在支座1/3范围内。", "框架梁上部钢筋接头设在跨中1/3范围内。", "支座", "框架梁"),
+        ):
+            with self.subTest(drawn=drawn):
+                item = found(run_tool({"topic": "rebar_connection"}, drawing=(drawn,), plan=plan_docx(plan)), "接头位置", shown)
+                self.assertNotIn(item["verdict"], (STATED_DIFFERENT, STATED_SAME), item)
+                self.assertNotIn("plan", item)
+                (card,) = item["other_objects"]
+                self.assertIn(other, card["scope"])
+                self.assertTrue(card["note"].startswith("适用对象不同、不比对"), card)
+                self.assertTrue(card["quote"] and card["section_path"], card)
+                self.assertIn("适用对象不同、不比对（见 other_objects）", item["note"])
+        same_class = found(run_tool({"topic": "rebar_connection"}, drawing=("筏板上部钢筋接头应设在跨中1/3范围内。",),
+                                    plan=plan_docx(raft_joints)), "接头位置", "跨中")
+        self.assertEqual(same_class["verdict"], STATED_DIFFERENT, same_class)
+        self.assertNotIn("other_objects", same_class)
+        stair = found(run_tool({"topic": "concrete_cover"}, drawing=("筏板保护层厚度为40mm。",),
+                               plan=plan_docx("楼梯板的保护层厚度为20mm。")), "保护层厚度")
+        self.assertNotIn("other_objects", stair)  # a stair slab is no raft's counterpart
+
+    def test_bars_after_a_joint_position_label_are_placed(self) -> None:
+        plan = plan_docx("梁钢筋接头位置：上铁在跨中1/3范围，下铁在支座1/3范围。")
+        bottom = found(run_tool({"topic": "rebar_connection"}, drawing=("梁下部纵筋接头应设在支座1/3范围内。",), plan=plan),
+                       "接头位置", "支座")
+        self.assertEqual(bottom["verdict"], STATED_SAME, bottom)
+        self.assertIn("下铁在支座", bottom["plan"][0]["quote"])
+        unlabelled = found(run_tool({"topic": "rebar_connection"}, drawing=("梁下部纵筋接头应设在支座1/3范围内。",),
+                                    plan=plan_docx("梁钢筋绑扎时上铁在跨中拉通，下铁在支座处弯折。")), "接头位置", "支座")
+        self.assertEqual(unlabelled["verdict"], NOT_MENTIONED, unlabelled)
+
     def test_registered_read_only_with_hints(self) -> None:
         (spec,) = [spec for spec, _disposition, _enabled in _catalog_specs()
                    if spec.capability_id == REQUIREMENTS_AGAINST_PLAN_ID]

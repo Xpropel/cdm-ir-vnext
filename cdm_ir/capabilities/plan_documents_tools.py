@@ -22,7 +22,9 @@ from cdm_ir.capabilities.drawing_scope import (
     DRAWING_IDS_MAX,
     DrawingScopeError,
     drawing_ids_property,
+    elsewhere_hints,
     elsewhere_warning,
+    prepend_hints,
     resolve_drawing_scope,
     scope_error as drawing_scope_error,
 )
@@ -492,6 +494,7 @@ def make_plan_locate_executor(
             if drawing.upper() not in wanted:
                 outside[drawing] = outside.get(drawing, 0) + 1
         elsewhere = elsewhere_warning(outside, catalog, what="图纸候选")
+        more_hints = elsewhere_hints(outside, catalog, tool=LOCATE_ID, args=parameters, what="图纸候选")
         warnings = [elsewhere] if elsewhere else []
         warnings.extend(limit_warnings(
             requested_limit, LOCATE_LIMIT_MAX, paged=False,
@@ -501,7 +504,7 @@ def make_plan_locate_executor(
         refs = empty_refs()
         refs["facts"] = [str(item["fact_ref"]) for item in candidates if item.get("fact_ref")]
         if not candidates:
-            return wrap_empty(
+            return prepend_hints(wrap_empty(
                 LOCATE_ID,
                 "没有找到与该段方案原文共享编号、数值或术语的图纸候选。",
                 data,
@@ -510,7 +513,7 @@ def make_plan_locate_executor(
                     "换更具体的 query（构件编号、强度等级、尺寸），或用 "
                     "review.drawing_evidence_for_plan 分页浏览图纸候选。"
                 ),
-            )
+            ), more_hints)
         drawings = {str(item["drawing_id"]) for item in candidates}
         summary = (
             f"方案段落对应到 {len(candidates)} 条图纸候选（{len(drawings)} 张图，共命中 "
@@ -525,6 +528,7 @@ def make_plan_locate_executor(
             refs=refs,
             warnings=warnings,
             next_hints=[
+                *more_hints,
                 {"tool": "review.findings.record", "why": "把确认的问题连同 handles/fact_refs 记下"},
             ],
         )

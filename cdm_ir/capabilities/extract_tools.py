@@ -18,9 +18,11 @@ from cdm_ir.capabilities.drawing_scope import (
     DRAWING_IDS_FIELD,
     DrawingScope,
     DrawingScopeError,
+    elsewhere_hints,
     elsewhere_warning,
     grouped_pages,
     in_parallel,
+    prepend_hints,
     resolve_drawing_scope,
     scope_error,
 )
@@ -182,7 +184,9 @@ def make_search_text_executor(
         hint = elsewhere_warning(elsewhere, catalog, what=f"「{text.strip()}」的命中")
         if hint:
             envelope.setdefault("warnings", []).append(hint)
-        return envelope
+        return prepend_hints(envelope, elsewhere_hints(
+            elsewhere, catalog, tool="ground.search_text", args=parameters, what=f"「{text.strip()}」的命中",
+        ))
 
     execute_search_text.capability_id = "ground.search_text"
     execute_search_text.enabled = True

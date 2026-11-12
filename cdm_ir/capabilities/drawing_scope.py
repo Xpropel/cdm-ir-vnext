@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from cdm_ir.capabilities.envelope import (
+    HINT_LIMIT,
     clip_summary,
     empty_refs,
     from_executor_payload,
@@ -37,6 +38,12 @@ DRAWING_IDS_MAX = 5
 CATALOG_LISTED = 12
 # Drawings named in the warning on what the question has on drawings the call did not name.
 ELSEWHERE_LISTED = 6
+# Calls the next hints give for those drawings (DRAWING_IDS_MAX drawings each); the warning names the rest.
+ELSEWHERE_HINTS = 2
+# Rendered bytes a page may reach with those hints; the runtime's own warnings need the rest of INLINE_BUDGET.
+HINTED_PAGE_BUDGET = INLINE_BUDGET - 2_000
+# Arguments that page through one call's answer; a call on other drawings starts at their first page.
+PAGING_ARGS = frozenset({"offset", "page"})
 # Rendered bytes of a shared page outside its drawings' parts (envelope, summary, warnings),
 # and the smallest part a drawing is cut down to before the page goes over budget as it is.
 SHARED_PAGE_OVERHEAD = 4_000
@@ -261,6 +268,66 @@ def elsewhere_warning(found: Mapping[str, int], catalog: Mapping[str, DrawingInf
         f"另有 {total} 条{what}因不在所给图纸上未列出（在 {places}{more}），"
         f"需要时把这些图传进来再查（每次最多 {DRAWING_IDS_MAX} 张）。"
     )
+
+
+def elsewhere_hints(
+    found: Mapping[str, int],
+    catalog: Mapping[str, DrawingInfo] | None,
+    *,
+    tool: str,
+    args: Mapping[str, Any],
+    what: str,
+) -> list[dict[str, Any]]:
+    """The calls that list what :func:`elsewhere_warning` counts: ``tool`` again with the call's
+    own ``args`` (paging dropped, also inside ``filters``) and ``drawing_ids`` those drawings by
+    their catalog ids, the drawings with the most first, DRAWING_IDS_MAX a call and at most
+    ELSEWHERE_HINTS calls; [] when there is nothing."""
+
+    found = {drawing: count for drawing, count in found.items() if drawing and count > 0}
+    if not found:
+        return []
+    catalog = dict(catalog or {})
+
+    def canonical(drawing: str) -> str:
+        return str(resolve_drawing_id(catalog, drawing) or drawing) if catalog else drawing
+
+    def order(drawing: str) -> tuple[int, bool, tuple[int, int], str]:
+        info = catalog.get(canonical(drawing)) or DrawingInfo(drawing_id=drawing)
+        return (-found[drawing], formal_number_key(info.number) == "", _number_order(info), drawing)
+
+    def label(drawing: str) -> str:
+        info = catalog.get(canonical(drawing))
+        return (info.number if info is not None and info.number else drawing) + f"（{found[drawing]} 条）"
+
+    base = {key: value for key, value in args.items() if key not in PAGING_ARGS and key != DRAWING_IDS_FIELD}
+    if isinstance(base.get("filters"), Mapping):
+        base["filters"] = {key: value for key, value in base["filters"].items() if key not in PAGING_ARGS}
+        if not base["filters"]:
+            del base["filters"]
+    drawings = sorted(found, key=order)
+    hints: list[dict[str, Any]] = []
+    for start in range(0, min(len(drawings), DRAWING_IDS_MAX * ELSEWHERE_HINTS), DRAWING_IDS_MAX):
+        batch = drawings[start:start + DRAWING_IDS_MAX]
+        hints.append({
+            "tool": tool,
+            "why": f"{what}还在{'、'.join(label(drawing) for drawing in batch)}：同样参数、drawing_ids 换这几张再调一次",
+            "args": {**base, DRAWING_IDS_FIELD: list(dict.fromkeys(canonical(drawing) for drawing in batch))},
+        })
+    return hints
+
+
+def prepend_hints(envelope: dict[str, Any], hints: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """``envelope`` with ``hints`` before its own next hints, HINT_LIMIT in all, as many of them as keep
+    it within HINTED_PAGE_BUDGET (the warning still names the drawings of those left out)."""
+
+    own = list(envelope.get("next_hints") or ())
+    for count in range(min(len(hints), HINT_LIMIT), 0, -1):
+        envelope["next_hints"] = [dict(hint) for hint in (*hints[:count], *own)][:HINT_LIMIT]
+        if host_rendered_bytes(envelope) <= HINTED_PAGE_BUDGET:
+            return envelope
+    if hints:
+        envelope["next_hints"] = own
+    return envelope
 
 
 def scope_error(capability_id: str, error: DrawingScopeError) -> dict[str, Any]:
@@ -565,11 +632,13 @@ __all__ = [
     "catalog_with",
     "drawing_ids_property",
     "drawing_ids_schema_message",
+    "elsewhere_hints",
     "elsewhere_warning",
     "grouped_pages",
     "in_parallel",
     "merged_warnings",
     "per_drawing",
+    "prepend_hints",
     "resolve_drawing_scope",
     "scope_error",
     "too_many_message",

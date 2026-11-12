@@ -24,6 +24,7 @@ from cdm_ir.capabilities.drawing_scope import (
     DRAWING_IDS_MAX,
     DrawingScopeError,
     drawing_ids_property,
+    elsewhere_hints,
     elsewhere_warning,
     resolve_drawing_scope,
     scope_error,
@@ -552,16 +553,18 @@ def build_capability_registry(
         )
         if truncated:
             warnings.append("result_size_truncated")
+        hints: list[dict[str, Any]] = []
         if text:
-            outside = elsewhere_warning(
-                hits_elsewhere(index, text, None, drawings, substring=False), catalog, what=f"「{text.strip()}」的命中",
-            )
+            found = hits_elsewhere(index, text, None, drawings, substring=False)
+            outside = elsewhere_warning(found, catalog, what=f"「{text.strip()}」的命中")
             if outside:
                 warnings.append(outside)
+            hints = elsewhere_hints(found, catalog, tool="ground.query", args=parameters, what=f"「{text.strip()}」的命中")
         return {
             "facts": _ground_cards(index, locators, extra=False, locators=rows),
             "warnings": warnings,
             "truncated": truncated,
+            **({"next_hints": hints} if hints else {}),
         }
 
     def expand(parameters: Mapping[str, Any], context: Any = None) -> dict[str, Any]:

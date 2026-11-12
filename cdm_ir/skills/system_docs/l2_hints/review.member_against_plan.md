@@ -1,5 +1,5 @@
 # when_to_use
-核对图纸上点名构件的参数方案写没写、写得对不对时调用（审查流程第 4 步）。先用 extract.slab_extractor（result_kind: instances）或 extract.column_extractor 取构件，把返回的 fact_ref（最多 4 个）连同方案的 inbox_entry_id 传入；也可只给 mark（如 KZ-1）加 drawing_ids（必填，1～5 张，图号如 03/12 也认），取这几张图上提取器已写入 Ground 的同号构件，Ground 里还没有时先调提取器；同号构件在别的图上也有时 warnings 会说在哪些图。编号板查板厚、板底标高、强度、抗渗、垫层强度与厚度、所在区域与轴范围；柱查截面、标高段、强度（取图纸强度说明里标高段覆盖该柱的那条）。每项的 evidence 可直接照抄进 review.findings.record（图号、fact_ref、handle）；plan 列出方案里的说法（said 取值、object 对象词、tie 绑定方式、quote 与 section_path，来自图片转写的标“图片转写·待核对”和图片位置）。
+核对图纸上点名构件的参数方案写没写、写得对不对时调用（审查流程第 4 步）。先用 extract.slab_extractor（result_kind: instances）或 extract.column_extractor 取构件，把返回的 fact_ref（最多 4 个）连同方案的 inbox_entry_id 传入；也可只给 mark（如 KZ-1）加 drawing_ids（必填，1～5 张，图号如 03/12 也认），取这几张图上提取器已写入 Ground 的同号构件，Ground 里还没有时先调提取器；同号构件在别的图上也有时 warnings 会说在哪些图，next_hints 给出同号换图的调用（args 已填好 drawing_ids），照它再调。编号板查板厚、板底标高、强度、抗渗、垫层强度与厚度、所在区域与轴范围；柱查截面、标高段、强度（取图纸强度说明里标高段覆盖该柱的那条）。每项的 evidence 可直接照抄进 review.findings.record（图号、fact_ref、handle）；plan 列出方案里的说法（said 取值、object 对象词、tie 绑定方式、quote 与 section_path，来自图片转写的标“图片转写·待核对”和图片位置）。
 - not_mentioned：正文和已转写的图片里都没写，每项记“方案未写”（missing_in_plan）；note 提到图片未转写或转写未开启的，照 review.findings.record 的图片规则记。
 - stated_same：方案点到本构件或同类构件（如“筏板”“垫层”）而取值相同，不记。
 - plan_scope_unbound：取值相同但方案只写泛称（“基础”“地下构件”“±0.000以下”），作用域未绑定到本构件；记口径未声明（scope_mismatch），答复里不要说“一致”，也不当作方案已写明该构件。

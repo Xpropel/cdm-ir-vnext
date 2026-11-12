@@ -30,6 +30,7 @@ from cdm_ir.capabilities.drawing_scope import (
     DRAWING_IDS_FIELD,
     DrawingScope,
     DrawingScopeError,
+    elsewhere_hints,
     elsewhere_warning,
     resolve_drawing_scope,
     scope_error as drawing_scope_error,
@@ -1901,6 +1902,7 @@ def make_plan_cross_check_executor(bound_index: Any | None = None, *, compiler_o
             return _incomplete_index_error("plan.cross_check", error)
         findings = cross_check_params(plan_params, drawing)
         outside = elsewhere_warning(elsewhere, catalog, what="这些构件的图纸事实")
+        more_hints = elsewhere_hints(elsewhere, catalog, tool="plan.cross_check", args=parameters, what="这些构件的图纸事实")
         if wanted_types:
             findings = [item for item in findings if item.param_type in wanted_types]
         if wanted_statuses:
@@ -1941,6 +1943,7 @@ def make_plan_cross_check_executor(bound_index: Any | None = None, *, compiler_o
                     "tool": "ui.show_plan_check",
                     "why": "把 finding_id 原样传入 findings 上屏，不要对账分页空转，不要用 bash 翻溢出文件",
                 },
+                *more_hints,
                 {"tool": "plan.search", "why": "看方案原文 quote"},
             ],
         )

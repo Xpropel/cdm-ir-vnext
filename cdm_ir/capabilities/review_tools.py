@@ -18,7 +18,9 @@ from cdm_ir.capabilities.drawing_scope import (
     DrawingScope,
     DrawingScopeError,
     catalog_with,
+    elsewhere_hints,
     elsewhere_warning,
+    prepend_hints,
     resolve_drawing_scope,
     scope_error,
 )
@@ -39,6 +41,7 @@ from cdm_ir.capabilities.plan_tools import (
     _resolve_index,
     _value,
 )
+from cdm_ir.capabilities.wall_hints import wall_class, wall_hints
 from cdm_ir.disciplines.structure.extractors.contracts import (
     CANDIDATE_SCHEMA_VERSION,
     COVERAGE_SCHEMA_VERSION,
@@ -354,11 +357,19 @@ def make_drawing_evidence_executor(
         warnings = [
             f"{'、'.join(unknown_drawings)} 上没有解析出的图纸证据卡片。"
         ] if unknown_drawings else []
-        outside = elsewhere_warning(
-            elsewhere, scope_drawings.catalog, what="符合本次筛选条件的图纸证据" if properties or object_classes or review_routes else "图纸证据",
-        )
+        what = "符合本次筛选条件的图纸证据" if properties or object_classes or review_routes else "图纸证据"
+        outside = elsewhere_warning(elsewhere, scope_drawings.catalog, what=what)
         if outside:
             warnings.append(outside)
+        more_hints = elsewhere_hints(
+            elsewhere, scope_drawings.catalog, tool=DRAWING_EVIDENCE_CAPABILITY_ID, args=parameters, what=what,
+        )
+        walls = {name for name in object_classes if wall_class(name)} | {
+            str(item["subject"].get("object_class")) for item in page_rows
+            if isinstance(item.get("subject"), Mapping) and wall_class(item["subject"].get("object_class"))
+        }
+        if walls:
+            more_hints.extend(wall_hints(compiler_outputs_dir, said=f"本页图纸证据涉及墙（{'、'.join(sorted(walls))}）"))
         warnings.extend(page_limit_warnings(
             requested_limit, MAX_EVIDENCE_CARDS, field="filters.limit",
             more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
@@ -432,12 +443,12 @@ def make_drawing_evidence_executor(
                     f"图纸解析证据（{scope_drawings.labels()}）：筛选后 {len(sequence)} 条；"
                     f"filters.offset {offset} 已超出末尾，本轮没有内容。"
                 )
-            return wrap_empty(
+            return prepend_hints(wrap_empty(
                 DRAWING_EVIDENCE_CAPABILITY_ID, summary, data, total=len(sequence),
                 refs=refs, warnings=warnings,
-            )
+            ), more_hints)
         if next_offset is not None:
-            return wrap_truncated(
+            return prepend_hints(wrap_truncated(
                 DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
                 counts=counts, refs=refs,
                 page={
@@ -446,11 +457,11 @@ def make_drawing_evidence_executor(
                     "next": next_offset,
                 },
                 warnings=warnings,
-            )
-        return wrap_ok(
+            ), more_hints)
+        return prepend_hints(wrap_ok(
             DRAWING_EVIDENCE_CAPABILITY_ID, summary, data,
             counts=counts, refs=refs, warnings=warnings,
-        )
+        ), more_hints)
 
     execute_drawing_evidence.capability_id = DRAWING_EVIDENCE_CAPABILITY_ID
     execute_drawing_evidence.enabled = True
@@ -575,6 +586,7 @@ def make_full_plan_review_executor(
         outside = elsewhere_warning(elsewhere, named.catalog, what="图纸事实")
         if outside:
             warnings.append(outside)
+        more_hints = elsewhere_hints(elsewhere, named.catalog, tool=CAPABILITY_ID, args=parameters, what="图纸事实")
 
         review = full_plan_review(
             plan_claims,
@@ -652,7 +664,7 @@ def make_full_plan_review_executor(
         ))
         summary = _summary_text(findings, len(cards), offset)
         if not findings:
-            return wrap_empty(
+            return prepend_hints(wrap_empty(
                 CAPABILITY_ID,
                 summary,
                 data,
@@ -661,13 +673,13 @@ def make_full_plan_review_executor(
                 recovery_hint=(
                     "查看 coverage 与 source_counts；没有发现不等于已证明全部一致。"
                 ),
-            )
+            ), more_hints)
         if not cards:
-            return wrap_empty(
+            return prepend_hints(wrap_empty(
                 CAPABILITY_ID, summary, data, total=len(findings), refs=refs, warnings=warnings,
-            )
+            ), more_hints)
         if next_offset is not None:
-            return wrap_truncated(
+            return prepend_hints(wrap_truncated(
                 CAPABILITY_ID,
                 summary,
                 data,
@@ -681,8 +693,8 @@ def make_full_plan_review_executor(
                     "limit": limit,
                     "next": next_offset,
                 },
-            )
-        return wrap_ok(
+            ), more_hints)
+        return prepend_hints(wrap_ok(
             CAPABILITY_ID,
             summary,
             data,
@@ -691,7 +703,7 @@ def make_full_plan_review_executor(
             ),
             refs=refs,
             warnings=warnings,
-        )
+        ), more_hints)
 
     execute_full_plan_review.capability_id = CAPABILITY_ID
     execute_full_plan_review.enabled = True

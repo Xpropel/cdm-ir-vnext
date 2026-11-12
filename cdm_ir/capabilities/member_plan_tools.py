@@ -30,7 +30,9 @@ from cdm_ir.capabilities.drawing_scope import (
     DrawingScope,
     DrawingScopeError,
     drawing_ids_property,
+    elsewhere_hints,
     elsewhere_warning,
+    prepend_hints,
     resolve_drawing_scope,
     scope_error as drawing_scope_error,
 )
@@ -1434,6 +1436,7 @@ def make_member_against_plan_executor(
         missing: list[dict[str, str]] = []
         found: list[tuple[Mapping[str, Any], str]] = []
         notes: list[str] = []
+        more_hints: list[dict[str, Any]] = []
         try:
             if refs:
                 for ref in refs:
@@ -1450,24 +1453,34 @@ def make_member_against_plan_executor(
                 found, total = _by_mark(index, scope, mark, drawings.ids)
                 elsewhere = _marked_elsewhere(index, scope, mark, drawings)
                 outside = elsewhere_warning(elsewhere, catalog, what=f"编号 {mark} 的构件")
+                more_hints = elsewhere_hints(
+                    elsewhere, catalog, tool=MEMBER_AGAINST_PLAN_ID, args=parameters, what=f"编号 {mark} 的构件",
+                )
                 if outside:
                     notes.append(outside)
                 if not found:
                     where = f"（{drawings.labels()}）"
                     if outside:
                         where += f"；{outside}"
-                    return wrap_error(
+                    return prepend_hints(wrap_error(
                         MEMBER_AGAINST_PLAN_ID, "precondition_missing",
                         f"Ground 里还没有编号 {mark}{where} 的编号板或柱实例事实。",
                         recovery_hint=(
                             f"先调 extract.slab_extractor（result_kind: instances, mark: {mark}）或 "
                             f"extract.column_extractor（mark: {mark}），drawing_ids 同本次，再用返回的 fact_ref 调本工具。"
                         ),
-                    )
+                    ), more_hints)
                 if total > len(found):
                     notes.append(f"编号 {mark} 共 {total} 根柱实例，每张图只取第一根核对（同图同号的柱参数相同）。")
                 if len(found) > MEMBERS_MAX:
                     notes.append(f"编号 {mark} 出现在 {len(found)} 张图上，只核对了前 {MEMBERS_MAX} 张；其余换 drawing_ids 再查。")
+                    unchecked: dict[str, int] = {}
+                    for record, _ref in found[MEMBERS_MAX:]:
+                        drawing = _text(_record_value(record).get("drawing_id"))
+                        unchecked[drawing] = unchecked.get(drawing, 0) + 1
+                    more_hints = elsewhere_hints(
+                        unchecked, catalog, tool=MEMBER_AGAINST_PLAN_ID, args=parameters, what=f"编号 {mark} 未核对的构件",
+                    ) + more_hints
                     found = found[:MEMBERS_MAX]
             candidates = _candidates(index, scope)
         except IncompletePlanIndexError as error:
@@ -1490,7 +1503,9 @@ def make_member_against_plan_executor(
                 recovery_hint="用 extract.slab_extractor（result_kind: instances）或 extract.column_extractor 返回的 fact_ref。",
             )
         plan = _plan_text(parsed, image_reads)
-        return _respond(entry_id, members, plan, missing, notes, _drawing_numbers(catalog, members, candidates))
+        return _respond(
+            entry_id, members, plan, missing, notes, _drawing_numbers(catalog, members, candidates), hints=more_hints,
+        )
 
     execute_member_against_plan.capability_id = MEMBER_AGAINST_PLAN_ID  # type: ignore[attr-defined]
     execute_member_against_plan.enabled = True  # type: ignore[attr-defined]
@@ -1559,7 +1574,7 @@ def _drawing_numbers(
 
 def _respond(
     entry_id: str, members: Sequence[_Member], plan: _PlanText, missing: Sequence[Mapping[str, str]], notes: list[str],
-    numbers: Mapping[str, str],
+    numbers: Mapping[str, str], *, hints: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     judged = [_judge(member, plan, numbers) for member in members]
 
@@ -1600,7 +1615,7 @@ def _respond(
         return wrap(
             MEMBER_AGAINST_PLAN_ID, _summary(cards, tally), data,
             counts=empty_counts(total=len(members), returned=count, truncated=count < len(members)),
-            refs=refs, warnings=warnings, next_hints=NEXT_HINTS,
+            refs=refs, warnings=warnings, next_hints=[*hints, *NEXT_HINTS],
         )
 
     count, sayings_max = len(members), SAYINGS_MAX

@@ -1059,9 +1059,10 @@ def _allows(evaluated: _Eval, value: Said) -> bool:
 
 def _exempt_label(evaluated: _Eval) -> bool:
     """A bare value in a title's context (no member word, no part, room or mark of its own): one in
-    a view of another part (06/33 "C15" in 集水坑大样), or a loose text in a plan of the subject
-    (05/33 "C15混凝土"), labels something drawn there. A loose value in a detail of the subject's
-    part speaks of the subject."""
+    a view titled after another part that is still weighed (a plan, a detail the subject is drawn in),
+    or a loose text in a plan of the subject (05/33 "C15混凝土"), labels something drawn there. A loose
+    value in a detail of the subject's part speaks of the subject; one in a detail of another part is
+    not weighed at all (_other_part_detail)."""
 
     said = evaluated.said
     if said.members or not said.title_parts_only:
@@ -1081,11 +1082,22 @@ def _linked(evaluated: _Eval, subject: _Subject) -> bool:
     if evaluated.status != "unknown" or evaluated.member_holds or evaluated.same_type or evaluated.holds(CHECK_PART):
         return True
     said = evaluated.said
+    if _other_part_detail(said, subject):
+        return False
     if said.drawing_id in subject.drawings:
         return True
     if said.tier != "project":
         return False
     return bool(said.parts) or (not said.members and said.source_kind in PROJECT_CLAUSE_SOURCES and evaluated.adoptable)
+
+
+def _other_part_detail(said: Said, subject: _Subject) -> bool:
+    """A value naming no member in a detail the subject is not drawn in, whose title names another part
+    (抗渗等级:P8 in a 电梯基坑大样 on the subject's sheet): the detail's own object's, as the sheet readers
+    take it, even on a sheet the subject is on."""
+
+    return (said.view_kind == DETAIL_VIEW and bool(said.view_key) and not said.members and said.title_parts_only
+            and (said.drawing_id, said.view_key) not in subject.views)
 
 
 def _member_linked(use_: StatementUse) -> bool:

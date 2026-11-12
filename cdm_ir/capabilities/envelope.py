@@ -1311,7 +1311,7 @@ def _refine(
     if capability_id == "ground.search_text":
         return _refine_search(raw, arguments)
     if capability_id == "ground.query":
-        return _refine_query(raw, arguments)
+        return _with_payload_hints(_refine_query(raw, arguments), raw)
     if capability_id == "ground.expand":
         return _refine_expand(raw, arguments)
     if capability_id == "extract.axis_grid":
@@ -1511,6 +1511,15 @@ def _named_refs(raw: Mapping[str, Any], arguments: Mapping[str, Any]) -> tuple[l
         return requested, 0
     named = [str(item) for item in queried if str(item).strip()]
     return named, max(len(requested) - len(named), 0)
+
+
+def _with_payload_hints(envelope: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
+    """``envelope`` with the executor's own next hints (``raw["next_hints"]``) before the standing ones."""
+
+    extra = [dict(item) for item in raw.get("next_hints") or () if isinstance(item, Mapping)]
+    if extra:
+        envelope["next_hints"] = [*extra, *(envelope.get("next_hints") or ())][:HINT_LIMIT]
+    return envelope
 
 
 def _refine_query(raw: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:

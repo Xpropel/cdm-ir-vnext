@@ -1059,8 +1059,9 @@ class WrongUseIsBlocked(unittest.TestCase):
     # ------------------------------------------------------------------ the one exemption
 
     def test_bare_labels_in_a_title_context_are_exempt(self) -> None:
-        """06/33 6BF38 "C15" in 集水坑大样 (another part's view) and 05/33 6C525 "C15混凝土" loose in
-        the subject's plan label what is drawn there; they are listed and flagged, never blocking."""
+        """05/33 6C525 "C15混凝土" loose in the subject's plan labels what is drawn there: listed and
+        flagged, never blocking. 06/33 6BF38 "C15" in 集水坑大样 (a detail of another part on the
+        subject's sheet) is that detail's own: not listed for the subject at all."""
 
         pit = say("6BF38", grade("C15", "6BF38"), drawing_id="D06", formal="06/33", tier="view", view_key="集水坑大样",
                   view_type="detail", view_kind="detail", source_kind="loose_text", text="C15",
@@ -1068,13 +1069,22 @@ class WrongUseIsBlocked(unittest.TestCase):
         plan = say("6C525", grade("C15", "6C525"), drawing_id="D05", formal="05/33", tier="view", view_key="primary",
                    view_type="foundation_plan", view_kind="plan", source_kind="loose_text", text="C15混凝土",
                    scope=FxScope(parts=("基础",), part_sources=(("基础", "view_title"),)))
-        for label in (pit, plan):
-            resolved = self.raft(label)
-            self.assertEqual((resolved.resolution.status, resolved.resolution.value.value), (STATUS_RESOLVED, "C35"), label.statement_id)
-            self.assertIn(label.statement_id, ids(by_role(resolved, ROLE_RELATED)))
-            self.assertIn("label_value_differs", resolved.resolution.value.flags)
-            self.assertNotIn("related_value_differs", resolved.resolution.value.flags)
+        resolved = self.raft(plan)
+        self.assertEqual((resolved.resolution.status, resolved.resolution.value.value), (STATUS_RESOLVED, "C35"))
+        self.assertIn(plan.statement_id, ids(by_role(resolved, ROLE_RELATED)))
+        self.assertIn("label_value_differs", resolved.resolution.value.flags)
+        self.assertNotIn("related_value_differs", resolved.resolution.value.flags)
         self.assertNotIn("label_value_differs", self.raft(replace(plan, values=(grade("C35", "6C525"),))).resolution.value.flags)
+        resolved = self.raft(pit)
+        self.assertEqual((resolved.resolution.status, resolved.resolution.value.value), (STATUS_RESOLVED, "C35"))
+        self.assertNotIn(pit.statement_id, {use.statement_id for use in resolved.resolution.value.statements})
+        self.assertNotIn("label_value_differs", resolved.resolution.value.flags)
+        # with the subject drawn in that detail the detail is the subject's own: listed again
+        gap = raft_gap(FIELD_CONCRETE, GAP_VALUE_CROSS_CHECK, evidence=LOCAL_C35)
+        there = replace(gap.subject.refs[0], drawing_id="D06", view_key="集水坑大样")
+        gap = replace(gap, subject=replace(gap.subject, refs=(*gap.subject.refs, there)))
+        resolved = resolve_gap(gap, index_of(RAFT_C35_06, FOUNDATION_C35_01, pit))
+        self.assertIn(pit.statement_id, ids(by_role(resolved, ROLE_RELATED)))
         not_a_label = (
             replace(plan, source_kind="note_clause"),                                       # a note of the plan
             replace(plan, view_kind="detail", view_type="detail"),                          # a detail of the subject's part
@@ -1697,22 +1707,25 @@ class GoldSamples:
         self.assertIn("corroborated", gap.resolution.value.flags)
         self.assertEqual({use.formal_number for use in by_role(gap, ROLE_SOURCE)}, {"01/33", "06/33"})
         labels = {use.value_handle: use.value for use in by_role(gap, ROLE_RELATED)}
-        self.assertEqual({handle: labels.get(handle) for handle in ("6C525", "6BF38")}, {"6C525": "C15", "6BF38": "C15"})
-        self.assertIn("label_value_differs", gap.resolution.value.flags)  # the bare C15 labels: listed, not blocking
+        # 05/33's bare C15 label: listed, not blocking; 06/33's C15 in 集水坑大样 is that detail's own
+        self.assertEqual({handle: labels.get(handle) for handle in ("6C525", "6BF38")}, {"6C525": "C15", "6BF38": None})
+        self.assertIn("label_value_differs", gap.resolution.value.flags)
 
     def test_gx_10(self) -> None:
         gap = self.raft(FIELD_IMPERMEABILITY)
         self.assertEqual(gap.resolution.status, STATUS_CONFLICT)
         value = gap.resolution.value
         self.assertIsNone(value.value)
-        self.assertEqual(len(value.statements), 5)
+        self.assertEqual(len(value.statements), 4)
         self.assertEqual({use.formal_number for use in value.statements}, {"01/33", "04/33", "06/33"})
+        # 06/33's 抗渗等级:P8 in 电梯基坑大样 is that detail's own, not the raft's; 04/33's project P8 stays
+        self.assertFalse(any("6C5AF" in use.handles for use in value.statements))
         conflicting = by_role(gap, ROLE_CONFLICTING)
         self.assertEqual({frozenset(set(use.handles) & {"6B8DE", "82B88", "82D00", "9415B", "94106"}) for use in conflicting},
                          {frozenset({"6B8DE"}), frozenset({"82B88", "82D00"}), frozenset({"9415B", "94106"})})
         self.assertEqual({use.value for use in conflicting}, {"P6", "P8"})
         self.assertEqual([use.applicability for use in conflicting if "9415B" in use.handles], [RESTRICTED_ELSEWHERE])
-        self.assertEqual({h for use in by_role(gap, ROLE_RELATED) for h in use.handles} & {"6C5AF", "93FA3"}, {"6C5AF", "93FA3"})
+        self.assertEqual({h for use in by_role(gap, ROLE_RELATED) for h in use.handles} & {"6C5AF", "93FA3"}, {"93FA3"})
 
     def test_gx_11(self) -> None:
         grade_gap = self.raft(FIELD_CUSHION_GRADE)

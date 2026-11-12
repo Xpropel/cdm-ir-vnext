@@ -51,6 +51,7 @@ from cdm_ir.capabilities.drawing_scope import (
     DrawingScopeError,
     catalog_with,
     drawing_ids_property,
+    elsewhere_hints,
     elsewhere_warning,
     resolve_drawing_scope,
     scope_error as drawing_scope_error,
@@ -81,6 +82,7 @@ from cdm_ir.capabilities.plan_tools import (
     _resolve_index,
 )
 from cdm_ir.capabilities.review_findings_tools import image_places, schema_error, section_labels
+from cdm_ir.capabilities.wall_hints import WALL_KINDS, wall_hints
 from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL, TRANSCRIPTS_WARNING
 from cdm_ir.plan.images import ELIGIBLE, unique_images
 from cdm_ir.plan.inbox import parse_inbox_document_cached
@@ -89,6 +91,7 @@ from cdm_ir.review.evidence_boxes import drawing_catalog, formal_number_label
 REQUIREMENTS_AGAINST_PLAN_ID = "review.requirements_against_plan"
 ITEMS_MAX = 12
 SAYINGS_MAX = 3  # plan statements one item lists
+OTHERS_MAX = 2  # plan statements on the other member class one item lists
 QUOTE_MAX = 120
 NOTE_MAX = 120  # review.findings.record's evidence note
 EVIDENCE_MAX = 3
@@ -301,6 +304,12 @@ _KIND_PARENTS: dict[str, tuple[str, ...]] = {
     "stair_slab": ("slab", "stair"), "raft": ("foundation",),
     "top_slab": ("slab",), "floor_slab": ("slab",), "roof_slab": ("slab",),  # 顶板 is one slab, not any slab
 }
+# Foundations bend the other way round (soil pressure from below): a rule for the members above them holds
+# nothing for a foundation member, nor the reverse.
+_FOUNDATION_KINDS = frozenset({"foundation", "raft", "foundation_beam", "cushion"})
+_CLASS_NAMES = {"foundation": "基础构件", "above": "上部结构构件"}
+# The shape a foundation member shares with members above (a raft is a slab, a foundation beam a beam).
+_COUNTERPARTS = {"raft": ("slab",), "foundation_beam": ("beam",)}
 _KIND_PATTERN = _alternation(_KIND_WORDS)
 # 在基础中的锚固, 伸入墙内, 留在楼板面以上: a place the bars go, not the member a statement is about.
 _PLACE_BEFORE = re.compile(r"(?:在|伸入|锚入|进入|伸进|穿过|遇|自|从)[^,，;；。]{0,3}$")
@@ -842,6 +851,14 @@ _SPLICE_NEW = {"Ⅰ": "I", "I": "I", "1": "I", "一": "I", "Ⅱ": "II", "II": "I
 _POSITION = re.compile(r"(净跨)?跨中\s*(?:1/3)?|支座(?:处)?\s*(?:1/3)?(?!\s*(?:负筋|负弯|钢筋|筋|上部))|板端")
 _POSITION_CONTEXT = re.compile(r"接头|搭接|连接|锚固")
 _BANNED_PLACE = re.compile(r"不得|不应|不能|严禁|禁止|不宜|避免|避开")
+# 接头位置:上铁在支座1/3范围,下铁在跨中1/3范围: the label places the bars of every clause after it.
+_POSITION_LABEL = re.compile(r"接头位置\s*[:：]")
+_FACE_BARS = _alternation(word for word, role in _ROLE_WORDS.items() if role in ("top_bar", "bottom_bar"))
+
+
+def _under_position_label(clause: str, context: str) -> bool:
+    label = _POSITION_LABEL.search(context)
+    return bool(label) and context.find(clause.strip(" ,，"), label.end()) >= 0 and bool(_FACE_BARS.search(clause))
 
 
 def _read_connection(clause: str, context: str) -> list[_Found]:
@@ -870,7 +887,7 @@ def _read_connection(clause: str, context: str) -> list[_Found]:
         key = ("old", grade) if grade in "ABC" else ("new", _SPLICE_NEW[grade])
         found.append(("机械连接接头等级", _Value("splice_grade", key, f"{grade}级接头"), match.span()))
     joint_word = re.search(r"接头|搭接", clause) or ("锚固" in clause and "长度" not in clause)
-    if joint_word and _POSITION_CONTEXT.search(clause):
+    if (joint_word and _POSITION_CONTEXT.search(clause)) or _under_position_label(clause, context):
         position = _POSITION.search(clause)
         if position and not re.search(r"洞|开洞", clause):
             token = "midspan" if "跨中" in position.group(0) else "support"
@@ -2047,13 +2064,36 @@ _PARTS = ("kinds", "faces", "zones", "roles", "env")
 _TIES = ("exact", "subset", "unbound", "overlap")
 
 
+def _member_class(kinds: frozenset[str]) -> str:
+    """foundation | above | "" (no member named, or members of both)."""
+
+    if not kinds:
+        return ""
+    if kinds <= _FOUNDATION_KINDS:
+        return "foundation"
+    return "" if kinds & _FOUNDATION_KINDS else "above"
+
+
+def _classes_apart(drawn: frozenset[str], said: frozenset[str]) -> bool:
+    classes = _member_class(drawn), _member_class(said)
+    return all(classes) and classes[0] != classes[1]
+
+
+def _counterparts(drawn: frozenset[str], said: frozenset[str]) -> bool:
+    """Whether members of the two classes share a shape (a raft and a floor slab; not a stair slab)."""
+
+    lower, upper = (drawn, said) if _member_class(drawn) == "foundation" else (said, drawn)
+    shapes = frozenset(shape for kind in lower for shape in _COUNTERPARTS.get(kind, ()))
+    return bool(shapes) and _set_relation(shapes, upper, _KIND_PARENTS) not in ("disjoint", "narrower")
+
+
 def _tie(
     drawn: _Scope, said: _Scope, *, matrix: bool, blanket: bool = False,
 ) -> tuple[str, tuple[str, ...], tuple[str, ...]] | None:
     """exact | subset | unbound | overlap, the qualifiers the plan leaves open and the dimensions where it is
     narrower; None when the two scopes are apart. ``blanket``: the plan naming no member demands it of all."""
 
-    if said.zones & drawn.excluded:
+    if said.zones & drawn.excluded or _classes_apart(drawn.kinds, said.kinds):
         return None
     relations = {
         "kinds": "eq" if blanket and not said.kinds else _set_relation(drawn.kinds, said.kinds, _KIND_PARENTS),
@@ -2283,6 +2323,7 @@ class _Judged:
     note: str
     pairs: list[_Pair]
     if_applicable: str = ""  # check_applicability: the verdict should the requirement apply
+    others: list[tuple[_Stmt, _Place]] = field(default_factory=list)  # the other member class's, not compared
 
 
 # Properties a plan may demand of all at once: of every bar (实测性能) or of a whole region (防水等级, set for the
@@ -2617,6 +2658,22 @@ def _pairs_of(requirement: _Requirement, plan: _PlanSide, grade: frozenset[str] 
     return pairs
 
 
+def _others(requirement: _Requirement, plan: _PlanSide, grade: frozenset[str] = frozenset()) -> list[tuple[_Stmt, _Place]]:
+    """Plan statements of the requirement's facet that would answer it but for their members being of the other
+    class (a raft's joints against a floor slab's): shown as not compared, never judged against it."""
+
+    drawn = replace(requirement.scope, kinds=frozenset())
+    found: list[tuple[_Stmt, _Place]] = []
+    for statement, place in plan.statements:
+        if (statement.facet == requirement.facet and _classes_apart(requirement.scope.kinds, statement.scope.kinds)
+                and _counterparts(requirement.scope.kinds, statement.scope.kinds)
+                and not (grade and statement.scope.seismic and not grade & statement.scope.seismic)
+                and _tie(drawn, replace(statement.scope, kinds=frozenset()), matrix=bool(requirement.cells)) is not None
+                and all(statement.clause != other.clause for other, _place in found)):
+            found.append((statement, place))
+    return found[:OTHERS_MAX]
+
+
 def _echoes(requirements: Sequence[_Requirement], paired: Sequence[Sequence[_Pair]]) -> list[frozenset[int]]:
     """For each requirement, the plan statements (by id) answering another requirement of another scope word for
     word. One of the same scope is a rival: the drawings disagree and the plan sentence bears on both."""
@@ -2942,6 +2999,9 @@ def _item(judged: _Judged, number: int, topic: _Topic, sayings_max: int, numbers
         if judged.if_applicable in RECORD_AS:
             item["if_applicable"]["record_as"] = RECORD_AS[judged.if_applicable]
     item["note"] = judged.note
+    if judged.others:
+        other = _CLASS_NAMES[_member_class(judged.others[0][0].scope.kinds)]
+        item["note"] = _join(judged.note, f"方案另有{other}的同项写法，适用对象不同、不比对（见 other_objects）")
     if requirement.basis:
         item["basis"] = requirement.basis
     item["evidence"] = _evidence(requirement.sources, numbers)
@@ -2951,7 +3011,17 @@ def _item(judged: _Judged, number: int, topic: _Topic, sayings_max: int, numbers
         item["plan"] = [_said_card(pair, topic) for pair in judged.pairs[:sayings_max]]
         if len(judged.pairs) > sayings_max:
             item["plan_more"] = len(judged.pairs) - sayings_max
+    if judged.others:
+        item["other_objects"] = [_other_card(statement, place, requirement, topic) for statement, place in judged.others]
     return item
+
+
+def _other_card(statement: _Stmt, place: _Place, requirement: _Requirement, topic: _Topic) -> dict[str, Any]:
+    card = {key: value for key, value in _said_card(_Pair(statement, place, "", "", "", ()), topic).items()
+            if key not in ("tie", "verdict")}
+    card["note"] = (f"适用对象不同、不比对：方案此句是{_CLASS_NAMES[_member_class(statement.scope.kinds)]}，"
+                    f"图纸此条是{_CLASS_NAMES[_member_class(requirement.scope.kinds)]}")
+    return card
 
 
 def _order(judged: _Judged, topic: _Topic, numbers: Mapping[str, str]) -> tuple[Any, ...]:
@@ -2983,6 +3053,26 @@ def _plan_only(topic: _Topic, requirements: Sequence[_Requirement], plan: _PlanS
     return list(found.values())
 
 
+def _wall_said(plan: _PlanSide, requirements: Sequence[_Requirement]) -> str:
+    """What the plan writes of walls on this topic (its sections, wall words and facets), else the
+    walls the drawings' requirements name; "" when neither names a wall."""
+
+    def wall_words(scope: _Scope) -> list[str]:
+        return [word for word in scope.words if set(_KIND_WORDS.get(word, ())) & WALL_KINDS]
+
+    said = [(statement, place) for statement, place in plan.statements if statement.scope.kinds & WALL_KINDS]
+    if said:
+        sections = list(dict.fromkeys(place.section for _statement, place in said if place.section))[:3]
+        words = list(dict.fromkeys(word for statement, _place in said for word in wall_words(statement.scope)))[:3]
+        facets = list(dict.fromkeys(statement.facet for statement, _place in said))[:3]
+        where = f"「{'」「'.join(sections)}」" if sections else ""
+        return f"方案{where}写了{'、'.join(words) or '墙'}的{'、'.join(facets)}"
+    named = list(dict.fromkeys(
+        word for requirement in requirements if requirement.scope.kinds & WALL_KINDS for word in wall_words(requirement.scope)
+    ))[:3]
+    return f"图纸对{'、'.join(named)}有本主题要求" if named else ""
+
+
 def _summary(
     topic: _Topic, tally: Mapping[str, int], total: int, offset: int, count: int, drawings: DrawingScope | None = None,
 ) -> str:
@@ -3011,9 +3101,11 @@ def _first_drawing(judged: _Judged) -> str:
 def _respond(
     entry_id: str, topic: _Topic, judged: list[_Judged], plan: _PlanSide, plan_only: list[dict[str, Any]],
     numbers: Mapping[str, str], offset: int, limit: int, *, drawings: DrawingScope | None = None, elsewhere: str = "",
+    hints: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Items grouped by the drawing of their first source in the order the drawings were named
-    (``data.drawing_groups`` counts each group), then in the tool's order."""
+    (``data.drawing_groups`` counts each group), then in the tool's order; ``hints`` go before the
+    standing next hints."""
 
     grouped = drawings is not None and len(drawings.ids) > 1
     judged = sorted(judged, key=lambda item: (
@@ -3072,7 +3164,7 @@ def _respond(
         return wrap(
             REQUIREMENTS_AGAINST_PLAN_ID, _summary(topic, tally, len(judged), offset, count, drawings), data,
             counts=empty_counts(total=len(judged), returned=count, truncated=next_offset is not None),
-            refs=refs, warnings=warnings, next_hints=NEXT_HINTS,
+            refs=refs, warnings=warnings, next_hints=[*hints, *NEXT_HINTS],
         )
 
     count, sayings_max = len(page), SAYINGS_MAX
@@ -3179,12 +3271,17 @@ def make_requirements_against_plan_executor(
         numbers = _drawing_numbers(catalog, candidates)
         offset = int(parameters.get("offset") or 0)
         limit = int(parameters.get("limit") or ITEMS_MAX)
-        elsewhere = elsewhere_warning(
-            requirements_elsewhere(topic, candidates, drawings), drawings.catalog, what="本主题的图纸要求",
+        found = requirements_elsewhere(topic, candidates, drawings)
+        elsewhere = elsewhere_warning(found, drawings.catalog, what="本主题的图纸要求")
+        hints = elsewhere_hints(
+            found, drawings.catalog, tool=REQUIREMENTS_AGAINST_PLAN_ID, args=parameters, what="本主题的图纸要求",
         )
+        said = _wall_said(plan, requirements)
+        if said:
+            hints.extend(wall_hints(compiler_outputs_dir, said=said))
         return _respond(
             entry_id, topic, judged, plan, _plan_only(topic, requirements, plan), numbers, offset, limit, drawings=drawings,
-            elsewhere=elsewhere,
+            elsewhere=elsewhere, hints=hints,
         )
 
     execute_requirements_against_plan.capability_id = REQUIREMENTS_AGAINST_PLAN_ID  # type: ignore[attr-defined]
@@ -3214,6 +3311,9 @@ def _judge_topic(
     paired = [_pairs_of(requirement, plan, grade) for requirement in requirements]
     judged = [_judge(requirement, plan, topic, pairs, echoes, facts)
               for requirement, pairs, echoes in zip(requirements, paired, _echoes(requirements, paired))]
+    for requirement, entry in zip(requirements, judged):
+        if entry.verdict != NOT_APPLICABLE and requirement.value.kind != "steel":
+            entry.others = _others(requirement, plan, grade)
     return requirements, plan, judged
 
 
