@@ -2592,6 +2592,22 @@ def _feature_value(item: Any) -> dict[str, Any]:
     }
 
 
+def _rebar_role_value(item: Any) -> dict[str, Any]:
+    return {
+        "drawing_id": item.drawing_id,
+        "spec_handle": item.spec_handle,
+        **_rebar_spec_text(item.spec),
+        "label_handle": item.label_handle,
+        "label": item.label,
+        "face": item.face,
+        "continuity": item.continuity,
+        "direction": item.direction,
+        "bar_handle": item.bar_handle,
+        "ends": [{"axis": axis, "offset_mm": offset} for axis, offset in item.ends] if item.ends else None,
+        "length_mm": item.length_mm,
+    }
+
+
 def _slab_instance_value(slab: Any, survey: _Survey) -> dict[str, Any]:
     """A marked slab; ``handles`` are those on its own drawing, ``handles_by_drawing`` every cited one."""
 
@@ -2619,6 +2635,7 @@ def _slab_instance_value(slab: Any, survey: _Survey) -> dict[str, Any]:
         ],
         "rebar_labels": [{"drawing_id": item.drawing_id, "handle": item.handle, "raw": item.raw} for item in slab.rebar_labels],
         "features": [_feature_value(item) for item in getattr(slab, "features", ())],
+        "rebar_roles": [_rebar_role_value(item) for item in getattr(slab, "rebar_roles", ())],
         "conflicts": [
             {"quantity": name, "values": [_statement(item) for item in getattr(slab, attribute).conflicts]}
             for name, attribute in _MARKED_QUANTITIES
@@ -5675,6 +5692,30 @@ def _marked_evidence(run: _Run, value: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _rebar_roles_text(roles: Sequence[Mapping[str, Any]]) -> list[str]:
+    """``板底附加筋 %%13220@100 X 向 ×8：4-2000~4+2000、…``: label (or 未标角色), spec and
+    direction as drawn, with each bar's ends as axis±mm."""
+
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    for item in roles:
+        key = (item["label"] or "未标角色", item["raw"], f"{item['direction']} 向" if item["direction"] else "方向未定")
+        groups.setdefault(key, []).append(_ends_text(item["ends"]))
+    return [
+        f"{label} {spec} {direction} ×{len(ends)}：{'、'.join(dict.fromkeys(end for end in ends if end)) or '范围未定'}"
+        for (label, spec, direction), ends in groups.items()
+    ]
+
+
+def _ends_text(ends: Sequence[Mapping[str, Any]] | None) -> str | None:
+    if not ends or any(end["axis"] is None for end in ends):
+        return None
+    return "~".join(end["axis"] + _offset_text(end["offset_mm"]) for end in ends)
+
+
+def _offset_text(offset: float | None) -> str:
+    return "" if offset is None or abs(offset) < 0.5 else f"{offset:+.0f}"
+
+
 def _features_text(run: _Run, features: Sequence[Mapping[str, Any]]) -> list[str]:
     """Beams one by one (axis and range); pits and strips grouped by label, with their bays.
     Only what is labelled inside the outline: no strip label, no strip line."""
@@ -5722,6 +5763,7 @@ def _slab_card(run: _Run, fact: _Fact, ref: str) -> dict[str, Any]:
         "occurrences": occurrences,
         "also_marked_on": _numbers(run, value.get("also_marked_on") or ()),
         "rebar": "、".join(dict.fromkeys(item["raw"] for item in value["rebar_texts"] if item["raw"])) or None,
+        "rebar_roles": _rebar_roles_text(value.get("rebar_roles") or []) or None,
         "features": _features_text(run, value.get("features") or []) or None,
         "outline_status": None if value["outline_status"] == "outline_found" else value["outline_status"],
         "warnings": value["warnings"],

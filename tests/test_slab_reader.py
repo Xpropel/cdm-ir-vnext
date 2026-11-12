@@ -1799,6 +1799,34 @@ class MarkedSlabTests(unittest.TestCase):
         self.assertEqual((strip.kind, strip.anchor_basis, strip.bay), ("post_cast_strip", "label", (("2", "3"), ("A", "B"))))
         self.assertEqual((slab.thickness.value, slab.size_mm), (600.0, (13900.0, 7900.0)))
 
+    def test_rebar_roles_from_labels_and_bar_lines(self) -> None:
+        """A label written just before its spec on the same line gives face and continuity; the
+        bar line the spec is written on gives direction and ends. A spec with neither stays open."""
+
+        def rebar(rows: Rows, xs, ys) -> dict:
+            made = {"bar_x": rows.line(195.0, 310.0, 325.0, 310.0, "1305")}
+            made["label_x"] = rows.text("板底通长筋", 230.0, 311.0, 3.5, "SM")
+            made["spec_x"] = rows.text("%%13214@150", 249.0, 311.0, 2.5, "楼板负筋文字")
+            made["bar_y"] = rows.line(300.0, 302.0, 300.0, 358.0, "1305")
+            made["label_y"] = rows.text("板顶附加筋", 298.0, 310.0, 3.5, "SM", rotation=90.0)
+            made["spec_y"] = rows.text("%%13218@100", 298.0, 329.0, 2.5, "楼板负筋文字", rotation=90.0)
+            made["lone"] = rows.text("%%13220@100", 210.0, 350.0, 2.5, "楼板负筋文字")
+            return made
+
+        sheet, made = raft_sheet("ROLES1", "基础平面布置图", extra=rebar)
+        (slab,) = read_marked_slabs(sheet, units=units_for(sheet))
+        roles = {item.spec_handle: item for item in slab.rebar_roles}
+        self.assertEqual(set(roles), {made["spec_x"], made["spec_y"], made["lone"]})
+        across = roles[made["spec_x"]]
+        self.assertEqual((across.label_handle, across.face, across.continuity), (made["label_x"], "bottom", "through"))
+        self.assertEqual((across.direction, across.bar_handle, across.ends, across.length_mm),
+                         ("X", made["bar_x"], (("1", -500.0), ("3", 500.0)), 13000.0))
+        along = roles[made["spec_y"]]
+        self.assertEqual((along.label_handle, along.face, along.continuity), (made["label_y"], "top", "additional"))
+        self.assertEqual((along.direction, along.bar_handle, along.ends), ("Y", made["bar_y"], (("A", 200.0), ("B", -200.0))))
+        lone = roles[made["lone"]]
+        self.assertEqual((lone.label, lone.face, lone.continuity, lone.direction, lone.ends), (None, None, None, None, None))
+
     def test_sheets_without_marks(self) -> None:
         self.assertEqual(read_marked_slabs(self.rebar_plan, related=(self.plan,), units=self.units), ())
         sheet, _, _ = slab_view(drawing_id="NOMARK")

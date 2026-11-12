@@ -30,7 +30,10 @@
    outline holds another mark's leader end or text; one outline per sheet and place.
 7. Top elevation = bottom + thickness (``basis = derived_bottom_plus_thickness``).
 8. Rebar inside the outline: spec texts and category labels (``板顶筋``…) listed raw with
-   handles; first phase does not bind them to bars.
+   handles. ``rebar_roles`` pairs each spec with the label written on its line just before
+   it (``板顶附加筋`` → top, additional; ``板底通长筋`` → bottom, through; ``板顶筋`` → top,
+   continuity unstated) and with the bar line it is written on (horizontal → X, vertical →
+   Y; the labelled axes nearest its ends). What is not drawn stays None.
 9. Features: labels inside an occurrence's outline naming a pit (``800x800x800(h)集水坑``,
    ``电梯基坑``), a 22G101-3 foundation beam (``JL2(2)400x1100``) or a post-cast strip
    (``后浇带``). A pit is placed at its leader's far end (a line from the label, or a shelf
@@ -51,6 +54,7 @@ Elevations in metres, lengths in millimetres; mm values only with a proven unit 
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -203,6 +207,27 @@ class RawText:
 
 
 @dataclass(frozen=True, slots=True)
+class RebarRole:
+    """A rebar spec inside the outline and what the drawing says about it. ``face`` (``top`` |
+    ``bottom``) and ``continuity`` (``through`` | ``additional`` | ``distribution``) come from
+    the label written on its line just before it; ``direction`` (``X`` | ``Y``), ``ends`` (each
+    end's nearest labelled axis and offset in mm) and ``length_mm`` from the bar line it is
+    written on. None wherever the drawing does not say."""
+
+    drawing_id: str
+    spec_handle: str
+    spec: str
+    label_handle: str | None = None
+    label: str | None = None
+    face: str | None = None
+    continuity: str | None = None
+    direction: str | None = None
+    bar_handle: str | None = None
+    ends: tuple[tuple[str | None, float | None], tuple[str | None, float | None]] | None = None
+    length_mm: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SlabFeature:
     """Something drawn in the slab, from its label: ``kind`` ``pit`` | ``foundation_beam`` |
     ``post_cast_strip``; ``name`` the label's noun or the beam mark.
@@ -268,6 +293,7 @@ class MarkedSlab:
     handles_by_drawing: Mapping[str, tuple[str, ...]] = dataclass_field(default_factory=FrozenMap)
     refs: tuple[HandleRef, ...] = ()
     features: tuple[SlabFeature, ...] = ()
+    rebar_roles: tuple[RebarRole, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return to_plain(self)
@@ -799,6 +825,7 @@ def _marked_slab(
         handles_by_drawing=FrozenMap({drawing: tuple(handles) for drawing, handles in by_drawing.items()}),
         refs=tuple(refs),
         features=_features(occurrences, occurrence_sheets, units, peers),
+        rebar_roles=_rebar_roles(rebar_texts, rebar_labels, occurrences, occurrence_sheets, units, peers),
     )
 
 
@@ -884,6 +911,130 @@ def _rebar_texts(
             elif REBAR_LABEL_RE.match(value):
                 labels.append(record)
     return tuple(texts), tuple(labels)
+
+
+def _rebar_roles(
+    texts: Sequence[RawText],
+    labels: Sequence[RawText],
+    occurrences: Sequence[SlabOccurrence],
+    occurrence_sheets: Sequence[tuple[Sheet, Sequence[SubView]]],
+    units: Mapping[tuple[str, str], UnitFactor] | None,
+    peers: Sequence[SubView],
+) -> tuple[RebarRole, ...]:
+    views = {(sheet.drawing_id, view.key): (sheet, view) for sheet, sheet_views in occurrence_sheets for view in sheet_views}
+    roles: dict[tuple[str, str], RebarRole] = {}
+    for occurrence in occurrences:
+        if (occurrence.drawing_id, occurrence.view_key) not in views:
+            continue
+        sheet, view = views[(occurrence.drawing_id, occurrence.view_key)]
+        factor = _factor(view, units, peers)
+        mpu = float(factor.mm_per_unit) if factor.proven else None
+        named = [sheet.entity(item.handle) for item in labels if item.drawing_id == sheet.drawing_id]
+        named = [entity for entity in named if entity is not None and entity.text is not None]
+        taken: set[str] = set()
+        for item in texts:
+            spec = sheet.entity(item.handle) if item.drawing_id == sheet.drawing_id else None
+            if spec is None or spec.text is None or (sheet.drawing_id, item.handle) in roles:
+                continue
+            label = _role_label(spec, named, taken)
+            face, continuity = _label_role(label.text.value if label is not None else "")
+            role = RebarRole(
+                drawing_id=sheet.drawing_id, spec_handle=item.handle, spec=item.value,
+                label_handle=owner_handle(label) if label is not None else None,
+                label=label.text.value.strip() if label is not None else None, face=face, continuity=continuity,
+            )
+            bar = _bar_under(view, spec)
+            if bar is not None:
+                line, start, end = bar
+                horizontal = abs(end[0] - start[0]) >= abs(end[1] - start[1])
+                role = replace(
+                    role, direction="X" if horizontal else "Y", bar_handle=owner_handle(line),
+                    ends=tuple(_axis_offset(view, point, horizontal, mpu) for point in sorted((start, end))),
+                    length_mm=round(math.dist(start, end) * mpu, 1) if mpu else None,
+                )
+            roles[(sheet.drawing_id, item.handle)] = role
+    return tuple(roles.values())
+
+
+def _label_role(label: str) -> tuple[str | None, str | None]:
+    face = "bottom" if "底" in label else ("top" if "顶" in label or "面" in label else None)
+    if "非贯通" in label or "附加" in label:
+        continuity = "additional"
+    elif "通长" in label or "贯通" in label:
+        continuity = "through"
+    elif "分布" in label:
+        continuity = "distribution"
+    else:
+        continuity = None
+    return face, continuity
+
+
+def _along(box: Box, direction: Point) -> tuple[float, float]:
+    projections = [x * direction[0] + y * direction[1] for x in (box[0], box[2]) for y in (box[1], box[3])]
+    return min(projections), max(projections)
+
+
+def _role_label(spec: Entity, labels: Sequence[Entity], taken: set[str]) -> Entity | None:
+    """The label on the spec's line that ends just before it (same rotation)."""
+
+    info = spec.text
+    direction = info.direction
+    normal = (-direction[1], direction[0])
+    start = _along(info.box, direction)[0]
+    best: tuple[float, Entity] | None = None
+    for label in labels:
+        other = label.text
+        if label.handle in taken or abs((other.rotation_deg - info.rotation_deg + 180.0) % 360.0 - 180.0) > 2.0:
+            continue
+        height = max(other.height, info.height)
+        offset = (other.center[0] - info.center[0]) * normal[0] + (other.center[1] - info.center[1]) * normal[1]
+        gap = start - _along(other.box, direction)[1]
+        if abs(offset) <= 0.5 * height and -height <= gap <= 2.0 * height and (best is None or gap < best[0]):
+            best = (gap, label)
+    if best is None:
+        return None
+    taken.add(best[1].handle)
+    return best[1]
+
+
+def _bar_under(view: SubView, spec: Entity) -> tuple[Entity, Point, Point] | None:
+    """The straight line, parallel to the spec and longer than it, that the spec is written on."""
+
+    info = spec.text
+    direction = info.direction
+    normal = (-direction[1], direction[0])
+    low, high = _along(info.box, direction)
+    middle = info.center[0] * direction[0] + info.center[1] * direction[1]
+    best: tuple[float, Entity, Point, Point] | None = None
+    for entity in view.entities:
+        role = entity.role or ""
+        if entity.kind not in {"segment", "polyline"} or entity.dimension is not None or role in OUTLINE_ROLES:
+            continue
+        if role in NOT_LEADER_ROLES or role.endswith("_dimension") or role in {"wall", "column", "column_hatch", "foundation"}:
+            continue
+        for start, end in entity.segments():
+            length = math.dist(start, end)
+            if length <= high - low or abs((end[0] - start[0]) * direction[1] - (end[1] - start[1]) * direction[0]) > 0.02 * length:
+                continue
+            offset = abs((start[0] - info.center[0]) * normal[0] + (start[1] - info.center[1]) * normal[1])
+            first, last = sorted((start[0] * direction[0] + start[1] * direction[1], end[0] * direction[0] + end[1] * direction[1]))
+            if offset > 1.5 * info.height or not first - info.height <= middle <= last + info.height:
+                continue
+            if best is None or offset < best[0]:
+                best = (offset, entity, start, end)
+    return best[1:] if best is not None else None
+
+
+def _axis_offset(view: SubView, point: Point, horizontal: bool, mpu: float | None) -> tuple[str | None, float | None]:
+    """The labelled axis across the bar nearest ``point`` and the point's offset from it in mm."""
+
+    coord = point[0] if horizontal else point[1]
+    orientation = "vertical" if horizontal else "horizontal"
+    near = [(abs(axis.coord - coord), axis.coord, axis.label) for axis in view.axes if axis.orientation == orientation and axis.label]
+    if not near:
+        return None, None
+    _, axis_coord, label = min(near)
+    return label, round((coord - axis_coord) * mpu, 1) if mpu else None
 
 
 def _features(
@@ -1100,6 +1251,7 @@ __all__ = [
     "MarkedSlab",
     "MarkedValue",
     "RawText",
+    "RebarRole",
     "SlabFeature",
     "SlabOccurrence",
     "Statement",
