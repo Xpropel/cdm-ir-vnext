@@ -93,6 +93,13 @@ import {
 import { sheetNumbersFromEvents } from "../chat-dsh/project";
 import { hitIndexAlignedWithRender, isHitIndexReady, pickPadWorldForZoom, queryPoint, type HitEntity, type HitIndexDocument } from "../display/hitQuery";
 import { activeObjectFromHit, withPickContext } from "../display/pickPayload";
+import {
+  chooseSourceDrawing,
+  matchSourceEntities,
+  sourceJumpHint,
+  type SceneSourcePayload,
+  type SourceJumpOutcome,
+} from "../display/sceneSourceMessage";
 import { createReportRetry, describeUiStateError, isUiStateSchemaRejection } from "./reportRetry";
 import { createSessionPoll } from "./sessionPoll";
 import { conversationEffect, type ConversationAction } from "./sessionPolicy";
@@ -353,6 +360,11 @@ export type AppState = {
   sceneScope: string | null;
   sceneArtifactRef: string | null;
   sceneUrl: string | null;
+  /**
+   * What the last jump from a 3D component to its source drawing could not
+   * show. `drawingId` is the sheet it opened; null when no sheet was opened.
+   */
+  sceneSourceNote: { text: string; drawingId: string | null } | null;
   /** True only while the third mode (整栋主体模型) owns the 3D view. */
   buildingMode: boolean;
   /** Last 2D/3D view used by each interaction mode, restored on mode switch. */
@@ -478,6 +490,7 @@ let state: AppState = {
   sceneScope: null,
   sceneArtifactRef: null,
   sceneUrl: null,
+  sceneSourceNote: null,
   buildingMode: false,
   modeViews: { shower: "2d", interactor: "2d" },
   sceneFocus: null,
@@ -3086,6 +3099,55 @@ export async function revealStoredFinding(findingId: string, drawingId: string):
   const focus = target ? focusFrameForBoxes(target.boxes, worldFrame(paneId)?.view ?? null) : null;
   if (focus) requestViewFocus([focus], paneId);
   void reportUiState();
+}
+
+/**
+ * 3D component card → 2D: open the component's source sheet in full, highlight
+ * the CAD entities it was read from and bring them into view. Reuses the path a
+ * finding takes to its sheet, so a sheet that is already showing is left alone.
+ */
+export async function openSceneSource(source: SceneSourcePayload): Promise<SourceJumpOutcome> {
+  const projectId = state.projectId;
+  const drawingId = projectId
+    ? chooseSourceDrawing(source.drawing_ids, state.sheets.map((sheet) => sheet.drawing_id))
+    : null;
+  const finish = (outcome: SourceJumpOutcome, opened: string | null): SourceJumpOutcome => {
+    const text = sourceJumpHint(outcome, source.label);
+    set({ sceneSourceNote: text ? { text, drawingId: opened } : null });
+    return outcome;
+  };
+  if (!projectId || !drawingId) return finish({ status: "unknown_drawing" }, null);
+  set({ loadError: null, sceneSourceNote: null });
+  let paneId: string;
+  try {
+    paneId = await showSheetForFinding({ projectId, drawingId, regionId: null, box: null });
+  } catch (error) {
+    set({ loadError: error instanceof Error ? error.message : "无法打开图纸" });
+    return finish({ status: "unknown_drawing" }, null);
+  }
+  const superseded = (): boolean => {
+    const pane = getPane(paneId);
+    return state.projectId !== projectId || pane.drawingId !== drawingId || Boolean(pane.loadError);
+  };
+  if (superseded()) return { status: "unknown_drawing" };
+  if (!source.handles.length) return finish({ status: "opened_without_handles" }, drawingId);
+  if (!isHitIndexReady(getPane(paneId).hitIndex)) await ensureHitIndex(undefined, paneId);
+  if (superseded()) return { status: "unknown_drawing" };
+  const pane = getPane(paneId);
+  const index = pane.hitIndex;
+  if (!index || !isHitIndexReady(index) || !hitIndexAlignedWithRender(index, pane.render)) {
+    return finish({ status: "opened_without_index" }, drawingId);
+  }
+  const matches = matchSourceEntities(index.entities, source.handles);
+  if (!matches.length) {
+    applyPanePatch(paneId, { findingHighlights: [] });
+    return finish({ status: "opened_no_match", wanted: source.handles.length }, drawingId);
+  }
+  applyPanePatch(paneId, { findingHighlights: matches });
+  const focus = focusFrameForBoxes(matches.map((entity) => entity.bbox), worldFrame(paneId)?.view ?? null);
+  if (focus) requestViewFocus([focus], paneId);
+  void reportUiState();
+  return finish({ status: "highlighted", matched: matches.length, wanted: source.handles.length }, drawingId);
 }
 
 export function setFindingOverlayVisible(visible: boolean): void {

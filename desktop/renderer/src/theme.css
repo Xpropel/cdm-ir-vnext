@@ -628,19 +628,22 @@ html[data-theme="light"] .cdm-canvas-wrap {
   outline: none;
 }
 
+/* A strip above the viewer, not an overlay: the viewer has its own header
+   (scene, storey, view presets) and nothing of the host may cover it. */
 .cdm-scene-toolbar {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  z-index: 2;
+  flex: 0 0 auto;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
-  padding: 6px;
-  border-radius: 10px;
-  border: 1px solid var(--cdm-border);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--cdm-border);
   background: var(--cdm-surface-strong);
-  backdrop-filter: blur(var(--cdm-blur));
+}
+
+.cdm-scene-note {
+  margin-left: 6px;
+  color: var(--cdm-warn);
 }
 
 .cdm-scene-toolbar button {
@@ -661,8 +664,8 @@ html[data-theme="light"] .cdm-canvas-wrap {
 
 .cdm-scene-frame {
   flex: 1;
+  min-height: 0;
   width: 100%;
-  height: 100%;
   border: 0;
   background: #0b1018;
 }

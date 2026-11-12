@@ -1,11 +1,13 @@
 import { useEffect, useRef } from "react";
 import { classifyScenePickMessage } from "./scenePickMessage";
+import { SCENE_SOURCE_TYPE, classifySceneSourceMessage } from "./sceneSourceMessage";
 import {
   applyScenePick,
   clearScenePick,
   clearSceneFocus,
   focusSceneObject,
   getState,
+  openSceneSource,
   SCENE_CAMERA_EVENT,
   setSceneBoxSelect,
   showBuildingModel,
@@ -54,6 +56,7 @@ export function Model3DTab() {
     sceneScope,
     activeObject,
     sceneBoxSelect,
+    sceneSourceNote,
   } = useApp();
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -83,6 +86,13 @@ export function Model3DTab() {
         if (snapshot.sceneBoxSelect) {
           postCamera({ type: CAMERA_TYPE, action: "select_box", enabled: true });
         }
+        return;
+      }
+      if (type === SCENE_SOURCE_TYPE) {
+        // The component card's "在图纸中查看": open the source sheet in 2D and
+        // highlight the entities the component was read from.
+        const source = classifySceneSourceMessage(data);
+        if (source.kind === "open") void openSceneSource(source.payload);
         return;
       }
       if (type !== PICK_TYPE) return;
@@ -222,6 +232,9 @@ export function Model3DTab() {
           >
             复位
           </button>
+          {sceneSourceNote && !sceneSourceNote.drawingId ? (
+            <span className="cdm-scene-note" role="status">{sceneSourceNote.text}</span>
+          ) : null}
         </div>
         <iframe
           ref={frameRef}

@@ -135,6 +135,9 @@ export function Canvas2D({ paneId }: { paneId: string }) {
   const boxDraft = pane?.boxDraft ?? app.boxDraft;
   const hitIndex = pane?.hitIndex ?? app.hitIndex;
   const hitHint = pane?.hitHint ?? app.hitHint;
+  // Left by a jump from a 3D component: what this sheet could not highlight.
+  const sourceNote =
+    app.sceneSourceNote && app.sceneSourceNote.drawingId === drawingId ? app.sceneSourceNote.text : null;
   const displayRotation = pane?.displayRotation ?? app.displayRotation;
   const viewFitSeq = pane?.viewFitSeq ?? app.viewFitSeq;
   const hitIndexStatus = pane?.hitIndexStatus ?? app.hitIndexStatus;
@@ -694,7 +697,7 @@ export function Canvas2D({ paneId }: { paneId: string }) {
           onLocatePlan={() => void focusFindingInPlan(activeMark)}
         />
       ) : null}
-      {caption || pickPayload ? (
+      {caption || pickPayload || sourceNote ? (
         <div
           className="cdm-sheet-hud cdm-glass"
           data-idle={hudIdle}
@@ -708,6 +711,7 @@ export function Canvas2D({ paneId }: { paneId: string }) {
             </span>
           ) : null}
           {hitHint && interactionMode === "interactor" ? <span className="cdm-hit-hint">{hitHint}</span> : null}
+          {sourceNote ? <span className="cdm-hit-hint">{sourceNote}</span> : null}
         </div>
       ) : null}
     </div>
