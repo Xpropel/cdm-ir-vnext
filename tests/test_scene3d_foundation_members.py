@@ -281,6 +281,31 @@ class FlightSceneTest(unittest.TestCase):
         self.assertEqual(plain["kind"], "polygon_extrusion")
 
 
+class FootingSceneTest(unittest.TestCase):
+    def sloped(self, top: float = -0.8, top_outline: Any = None) -> Any:
+        card = footing("j", 0, 0, 6600, -2.0, top)
+        card.params.update({"section_mm": {"a": 6600.0, "b": 6600.0, "form": "sloped", "h_mm": [350, 850]},
+                            "top_outline_mm": top_outline or box(-500, -450, 500, 450)})
+        return card
+
+    def test_sloped_footing_is_plate_and_steps_up_to_the_top_outline(self) -> None:
+        drawn = geometry(self.sloped())
+        self.assertEqual(drawn["kind"], "opening_assembly")
+        self.assertEqual((drawn["axis"], drawn["thickness_m"]), ({"start": [-3.3, 0.0], "end": [3.3, 0.0]}, 6.6))
+        parts = drawn["representations"]
+        self.assertEqual([part["role"] for part in parts], ["footing_plate"] + ["footing_slope_step"] * 4)
+        self.assertEqual((parts[0]["z_bottom_m"], parts[0]["z_top_m"], parts[0]["depth_m"]), (-2.0, -1.65, 6.6))
+        self.assertEqual((parts[1]["z_bottom_m"], parts[1]["axis"]["start"], parts[1]["depth_m"]), (-1.65, [-2.6, 0.0], 5.175))
+        self.assertEqual((parts[-1]["axis"], parts[-1]["depth_m"], parts[-1]["z_top_m"]),
+                         ({"start": [-0.5, 0.0], "end": [0.5, 0.0]}, 0.9, -0.8))
+        self.assertEqual((drawn["footing_slope"]["steps"], drawn["footing_slope"]["slope_m"]), (4, 0.85))
+
+    def test_footing_stays_a_prism_when_heights_or_outline_disagree(self) -> None:
+        self.assertEqual(geometry(self.sloped(top=-1.0))["kind"], "polygon_extrusion")
+        self.assertEqual(geometry(self.sloped(top_outline=box(3000, 0, 4000, 900)))["kind"], "polygon_extrusion")
+        self.assertEqual(geometry(footing("p", 0, 0, 2000, -2.0, -1.2))["kind"], "polygon_extrusion")
+
+
 class RegistryTest(unittest.TestCase):
     def test_new_sources_registered_and_quiet_without_drawings(self) -> None:
         for name in ("footings", "sumps", "foundation_beams", "stairs", "post_pour_strips"):

@@ -9,7 +9,9 @@ Geometry is in metres of the unified frame (frame mm / 1000):
 - ``axis`` plans: ``wall_axis_extrusion`` (axis + ``thickness_m``); a stair flight (a sloped slab)
   is drawn as steps, ``opening_assembly`` with one part per tread (``_flight_steps``), keeping the
   axis and ``thickness_m`` and adding ``stair_flight`` (the two end levels and points);
-- ``polygon`` plans: ``slab_extrusion`` (slabs) / ``polygon_extrusion`` (others).
+- ``polygon`` plans: ``slab_extrusion`` (slabs) / ``polygon_extrusion`` (others); a sloped pad
+  footing with its top outline is drawn as its plate and the slope in steps, ``opening_assembly``
+  (``_sloped_footing``), keeping the plate as the axis and ``thickness_m`` and adding ``footing_slope``.
 
 ``solid_type`` per family (``SOLID_TYPES``) picks the viewer layer; ``display`` carries the card:
 family, mark, parameters, symbolic and solved vertical ends, source drawings and handles,
@@ -45,6 +47,7 @@ FAMILY_LABELS = {
 VERIFICATION_LABELS = {"rule": "规则读取", "model_verified": "模型识别·代码已核对", "model_cross_sheet": "跨图已核对", "lead": "线索"}
 THIN_FAMILIES = ("slab", "raft")
 HANDLES_SHOWN = 12
+FOOTING_STEP_MM = 200
 
 
 def scene_objects(
@@ -122,6 +125,9 @@ def geometry(card: InstanceCard, display_offset_mm: Sequence[float] | None = Non
         return {**base, "kind": "wall_axis_extrusion", "axis": {"start": m(plan.start_mm), "end": m(plan.end_mm)},
                 "thickness_m": round((plan.width_mm or 0.0) / 1000.0, 4)}
     if plan.kind == "polygon":
+        sloped = _sloped_footing(card, m)
+        if sloped is not None:
+            return {**base, **sloped}
         kind = "slab_extrusion" if card.family == "slab" else "polygon_extrusion"
         return {**base, "kind": kind, "points": [m(point) for point in plan.points_mm]}
     ring = plan.outline_mm
@@ -162,6 +168,47 @@ def _flight_steps(card: InstanceCard, m: Any) -> dict[str, Any] | None:
             "stair_flight": {"approximation": "steps", "treads": treads, "risers": risers, "rise_m": round(rise, 4),
                              "low_end": m(plan.start_mm), "high_end": m(plan.end_mm), "low_m": round(z[0], 4), "high_m": round(z[1], 4),
                              "note": "斜板按踏步分段近似：每级一块，踏面在该级标高，块底低两级踢面（梯板腰厚图上未写，不画）"}}
+
+
+def _sloped_footing(card: InstanceCard, m: Any) -> dict[str, Any] | None:
+    """A sloped pad footing (``section_mm.form == "sloped"``, ``h_mm == [h1, h2]``: a plate ``h1`` high
+    over the whole outline, then a slope ``h2`` high up to ``params.top_outline_mm`` round the
+    column) as the plate and the slope in ``n`` steps, one per ``FOOTING_STEP_MM`` of ``h2`` (at least
+    two): step ``k`` (from 1) has the outline ``k / n`` of the way from the plate's to the top's, so
+    the last step is the top outline and ends at the card's top. Axis-aligned outlines only, and the
+    card's height must be ``h1 + h2`` (20 mm); otherwise the footing stays one prism."""
+
+    plan, z = card.plan, card.z_range
+    section = card.params.get("section_mm") if isinstance(card.params.get("section_mm"), Mapping) else {}
+    heights = section.get("h_mm")
+    if card.family != "footing" or z is None or str(section.get("form") or "") != "sloped" \
+            or not isinstance(heights, (list, tuple)) or len(heights) != 2 \
+            or not all(isinstance(h, (int, float)) and h > 0 for h in heights):
+        return None
+    ring = card.params.get("top_outline_mm")
+    plate = _axis_rectangle([tuple(p) for p in plan.points_mm])
+    top = _axis_rectangle([tuple(p) for p in ring]) if isinstance(ring, (list, tuple)) else None
+    plate_m, slope_m = float(heights[0]) / 1000.0, float(heights[1]) / 1000.0
+    if plate is None or top is None or abs(z[1] - z[0] - plate_m - slope_m) > 0.02 \
+            or not (plate[0] <= top[0] < top[2] <= plate[2] and plate[1] <= top[1] < top[3] <= plate[3]):
+        return None
+    steps = max(2, round(heights[1] / FOOTING_STEP_MM))
+    rise = (z[1] - z[0] - plate_m) / steps
+
+    def block(rect: Sequence[float], bottom: float, top_m: float, role: str) -> dict[str, Any]:
+        x0, y0, x1, y1 = rect
+        return {"role": role, "length_unit": "m", "axis": {"start": m((x0, (y0 + y1) / 2)), "end": m((x1, (y0 + y1) / 2))},
+                "depth_m": round((y1 - y0) / 1000.0, 4), "z_bottom_m": round(bottom, 4), "z_top_m": round(top_m, 4)}
+
+    parts = [block(plate, z[0], z[0] + plate_m, "footing_plate")]
+    for k in range(1, steps + 1):
+        rect = [a + (b - a) * k / steps for a, b in zip(plate, top)]
+        parts.append(block(rect, z[0] + plate_m + (k - 1) * rise, z[1] if k == steps else z[0] + plate_m + k * rise, "footing_slope_step"))
+    corners = ((top[0], top[1]), (top[2], top[1]), (top[2], top[3]), (top[0], top[3]))
+    return {"kind": "opening_assembly", "axis": parts[0]["axis"], "thickness_m": parts[0]["depth_m"], "representations": parts,
+            "footing_slope": {"approximation": "steps", "plate_m": round(plate_m, 4), "slope_m": round(z[1] - z[0] - plate_m, 4),
+                              "steps": steps, "top_outline": [m(p) for p in corners],
+                              "note": "坡形独基：底板按外轮廓画 h1 高，坡面按台阶近似，各级轮廓由底板外轮廓线性收到顶面轮廓，末级即顶面轮廓"}}
 
 
 def display(card: InstanceCard, assembly: Assembly, formal_numbers: Mapping[str, str]) -> dict[str, Any]:
