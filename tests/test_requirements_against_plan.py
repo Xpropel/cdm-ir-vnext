@@ -191,6 +191,8 @@ class Case(NamedTuple):
     verdict: str
 
 
+ROOMS_EXCEPTED = "地下室防水等级为二级,但变电站、配电室为一级。"
+
 CASES = (
     # ----- concrete cover: by member kind, environment and face
     Case("concrete_cover", "梁柱取值不同", ("梁、柱的混凝土保护层厚度为25mm。",), ("梁、柱的钢筋保护层厚度按20mm控制。",),
@@ -301,6 +303,25 @@ CASES = (
          ("垫层采用C15混凝土。", "临时道路垫层采用C25混凝土。"), "混凝土强度等级", "", STATED_SAME),
     Case("concrete_grade", "条件句的等级不算", ("梁、板混凝土强度等级为C30。",),
          ("梁、板混凝土强度等级为C30。", "当梁、板混凝土强度等级不大于C25时,保护层厚度增加5mm。"), "混凝土强度等级", "", STATED_SAME),
+    # ----- waterproofing grade by place, some rooms given another
+    Case("waterproof_grade", "例外房间方案统一写", (ROOMS_EXCEPTED,), ("地下防水等级为二级。",),
+         "防水等级", "一级", PLAN_SCOPE_UNBOUND),
+    Case("waterproof_grade", "其他一级房间也读出", ("地下室防水等级为二级,档案室及通信机房为一级。",),
+         ("地下防水等级为二级。",), "防水等级", "一级", PLAN_SCOPE_UNBOUND),
+    Case("waterproof_grade", "防水等级不同", ("屋面防水等级为一级。",), ("屋面防水等级为二级。",),
+         "防水等级", "", STATED_DIFFERENT),
+    Case("waterproof_grade", "方案只写了一个房间", ("变电所、配电间防水等级为一级。",), ("变电所防水等级为一级。",),
+         "防水等级", "", PLAN_COVERS_SUBSET),
+    Case("waterproof_grade", "方案没写防水等级", ("地下室防水等级为二级。",), ("地下室外墙采用防水混凝土。",),
+         "防水等级", "", NOT_MENTIONED),
+    Case("waterproof_grade", "统一值对得上其余部分", (ROOMS_EXCEPTED,), ("地下防水等级为二级。",),
+         "防水等级", "二级", STATED_SAME),
+    Case("waterproof_grade", "例外房间写到了", (ROOMS_EXCEPTED,), ("地下防水等级为二级,变电站、配电室防水等级为一级。",),
+         "防水等级", "一级", STATED_SAME),
+    Case("waterproof_grade", "一级防水的写法", ("屋面防水等级为一级。",), ("屋面按一级防水设防。",),
+         "防水等级", "", STATED_SAME),
+    Case("waterproof_grade", "抗渗等级不当防水等级", ("地下室防水等级为二级。",),
+         ("地下室防水等级为二级,防水混凝土抗渗等级为P8,框架抗震等级为三级。",), "防水等级", "", STATED_SAME),
 )
 
 
@@ -324,6 +345,9 @@ OPENING_BARS = "洞口两侧各设2Φ14补强钢筋。"
 DEFAULT_BARS = "设计未注明时,洞口两侧各配置2根直径不小于12mm的补强钢筋。"
 COVER_BY_ENV = ("环境类别为一类时,板的混凝土保护层厚度为15mm。", "环境类别为二a时,板的混凝土保护层厚度为20mm。")
 THICK_RAFT = "厚度大于1500mm的底板上层钢筋采用角钢支架。"
+BAND = "直径d>25的纵向钢筋宜采用冷挤压连接。"
+THREADED_FROM_18 = "框架梁纵向钢筋直径≥18mm时采用直螺纹连接。"
+WET_FACE = "地下室外墙迎水面钢筋保护层厚度为50mm。"
 NOTHING = ("钢筋进场应验收。",)
 HELD_BACK = (STATED_SAME, NOT_APPLICABLE)
 
@@ -381,6 +405,25 @@ RULES = (
          ("人防区筏板混凝土强度等级为C30。",), "混凝土强度等级", "", STATED_SAME),
     Rule("agreement", "默认规定的条件不算另设", "opening_reinforcement", notes("洞口补强筋净距30mm。"),
          ("设计未注明时,边长大于300mm小于1000mm的洞口补强钢筋之间的净距为30mm。",), "补强筋净距", "", STATED_SAME),
+    # ----- a drawing value held under a condition (face, environment, diameter band, rooms excepted) against one plan value
+    Rule("conditions", "迎水面另有取值方案统一写", "concrete_cover", notes(WET_FACE), ("地下室外墙钢筋保护层厚度为25mm。",),
+         "保护层厚度", "", PLAN_SCOPE_UNBOUND),
+    Rule("conditions", "直径段上做法相反", "rebar_connection", notes(BAND), (THREADED_FROM_18,), "连接方式", "", STATED_DIFFERENT),
+    Rule("conditions", "专条与图纸不同通则照写", "rebar_connection", notes(BAND), (BAND, THREADED_FROM_18),
+         "连接方式", "", STATED_DIFFERENT),
+    Rule("conditions", "保护层只对一个环境类别", "concrete_cover", notes(*COVER_BY_ENV), ("楼梯板的保护层厚度为20mm。",),
+         "保护层厚度", "", PLAN_COVERS_SUBSET),
+    Rule("conditions", "读不出的例外房间留给复核", "waterproof_grade", notes("地下室防水等级为二级,但储藏间、泵房为一级。"),
+         ("地下防水等级为二级。",), "防水等级", "一级", NEEDS_REVIEW),
+    Rule("conditions", "迎水面分开写了", "concrete_cover", notes(WET_FACE), (WET_FACE, "地下室外墙内侧钢筋保护层厚度为25mm。"),
+         "保护层厚度", "", STATED_SAME),
+    Rule("conditions", "直径段做法相同", "rebar_connection", notes(BAND), ("直径d>25的纵向钢筋采用冷挤压连接。",),
+         "连接方式", "", STATED_SAME),
+    Rule("conditions", "另一直径段不拿来比", "rebar_connection", notes(BAND),
+         ("直径d>25的纵向钢筋采用冷挤压连接。", "直径d≤25的纵向钢筋采用直螺纹连接。"), "连接方式", "", STATED_SAME),
+    Rule("conditions", "其它部分不拿例外房间比", "waterproof_grade",
+         notes("地下室中如有变电所,则其防水等级为一级;", "地下室其它部分的防水等级为二级。"),
+         ("地下室变电所防水等级为一级,地下室防水等级为二级。",), "防水等级", "二级", STATED_SAME, "地下室（变电所除外）"),
     # ----- a plan default (设计未注明时…) yields to the drawing's value: shown for review where it differs
     Rule("defaults", "默认补强筋与图纸注明不同", "opening_reinforcement", notes(OPENING_BARS), (DEFAULT_BARS,),
          "洞口补强钢筋", "", NEEDS_REVIEW),
@@ -484,6 +527,22 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
                 if case.verdict == NOT_APPLICABLE:
                     self.assertIn("按此不适用", item["note"])
                     self.assertIn("not_applicable 不记", result["summary"])
+
+    def test_the_note_names_the_condition_the_plan_missed(self) -> None:
+        rooms = found(run_tool({"topic": "waterproof_grade"}, drawing=(ROOMS_EXCEPTED,), plan=plan_docx("地下防水等级为二级。")),
+                      "防水等级", "一级")
+        self.assertEqual(rooms["scope"], "变电所、配电间")
+        self.assertIn("方案统一写 二级，没区分图纸变电所、配电间的 一级", rooms["note"])
+        band = found(run_tool({"topic": "rebar_connection"}, drawing=(BAND,), plan=plan_docx(THREADED_FROM_18)), "连接方式")
+        self.assertIn("含图纸直径>25mm段", band["note"])
+        specific = found(run_tool({"topic": "rebar_connection"}, drawing=(BAND,), plan=plan_docx(BAND, THREADED_FROM_18)), "连接方式")
+        self.assertIn("专条与图纸不同", specific["note"])
+        cover = found(run_tool({"topic": "concrete_cover"}, drawing=COVER_BY_ENV, plan=plan_docx("楼梯板的保护层厚度为20mm。")),
+                      "保护层厚度")
+        self.assertIn("只对应图纸环境类别 IIa 的取值", cover["note"])
+        face = found(run_tool({"topic": "concrete_cover"}, drawing=(WET_FACE,), plan=plan_docx("地下室外墙钢筋保护层厚度为25mm。")),
+                     "保护层厚度")
+        self.assertIn("没区分图纸迎水（土）面", face["note"])
 
     def test_a_line_goes_on_only_from_its_neighbour(self) -> None:
         for records in (lines(LEAD, GOES_ON, step=5), [note(1, LEAD, handle="1A0"), note(2, GOES_ON, "D2", handle="1A1")]):

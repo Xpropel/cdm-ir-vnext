@@ -2,7 +2,8 @@
 
 A topic is a category of what drawings require, never a sentence of some plan: concrete cover, rebar
 connection and joint position, lap and anchorage lengths, opening reinforcement, the seismic grade and the
-values that follow it, bar supports, rebar grades, concrete grade and impermeability. The drawing side is the
+values that follow it, bar supports, rebar grades, concrete grade and impermeability, and the waterproofing grade
+of each part with its exceptions (rooms such as 变电所 a level above the rest). The drawing side is the
 candidate pool, general notes included, read clause by clause; the plan side is its paragraphs, figure text
 boxes and, while transcripts are shown, the stored transcripts of its pictures, read the same way. A statement
 is a value with the scope it applies to: member kinds, environment class, wet or dry face, zone, bar role,
@@ -11,7 +12,12 @@ is aligned with the plan's statements of the same facet and ends as stated_same,
 aligned and both values written), plan_scope_unbound (the plan names no member or part), plan_covers_subset
 (the plan answers part of the requirement only: some of its members, or one cell of a table by environment
 class), not_mentioned or needs_review (a scope or value that cannot be aligned is never called different).
-A plan agreeing in one place does not hide another place that differs or adds a condition of its own. A
+A plan agreeing in one place does not hide another place that differs or adds a condition of its own, and a
+sentence about some of the members (梁主筋) rules them over a general one agreeing. One value the plan writes
+without the condition or exception the drawing's value holds under (a part, a face, an environment class, a
+diameter or size band) and unlike it is plan_scope_unbound, the note naming what the plan left out; a plan rule
+over a band of the drawing's own (d≥16 against d>22) with another value on their common part is
+stated_different. A
 drawing condition the extracted facts rule out (厚度>1.5m against the slabs' thickness, another seismic grade)
 ends as not_applicable; a requirement written only on a template sheet of notes (危大工程专项设计说明) ends as
 check_applicability with the verdict it would have if it applies. A sheet's title names the part its notes
@@ -108,6 +114,7 @@ TOPICS: dict[str, str] = {
     "bar_supports": "钢筋支撑与定位筋",
     "rebar_grade": "钢筋牌号",
     "concrete_grade": "混凝土强度与抗渗",
+    "waterproof_grade": "防水等级",
 }
 
 _JSON_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
@@ -283,12 +290,17 @@ _PLACE_AFTER = re.compile(r"^(?:内|中|里|面|上|下|顶|底|处)")
 _ZONE_WORDS: dict[str, str] = {
     "地下室": "地下室", "地下结构": "地下", "地下部分": "地下", "地下构件": "地下", "±0.000以下": "地下",
     "地上": "地上", "上部结构": "地上", "水池": "水池", "屋面": "屋面", "人防": "人防", "后浇带": "后浇带",
-    "电梯基坑": "电梯基坑", "集水坑": "集水坑", "电梯井": "电梯井",
+    "电梯基坑": "电梯基坑", "集水坑": "集水坑", "电梯井": "电梯井", "地下防水": "地下",
+    "变电所": "变电所", "变电站": "变电所", "配电间": "配电间", "配电室": "配电间", "卫生间": "卫生间", "厕浴间": "卫生间",
+    "通信机房": "机房", "计算机房": "机房", "设备机房": "机房", "控制室": "控制室", "档案室": "档案室", "档案库": "档案室",
 }
 _ZONE_PARENTS: dict[str, tuple[str, ...]] = {"地下室": ("地下",), "电梯基坑": ("地下",), "集水坑": ("地下",)}
 _ZONE_PATTERN = _alternation(_ZONE_WORDS)
+# Rooms named in a region (地下室中的变电所) are where the statement holds, not the whole region.
+_ROOMS = frozenset({"变电所", "配电间", "卫生间", "机房", "控制室", "档案室"})
 # Parts with requirements of their own: the plan's 地下 (a table's row group) does not name them.
-_PART_ZONES = frozenset({"水池", "人防", "后浇带", "电梯基坑", "集水坑", "电梯井"})
+_PART_ZONES = frozenset({"水池", "人防", "后浇带", "电梯基坑", "集水坑", "电梯井", *_ROOMS})
+_REGIONS = frozenset({"地下", "地下室"})
 
 _ROLE_WORDS: dict[str, str] = {
     "纵向受拉钢筋": "tension", "受拉钢筋": "tension", "钢筋受拉": "tension",
@@ -440,6 +452,7 @@ class _Scope:
     band: Any = None
     band_text: str = ""
     into: frozenset[str] = frozenset()  # what the bars anchor into (伸入墙内, 伸入中间节点)
+    excluded: frozenset[str] = frozenset()  # parts the drawing gives another value (其它部分 besides 变电所)
 
     def conditioned(self) -> bool:
         return self.dia is not None or self.size is not None
@@ -472,7 +485,8 @@ class _Scope:
         if self.words:
             parts.append("、".join(self.words))
         if self.zones:
-            parts.append("、".join(sorted(self.zones)))
+            parts.append("、".join(sorted(self.zones))
+                         + (f"（{'、'.join(sorted(self.excluded))}除外）" if self.excluded else ""))
         if self.band_text:
             parts.append(self.band_text)
         if self.env:
@@ -619,9 +633,11 @@ def _scope(text: str, *, spots: bool = False, levels: bool = False) -> _Scope:
         found = _bands(text)
         if found:
             band, band_text = found[0][0], found[0][1]
+    zones = frozenset(_ZONE_WORDS[match.group(0)] for match in _ZONE_PATTERN.finditer(text))
+    if zones & _ROOMS:
+        zones -= _REGIONS
     return _Scope(
-        kinds=kinds, words=words, env=_env(text), faces=frozenset(faces),
-        zones=frozenset(_ZONE_WORDS[match.group(0)] for match in _ZONE_PATTERN.finditer(text)),
+        kinds=kinds, words=words, env=_env(text), faces=frozenset(faces), zones=zones,
         roles=frozenset(roles),
         joint=frozenset(_METHOD_WORDS[match.group(0)] for match in _METHOD_PATTERN.finditer(text)),
         dia=_dia(text), size=_size(text) if spots else None, seismic=_seismic_condition(text),
@@ -1258,6 +1274,32 @@ def _read_concrete(clause: str, context: str) -> list[_Found]:
     return found
 
 
+# ----- waterproofing grade
+
+_LEVEL = r"(一|二|三|四|Ⅰ|Ⅱ|Ⅲ|Ⅳ|IV|III|II|I)\s*级"
+_WATERPROOF = re.compile(
+    r"防水(?:设防)?等级\s*(?:应为|为|是|按|:)?\s*" + _LEVEL
+    + r"|(?<![一二三四])([一二三四])\s*级\s*防水(?!混凝土|材料|卷材|涂料|砂浆|层|做法)"
+)
+_WATERPROOF_NAMED = re.compile(r"防水(?:设防)?等级")
+# 地下室防水等级为二级,但变电所、配电间为一级: a clause naming only the level, the grade named before it
+_LEVEL_ONLY = re.compile(r"(?:为|是|按)\s*" + _LEVEL)
+_OTHER_GRADES = re.compile(r"抗震|抗渗|强度|安全|耐火|耐久|等级")
+_LEVEL_DIGITS = {"Ⅰ": "一", "I": "一", "Ⅱ": "二", "II": "二", "Ⅲ": "三", "III": "三", "Ⅳ": "四", "IV": "四"}
+
+
+def _read_waterproof(clause: str, context: str) -> list[_Found]:
+    found: list[_Found] = []
+    for match in _WATERPROOF.finditer(clause):
+        level = _LEVEL_DIGITS.get(match.group(1) or match.group(2), match.group(1) or match.group(2))
+        found.append(("防水等级", _Value("level", level, f"{level}级"), match.span()))
+    if not found and _WATERPROOF_NAMED.search(context) and not _OTHER_GRADES.search(clause):
+        for match in _LEVEL_ONLY.finditer(clause):
+            level = _LEVEL_DIGITS.get(match.group(1), match.group(1))
+            found.append(("防水等级", _Value("level", level, f"{level}级"), match.span()))
+    return found
+
+
 @dataclass(frozen=True)
 class _Topic:
     key: str
@@ -1294,6 +1336,8 @@ _TOPICS: dict[str, _Topic] = {
         _Topic("concrete_grade", TOPICS["concrete_grade"], _read_concrete,
                re.compile(r"[Cc]\s?\d{2}|[Pp]\s?\d|抗渗|强度等级|高一级"), ("混凝土强度等级", "抗渗等级"), levels=True,
                scoped=True, foreign=frozenset({"masonry"})),
+        _Topic("waterproof_grade", TOPICS["waterproof_grade"], _read_waterproof, re.compile(r"防水(?:设防)?等级|级\s*防水"),
+               ("防水等级",), scoped=True),
     )
 }
 
@@ -1358,6 +1402,8 @@ def _read_clauses(topic: _Topic, text: str, inherited: _Scope | None, header: st
                             subject.filled_from(own), dia=own.dia or subject.dia, size=own.size or subject.size,
                             seismic=own.seismic or subject.seismic,
                         )
+                        if own.zones & _ROOMS:  # 地下室中,如有变电所及配电间: the rooms, not the region
+                            subject = replace(subject, zones=own.zones | (subject.zones - _REGIONS))
                 listed = ""
                 continue
             for item in found:
@@ -1618,6 +1664,7 @@ def _requirements(topic: _Topic, candidates: Sequence[Mapping[str, Any]]) -> lis
     if topic.key == "seismic_values":
         requirements.extend(_derived_dense(requirements))
     _mark_rivals(requirements)
+    _mark_exceptions(requirements)
     return requirements
 
 
@@ -1718,6 +1765,27 @@ def _mark_rivals(requirements: Sequence[_Requirement]) -> None:
             for other in group:
                 if other is not requirement and other.value.key != requirement.value.key:
                     requirement.rivals.append(f"另处写 {other.value.shown}")
+
+
+_OTHERS = re.compile(r"其[它他余](?:部分|部位|区域|房间)?|除[^,，;；。]{1,16}外")
+
+
+def _mark_exceptions(requirements: Sequence[_Requirement]) -> None:
+    """地下室其它部分为二级 beside 变电所及配电间为一级 on one sheet: the rest holds outside the parts given
+    another value there, so a plan sentence about those parts does not answer it."""
+
+    for requirement in requirements:
+        if not _OTHERS.search(requirement.clause):
+            continue
+        sheets = {source.drawing for source in requirement.sources}
+        parts = {
+            zone for other in requirements
+            if other is not requirement and other.facet == requirement.facet
+            and other.value.key != requirement.value.key and sheets & {source.drawing for source in other.sources}
+            for zone in other.scope.zones & _PART_ZONES if zone not in requirement.scope.zones
+        }
+        if parts:
+            requirement.scope = replace(requirement.scope, excluded=frozenset(parts))
 
 
 # --------------------------------------------------------------------------- the plan side
@@ -1966,6 +2034,8 @@ def _tie(
     """exact | subset | unbound | overlap, the qualifiers the plan leaves open and the dimensions where it is
     narrower; None when the two scopes are apart. ``blanket``: the plan naming no member demands it of all."""
 
+    if said.zones & drawn.excluded:
+        return None
     relations = {
         "kinds": "eq" if blanket and not said.kinds else _set_relation(drawn.kinds, said.kinds, _KIND_PARENTS),
         "faces": _set_relation(drawn.faces, said.faces, {}),
@@ -2008,7 +2078,9 @@ def _method_relation(drawn: str, said: str) -> str:
     if said in _ancestors(drawn):
         return "general"
     shared = set(_ancestors(drawn)) & set(_ancestors(said))
-    return "sibling" if shared - {"weld"} else "other"
+    # A coupler is a product of its own (直螺纹 is no 冷挤压 sleeve); two butt or arc welds may be one joint
+    # under two names (等强对接焊 is what a flash or electroslag butt weld is meant to be).
+    return "sibling" if shared - {"weld", "mechanical"} else "other"
 
 
 def _compare_methods(drawn: _Value, said: _Value, drawn_modality: str, said_modality: str) -> tuple[str, str] | None:
@@ -2182,6 +2254,7 @@ class _Pair:
     rank: int = 0  # how loosely the plan sentence is put (qualifiers left open, 宜/优先); the firmest leads
     open: int = 0  # the drawing's qualifiers this plan sentence leaves unstated
     default: bool = False  # a plan default unlike the drawing's value: heard only where nothing else answers
+    band: str = ""  # stated_different on the band both sides write (直径>22mm)
 
 
 @dataclass
@@ -2193,8 +2266,9 @@ class _Judged:
     if_applicable: str = ""  # check_applicability: the verdict should the requirement apply
 
 
-# Properties every bar of a kind must have: the plan demanding them of all bars covers the members the drawing names.
-_BLANKET_FACETS = frozenset({"抗震钢筋实测性能"})
+# Properties a plan may demand of all at once: of every bar (实测性能) or of a whole region (防水等级, set for the
+# underground and raised for some rooms), covering the members and the parts given that same value.
+_BLANKET_FACETS = frozenset({"抗震钢筋实测性能", "防水等级"})
 # 本工程钢筋均采用HRB400E names one grade for every bar; 本工程钢筋采用HRB400E、HPB300 lists grades, binding none.
 _BLANKET_SAID = re.compile(r"本工程|本项目|全部|所有|一律|均(?:采用|使用|为)")
 
@@ -2244,11 +2318,15 @@ def _paired(
             shown = _conditions_shown(requirement.scope, widened)
             return _Pair(said, place, tie, NEEDS_REVIEW, f"方案“{blanket.group(0)}”不分条件，图纸此条只对{shown}", narrower)
         parts = "、".join(sorted(requirement.scope.zones & _PART_ZONES))
-        if "zones" in unstated and parts:
+        if "zones" in unstated and parts and requirement.facet not in _BLANKET_FACETS:
             note = f"方案写了 {said.value.shown}，但没写到{parts}（方案写的是“{said.scope.shown()}”）"
             return _Pair(said, place, tie, PLAN_SCOPE_UNBOUND, note, narrower)
         if narrower:
             why = _join(why, "方案只对" + "、".join(_DIM_NAMES.get(dim, dim) for dim in narrower) + "的一部分写了")
+    band = _band_against(requirement, said, tie, unstated) if outcome == "different" else None
+    if band:  # 梁主筋d≥16采用直螺纹 against d>22宜冷挤压或焊接: the plan's rule decides the drawing's band too
+        note = f"方案对{said.scope.shown()}写 {_said_shown(said)}，含图纸{band}段，两边不同"
+        return _Pair(said, place, tie, STATED_DIFFERENT, note, narrower, band=band)
     soft = requirement.modality in ("preferred", "avoid") or said.modality == "preferred"
     if tie == "overlap":
         return _Pair(said, place, tie, NEEDS_REVIEW, "适用范围只部分重叠", narrower)
@@ -2266,6 +2344,11 @@ def _paired(
         return _Pair(said, place, tie, STATED_DIFFERENT, why, narrower)
     if outcome == "different" and unstated and "kinds" in narrower:
         return None  # a narrower member without the drawing's qualifier (楼梯板 vs 迎水面): another context
+    if outcome == "different" and unstated and not requirement.rivals and all(dim in _HELD_UNDER for dim in unstated):
+        # with rivals the condition is likely misread (an exception room outside the vocabulary): left for review
+        note = (f"方案统一写 {_said_shown(said)}，没区分图纸{_missed(requirement.scope, unstated)}的"
+                f" {_shown_requirement(requirement)}")
+        return _Pair(said, place, tie, PLAN_SCOPE_UNBOUND, note, narrower)
     if outcome == "different" and unstated:
         open_dims = "、".join(_DIM_NAMES.get(dim, dim) for dim in unstated)
         return _Pair(said, place, tie, NEEDS_REVIEW, f"方案未写{open_dims}，取值不同", narrower)
@@ -2294,6 +2377,55 @@ _UNBOUND_NOTE = "方案没写用于哪类构件或部位"
 # Conditions a value holds under; the seismic grade is left out, plan sentences for other grades being dropped.
 _CONDITIONS = ("dia", "size", "band")
 _BLANKET_WORDS = re.compile(r"一律|全部|所有|均(?=采用|使用|为|按|应|须|设|用)")
+
+
+# What a drawing value may hold under that one plan value for all leaves out: a part or room, a face, an
+# environment class, a diameter or size band, a level band.
+_HELD_UNDER = ("zones", "faces", "env", "dia", "size", "band")
+
+
+def _missed(scope: _Scope, dims: Sequence[str]) -> str:
+    shown = {
+        "zones": "、".join(sorted(scope.zones & _PART_ZONES) or sorted(scope.zones)),
+        "faces": "、".join(_FACE_NAMES[face] for face in sorted(scope.faces)),
+        "env": "环境类别" + "/".join(sorted(scope.env)) if scope.env else "",
+        "dia": "直径" + scope.dia.shown("mm") if scope.dia else "",
+        "size": "尺寸" + scope.size.shown("mm") if scope.size else "",
+        "band": scope.band_text,
+    }
+    return "、".join(shown[dim] for dim in dims if shown.get(dim))
+
+
+def _said_shown(said: _Stmt) -> str:
+    if said.value.kind == "methods" and said.modality != "required":
+        return f"{_MODALITY_NAMES[said.modality]}{said.value.shown}"
+    return said.value.shown
+
+
+def _common(first: _Range, second: _Range) -> _Range:
+    lows = [(item.low, item.low_open) for item in (first, second) if item.low is not None]
+    highs = [(item.high, item.high_open) for item in (first, second) if item.high is not None]
+    low = max(lows, default=(None, False))
+    high = min(highs, key=lambda item: (item[0], not item[1]), default=(None, False))
+    return _Range(low[0], low[1], high[0], high[1])
+
+
+def _band_against(requirement: _Requirement, said: _Stmt, tie: str, unstated: tuple[str, ...]) -> str:
+    """The band (直径>22mm) where a firm plan rule over a band of its own meets the drawing's band with another
+    value, the scopes otherwise aligned; empty when there is none."""
+
+    if said.modality != "required" or said.fallback or requirement.cells:
+        return ""
+    for dim, label in (("dia", "直径"), ("size", "尺寸")):
+        drawn, plan = getattr(requirement.scope, dim), getattr(said.scope, dim)
+        if drawn is None or plan is None or not drawn.meets(plan):
+            continue
+        if tie == "overlap":
+            again = _tie(replace(requirement.scope, **{dim: None}), replace(said.scope, **{dim: None}), matrix=False)
+            tie, unstated = (again[0], again[1]) if again else ("", ())
+        if tie in ("exact", "subset") and not unstated:
+            return label + _common(drawn, plan).shown("mm")
+    return ""
 
 
 def _conditions_shown(scope: _Scope, dims: Sequence[str]) -> str:
@@ -2343,7 +2475,8 @@ def _matrix_pair(
     table = "，".join(f"{env} {value.shown}" for env, (value, _sources) in sorted(requirement.cells.items()))
     return _Pair(
         said, place, tie, PLAN_COVERS_SUBSET,
-        f"方案未分环境类别，只写了 {said.value.shown}（图纸按环境类别为 {table}）", narrower,
+        f"方案未分环境类别，只写了 {said.value.shown}，只对应图纸环境类别 {'、'.join(sorted(matches))} 的取值"
+        f"（图纸按环境类别为 {table}），须按所处环境类别确认", narrower,
     )
 
 
@@ -2580,6 +2713,12 @@ def _judge_steel(requirement: _Requirement, plan: _PlanSide) -> _Judged:
     return _Judged(requirement, NOT_MENTIONED, note, tables[:4])
 
 
+def _about_some(pair: _Pair) -> bool:
+    """A plan sentence about some of the requirement's members or bars (梁主筋 of 梁、柱钢筋): it rules them."""
+
+    return any(dim in ("kinds", "roles") for dim in pair.narrower)
+
+
 def _answers(pair: _Pair) -> bool:
     return pair.verdict in (STATED_SAME, STATED_DIFFERENT, PLAN_COVERS_SUBSET, NEEDS_REVIEW) and pair.tie in (
         "exact", "subset")
@@ -2611,6 +2750,13 @@ def _verdict(
     if by_verdict.get(STATED_DIFFERENT) and by_verdict.get(STATED_SAME):
         read = {verdict: [pair for pair in by_verdict[verdict] if pair.place.source != "image_transcript"]
                 for verdict in (STATED_DIFFERENT, STATED_SAME)}
+        specific = [pair for pair in read[STATED_DIFFERENT] if _about_some(pair)]
+        if specific and read[STATED_SAME] and not any(_about_some(pair) for pair in read[STATED_SAME]):
+            pair, same = specific[0], read[STATED_SAME][0]
+            note = (f"图纸 {_shown_requirement(requirement)}；方案 {pair.place.section_path} 节对{pair.said.scope.shown()}"
+                    f"写 {_said_shown(pair.said)}{f'，含图纸{pair.band}段' if pair.band else ''}，专条与图纸不同；"
+                    f"{same.place.section_path} 节的通则照写了图纸")
+            return _Judged(requirement, STATED_DIFFERENT, _join(note, rivals), pairs)
         if bool(read[STATED_DIFFERENT]) == bool(read[STATED_SAME]):
             return _Judged(requirement, NEEDS_REVIEW, "方案两处写法不一：有的与图纸相同，有的不同", pairs)
         kept, dropped = (STATED_DIFFERENT, STATED_SAME) if read[STATED_DIFFERENT] else (STATED_SAME, STATED_DIFFERENT)
@@ -2620,7 +2766,8 @@ def _verdict(
         rivals = _join(rivals, aside)
     if by_verdict.get(STATED_DIFFERENT):
         pair = by_verdict[STATED_DIFFERENT][0]
-        note = f"图纸 {_shown_requirement(requirement)}；方案写 {pair.said.value.shown}，适用范围对得上"
+        note = (f"图纸 {_shown_requirement(requirement)}" if pair.band
+                else f"图纸 {_shown_requirement(requirement)}；方案写 {pair.said.value.shown}，适用范围对得上")
         return _Judged(requirement, STATED_DIFFERENT, _join(note, pair.note, rivals), pairs)
     if by_verdict.get(STATED_SAME):
         same = by_verdict[STATED_SAME][0]

@@ -140,7 +140,7 @@ _LEFT_TO_READER = (NEEDS_REVIEW, CHECK_APPLICABILITY)
 _SAID = {
     STATED_DIFFERENT: "方案写法不同",
     PLAN_COVERS_SUBSET: "方案只写了其中一部分",
-    PLAN_SCOPE_UNBOUND: "方案的写法没说用于哪类构件或部位",
+    PLAN_SCOPE_UNBOUND: "方案的写法没绑定到图纸的构件、部位或条件",
     NOT_MENTIONED: "方案未写",
     NEEDS_REVIEW: "需读原文核对",
     CHECK_APPLICABILITY: "只见于通用模板说明，先确认本工程是否有此构件或工况",
@@ -176,6 +176,7 @@ _TITLE_MAX, _LABEL_MAX, _REASON_MAX, _SUGGESTION_MAX = 60, 16, 400, 200  # revie
 _TOPIC_PLACES: dict[str, tuple[str, ...]] = {
     "concrete_cover": ("保护层", "垫块"),
     "concrete_grade": ("强度等级", "抗渗"),
+    "waterproof_grade": ("防水等级", "防水"),
     "rebar_grade": ("牌号", "钢筋种类"),
     "rebar_connection": ("钢筋连接", "接头"),
     "lap_anchorage": ("搭接", "锚固"),
