@@ -2,10 +2,12 @@
 
 What the read-only checks give for a plan, less what the findings store already records: an item recorded
 by an open finding drops out; one a finding records only in part (one of two differing values, one of a
-member's parameters, one of two drawing notes) stays, with the finding next to it when it points at the same
-place; a withdrawn finding records nothing; items left to a reader come after the urged ones; anchors pass
-the record tool's quote check; topics, paging, the response budget and input checks; the matching rule
-field by field; and the registration in catalog, constitution, DSH, renderer and the review flow.
+member's parameters, one of two drawing notes) or only quotes as background stays, with the finding next to
+it when it points at the same place; the same matter under another handle is recorded; a withdrawn finding
+records nothing; items left to a reader come after the urged ones; anchors pass the record tool's quote
+check; topics, paging, the response budget and input checks; the same call in one session answered as
+before until the findings change; the matching rule (object, then attribute and value) field by field; and
+the registration in catalog, constitution, DSH, renderer and the review flow.
 
 Run::
     python -m unittest tests.test_findings_pending -v
@@ -34,8 +36,11 @@ from cdm_ir.capabilities.findings_pending_tools import (
     _Finding,
     _finding,
     _Item,
+    _objects,
     _recorded,
+    _Terms,
     _terms,
+    _titled,
     make_findings_pending_executor,
 )
 from cdm_ir.capabilities.review_findings_tools import find_quote, plan_text_rows
@@ -287,6 +292,56 @@ class FindingsPendingTests(unittest.TestCase):
         self.assertIn("FB1·混凝土强度等级", found)  # recorded only in part
         self.assertEqual(found["FB1·混凝土强度等级"]["category"], "missing_in_plan")
 
+    def test_a_member_quoted_as_background_stays(self) -> None:
+        self.record(finding(
+            1, "筏板大体积混凝土判定口径与图纸不符", "FB1板厚600mm、板底标高-3.100m，图纸按大体积混凝土要求测温，方案按普通底板编写。",
+            evidence=[cited("", "03/20", SLAB_REF)],
+        ))
+        found = self.listed(self.run_tool())
+        for ref in ("FB1·板厚", "FB1·板底标高", "FB1·混凝土强度等级"):
+            self.assertEqual(found[ref]["same_place"], ["筏板大体积混凝土判定口径与图纸不符"], ref)
+
+    def test_the_matter_decides_not_the_handle(self) -> None:
+        self.record(finding(
+            1, "地下室外墙保护层未写", "图纸要求地下室外墙迎水面钢筋保护层50mm，方案未写。", evidence=[cited("H9", "02/20")],
+            category="missing_in_plan",
+        ), finding(
+            2, "框架梁纵筋搭接长度未写", "图纸写框架梁纵向钢筋宜采用机械连接，搭接时长度未给。", evidence=[cited("H4", "02/20")],
+            category="missing_in_plan",
+        ))
+        found = self.listed(self.run_tool())
+        self.assertNotIn("concrete_cover 第 2 项", found)  # cited under another handle
+        self.assertIn("concrete_cover 第 1 项", found)  # 25mm for 梁、柱 is named by neither
+        self.assertEqual(found["rebar_connection 第 1 项"]["same_place"], ["框架梁纵筋搭接长度未写"])  # its handle, another matter
+
+    def test_the_same_call_in_one_session_answers_as_before_until_the_findings_change(self) -> None:
+        execute = make_findings_pending_executor(
+            findings_store=self.store, plan_inbox=MemoryPlanInbox([inbox_document(plan_docx(*PLAN))]),
+            bound_index=GroundRows(GROUND), image_reads=Reads(),
+        )
+
+        def call(parameters: dict | None = None, session: str = "s") -> dict:
+            context = SimpleNamespace(scope=SCOPE, index=None, session_ref=session, action=None)
+            return execute({"inbox_entry_id": ENTRY_ID, **(parameters or {})}, context)
+
+        first = call()
+        again = call()
+        self.assertNotIn("unchanged", first["data"])
+        self.assertTrue(again["data"]["unchanged"])
+        self.assertEqual((again["data"]["pending"], again["data"]["review"]), ([], []))
+        self.assertEqual(again["data"]["counts"], first["data"]["counts"])
+        self.assertIn("和上次相同", again["summary"])
+        self.assertTrue(call({"limit": 2})["data"].get("unchanged"))  # a shorter page of the same list
+        for other in (call(session="t"), call({"offset": 2}), call({"topics": ["plan_internal"]}), call({"limit": 40})):
+            self.assertNotIn("unchanged", other["data"])
+        self.record(finding(1, "梁柱保护层厚度与图纸不符", "图纸要求梁、柱保护层25mm，方案写20mm。", evidence=[cited("H1")]))
+        after = call()
+        self.assertNotIn("unchanged", after["data"])
+        self.assertEqual(after["data"]["counts"]["recorded"], 1)
+        self.assertTrue(call()["data"].get("unchanged"))
+        anonymous = SimpleNamespace(scope=SCOPE, index=None, session_ref=None, action=None)
+        self.assertNotIn("unchanged", execute({"inbox_entry_id": ENTRY_ID}, anonymous)["data"])
+
     def test_anchors_pass_the_record_tools_quote_check(self) -> None:
         found = self.listed(self.run_tool())
         rows = plan_text_rows(self.parsed)
@@ -375,10 +430,14 @@ class FindingsPendingTests(unittest.TestCase):
         self.assertIn(f"'{PENDING_ID}'", dsh)
         renderer = (REPO_ROOT / "desktop" / "renderer" / "src" / "chat-dsh" / "envelopeView.ts").read_text("utf-8")
         self.assertIn(f'"{PENDING_ID}": "待记问题清单"', renderer)
-        self.assertIn("逐条决定记或不记", load_l2_hint(PENDING_ID))
+        for phrase in ("全部记完后调用一次", "不要一开始就调", "和上次相同"):
+            self.assertIn(phrase, load_l2_hint(PENDING_ID))
         for flow in (PENDING_ID, "review.full_plan_against_drawings", "review.findings.record"):
             text = load_l2_hint(flow)
-            self.assertIn("要读原文判断：能确认的照记，确认不了的不记，并在答复里一句话说明", text, flow)
+            for phrase in ("再调前先把上一次的待记项处理完", "待记项照记", "待复核项读原文能确认才记",
+                           "不记的不必在答复里逐条说明，答复只讲已记的问题"):
+                self.assertIn(phrase, text, flow)
+            self.assertNotIn("说明理由", text, flow)
             if flow != PENDING_ID:
                 self.assertLess(text.index(PENDING_ID), text.rindex("ui.reveal_findings"), flow)
 
@@ -387,89 +446,157 @@ def item(**changes) -> _Item:
     fields = dict(
         group="concrete_cover", source="review.requirements_against_plan", ref="x", verdict="not_mentioned", what="",
         urged=True, category="missing_in_plan", severity="medium", anchor=None, anchor_note="", evidence=[],
-        paragraphs=frozenset({"p1"}), cites=frozenset(), terms=_terms("50mm"),
+        own=frozenset({"p1"}), cites=frozenset(), terms=_Terms(),
     )
     fields.update(changes)
     return _Item(**fields)
 
 
-def recorded_by(text: str, *, paragraph: str = "p1", evidence=(), category: str = "missing_in_plan") -> _Finding:
-    return _finding({"title": text, "reason": "", "category": category,
+def requirement(facet: str, value: str, scope: str = "", *, topic: str = "", **changes) -> _Item:
+    """As a review.requirements_against_plan entry is listed; no plan paragraph of its own unless given."""
+
+    terms, objects = _terms(value, every=True), _objects(scope)
+    return item(**{
+        "own": frozenset(), "terms": terms, "attribute": _terms(facet, loose=True), "titled": _titled(facet, terms, topic),
+        "objects": objects, "own_object": not objects, **changes,
+    })
+
+
+def member(parameter: str, mark: str) -> _Item:
+    """As a review.member_against_plan parameter is listed: the mark's key, the parameter, no value."""
+
+    return item(group="members", own=frozenset(), attribute=_terms(parameter, loose=True), titled=_titled(parameter),
+                marks=(mark,))
+
+
+def recorded_by(title: str, reason: str = "", *, label: str = "", paragraph: str = "p1", evidence=(),
+                category: str = "missing_in_plan") -> _Finding:
+    return _finding({"title": title, "label": label, "reason": reason, "category": category,
                      "plan_anchor": {"paragraph_id": paragraph}, "evidence": list(evidence)}, {})
 
 
 class MatchingRuleTests(unittest.TestCase):
-    """The rule field by field: the same place (paragraph, handle, fact, mark, word) and the same matter."""
+    """The rule field by field: the same object (member, part, plan paragraph) and the same requirement
+    (attribute in the title or label, value in the wording); a handle or fact only helps to place it."""
 
-    def test_the_same_place_without_the_same_matter_is_only_shown(self) -> None:
-        listed = item()
-        self.assertFalse(_recorded(listed, [recorded_by("楼梯板保护层只写了20mm")]))
-        self.assertEqual(listed.same_place, ["楼梯板保护层只写了20mm"])
-        self.assertTrue(_recorded(item(), [recorded_by("外墙迎水面保护层50mm未写")]))
-        self.assertFalse(_recorded(item(), [recorded_by("外墙迎水面保护层50mm未写", paragraph="p2")]))
+    def test_the_object_is_a_member_or_part_of_the_scope_not_a_condition(self) -> None:
+        self.assertEqual(_objects("地下室外墙；迎水（土）面"), ("地下室外墙",))
+        self.assertEqual(_objects("连梁；纵向钢筋；锚入墙内"), ("连梁",))
+        self.assertEqual(_objects("迎水（土）面；钢筋网片"), ("钢筋网片",))  # bars when no member or part is named
+        self.assertEqual(_objects("机械连接接头；直径>22mm"), ())
+        wall = requirement("保护层厚度", "50mm", "地下室外墙；迎水（土）面")
+        raft = recorded_by("筏板迎水面保护层50mm未写", paragraph="p2")
+        self.assertFalse(_recorded(wall, [raft]))
+        self.assertEqual(wall.same_place, [raft.title])
+        self.assertTrue(_recorded(wall, [raft, recorded_by("地下室外墙迎水面保护层50mm未写", paragraph="p2")]))
+        self.assertTrue(_recorded(requirement("保护层厚度", "≥50mm", "迎水（土）面"), [raft]))  # its own object
+
+    def test_a_plan_paragraph_is_the_object_where_the_plan_writes_the_item(self) -> None:
+        written = recorded_by("外墙保护层50mm与图纸不符", paragraph="p1")
+        self.assertTrue(_recorded(requirement("保护层厚度", "50mm", "地下室外墙", own=frozenset({"p1"})), [written]))
+        self.assertFalse(_recorded(requirement("保护层厚度", "50mm", "地下室外墙"), [written]))  # an anchor it only borrows
+
+    def test_naming_the_attribute_without_the_value_or_the_object_is_only_shown(self) -> None:
+        def opening() -> _Item:
+            return requirement("洞口补强钢筋", "2Φ14", "墙；洞口两侧", cites=frozenset({"h:01/20:H7"}))
+
+        general, other = recorded_by("未写洞口补强配筋", paragraph="p7"), recorded_by("梁上开洞位置未写", "图纸要求4Φ18", paragraph="p7")
+        named = recorded_by("洞口补强配筋未按图纸写", "图纸要求洞口两侧2Φ14", paragraph="p7")
+        listed = opening()
+        self.assertFalse(_recorded(listed, [general, other, named]))
+        self.assertEqual(listed.same_place, ["洞口补强配筋未按图纸写", "未写洞口补强配筋"])
+        cited_too = recorded_by("洞口补强配筋未按图纸写", "图纸要求洞口两侧2Φ14", paragraph="p7", evidence=[cited("H7")])
+        self.assertTrue(_recorded(opening(), [cited_too]))
+        self.assertTrue(_recorded(opening(), [recorded_by("墙洞补强配筋未按图纸写", "图纸要求洞口两侧2Φ14", paragraph="p7")]))
+
+    def test_a_title_names_the_attribute_by_name_usual_word_topic_or_a_long_value_word(self) -> None:
+        loop = requirement("钢筋牌号", "HPB300", "吊环")
+        self.assertTrue(_recorded(loop, [recorded_by("吊环采用光圆钢筋的要求未写", "图纸要求吊环用HPB300，不得冷加工。")]))
+        pit = requirement("抗渗等级", "P8", "集水坑")
+        self.assertTrue(_recorded(pit, [recorded_by("集水坑与设备坑抗渗要求未写", "图纸要求集水坑P8、设备坑P6。")]))
+        joint = requirement("连接方式", "宜（优先）冷挤压或焊接接头", "直径>22mm")
+        self.assertTrue(_recorded(joint, [recorded_by("直径>22mm宜用冷挤压或焊接接头，方案写直螺纹")]))
+        opening = requirement("开洞位置", "跨中1/3区段", "梁", topic="洞口补强")
+        self.assertTrue(_recorded(opening, [recorded_by("洞口补强只写默认做法", "图纸还要求梁上开洞设在跨中1/3区段，方案未写。")]))
+        grade = requirement("抗震等级", "三级")
+        background = recorded_by("框架梁加密区取2hb，与三级抗震的1.5hb不符", "本工程三级抗震，加密区应取1.5hb。")
+        self.assertFalse(_recorded(grade, [background]))  # a short value in a title is background
+        self.assertTrue(_recorded(grade, [background, recorded_by("方案未写本工程抗震等级", "图纸为三级。")]))
+
+    def test_a_shared_handle_does_not_record_another_matter(self) -> None:
+        grade = requirement("机械连接接头等级", "A级接头", "机械连接接头", topic="钢筋连接方式与接头位置",
+                            cites=frozenset({"h:02/20:H9"}))
+        welding = recorded_by("柱纵筋改用电渣压力焊，与图纸等强对接焊不符", "图纸写柱纵筋宜用机械连接（A级接头）或等强对接焊。",
+                              label="柱纵筋连接工艺", evidence=[cited("H9", "02/20")])
+        self.assertFalse(_recorded(grade, [welding]))
+        self.assertEqual(grade.same_place, [welding.title])
+        self.assertTrue(_recorded(grade, [welding, recorded_by("机械连接接头等级写成1级，与图纸A级接头不符", paragraph="p5")]))
+
+    def test_a_member_quoted_as_background_is_not_recorded(self) -> None:
+        background = recorded_by("筏板大体积混凝土判定口径与图纸不符", "FB1板厚600mm、板底标高-3.100m，按图纸属大体积混凝土。",
+                                 label="大体积判定口径", paragraph="")
+        written = recorded_by("未写筏板FB1板厚与板底标高", "FB1板厚600mm、板底标高-3.100m，方案未写。", paragraph="")
+        for parameter in ("板厚", "板底标高"):
+            listed = member(parameter, "FB1")
+            self.assertFalse(_recorded(listed, [background]), parameter)
+            self.assertEqual(listed.same_place, [background.title], parameter)
+            self.assertTrue(_recorded(listed, [background, written]), parameter)
+
+    def test_the_same_matter_under_another_handle_is_recorded(self) -> None:
+        pit = requirement("抗渗等级", "P8", "集水坑", cites=frozenset({"h:03/20:H5"}))
+        written = recorded_by("抗渗等级只写了外墙，集水坑与设备坑未写", "图纸要求集水坑P8、设备坑P6，方案只写了外墙P6。",
+                              paragraph="p3", evidence=[cited("H1", "01/20")])
+        self.assertTrue(_recorded(pit, [written]))
+
+    def test_a_cited_handle_or_fact_only_helps_to_place_it(self) -> None:
+        listed = requirement("保护层厚度", "50mm", "地下室外墙", cites=frozenset({"h:01/20:H2", "f:ground.x:1"}))
+        self.assertTrue(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[cited("h2")])]))
+        fact = cited("", "02/20", "ground.x:1@3")
+        self.assertTrue(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[fact])]))
+        spread = {**cited("H2"), "auto_added": True}
+        self.assertFalse(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[spread])]))
+        self.assertFalse(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[cited("H2", "02/20")])]))
+        pouring = recorded_by("混凝土浇筑顺序未写", "外墙保护层50mm见图。", paragraph="", evidence=[cited("H2")])
+        self.assertFalse(_recorded(listed, [pouring]))
 
     def test_lengths_are_compared_in_millimetres(self) -> None:
-        for drawn, written in (("≥2100mm", "图纸要求2.1m"), ("-3.100m", "写成-3100mm"), ("250cm", "露出2500mm")):
-            self.assertTrue(_recorded(item(terms=_terms(drawn)), [recorded_by(written)]), drawn)
-        self.assertFalse(_recorded(item(terms=_terms("≥200mm")), [recorded_by("图纸要求2000mm")]))
-        self.assertFalse(_recorded(item(terms=_terms("第3排")), [recorded_by("见第3页")]))  # small bare numbers
-        self.assertTrue(_recorded(item(terms=_terms("不应低于5°C")), [recorded_by("入模温度5°C未写")]))
-
-    def test_numbers_are_read_with_their_spaces(self) -> None:
-        by_class = item(terms=_terms("I 15mm，IIa 20mm，IIb 25mm"))
-        self.assertTrue(_recorded(by_class, [recorded_by("按环境类别给保护层：一类 15mm、二a 20mm")]))
-        self.assertFalse(_recorded(item(terms=_terms("I 15mm")), [recorded_by("板厚 115mm")]))
-
-    def test_naming_only_the_facet_is_shown_but_records_nothing(self) -> None:
-        opening = dict(paragraphs=frozenset(), cites=frozenset({"h:01/20:H7"}), terms=_terms("2Φ14", every=True),
-                       facet="洞口补强钢筋")
-        general, other = recorded_by("未写洞口补强配筋", paragraph="p7"), recorded_by("梁上开洞位置未写4Φ18", paragraph="p7")
-        named = recorded_by("未写洞口补强配筋：图纸要求洞口两侧2Φ14", paragraph="p7")
-        listed = item(**opening)
-        self.assertFalse(_recorded(listed, [general, other, named]))
-        self.assertEqual(listed.same_place, ["未写洞口补强配筋：图纸要求洞口两侧2Φ14", "未写洞口补强配筋"])
-        cited_too = recorded_by("未写洞口补强配筋：图纸要求洞口两侧2Φ14", paragraph="p7", evidence=[cited("H7")])
-        self.assertTrue(_recorded(item(**opening), [cited_too]))
+        for facet, drawn, written in (("净高", "≥2100mm", "支架净高图纸要求2.1m"), ("底标高", "-3.100m", "底标高写成-3100mm"),
+                                      ("外露长度", "250cm", "插筋外露长度2500mm")):
+            self.assertTrue(_recorded(requirement(facet, drawn), [recorded_by(written)]), drawn)
+        self.assertFalse(_recorded(requirement("净高", "≥200mm"), [recorded_by("支架净高图纸要求2000mm")]))
+        self.assertEqual(_terms("第3排", every=True), _Terms(every=True))  # small bare numbers are no terms
+        self.assertTrue(_recorded(requirement("入模温度", "≥5°C"), [recorded_by("入模温度5°C未写")]))
 
     def test_a_drawing_value_is_named_term_by_term(self) -> None:
-        by_class = item(terms=_terms("I 15mm，IIa 20mm，IIb 25mm", every=True))
-        self.assertFalse(_recorded(by_class, [recorded_by("基础底板迎水面50mm、非迎水面20mm、梁柱25mm未写")]))
-        self.assertTrue(_recorded(item(terms=by_class.terms), [recorded_by("一类15mm、二a 20mm、二b 25mm未分档")]))
-        joint = item(terms=_terms("宜（优先）冷挤压或焊接接头", every=True))
+        by_class = requirement("保护层厚度", "I 15mm，IIa 20mm，IIb 25mm")
+        self.assertEqual(by_class.terms.codes, ("15", "20", "25"))  # IIa is a class, not a code
+        self.assertFalse(_recorded(by_class, [recorded_by("保护层未写", "基础底板迎水面50mm、非迎水面20mm、梁柱25mm")]))
+        self.assertTrue(_recorded(by_class, [recorded_by("保护层未按环境类别分档", "一类 15mm、二a 20mm、二b 25mm")]))
+        self.assertFalse(_recorded(requirement("保护层厚度", "I 15mm"), [recorded_by("板保护层与板厚不符", "板厚 115mm")]))
+        joint = requirement("连接方式", "宜（优先）冷挤压或焊接接头")
         self.assertEqual(joint.terms.words, ("冷挤压", "焊接接头"))  # a modal word names nothing
-        self.assertFalse(_recorded(joint, [recorded_by("梁柱接头应优先采用机械连接或等强对接焊，方案写电渣压力焊")]))
-        self.assertTrue(_recorded(item(terms=joint.terms), [recorded_by("直径>22mm宜用冷挤压或焊接接头，方案写直螺纹")]))
-        atlas = item(terms=_terms("16G101-1 第55页", every=True))  # the page is a locator, not a term
-        self.assertTrue(_recorded(atlas, [recorded_by("搭接长度应按16G101-1取值，方案写22G101-1")]))
-        self.assertFalse(_recorded(item(terms=atlas.terms), [recorded_by("搭接长度应按16G101取值")]))
+        self.assertFalse(_recorded(joint, [recorded_by("梁柱连接应优先采用机械连接或等强对接焊，方案写电渣压力焊")]))
+        lap = requirement("搭接长度", "按受拉接头处理", "地下室")
+        self.assertTrue(_recorded(lap, [recorded_by("地下室搭接均按受拉接头处理未写")]))
 
-    def test_codes_atlases_and_value_words(self) -> None:
-        self.assertTrue(_recorded(item(terms=_terms("16G101 第61页")), [recorded_by("应按16G101-1取值")]))
-        self.assertFalse(_recorded(item(terms=_terms("16G101-1 第55页")), [recorded_by("应按22G101-1取值")]))
-        self.assertTrue(_recorded(item(terms=_terms("C30P6")), [recorded_by("抗渗等级P6未写")]))
-        self.assertTrue(_recorded(item(terms=_terms("按受拉接头处理")), [recorded_by("地下室搭接均按受拉接头处理未写")]))
-        self.assertFalse(_recorded(item(terms=_terms("宜（优先）冷挤压或焊接接头")), [recorded_by("柱纵筋焊接与图纸接头做法不符")]))
-
-    def test_a_cited_handle_or_fact_is_the_same_place(self) -> None:
-        listed = item(paragraphs=frozenset(), cites=frozenset({"h:01/20:H2", "f:ground.x:1"}))
-        self.assertTrue(_recorded(listed, [recorded_by("50mm未写", paragraph="", evidence=[cited("h2")])]))
-        self.assertTrue(_recorded(listed, [recorded_by("50mm未写", paragraph="", evidence=[cited("", "02/20", "ground.x:1@3")])]))
-        spread = {**cited("H2"), "auto_added": True}
-        self.assertFalse(_recorded(listed, [recorded_by("50mm未写", paragraph="", evidence=[spread])]))
-        self.assertFalse(_recorded(listed, [recorded_by("50mm未写", paragraph="", evidence=[cited("H2", "02/20")])]))
+    def test_atlas_numbers(self) -> None:
+        volume = requirement("搭接长度取值依据", "16G101-1 第55页")  # the page is a locator, not a term
+        self.assertTrue(_recorded(volume, [recorded_by("搭接长度应按16G101-1取值，方案写22G101-1")]))
+        self.assertFalse(_recorded(volume, [recorded_by("搭接长度应按16G101取值")]))
+        self.assertFalse(_recorded(volume, [recorded_by("搭接应按22G101-1取值")]))
+        self.assertTrue(_recorded(requirement("搭接长度取值依据", "16G101 第61页"), [recorded_by("搭接应按16G101-1取值")]))
 
     def test_a_member_is_named_by_its_mark_and_parameter(self) -> None:
-        member = item(group="members", paragraphs=frozenset(), marks=("BPB1",), terms=_terms("混凝土强度等级", loose=True))
-        self.assertTrue(_recorded(member, [recorded_by("未写筏板BPB01的混凝土等级C35", paragraph="")]))
-        self.assertFalse(_recorded(member, [recorded_by("未写筏板BPB01的混凝土C35", paragraph="")]))
-        self.assertFalse(_recorded(member, [recorded_by("未写筏板BPB10的混凝土等级C35", paragraph="")]))
-        thickness = item(group="members", paragraphs=frozenset(), marks=("BPB1",), terms=_terms("板厚", loose=True))
-        self.assertFalse(_recorded(thickness, [recorded_by("底板BPB-01厚600mm，马凳排距未写", paragraph="")]))
+        grade = member("混凝土强度等级", "FB1")
+        self.assertTrue(_recorded(grade, [recorded_by("未写筏板FB01的混凝土等级C35", paragraph="")]))
+        self.assertFalse(_recorded(grade, [recorded_by("未写筏板FB01的混凝土C35", paragraph="")]))
+        self.assertFalse(_recorded(grade, [recorded_by("未写筏板FB10的混凝土等级C35", paragraph="")]))
+        self.assertFalse(_recorded(member("板厚", "FB1"), [recorded_by("底板FB-01厚600mm，马凳排距未写", paragraph="")]))
 
     def test_a_plan_word_is_the_same_place_only_for_a_plan_internal_finding(self) -> None:
-        word = item(group="plan_internal", paragraphs=frozenset({"p9"}), terms=_terms("某工程"), words=("某工程",))
-        self.assertTrue(_recorded(word, [recorded_by("工程名称仍写某工程", paragraph="p1", category="plan_internal")]))
-        self.assertFalse(_recorded(word, [recorded_by("工程名称仍写某工程", paragraph="p1", category="scope_mismatch")]))
+        word = item(group="plan_internal", own=frozenset({"p9"}), terms=_terms("某工程"), words=("某工程",))
+        self.assertTrue(_recorded(word, [recorded_by("工程名称仍写某工程", category="plan_internal")]))
+        self.assertFalse(_recorded(word, [recorded_by("工程名称仍写某工程", category="scope_mismatch")]))
 
 
 if __name__ == "__main__":

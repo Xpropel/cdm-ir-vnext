@@ -11,30 +11,49 @@ checks leave to a reader (needs_review, check_applicability, a scan candidate ma
 not urged. Each item carries one sentence, a suggested category and severity, a plan anchor the record tool
 accepts (paragraph and verbatim body quote, checked against the plan) and the evidence to cite.
 
-An open finding of the same plan records an item when it
-1. points at the item's place: its plan paragraph is one the item cites or hands out as its anchor (a
-   borrowed one too; a scan candidate's include the overview line it contradicts); or its evidence (not the entries the record tool added itself) cites a handle on the
-   same drawing or a fact (revision ignored) the item cites, a member's own fact included; for a member
-   also its wording naming the member's mark; for a scan candidate with a word of its own (placeholder,
-   place or use word, material grade) also a plan-internal finding whose wording carries that word; and
-2. names the item's matter: for a requirement every term of the drawing's value (each number, in mm when
-   it has a length unit; each grade or code such as C35, P6, HRB400E; an atlas number, 16G101 named by
-   16G101-1 too; each word of the value cut at 或、及、和、与 and the enumeration comma, found whole;
-   page or clause numbers and modal words such as 优先、不得 are not terms), or its facet when the value
-   has no terms; for a scan candidate of one parameter every term of two of its differing values; for the
-   other scan kinds one of the candidate's word, quantity or values; for a member the parameter's name and
-   for an overview item a claim's name, a name also counting when half of its two-character pieces, and at
-   least two, are found.
-A finding at the item's place that names something else, or one that only names a requirement's facet, is
-shown with the item (``same_place``) for the reader to judge and never records it; a withdrawn finding
-records nothing. ``sections`` keeps the items the source places in those plan sections or their subsections
-(a wording candidate the overview contradicts in the overview chapter too) and those the plan writes
-nowhere. Read only, no model.
+An open finding of the same plan records a requirement or member item when it is about the item's object
+and states the item's requirement; a handle or fact both cite only helps to place it:
+1. the object (member, part or plan paragraph): the finding is anchored at a plan paragraph where the plan
+   itself writes the item (an anchor the item only borrows does not count); or it names one of the members
+   or parts the drawing's scope gives (水池, 电梯井, 梁), or its bars (吊环, 钢筋网片) when the scope names
+   no member or part; conditions such as 环境类别, 直径, 抗震等级, 迎水面 or a joint type are no object,
+   and a requirement whose scope names none is its own object; for a member, it names the mark; or its
+   evidence (not the entries the record tool added itself) cites a handle on the same drawing or a fact
+   (revision ignored) the item cites, a member's own fact included;
+2. the requirement (attribute and value): its title or label, what the finding is about, names the item's
+   attribute. That is a requirement's facet (cut at 与) or a member's parameter, a name of more than two
+   characters also counting when half of its two-character pieces, and at least two, are found; or, found
+   whole, a word titles use for it (抗渗 for 抗渗等级, 牌号 or 带E for 钢筋牌号, 垫层 for 垫层厚度), the
+   requirement's topic (洞口补强), or an atlas number or a word of three characters or more of its value
+   (等强对接焊); not a member's value or a short value such as 三级, C35 or 50mm, which titles quote as
+   background (厚600mm in a title about something else names no 板厚). For a requirement its wording also
+   names every term of the drawing's value: each number, in mm when it has a length unit; each grade or code
+   such as C35, P6, HRB400E; an atlas number, 16G101 named by 16G101-1 too; each word of the value cut at
+   或、及、和、与 and the enumeration comma, found whole; page or clause numbers and modal words such as
+   优先、不得 are not terms.
+A finding quoting the value in its reason while its title is about something else records nothing, whatever
+handles it shares; one about the same object and requirement records the item whatever handles it cites.
+An overview item is recorded by a finding anchored at its paragraph or citing its handles whose title or
+label names a claim of it or carries the item's own title. A scan candidate is recorded by a finding
+anchored at one of its paragraphs (a wording candidate's include the overview line it contradicts), or for a
+candidate with a word of its own (placeholder, place or use word, material grade) a plan-internal finding
+carrying that word, whose wording names every term of two of a parameter's differing values, or for the
+other kinds one of the candidate's word, quantity or values. A finding that points at the item (paragraph,
+mark, handle, fact or word) or names its attribute without recording it is shown with the item
+(``same_place``) for the reader to judge; a withdrawn finding records nothing.
+
+Called again in one session with the same request (topics, sections, offset, at most the same limit)
+while the plan's open findings have not changed, it answers in a few lines that the list is as before.
+``sections`` keeps the items the source places in those plan sections or their subsections (a wording
+candidate the overview contradicts in the overview chapter too) and those the plan writes nowhere. Read
+only, no model.
 """
 
 from __future__ import annotations
 
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -73,6 +92,7 @@ from cdm_ir.capabilities.requirement_plan_tools import (
     REQUIREMENTS_AGAINST_PLAN_ID,
     STATED_DIFFERENT,
     TOPICS,
+    _ROLE_NAMES,
     topic_items,
 )
 from cdm_ir.capabilities.review_findings_tools import compact_text, find_quote, plan_text_rows, schema_error
@@ -90,6 +110,7 @@ QUOTE_MAX = 200  # review.findings.record's plan_anchor.quote
 EVIDENCE_MAX = 6  # review.findings.record takes 1-6 evidence items per finding
 SAME_PLACE_MAX = 2
 MEMBERS_CHECKED_MAX = 8
+ANSWERED_MAX = 256  # requests remembered for "和上次相同"
 RESPONSE_BUDGET = INLINE_BUDGET - 2_000  # room for the runtime's own warnings
 
 OVERVIEW = "plan_overview"
@@ -117,6 +138,38 @@ _LOW_SCAN_KINDS = frozenset({KIND_PLACEHOLDER, KIND_OVERVIEW})
 _WORD_KINDS = frozenset({KIND_PLACEHOLDER, KIND_OVERVIEW, KIND_MATERIAL})
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _MEMBER_KINDS = frozenset({SLAB_INSTANCE_KIND, COLUMN_INSTANCE_KIND, SCHEDULE_ROW_KIND})
+_UNSCOPED = "未限定构件或部位"  # review.requirements_against_plan's scope naming no member or part
+_CONDITIONS = ("环境类别", "直径", "抗震等级", "锚入", "尺寸", "洞口尺寸", "厚度")  # scope parts that are no object
+_FACES = frozenset({"迎水面", "非迎水面"})
+_BARS = frozenset(_ROLE_NAMES.values())
+_TITLE_WORDS: dict[str, tuple[str, ...]] = {  # what a finding's title calls a facet or parameter besides its name
+    "保护层厚度": ("保护层",),
+    "连接方式": ("连接",),
+    "机械连接接头等级": ("接头等级", "级接头"),
+    "搭接长度": ("搭接",),
+    "搭接长度取值依据": ("搭接",),
+    "锚固长度": ("锚固",),
+    "锚固长度取值依据": ("锚固",),
+    "接头错开距离": ("错开",),
+    "接头面积百分率": ("百分率",),
+    "洞口补强钢筋": ("补强",),
+    "补强筋距洞边": ("补强",),
+    "补强筋净距": ("补强",),
+    "小洞口钢筋绕过": ("绕过", "绕行"),
+    "洞边构造柱": ("构造柱",),
+    "开洞位置": ("开洞",),
+    "抗震构造措施等级": ("构造措施", "抗震等级"),
+    "抗震设防烈度": ("烈度",),
+    "抗震设防类别": ("设防类别",),
+    "箍筋加密区长度": ("加密区",),
+    "抗震钢筋实测性能": ("实测",),
+    "马凳与钢筋支架": ("支架",),
+    "钢筋牌号": ("牌号", "带E", "光圆"),
+    "混凝土强度等级": ("强度", "混凝土要求"),
+    "抗渗等级": ("抗渗", "混凝土要求"),
+    "垫层厚度": ("垫层",),
+}
+_TITLE_WORD_MIN = 3  # a value's word shorter than this (三级, 焊接) is too common to tell a title's subject
 
 _JSON_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
 PENDING_INPUT: dict[str, Any] = {
@@ -161,6 +214,7 @@ PENDING_INPUT: dict[str, Any] = {
 }
 PENDING_DATA_PROPERTIES: dict[str, Any] = {
     "inbox_entry_id": {"type": "string"},
+    "unchanged": {"type": "boolean"},
     "pending": {"type": "array"},
     "review": {"type": "array"},
     "counts": {"type": "object"},
@@ -233,12 +287,13 @@ class _Terms:
     def __bool__(self) -> bool:
         return bool(self.codes or self.words)
 
-    def named_in(self, finding: _Finding) -> bool:
+    def named_in(self, codes: frozenset[str], text: str) -> bool:
         if self.every:
-            return all(code in finding.codes for code in self.codes) and all(word in finding.text for word in self.words)
-        return any(code in finding.codes for code in self.codes) or any(
-            _word_found(word, finding.text, self.loose) for word in self.words
-        )
+            return all(code in codes for code in self.codes) and all(word in text for word in self.words)
+        return self.one_in(codes, text)
+
+    def one_in(self, codes: frozenset[str], text: str) -> bool:
+        return any(code in codes for code in self.codes) or any(_word_found(word, text, self.loose) for word in self.words)
 
 
 def _terms(*texts: str, words: bool = True, loose: bool = False, every: bool = False) -> _Terms:
@@ -248,6 +303,32 @@ def _terms(*texts: str, words: bool = True, loose: bool = False, every: bool = F
         for run in _HAN.findall(compact_text(joined)):
             found.extend(part for part in _HAN_CUT.split(run) if len(part) >= 2 and part not in _QUALIFIERS)
     return _Terms(tuple(_code_terms(joined, drawn=True)), tuple(dict.fromkeys(found)), loose, every)
+
+
+def _titled(name: str, value: _Terms = _Terms(), topic: str = "") -> _Terms:
+    """What a finding's title or label may carry for an item besides its name, found whole: the words titles
+    use for the facet or parameter (抗渗 for 抗渗等级), the topic's name (洞口补强 for 开洞位置) and the value's
+    atlas numbers and longer words (等强对接焊, 16G101-1; not 三级 or C35, which titles quote as background)."""
+
+    words = (*_TITLE_WORDS.get(name, ()), *((compact_text(topic),) if topic else ()),
+             *(word for word in value.words if len(word) >= _TITLE_WORD_MIN))
+    return _Terms(tuple(code for code in value.codes if _ATLAS.match(code)), tuple(dict.fromkeys(words)))
+
+
+def _objects(scope: str) -> tuple[str, ...]:
+    """The members and parts a requirement's drawing scope names (水池, 电梯井, 梁) or, naming none, its bars
+    (吊环, 钢筋网片); not the conditions (环境类别, 直径, 抗震等级, a size, anchorage or joint, 迎水面 or
+    非迎水面), and with what brackets hold dropped."""
+
+    members: list[str] = []
+    bars: list[str] = []
+    for part in str(scope or "").split("；"):
+        part = re.sub(r"[（(][^）)]*[）)]", "", part).strip()
+        if not part or part == _UNSCOPED or part in _FACES or part.startswith(_CONDITIONS) or part.endswith("接头"):
+            continue
+        words = [word for word in (compact_text(word) for word in part.split("、")) if word]
+        (bars if all(word in _BARS for word in words) else members).extend(words)
+    return tuple(dict.fromkeys(members or bars))
 
 
 def _mark_key(text: str) -> str:
@@ -285,6 +366,8 @@ def _cites(evidence: Iterable[Any], catalog: Mapping[str, Any]) -> frozenset[str
 class _Finding:
     title: str
     category: str
+    claim: str  # title and label, compact: what the finding is about
+    claim_codes: frozenset[str]
     text: str  # title, label, reason and suggestion, compact
     codes: frozenset[str]
     marks: str  # the same with separators and leading zeros of marks dropped
@@ -293,12 +376,15 @@ class _Finding:
 
 
 def _finding(record: Mapping[str, Any], catalog: Mapping[str, Any]) -> _Finding:
+    claim = " ".join(str(record.get(key) or "") for key in ("title", "label"))
     joined = " ".join(str(record.get(key) or "") for key in ("title", "label", "reason", "suggestion"))
     text = compact_text(joined)
     anchor = record.get("plan_anchor") if isinstance(record.get("plan_anchor"), Mapping) else {}
     return _Finding(
         title=str(record.get("title") or ""),
         category=str(record.get("category") or ""),
+        claim=compact_text(claim),
+        claim_codes=frozenset(_code_terms(claim, drawn=False)),
         text=text,
         codes=frozenset(_code_terms(joined, drawn=False)),
         marks=_mark_key(text),
@@ -320,52 +406,80 @@ class _Item:
     anchor: dict[str, Any] | None
     anchor_note: str
     evidence: list[dict[str, Any]]
-    paragraphs: frozenset[str]
+    own: frozenset[str]  # the plan paragraphs the source itself cites (an anchor it only borrows is not one)
     cites: frozenset[str]
-    terms: _Terms
+    terms: _Terms  # a requirement's value (every term); a scan candidate's words, quantity or values
+    attribute: _Terms = _Terms()  # the name a finding's title or label carries: facet, parameter, claim
+    titled: _Terms = _Terms()  # what else a title may carry for it, found whole (see _titled)
     values: tuple[_Terms, ...] = ()  # one parameter's differing values: two must be named
     words: tuple[str, ...] = ()  # a plan-internal finding carrying one points at the same place
     marks: tuple[str, ...] = ()
-    facet: str = ""  # a requirement's facet: a finding naming only it is shown, never records the item
-    own: frozenset[str] = frozenset()  # the plan paragraphs the source itself cites (no borrowed anchor)
+    objects: tuple[str, ...] = ()  # a requirement's members and parts or, naming none, bars (see _objects)
+    own_object: bool = False  # a requirement whose scope names no member or part
     chapters: frozenset[str] = frozenset()  # plan sections it is judged against: the overview, for its wording
     order: tuple[Any, ...] = ()
     same_place: list[str] = field(default_factory=list)
 
 
-PLACE, FACET = 2, 1
+def _points(finding: _Finding, item: _Item) -> bool:
+    """The finding points at the item: anchored at a paragraph where the plan writes it, citing a handle or
+    fact it cites, naming its member's mark or, a plan-internal finding, carrying its word."""
 
-
-def _place(finding: _Finding, item: _Item) -> int:
-    """PLACE: the finding points at the item's place (plan paragraph, cited handle or fact, member mark, a
-    plan-internal finding's word); FACET: it only names the requirement's facet; 0: neither."""
-
-    if finding.paragraph and finding.paragraph in item.paragraphs:
-        return PLACE
+    if finding.paragraph and finding.paragraph in item.own:
+        return True
     if finding.cites & item.cites:
-        return PLACE
+        return True
     if any(re.search(rf"(?<![A-Z\d]){re.escape(mark)}(?!\d)", finding.marks) for mark in item.marks):
-        return PLACE
-    if finding.category == INTERNAL and any(word in finding.text for word in item.words):
-        return PLACE
-    return FACET if item.facet and _word_found(item.facet, finding.text, True) else 0
+        return True
+    return finding.category == INTERNAL and any(word in finding.text for word in item.words)
 
 
-def _names(finding: _Finding, item: _Item) -> bool:
-    if item.values:
-        return sum(terms.named_in(finding) for terms in item.values) >= 2
-    return item.terms.named_in(finding)
+def _about(finding: _Finding, item: _Item) -> bool:
+    """The item's object: the finding points at the item or names a member or part of its drawing scope; a
+    requirement whose scope names none is its own object."""
+
+    return item.own_object or _points(finding, item) or any(word in finding.text for word in item.objects)
+
+
+def _claims(finding: _Finding, item: _Item) -> bool:
+    """The finding's title or label names the item's attribute: its name, or what titles call it."""
+
+    claim, codes = finding.claim, finding.claim_codes
+    return item.attribute.one_in(codes, claim) or item.titled.one_in(codes, claim)
+
+
+def _states(finding: _Finding, item: _Item) -> bool:
+    """The item's requirement: named in the title or label and, for a requirement, its value in the wording;
+    a scan candidate's values or words in the wording."""
+
+    if item.group == INTERNAL:
+        if item.values:
+            return sum(terms.named_in(finding.codes, finding.text) for terms in item.values) >= 2
+        return item.terms.named_in(finding.codes, finding.text)
+    if not _claims(finding, item):
+        return False
+    return not item.terms.every or item.terms.named_in(finding.codes, finding.text)
+
+
+def _records(finding: _Finding, item: _Item) -> bool:
+    return _about(finding, item) and _states(finding, item)
 
 
 def _recorded(item: _Item, findings: Sequence[_Finding]) -> bool:
-    """Whether an open finding at the item's place names it; the others at its place or naming its facet go
-    to ``same_place`` (at its place first, then the ones naming its value)."""
+    """Whether an open finding records the item; the ones pointing at it or naming its attribute without
+    recording it go to ``same_place``: both first, then pointing, then naming; those naming its value first."""
 
-    placed = [(place, finding) for finding in findings if (place := _place(finding, item))]
-    if any(place == PLACE and _names(finding, item) for place, finding in placed):
+    if any(_records(finding, item) for finding in findings):
         return True
-    placed.sort(key=lambda pair: (-pair[0], not _names(pair[1], item)))
-    item.same_place = list(dict.fromkeys(finding.title for _place_found, finding in placed))[:SAME_PLACE_MAX]
+    near = []
+    for position, finding in enumerate(findings):
+        claims = _claims(finding, item)
+        points = _points(finding, item)
+        rank = 3 if claims and (points or _about(finding, item)) else 2 if points else 1 if claims else 0
+        if rank:
+            valued = any(terms.named_in(finding.codes, finding.text) for terms in (*item.values, item.terms) if terms)
+            near.append((-rank, not valued, position, finding.title))
+    item.same_place = list(dict.fromkeys(title for *_key, title in sorted(near)))[:SAME_PLACE_MAX]
     return False
 
 
@@ -392,12 +506,6 @@ def _card_anchor(rows: Sequence[Any], card: Mapping[str, Any]) -> dict[str, Any]
 
 def _own(cards: Iterable[Mapping[str, Any]]) -> frozenset[str]:
     return frozenset(str(card["paragraph_id"]) for card in cards if card.get("paragraph_id"))
-
-
-def _paragraphs(cards: Iterable[Mapping[str, Any]], anchor: Mapping[str, Any] | None) -> frozenset[str]:
-    """The plan paragraphs an item cites, the anchor it hands out (a borrowed one too) included."""
-
-    return _own(cards) | ({str(anchor["paragraph_id"])} if anchor else frozenset())
 
 
 def _in_sections(item: _Item, wanted: Sequence[str], section_of: Mapping[str, str]) -> bool:
@@ -454,17 +562,16 @@ def _requirement_items(found: Mapping[str, Mapping[str, Any]], rows: Sequence[An
             what = f"{listed['label']}·{entry['facet']}：图纸要求 {entry['requirement']}（{entry['scope']}），{said}"
             if entry.get("note"):
                 what += f"；{entry['note']}"
-            drawn = _terms(entry["requirement"], every=True)
+            value, objects = _terms(entry["requirement"], every=True), _objects(entry["scope"])
             items.append(_Item(
                 group=topic, source=REQUIREMENTS_AGAINST_PLAN_ID, ref=f"{topic} 第 {entry['item']} 项", verdict=verdict,
                 what=_clip(what, TEXT_MAX), urged=urged,
                 category=RECORD_AS.get(verdict) if urged else None,
                 severity=_SEVERITY.get(verdict, "medium") if urged else None,
                 anchor=anchor, anchor_note=note, evidence=_record_evidence(entry.get("evidence")),
-                paragraphs=_paragraphs(cards, anchor), own=_own(cards),
-                cites=_cites(entry.get("evidence") or (), catalog),
-                terms=drawn or _terms(entry["facet"], loose=True), facet=entry["facet"] if drawn else "",
-                order=(1, position, entry["item"]),
+                own=_own(cards), cites=_cites(entry.get("evidence") or (), catalog),
+                terms=value, attribute=_terms(entry["facet"], loose=True), titled=_titled(entry["facet"], value, listed["label"]),
+                objects=objects, own_object=not objects, order=(1, position, entry["item"]),
             ))
     return items
 
@@ -492,7 +599,7 @@ def _member_items(cards: Sequence[Mapping[str, Any]], rows: Sequence[Any], catal
         name = mark or str(card.get("member") or "构件")
         mentions = [found for found in (_anchor(rows, item.get("quote"), item.get("paragraph_id"), item.get("section"))
                                         for item in card.get("plan_mentions") or ()) if found]
-        own = f"f:{_fact_key(card.get('fact_ref'))}"
+        fact = f"f:{_fact_key(card.get('fact_ref'))}"
         for number, entry in enumerate(card.get("items") or (), 1):
             verdict = entry["verdict"]
             if verdict not in (*_MEMBER_RECORD_AS, NEEDS_REVIEW):
@@ -513,10 +620,9 @@ def _member_items(cards: Sequence[Mapping[str, Any]], rows: Sequence[Any], catal
                 what=_clip(what, TEXT_MAX), urged=urged,
                 category=_MEMBER_RECORD_AS.get(verdict), severity=_SEVERITY.get(verdict, "medium") if urged else None,
                 anchor=anchor, anchor_note=note, evidence=_record_evidence(entry.get("evidence")),
-                paragraphs=_paragraphs(cards_said, anchor), own=_own(cards_said),
-                cites=_cites(entry.get("evidence") or (), catalog) | {own},
-                terms=_terms(entry["parameter"], loose=True), marks=(_mark_key(mark),) if mark else (),
-                order=(2, position, number),
+                own=_own(cards_said), cites=_cites(entry.get("evidence") or (), catalog) | {fact},
+                terms=_Terms(), attribute=_terms(entry["parameter"], loose=True), titled=_titled(entry["parameter"]),
+                marks=(_mark_key(mark),) if mark else (), order=(2, position, number),
             ))
     return items
 
@@ -534,10 +640,11 @@ def _overview_items(data: Mapping[str, Any], rows: Sequence[Any], catalog: Mappi
             what=_clip(f"{finding.get('title')}：{finding.get('reason')}", TEXT_MAX), urged=True,
             category=finding.get("category"), severity=finding.get("severity"),
             anchor=_anchor(rows, given.get("quote"), given.get("paragraph_id"), given.get("section")), anchor_note="",
-            evidence=_record_evidence(finding.get("evidence")), paragraphs=placed, own=placed,
-            cites=_cites(finding.get("evidence") or (), catalog),
-            terms=_terms(*(str(claim.get("claim") or "") for claim in named), loose=True) if named
+            evidence=_record_evidence(finding.get("evidence")), own=placed,
+            cites=_cites(finding.get("evidence") or (), catalog), terms=_Terms(),
+            attribute=_terms(*(str(claim.get("claim") or "") for claim in named), loose=True) if named
             else _terms(str(finding.get("title") or ""), loose=True),
+            titled=_Terms(words=(compact_text(str(finding["title"])),) if finding.get("title") else ()),
             order=(0, 0, number),
         ))
     for number, claim in enumerate(claims.values(), 1):
@@ -550,8 +657,8 @@ def _overview_items(data: Mapping[str, Any], rows: Sequence[Any], catalog: Mappi
             what=_clip(f"{claim.get('claim')}：{claim.get('verdict_text')}；{claim.get('reason')}", TEXT_MAX), urged=False,
             category=None, severity=None,
             anchor=_anchor(rows, plan.get("quote"), plan.get("paragraph_id"), plan.get("section")), anchor_note="",
-            evidence=evidence, paragraphs=_own([plan]), own=_own([plan]),
-            cites=_cites(evidence, catalog), terms=_terms(str(claim.get("claim") or ""), loose=True), order=(0, 1, number),
+            evidence=evidence, own=_own([plan]), cites=_cites(evidence, catalog), terms=_Terms(),
+            attribute=_terms(str(claim.get("claim") or ""), loose=True), order=(0, 1, number),
         ))
     return items
 
@@ -587,7 +694,7 @@ def _scan_items(candidates: Sequence[Mapping[str, Any]], rows: Sequence[Any], ov
             category=INTERNAL if urged else None,
             severity=("low" if kind in _LOW_SCAN_KINDS else "medium") if urged else None,
             anchor=anchor, anchor_note="" if anchor else "候选原文不在正文段落里：先 plan.read 找到正文里的那句再引",
-            evidence=[], paragraphs=_own(places), own=_own(places),
+            evidence=[], own=_own(places),
             chapters=frozenset({overview}) if kind == KIND_OVERVIEW and overview else frozenset(),
             cites=frozenset(), terms=terms, values=spread, words=words if kind in _WORD_KINDS else (),
             order=(3, 0, number),
@@ -634,7 +741,7 @@ def _respond(
         next_offset = following if following < len(listed) else None
         notes = list(warnings)
         if any(item.same_place for item in page):
-            notes.append("same_place 是指向同一处或写到同一参数、但没写全这一项取值的已记问题；内容其实相同就不再记，在答复里说明已由哪条覆盖。")
+            notes.append("same_place 是指向同一处或写到同一属性、但没写到这一项要求的已记问题，供对照；它其实已写到这一项的就不再另记。")
         if next_offset is not None:
             notes.append(f"还有 {len(listed) - following} 项，用 offset={following} 继续。")
         data: dict[str, Any] = {
@@ -650,8 +757,9 @@ def _respond(
             ref for item in page for entry in item.evidence for ref in entry.get("fact_refs") or ()
         ))
         summary = (
-            f"问题库还没记的可记项 {urged} 条、需复核 {left} 条（已记的 {recorded} 条已扣除）："
-            "逐条决定记或不记，不记的在答复里一句话说明理由；需复核的读原文判断，能确认的照记，确认不了的不记并在答复里一句话说明。"
+            f"问题库还没记的待记项 {urged} 条、待复核项 {left} 条（已记的 {recorded} 条已扣除）："
+            "待记项照记（照它给的 plan_anchor 与 evidence 落库），待复核项读原文能确认才记；"
+            "不记的不必在答复里逐条说明，答复只讲已记的问题。处理完就用 ui.reveal_findings 上图。"
             if listed else f"核对工具给出的可记问题都已在问题库里（已记 {recorded} 条），可以上图。"
         )
         wrap = wrap_truncated if next_offset is not None else wrap_ok
@@ -669,6 +777,34 @@ def _respond(
     return envelope
 
 
+@dataclass(frozen=True)
+class _Answered:
+    """What one request answered, against the plan's open findings (id and revision) it was answered for."""
+
+    findings: tuple[tuple[str, int], ...]
+    limit: int
+    counts: Mapping[str, Any]
+    next_offset: int | None
+
+
+def _unchanged(entry_id: str, last: _Answered) -> dict[str, Any]:
+    urged, left = int(last.counts.get("pending") or 0), int(last.counts.get("review") or 0)
+    summary = (
+        f"和上次相同：本会话上次同样调用之后问题库没有变化，清单仍是待记项 {urged} 条、待复核项 {left} 条，不再重复列出。"
+        "先把上次列出的项处理完（待记项用 review.findings.record 落库）；处理完就用 ui.reveal_findings 上图。"
+        if urged or left else "和上次相同：问题库没有变化，核对工具给出的可记问题都已在问题库里，可以上图。"
+    )
+    data = {
+        "inbox_entry_id": entry_id, "unchanged": True, "pending": [], "review": [], "counts": dict(last.counts),
+        "checked": [], "next_offset": last.next_offset,
+    }
+    notes = [f"上次这一页之后还有项，用 offset={last.next_offset} 继续。"] if last.next_offset is not None else []
+    return wrap_ok(
+        PENDING_ID, summary, data, counts=empty_counts(total=0, returned=0, truncated=False), refs=empty_refs(),
+        warnings=notes, next_hints=NEXT_HINTS,
+    )
+
+
 # --------------------------------------------------------------------------- the capability
 
 
@@ -682,10 +818,11 @@ def findings_pending_spec() -> CapabilitySpec:
             "全部问题记完、上图之前调一次：汇总只读核对工具对这份方案已给出的可记问题——plan.consistency_scan 的候选，"
             "review.requirements_against_plan 各主题里 stated_different / plan_covers_subset / plan_scope_unbound / "
             "not_mentioned 的项，review.plan_overview_check 的 to_record，问题库已引用的构件在 review.member_against_plan "
-            "下未写、写法不同或作用域未绑定的参数——减去问题库里已记录（未撤回）的同一问题（指向同一方案段落或同一图纸引用，"
-            "且写到该项的取值、参数或用语），列出尚未记录的：每项一句说明、建议 category 与 severity、可直接用的 plan_anchor "
-            "与 evidence；needs_review、check_applicability 与标“需复核”的候选另列在后、不催记；指向同一处或写到同一参数、"
-            "但没写全这一项取值的已记问题列在 same_place。topics 只看部分来源，sections 只列方案某几章里写到的项；"
+            "下未写、写法不同或作用域未绑定的参数——减去问题库里已记录（未撤回）的同一问题（对象相同：同一构件、部位或方案段落；"
+            "且标题或标签写到该项的属性、正文写到其取值；只是引了同一图纸句柄不算），列出尚未记录的：每项一句说明、建议 category "
+            "与 severity、可直接用的 plan_anchor 与 evidence；needs_review、check_applicability 与标“需复核”的候选另列在后、"
+            "不催记；指向同一处或写到同一属性、但没写到这一项要求的已记问题列在 same_place。同一会话里问题库没变时，同样的调用"
+            "只回“和上次相同”。topics 只看部分来源，sections 只列方案某几章里写到的项；"
             f"每页最多 {LIMIT_MAX} 项；不调用模型，不写入"
         ),
         input_schema=PENDING_INPUT,
@@ -723,6 +860,8 @@ def make_findings_pending_executor(
     member = make_member_against_plan_executor(
         plan_inbox=plan_inbox, compiler_outputs_dir=compiler_outputs_dir, bound_index=bound_index, image_reads=image_reads,
     )
+    answered: OrderedDict[tuple[Any, ...], _Answered] = OrderedDict()  # (session, plan, request) → its answer
+    answered_lock = threading.Lock()
 
     def execute_findings_pending(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         invalid = schema_error(PENDING_ID, _VALIDATOR, parameters)
@@ -739,6 +878,18 @@ def make_findings_pending_executor(
                 PENDING_ID, "not_found", f"未知 inbox_entry_id：{entry_id}。",
                 recovery_hint="先用 ui.catalog.documents 或 plan.list 取得 inbox_entry_id。",
             )
+        records = findings_store.query(inbox_entry_id=entry_id, status="open")
+        offset = int(parameters.get("offset") or 0)
+        limit = int(parameters.get("limit") or ITEMS_MAX)
+        session = str(getattr(context, "session_ref", "") or "").strip()
+        request = (session, entry_id, getattr(document, "sha256", ""), tuple(sorted(parameters.get("topics") or ())),
+                   tuple(sorted(parameters.get("sections") or ())), offset) if session else None
+        state = tuple(sorted((str(record.get("finding_id") or ""), int(record.get("revision") or 0)) for record in records))
+        if request is not None:
+            with answered_lock:
+                last = answered.get(request)
+            if last is not None and last.findings == state and limit <= last.limit:
+                return _unchanged(entry_id, last)
         try:
             parsed = parse_inbox_document_cached(document)
         except Exception as error:  # noqa: BLE001 - an unreadable plan is a precondition, not a crash
@@ -746,7 +897,6 @@ def make_findings_pending_executor(
         wanted = set(parameters.get("topics") or GROUPS)
         rows = plan_text_rows(parsed)
         catalog = drawing_catalog(compiler_outputs_dir)
-        records = findings_store.query(inbox_entry_id=entry_id, status="open")
         findings = [_finding(record, catalog) for record in records]
         index = _resolve_index(context, bound_index)
         items: list[_Item] = []
@@ -820,9 +970,15 @@ def make_findings_pending_executor(
             )
         listed = sorted((item for item in items if not _recorded(item, findings)), key=_order)
         recorded = len(items) - len(listed)
-        offset = int(parameters.get("offset") or 0)
-        limit = int(parameters.get("limit") or ITEMS_MAX)
-        return _respond(entry_id, listed, recorded, len(records), checked, warnings, offset, limit)
+        envelope = _respond(entry_id, listed, recorded, len(records), checked, warnings, offset, limit)
+        if request is not None:
+            data = envelope.get("data") or {}
+            with answered_lock:
+                answered[request] = _Answered(state, limit, dict(data.get("counts") or {}), data.get("next_offset"))
+                answered.move_to_end(request)
+                while len(answered) > ANSWERED_MAX:
+                    answered.popitem(last=False)
+        return envelope
 
     execute_findings_pending.capability_id = PENDING_ID  # type: ignore[attr-defined]
     execute_findings_pending.enabled = True  # type: ignore[attr-defined]
