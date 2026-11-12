@@ -465,10 +465,12 @@ def _stairs(cards: Sequence[InstanceCard]) -> list[dict[str, Any]]:
                 out.append(_record("stair_flight_end", flight, hosts[0].component_id, True, f"{word} {level:+.3f} 落在{landing}上", end=which,
                                    support=hosts[0].family))
                 continue
-            gaps = sorted(((_ring_gap(edge, card.plan.footprint()), abs(card.top.value_m - level), card) for card in near), key=lambda item: (item[0], item[1]))
+            gaps = sorted(((_ring_gap(edge, card.plan.footprint()), abs(card.top.value_m - level), card) for card in near),
+                          key=lambda item: (item[1] > ELEVATION_TOL_M, item[0], item[1]))
             if gaps:
                 gap, dz, card = gaps[0]
-                detail = f"{word} {level:+.3f} 没有同标高的平台或楼面；最近 {card.family} 顶 {card.top.value_m:+.3f}，平面距 {gap:.0f} mm，高差 {dz * 1000:.0f} mm"
+                lead = "同标高的平台或楼面没接上" if dz <= ELEVATION_TOL_M else "没有同标高的平台或楼面"
+                detail = f"{word} {level:+.3f} {lead}；最近 {card.family} 顶 {card.top.value_m:+.3f}，平面距 {gap:.0f} mm，高差 {dz * 1000:.0f} mm"
                 target = card.component_id
             else:
                 detail, target = f"{word} {level:+.3f} 在 {NEAREST_MM / 1000:.0f} m 内没有平台或楼面", None

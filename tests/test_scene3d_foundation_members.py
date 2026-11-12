@@ -234,6 +234,16 @@ class StairTest(unittest.TestCase):
         self.assertEqual(plan["status"], "issue")
         self.assertIn("stair_flight_end_unsupported", codes(self.second))
 
+    def test_a_same_level_landing_short_of_the_end_is_named_before_one_overhead(self) -> None:
+        short = landing("short", box(3640, 1400, 4700, 2600), -0.4)
+        overhead = landing("over", box(3240, 1400, 4700, 2600), 3.0)
+        records = junctions.apply([self.base, self.first, self.landing, self.second, short, overhead], VERTICAL)
+        low = next(record for record in by_rule(records, "stair_flight_end")
+                   if record["component_id"] == self.second.component_id and record["end"] == "low")
+        self.assertEqual((low["status"], low["target"]), ("issue", short.component_id))
+        self.assertIn("同标高的平台或楼面没接上", low["detail"])
+        self.assertIn("平面距 400 mm，高差 0 mm", low["detail"])
+
     def test_chain_climbs_through_landings(self) -> None:
         records = junctions.apply([self.base, self.first, self.landing, self.landing2, self.second], VERTICAL)
         self.assertIn(self.landing2.component_id, self.second.relations["supported_by"])
