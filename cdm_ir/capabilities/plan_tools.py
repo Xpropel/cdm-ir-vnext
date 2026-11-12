@@ -17,6 +17,7 @@ from urllib.parse import quote
 from zipfile import BadZipFile, ZipFile
 
 from cdm_ir.capabilities.envelope import (
+    PLAN_DATA_PROPERTIES,
     empty_counts,
     empty_refs,
     host_rendered_bytes,
@@ -59,6 +60,7 @@ from cdm_ir.plan.inbox import (
     parse_inbox_document_cached,
 )
 from cdm_ir.plan.normalize import discipline_from_text, normalize_plan_text
+from cdm_ir.plan.reading_notes import NotedTopics, reading_notes
 from cdm_ir.plan.rules import PARAM_TYPES, canonicalize_param_type
 
 logger = logging.getLogger(__name__)
@@ -87,6 +89,17 @@ FIGURE_PAGE_LINES = 40  # lines one plan.read figure block carries; plan.search 
 TRANSCRIPT_PAGE_BYTES = 16_000
 TRANSCRIPT_HEADER_CHARS = 120
 ASSIST_NOT_WIRED = "assist_not_wired"
+PLAN_READ_DATA_PROPERTIES: dict[str, Any] = {
+    **PLAN_DATA_PROPERTIES,
+    "reading_notes": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": ["topic", "note"],
+            "properties": {"topic": {"type": "string"}, "note": {"type": "string"}},
+        },
+    },
+}
 _BODY_HIT_HINTS = (
     {"tool": "plan.read", "why": "按 section_path 读命中段的上下文"},
     {"tool": "plan.locate", "why": "为命中段落找图纸候选证据"},
@@ -145,12 +158,15 @@ def make_plan_read_executor(inbox: PlanInboxPort, *, image_reads: Any | None = N
 
     The page's pictures come as image blocks in ``data.images`` (§3.9). While
     plan.image_transcribe is on, each carries its stored transcript, labelled
-    图片转写·待核对; plan.read never calls a model."""
+    图片转写·待核对; plan.read never calls a model. A page whose paragraphs are in
+    a reading topic carries the topic's note in ``data.reading_notes``, once per
+    session (``cdm_ir.plan.reading_notes``)."""
+
+    noted = NotedTopics()
 
     def execute_plan_read(
         parameters: Mapping[str, Any], context: Any,
     ) -> dict[str, Any]:
-        del context
         allowed = {"inbox_entry_id", "offset", "limit", "section"}
         unknown = sorted(set(parameters) - allowed)
         if unknown:
@@ -218,6 +234,11 @@ def make_plan_read_executor(inbox: PlanInboxPort, *, image_reads: Any | None = N
             chunks.append(chunk)
         embedded_media_count = _embedded_media_count(document)
         trails = section_trails(parsed)
+        notes = reading_notes(
+            ((item.text, trails.get(item.section_path) or item.section_label or "") for item in page_rows),
+            session_ref=str(getattr(context, "session_ref", "") or "").strip(),
+            noted=noted,
+        )
         page_paths = list(dict.fromkeys(item.section_path for item in page_rows if item.section_path))
         counts = empty_counts(
             total=len(paragraphs),
@@ -273,6 +294,8 @@ def make_plan_read_executor(inbox: PlanInboxPort, *, image_reads: Any | None = N
             assist = images.assist_block()
             if assist is not None:
                 data["assist"] = assist
+            if notes:
+                data["reading_notes"] = notes
             summary = (
                 f"模型原文阅读：{document.original_name} 共 {len(paragraphs)} 个文本段，"
                 f"本轮返回 {len(chunks)} 个。{images.summary()}{_figures_summary(page_figures)}"

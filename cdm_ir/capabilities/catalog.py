@@ -40,7 +40,7 @@ from cdm_ir.capabilities.plan_documents_tools import (
     PLAN_LOCATE_INPUT,
     plan_documents_executors,
 )
-from cdm_ir.capabilities.plan_tools import CARD_LIMIT, PLAN_READ_LIMIT_MAX, plan_executors
+from cdm_ir.capabilities.plan_tools import CARD_LIMIT, PLAN_READ_DATA_PROPERTIES, PLAN_READ_LIMIT_MAX, plan_executors
 from cdm_ir.capabilities.plan_image_tools import plan_image_executors, plan_image_reads, plan_read_images_spec
 from cdm_ir.capabilities.requirement_plan_tools import executors as requirement_plan_executors
 from cdm_ir.capabilities.requirement_plan_tools import requirements_against_plan_spec
@@ -1257,6 +1257,7 @@ def _plan_query_spec(
     *,
     category: str = "ground_query",
     read_only: bool = True,
+    data_properties: Mapping[str, Any] = PLAN_DATA_PROPERTIES,
 ) -> CapabilitySpec:
     return CapabilitySpec(
         capability_id=capability_id,
@@ -1265,7 +1266,7 @@ def _plan_query_spec(
         discipline="common",
         purpose=purpose,
         input_schema=input_schema,
-        output_schema=envelope_output_schema(PLAN_DATA_PROPERTIES),
+        output_schema=envelope_output_schema(data_properties),
         scopes=ALL_SCOPE_FIELDS,
         prerequisites=(),
         consumes=("GroundFact",),
@@ -1318,6 +1319,7 @@ def _plan_read_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         "每页 limit 最多 50，超出按 50 返回",
         PLAN_READ_INPUT,
         policy,
+        data_properties=PLAN_READ_DATA_PROPERTIES,
     )
 
 
