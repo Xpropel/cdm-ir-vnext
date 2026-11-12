@@ -210,7 +210,12 @@ def extractor_id_of(record: Mapping[str, Any]) -> str | None:
 
 
 def candidates_basis(task: Any, candidates: Any) -> str:
-    """Digest of what the model is shown for ``candidates``: the key of items without a fingerprint."""
+    """Digest of what the model is shown for ``candidates``, with the fingerprints of the items
+    they ask for when the task names them: the key of items without a fingerprint, and what
+    tells a background job ran on these candidates (``AssistBackground.status``). An item's
+    fingerprint may cover inputs the model is not shown (what its answer is checked against),
+    so the same view with other fingerprints is other candidates: their stored proposals are
+    no longer the overlay's, and the job is not taken for their answer."""
 
     render = getattr(task, "render_candidates", None)
     view = render(candidates) if callable(render) else getattr(candidates, "view", candidates)
@@ -223,6 +228,9 @@ def candidates_basis(task: Any, candidates: Any) -> str:
         "view": plain(view),
         "refs": refs,
     }
+    items = sorted(expected_fingerprints(task, candidates))
+    if items:
+        material["items"] = items
     text = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr)
     return "basis:" + canonical_hash(text)[:32]
 

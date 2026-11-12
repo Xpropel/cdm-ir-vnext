@@ -165,9 +165,12 @@ class KeyedClauseTask(ClauseTask):
     task_id = "structure.test_keyed"
     prompt_version = "tk-test-1"
 
+    def fingerprint_of(self, text: str) -> str:
+        return clause_fingerprint(text)
+
     def expected_items(self, candidates):
         return [
-            ExpectedItem(f"i{index}", candidates.refs[row["id"]], clause_fingerprint(row["text"]))
+            ExpectedItem(f"i{index}", candidates.refs[row["id"]], self.fingerprint_of(row["text"]))
             for index, row in enumerate(candidates.view["clauses"], start=1)
         ]
 
@@ -183,13 +186,27 @@ class KeyedClauseTask(ClauseTask):
                 payload={"value_text": item["value_text"]},
                 evidence_refs=resolve_refs([item["id"]], candidates.refs) if row else (),
                 subject_ref=candidates.refs.get(item["id"]),
-                fingerprint=clause_fingerprint(row["text"]) if row else None,
+                fingerprint=self.fingerprint_of(row["text"]) if row else None,
             ))
         return results
 
 
 class KeyedClauseTaskV2(KeyedClauseTask):
     prompt_version = "tk-test-2"
+
+
+class HiddenInputClauseTask(KeyedClauseTask):
+    """Items also checked against an input the model is not shown (A1 checks its bindings
+    against the level table): ``inputs["checked_against"]`` enters the fingerprints, the
+    other inputs (a reader version, another frame's levels) enter nothing."""
+
+    task_id = "structure.test_hidden_input"
+
+    def __init__(self) -> None:
+        self.inputs = {"checked_against": "a", "reader_version": "readers/1", "elsewhere": "x"}
+
+    def fingerprint_of(self, text: str) -> str:
+        return clause_fingerprint(f"{text}|{self.inputs['checked_against']}")
 
 
 def evidence_ref(record: dict) -> str:
@@ -1573,6 +1590,38 @@ class UnitLifecycleTests(unittest.TestCase):
         harness.restart()
         self.assertEqual(harness.call(arguments)["data"]["runs"][0]["reason"], "answered_before")
         self.assertEqual(len(harness.provider.calls), 3)
+
+    def test_answered_means_the_overlay_shows_it(self) -> None:
+        """The job basis covers the fingerprints the overlay keeps proposals by: a change of an
+        input the items are checked against asks the unit again (from the LLM cache, the prompt
+        being the same) and the overlay shows the new proposal; a reader version or an input
+        the items do not depend on leaves both as they were."""
+
+        task = HiddenInputClauseTask()
+        registry = AssistRegistry()
+        registry.register(task, scope="project", builder=clause_builder)
+        harness = Harness(self, sheets=FakeSheets({"84194": [("5A1", "板厚120")]}), registry=registry, cache=True, wait_cap_s=5.0)
+        arguments = {"task": task.task_id}
+
+        def shown() -> int:
+            return len(harness.services.overlay().read(task.task_id, {}))
+
+        harness.call(arguments)
+        self.assertEqual((shown(), len(harness.provider.calls), len(harness.stream())), (1, 1, 1))
+        for label, change, asked in (
+            ("reader version", {"reader_version": "readers/2"}, False),
+            ("unrelated input", {"elsewhere": "y"}, False),
+            ("related input", {"checked_against": "b"}, True),
+            ("reader version again", {"reader_version": "readers/3"}, False),
+        ):
+            with self.subTest(label):
+                stored = len(harness.stream())
+                task.inputs.update(change)
+                again = harness.call(arguments)
+                self.assertEqual(again["data"]["runs"][0].get("reason") == "answered_before", not asked)
+                self.assertEqual(len(harness.stream()) - stored, 1 if asked else 0)
+                self.assertEqual(shown(), 1)
+        self.assertEqual(len(harness.provider.calls), 1)
 
     def test_a_reimport_that_changes_the_note_left_unanswered_asks_it_again(self) -> None:
         sheets = FakeSheets({"84200": [("1B0", "说明1：抗渗等级见总说明"), ("2B0", "说明2：抗渗等级P8")]})

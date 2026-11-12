@@ -18,6 +18,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from cdm_ir.capabilities.assist_support import candidates_basis
 from cdm_ir.disciplines.structure.extractors.readers import assist_tasks as at
 from cdm_ir.disciplines.structure.extractors.readers.slab_notes import read_slab_notes
 from cdm_ir.llm.assist import (
@@ -387,30 +388,54 @@ class LevelAliasInputTests(unittest.TestCase):
             self.assertNotIn(marker, text)
         self.assertTrue(all(ref.startswith("cad:") for ref in first.candidates.refs.values()))
 
-    def test_fingerprints_follow_the_level_table(self):
-        """A stored proposal goes stale when a level, its zones or nature, or the skeleton change."""
+    def test_fingerprints_follow_the_inputs_of_their_frame(self):
+        """A stored proposal goes stale when an input of its frame changes (a level, its zones or
+        nature, a placement, a sheet statement); not for the skeleton fingerprint alone (a reader
+        version, a re-import) or for another frame's inputs."""
 
         inputs = a1_inputs()
+        frame_of = {unit.item_id: mention.frame_id for mention in inputs.mentions for unit in mention.units}
 
         def prints(changed):
             job = a1_job(inputs=changed)
-            return [item.fingerprint for item in job.task.expected_items(job.candidates)]
+            return {item.item_id: item.fingerprint for item in job.task.expected_items(job.candidates)}
+
+        def basis(changed):
+            job = a1_job(inputs=changed)
+            return candidates_basis(job.task, job.candidates)
 
         def level(level_id, **change):
             levels = tuple(dataclasses.replace(lv, **change) if lv.level_id == level_id else lv for lv in inputs.levels)
             return dataclasses.replace(inputs, levels=levels)
 
         base = prints(inputs)
-        self.assertEqual(prints(dataclasses.replace(inputs)), base)
-        for label, changed in (
-            ("zones", level("lv:main:26.200", zone_ids=("zone:main:1-2/A-G",))),
-            ("value", level("lv:main:28.250", value_m=28.3)),
-            ("zone status", level("lv:main:7.700", zone_status="one")),
-            ("nature", level("lv:main:31.600:architectural", nature="structural")),
-            ("skeleton", dataclasses.replace(inputs, fingerprint="another skeleton")),
+        base_basis = basis(inputs)
+        self.assertEqual(set(base), set(frame_of))
+        self.assertEqual({frame_of[item] for item in base}, {"main", "annex:6D11D"})
+        main = {item for item in base if frame_of[item] == "main"}
+        annex_level = next(lv for lv in inputs.levels if lv.frame_id == "annex:6D11D")
+        statements = tuple(
+            dataclasses.replace(s, text=s.text + "。") if "3BD71" in s.handles else s for s in inputs.sheet_statements
+        )
+        first = next(p for p in inputs.placements if p.frame_id == "main" and p.label)
+        placements = tuple(dataclasses.replace(p, x_label="?") if p is first else p for p in inputs.placements)
+        for label, changed, stale in (
+            ("same inputs", dataclasses.replace(inputs), set()),
+            ("skeleton fingerprint", dataclasses.replace(inputs, fingerprint="another skeleton"), set()),
+            ("zones", level("lv:main:26.200", zone_ids=("zone:main:1-2/A-G",)), main),
+            ("value", level("lv:main:28.250", value_m=28.3), main),
+            ("zone status", level("lv:main:7.700", zone_status="one"), main),
+            ("nature", level("lv:main:31.600", nature="architectural"), main),
+            ("sheet statement", dataclasses.replace(inputs, sheet_statements=statements), main),
+            ("placement", dataclasses.replace(inputs, placements=placements), main),
+            ("annex level", level(annex_level.level_id, value_m=annex_level.value_m + 0.1), set(base) - main),
         ):
             with self.subTest(label):
-                self.assertTrue(all(new != old for new, old in zip(prints(changed), base, strict=True)))
+                after = prints(changed)
+                self.assertEqual(set(after), set(base))
+                self.assertEqual({item for item in base if after[item] != base[item]}, stale)
+                # the background's job basis moves with them: answered exactly while the overlay shows it
+                self.assertEqual(basis(changed) != base_basis, bool(stale))
 
     def test_injected_inputs_replace_the_skeleton(self):
         inputs = a1_inputs()

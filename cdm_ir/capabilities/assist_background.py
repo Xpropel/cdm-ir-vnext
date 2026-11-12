@@ -7,7 +7,9 @@ built from the current inputs. ``AssistBackground`` (``AssistServices.background
 - ``status(unit)``: ``active`` while a job for its key is queued or running here;
   ``elsewhere`` while another process of the project runs it (its key lock is held:
   nothing is submitted meanwhile). Otherwise, by its last job on the same candidates
-  (``basis``): ``answered`` when that completed; when it spent requests and still ended
+  (``basis``: the view and, for a task naming items, their fingerprints, so a job counts
+  only for the fingerprints the overlay finds fresh): ``answered`` when that completed;
+  when it spent requests and still ended
   partial or failed, ``answered`` (partial, proposals stored) or ``cooling`` (nothing
   stored) for ``FAILURE_COOLDOWN_S``, then ``new``; ``new`` at once when it was
   interrupted or failed before sending anything (switched off, no provider). Without

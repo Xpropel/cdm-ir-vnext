@@ -1171,27 +1171,15 @@ def level_alias_candidates(inputs: LevelAliasInputs) -> AssistCandidates | None:
         ],
         "mentions": view_mentions,
     }
-    # Staleness keys: a unit's verdict depends on the level table, the column plans and
-    # placements (rows), the sheet notes and floor views (titles) and the skeleton.
-    level_table = _digest([
-        (
-            level.level_id, level.value_m, level.nature, level.role, level.zone_ids, level.zone_status,
-            [(said.drawing_id, said.text, said.value_m, said.nature, said.zone_ids) for said in level.said],
-        )
-        for level in levels
-    ])
-    layout = _digest([
-        [
-            (placement.frame_id, placement.mark_key, placement.drawing_id, placement.view_key, placement.label,
-             _rounded(placement.x_mm), _rounded(placement.y_mm))
-            for placement in inputs.placements
-        ],
-        [(plan.drawing_id, plan.view_key, plan.lower_m, plan.upper_m, plan.zone_ids) for plan in inputs.column_plans],
-        [(item.drawing_id, item.text, item.value_m, item.nature, item.zone_ids) for item in inputs.sheet_statements],
-        [(view.drawing_id, view.view_key, view.view_type, view.value_m, view.zone_ids) for view in inputs.floor_views],
-    ])
+    frame_inputs = {frame_id: _frame_inputs(inputs, frame_id) for frame_id in used_frames}
     fingerprints = {
-        unit.item_id: _digest([unit.item_id, unit.written, mention.name, mention.end, level_table, layout, inputs.fingerprint])
+        unit.item_id: _digest([
+            (unit.item_id, unit.kind, unit.drawing_id, unit.view_key, unit.handles, unit.written, unit.mark_key,
+             unit.other_end_m, unit.zone_id),
+            (mention.name, mention.name_key, mention.frame_id, mention.kind, mention.end, mention.view_type,
+             mention.title, mention.other_end_m, mention.exact_name_values),
+            frame_inputs[mention.frame_id],
+        ])
         for mention in mention_alias.values()
         for unit in mention.units
     }
@@ -1210,6 +1198,54 @@ def level_alias_candidates(inputs: LevelAliasInputs) -> AssistCandidates | None:
         refs=frozenset(refs.by_ref),
     )
     return AssistCandidates(view=view, refs=refs.table(), context={_A1: context})
+
+
+def _frame_inputs(inputs: LevelAliasInputs, frame_id: str) -> str:
+    """Digest of what the verdict of a unit on ``frame_id`` is checked against: the frame's
+    axes and zones, its levels with what states them, its column plans and mark placements
+    (rows), and the sheet notes and floor views (titles) on its zones. Staleness key of the
+    unit with its mention: never the skeleton's own fingerprint, which a reader version or
+    an import changes while all of these stay as they were, nor another frame's inputs."""
+
+    zones = [zone for zone in inputs.zones if zone.frame_id == frame_id]
+    own = {zone.zone_id for zone in zones}
+    return _digest([
+        [
+            (frame.name, frame.x_labels, frame.y_labels, [_rounded(coord) for coord in frame.x_coords_mm],
+             [_rounded(coord) for coord in frame.y_coords_mm])
+            for frame in inputs.frames if frame.frame_id == frame_id
+        ],
+        [(zone.zone_id, zone.x_range, zone.y_range) for zone in zones],
+        [
+            (
+                level.level_id, level.value_m, level.nature, level.role, level.zone_ids, level.zone_status,
+                level.value_range_m, level.names,
+                [
+                    (said.drawing_id, said.formal_number, said.source_kind, said.text, said.handles, said.value_m,
+                     said.nature, said.zone_ids)
+                    for said in level.said
+                ],
+            )
+            for level in inputs.levels if level.frame_id == frame_id
+        ],
+        [
+            (placement.mark_key, placement.drawing_id, placement.view_key, placement.label,
+             _rounded(placement.x_mm), _rounded(placement.y_mm))
+            for placement in inputs.placements if placement.frame_id == frame_id
+        ],
+        [
+            (plan.drawing_id, plan.view_key, plan.title, plan.title_handles, plan.lower_m, plan.upper_m, plan.zone_ids)
+            for plan in inputs.column_plans if plan.frame_id == frame_id
+        ],
+        [
+            (item.drawing_id, item.text, item.handles, item.value_m, item.nature, item.zone_ids)
+            for item in inputs.sheet_statements if own.intersection(item.zone_ids)
+        ],
+        [
+            (view.drawing_id, view.view_key, view.view_type, view.value_m, view.zone_ids)
+            for view in inputs.floor_views if own.intersection(view.zone_ids)
+        ],
+    ])
 
 
 def _rounded(value: float | None) -> float | None:
@@ -2285,15 +2321,23 @@ def note_clause_candidates(
         for handle in clause.handles:
             refs.add(_cad(drawing_id, handle))
         view = by_key[clause.view_key]
+        title = view.title.text if view.title is not None else None
+        axes = _view_axes(view)
+        # Staleness key: what the clause's parts are checked against (the pieces the reader
+        # left, the title, axes and plan labels of its view), not only its text.
+        fingerprint = _digest([
+            drawing_id, clause.view_key, clause.text, clause.handles, clause.pieces, clause.reader_reason, title,
+            sorted(axes.items()), [(label.text, label.handles) for label in labels[clause.view_key]],
+        ])
         contexts[alias] = _ClauseContext(
             clause=clause,
             drawing_id=drawing_id,
             formal_number=formal_number,
-            view_title=view.title.text if view.title is not None else None,
-            axes=_view_axes(view),
+            view_title=title,
+            axes=axes,
             labels=labels[clause.view_key],
             subject_ref=_cad(drawing_id, clause.handles[0]) if clause.handles else _cad(drawing_id, "0"),
-            fingerprint=_digest([drawing_id, clause.view_key, clause.text, clause.handles]),
+            fingerprint=fingerprint,
         )
         clause_rows.append({"id": alias, "view": view_alias[clause.view_key], "text": clause.text})
     view = {"sheet": formal_number, "views": view_rows, "clauses": clause_rows}
