@@ -91,7 +91,7 @@ sheet is never returned. Sheets are cached by the port's ``cache_token`` (the
 entity file, ``index.json`` and the sheet's own context row): at most 8 are kept alive,
 and a sheet someone still holds is handed out again for an unchanged token instead of
 being rebuilt. ``clear_sheet_cache()`` forgets every sheet and everything derived from
-them, also on sheets still held elsewhere. ``READER_VERSION`` (``"readers/4"``) names
+them, also on sheets still held elsewhere. ``READER_VERSION`` (``"readers/5"``) names
 the readers' output; any change to what they return bumps it (it keys the sheet cache
 and goes into the revision hash of facts built on them).
 ``SheetSource`` is the port protocol (``drawing_ids``, ``resolve_drawing_id``,

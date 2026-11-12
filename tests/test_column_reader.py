@@ -489,7 +489,7 @@ class InPlaceSectionTests(unittest.TestCase):
         enlarged = next(i for i in self.reading.instances if i.outline.anchor == self.made["enlarged"])
         self.assertEqual(enlarged.mark.state, "bound_leader")
         self.assertEqual(enlarged.section.status, "detail_scale_outline")
-        self.assertIsNone(enlarged.section.b_mm)
+        self.assertEqual((enlarged.section.b_mm, enlarged.section.h_mm, enlarged.placement), (500.0, 700.0, None))
         self.assertAlmostEqual(enlarged.section.detail_ratio, 50.0)
         self.assertEqual(enlarged.section.detail_scale, 50)
         self.assertEqual(enlarged.section.reasons,
@@ -787,15 +787,51 @@ class SectionRuleTests(unittest.TestCase):
         self.assertEqual((with_bars.section.status, with_bars.section.detail_scale), ("detail_scale_outline", 50))
         self.assertIn("detail_content:reinforcement_drawn_inside", with_bars.section.reasons)
         self.assertEqual((binding.section_agreement, binding.confidence_class), (NOT_COMPARED, "medium"))
-        # an enlarged drawing gives no millimetres: no footprint for runs, no offset from the axes
+        # an enlarged drawing states its section and, drawn about the axes through it, its place;
+        # its outline measures nothing: no footprint for runs
         self.assertIsNone(footprint_mm(with_bars))
+        self.assertEqual((with_bars.section.b_mm, with_bars.section.h_mm, with_bars.placement), (600.0, 600.0, (200.0, 300.0)))
         grid = with_bars.grid
         self.assertEqual((grid.status, grid.label, grid.offset_mm, grid.reasons),
-                         ("located", "1/A", None, ("outline_drawn_at_detail_scale",)))
+                         ("located", "1/A", (0.0, 0.0), ("detail_outline_placed_about_its_axes",)))
         self.assertEqual(footprint_mm(plain), (-600.0, -600.0, 600.0, 600.0))
         with_sides, _ = self.section_probe(outline, ("KZ-1", "600x600", *self.ANNOTATION),
                                            extra=lambda rows: {"side": rows.text("3%%13222", 196.0, 306.5, H, "COLU-YW")})
         self.assertIn("detail_content:side_bar_texts_beside", with_sides.section.reasons)
+
+    def test_an_enlarged_drawing_places_its_column_about_its_axes(self) -> None:
+        """截面注写 原位放大: the outline repeats the annotation at 1:50 on this 1:100 plan, enlarged
+        about the axes through it, so its centre's offset from them is drawn twice as far."""
+
+        def inside(outline):
+            return lambda rows: {"bar": rows.circle(outline[0] + 2.0, outline[1] + 2.0, 0.4, "REIN-D")}
+
+        cases = (
+            # 600x600 standing 150 right of axis 1 and 100 below axis A: drawn 3 and 2 units off
+            ("offset", (197.0, 292.0, 209.0, 304.0), "600x600", (600.0, 600.0), (201.5, 299.0), (150.0, -100.0)),
+            # 500x700 drawn with h along x: the section keeps the outline's orientation
+            ("turned", (193.0, 295.0, 207.0, 305.0), "500x700", (700.0, 500.0), (200.0, 300.0), (0.0, 0.0)),
+        )
+        for label, outline, text, sides, placed, offset in cases:
+            with self.subTest(label):
+                column, binding = self.section_probe(outline, ("KZ-1", text, *self.ANNOTATION), extra=inside(outline))
+                self.assertEqual((column.section.status, column.section.detail_scale), ("detail_scale_outline", 50))
+                self.assertEqual((column.section.b_mm, column.section.h_mm), sides)
+                self.assertEqual(column.placement, placed)
+                self.assertEqual(column.center, placed)
+                self.assertEqual((column.grid.status, column.grid.label, column.grid.offset_mm), ("located", "1/A", offset))
+                self.assertIn("detail_outline_placed_about_its_axes", column.grid.reasons)
+                self.assertIsNone(footprint_mm(column))
+                self.assertEqual(binding.section_agreement, NOT_COMPARED)
+        self.assertIn("annotation_b_h_swapped", column.section.reasons)
+        # no vertical axis crosses it: the column cannot be placed and keeps no offset
+        outline = (224.0, 294.0, 236.0, 306.0)
+        column, _ = self.section_probe(outline, ("KZ-1", "600x600", *self.ANNOTATION), extra=inside(outline))
+        self.assertEqual((column.section.status, column.section.b_mm, column.placement), ("detail_scale_outline", 600.0, None))
+        self.assertEqual(column.center, column.outline.center)
+        self.assertIsNone(column.grid.offset_mm)
+        self.assertEqual([reason for reason in column.grid.reasons if reason.startswith(("detail_outline", "outline_drawn"))],
+                         ["detail_outline_no_vertical_axis_through_it", "outline_drawn_at_detail_scale"])
 
     def test_detail_scale_on_a_model_space_plan(self) -> None:
         def build(rows):

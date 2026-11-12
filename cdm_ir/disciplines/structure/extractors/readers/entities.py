@@ -32,7 +32,7 @@ from cdm_ir.reading.cad_escapes import GRADE_CANON, GRADE_ESCAPE_RE
 Box = tuple[float, float, float, float]
 Point = tuple[float, float]
 
-READER_VERSION = "readers/4"
+READER_VERSION = "readers/5"
 """Version of everything the readers return. Any change to reader output (sheets, views, notes, unit factors,
 levels, marks) must bump it: it keys the sheet cache and goes into the revision hash of every fact built on it."""
 REBAR_SYMBOL_CODES = frozenset(range(130, 140))

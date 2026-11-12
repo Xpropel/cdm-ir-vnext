@@ -47,7 +47,9 @@ Steps
    no instances: its outlines are base drawing (slab and beam plans, 07/33's YBZ plan),
    and ``reasons`` says why.
 4. Section: outline size × the view's proven unit factor. The outline is an enlarged
-   section drawing (截面注写, 33/33; no millimetres here) only when all of these hold:
+   section drawing (截面注写, 33/33; its section is the annotation's, oriented like the
+   outline, and its column stands where the drawing, enlarged about the axes crossing it,
+   puts it at the plan factor: ``_in_place``) only when all of these hold:
    its own in-place annotation reads a section that does not fit it at the plan factor,
    straight or turned 90°; both sides give the same text ÷ outline ratio (within 0.5 %),
    straight or with b and h swapped; the ratio is at most 0.7 × the plan factor and is a
@@ -58,7 +60,7 @@ Steps
    drawing content is missing, the reasons add ``detail_scale_1:<n>_fits_without_detail_content``.
 5. Grid: nearest labelled axis of each orientation in the view itself, no farther than
    the largest labelled bay of that orientation (100 paper mm with a single labelled
-   axis); signed offset of the outline centre (``x`` from the vertical axis, ``y`` from
+   axis); signed offset of the column centre (``x`` from the vertical axis, ``y`` from
    the horizontal one). Unlabelled axes give no offset.
 6. Level range: the view title's (``SubView.level_range``), named ends kept symbolic.
 7. Notes containing ``此柱`` bind through their leaders (at most 6 pieces and 60 note text
@@ -998,8 +1000,9 @@ class SectionSize:
 
     ``status``: ``measured`` (outline × proven unit factor), ``unit_unresolved`` (no mm),
     ``detail_scale_outline`` (an enlarged in-place section drawing, module docstring
-    step 4; ``detail_ratio`` is its annotation ÷ outline and ``detail_scale`` the detail
-    scale denominator it matches, neither used as a measurement) or ``size_out_of_range``
+    step 4: ``b_mm`` / ``h_mm`` / ``diameter_mm`` are its annotation's, the outline repeating
+    them at ``detail_ratio`` mm per unit, the detail scale ``detail_scale``; never compared
+    with a schedule as a measurement) or ``size_out_of_range``
     (an outline above the size range kept for its label, which then did not bind it as
     an enlarged drawing; module docstring step 1). Circles fill ``diameter_mm``.
     """
@@ -1047,7 +1050,7 @@ class GridPosition:
     ``partial`` (only one orientation), ``off_grid`` (labelled axes exist but none is
     within reach), ``axes_unlabeled`` (axis lines without labels; no axis is chosen) or
     ``no_axes``. Reach is the largest labelled bay of that orientation, or
-    ``GRID_REACH_PAPER_MM`` with a single labelled axis. ``offset_units`` is the outline
+    ``GRID_REACH_PAPER_MM`` with a single labelled axis. ``offset_units`` is the column
     centre minus the axis coordinate, None for an orientation without an axis;
     ``offset_mm`` only with a measurable scale (``reasons`` says why not).
     """
@@ -1140,10 +1143,13 @@ class ColumnInstance:
     inline: InlineAnnotation | None = None
     notes: tuple[ColumnNote, ...] = ()
     flags: tuple[str, ...] = ()
+    placement: Point | None = None
 
     @property
     def center(self) -> Point:
-        return self.outline.center
+        """The column's centre: the outline's, or where an enlarged in-place drawing places it."""
+
+        return self.placement if self.placement is not None else self.outline.center
 
     @property
     def anchor(self) -> str:
@@ -1804,6 +1810,9 @@ def _detail_content(view: SubView, outline: Outline, side_bars: Sequence[RebarSp
 
 def _enlarged(width: float, height: float, section: SectionSpec, ratio: float, scale: int,
               swapped: bool, content: Sequence[str]) -> tuple[SectionSize, tuple[str, ...]]:
+    """The section an enlarged drawing states: its annotation, whose sides the outline
+    repeats at one detail scale (b along the drawing's x unless swapped)."""
+
     reasons: tuple[str, ...] = (
         "outline_drawn_at_detail_scale", f"detail_scale_1:{scale}", *(f"detail_content:{item}" for item in content),
     )
@@ -1811,12 +1820,46 @@ def _enlarged(width: float, height: float, section: SectionSpec, ratio: float, s
     if swapped:
         reasons += ("annotation_b_h_swapped",)
         flags += ("enlarged_section_rotated",)
+    if section.shape == "circle":
+        sizes: dict[str, float | None] = {"diameter_mm": section.diameter_mm}
+    else:
+        sizes = {"b_mm": section.h_mm, "h_mm": section.b_mm} if swapped else {"b_mm": section.b_mm, "h_mm": section.h_mm}
     return SectionSize(
-        status="detail_scale_outline", width_units=width, height_units=height,
+        status="detail_scale_outline", width_units=width, height_units=height, **sizes,
         mm_per_unit=None, basis=("inline_section_text_over_outline",),
         handles=(section.handle,) if section.handle else (),
         reasons=reasons, detail_ratio=round(ratio, 6), detail_scale=scale,
     ), flags
+
+
+def _in_place(view: SubView, outline: Outline, section: SectionSize, unit: UnitFactor) -> tuple[Point | None, tuple[str, ...]]:
+    """Where the column of an enlarged in-place drawing stands (截面注写 原位放大).
+
+    The drawing is enlarged about the axes through the column, so the outline centre's
+    offset from each of them is drawn at the detail scale: the column centre is that axis
+    plus the offset × detail ratio ÷ plan factor. The axis of an orientation is a view axis,
+    labelled or not, crossing the outline (the nearest to its centre when several); without
+    one of each orientation the column cannot be placed and keeps the drawn centre."""
+
+    if section.status != "detail_scale_outline" or not unit.proven or not section.detail_ratio:
+        return None, ()
+    shrink = section.detail_ratio / float(unit.mm_per_unit)
+    x0, y0, x1, y1 = outline.bbox
+    placed: list[float] = []
+    for orientation, value, (low, high), (across_low, across_high) in (
+        ("vertical", outline.center[0], (x0, x1), (y0, y1)),
+        ("horizontal", outline.center[1], (y0, y1), (x0, x1)),
+    ):
+        crossing = [
+            axis.coord for axis in view.axes
+            if axis.orientation == orientation and low <= axis.coord <= high
+            and min(axis.extent) <= across_high and max(axis.extent) >= across_low
+        ]
+        if not crossing:
+            return None, (f"detail_outline_no_{orientation}_axis_through_it",)
+        anchor = min(crossing, key=lambda coord: (abs(value - coord), coord))
+        placed.append(anchor + (value - anchor) * shrink)
+    return (placed[0], placed[1]), ("detail_outline_placed_about_its_axes",)
 
 
 def _section(
@@ -1899,11 +1942,16 @@ def _grid(
     unit: UnitFactor,
     section: SectionSize,
     paper_scale: float = 1.0,
+    placement: tuple[str, ...] = (),
 ) -> GridPosition:
+    """``center`` is the column's: an enlarged drawing's placed centre (``placement`` its
+    reasons, ``_in_place``), which has offsets in millimetres; unplaced, it has none."""
+
     if not view.axes:
         return GridPosition(status="no_axes", reasons=("view_has_no_axes",))
     chosen: dict[str, Axis | None] = {}
-    reasons: list[str] = []
+    reasons: list[str] = list(placement)
+    placed = "detail_outline_placed_about_its_axes" in placement
     labelled_any = False
     for orientation, value in (("vertical", center[0]), ("horizontal", center[1])):
         labelled = [
@@ -1932,7 +1980,7 @@ def _grid(
     else:
         status = "partial"
     offset_mm: tuple[float | None, float | None] | None = None
-    if section.status == "detail_scale_outline":
+    if section.status == "detail_scale_outline" and not placed:
         reasons.append("outline_drawn_at_detail_scale")
     elif section.status == "size_out_of_range":
         reasons.append("outline_size_out_of_range")
@@ -2168,13 +2216,14 @@ def read_column_plan(
             extra.append("outline_from_line_loop")
         if view.level_range is None:
             extra.append("elevation_range_unparsed")
+        placement, placed_why = _in_place(view, outline, section, factor)
         instances.append(ColumnInstance(
             drawing_id=sheet.drawing_id, formal_number=sheet.formal_number, drawing_title=sheet.title,
             view_key=view.key, view_title=title, view_title_handles=title_handles,
             outline=outline, mark=binding, section=section, unit=factor,
-            grid=_grid(view, outline.center, factor, section, scale),
+            grid=_grid(view, placement or outline.center, factor, section, scale, placed_why),
             elevation_range=view.level_range, inline=inline,
-            notes=tuple(notes.get(position, ())), flags=tuple(extra),
+            notes=tuple(notes.get(position, ())), flags=tuple(extra), placement=placement,
         ))
     reasons: tuple[str, ...] = ()
     if not instances:
