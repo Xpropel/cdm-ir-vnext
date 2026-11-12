@@ -456,6 +456,7 @@ def make_section_index_executor(intake_port: Any):
             "items": pager["items"],
             "reason_counts": reconciled["reason_counts"],
             "discipline_counts": reconciled["discipline_counts"],
+            "excluded_counts": reconciled["excluded_counts"],
             "unit": "mm",
         }
         if "next_page" in pager:
@@ -823,6 +824,9 @@ def reconcile_section_index(port: Any, *, drawing_id: str = "") -> dict[str, Any
             item for item in bubbles
             if str(item.get("drawing_number") or item.get("drawing_id") or "") == drawing_id
         ]
+    axis_circles = _axis_label_circles(port, bubbles)
+    excluded = Counter("axis_label_circle" for bubble in bubbles if _bubble_place(bubble) in axis_circles)
+    bubbles = [bubble for bubble in bubbles if _bubble_place(bubble) not in axis_circles]
     links: list[dict[str, Any]] = []
     reasons: Counter[str] = Counter()
     discipline_counts: dict[str, dict[str, int]] = {}
@@ -849,7 +853,58 @@ def reconcile_section_index(port: Any, *, drawing_id: str = "") -> dict[str, Any
         "unbound_count": unbound,
         "reason_counts": dict(sorted(reasons.items())),
         "discipline_counts": discipline_counts,
+        "excluded_counts": dict(sorted(excluded.items())),
     }
+
+
+AXIS_LABEL_ROLES = frozenset({"axis", "axis_annotation"})
+
+
+def _bubble_place(bubble: Mapping[str, Any]) -> tuple[str, str]:
+    drawing = str(bubble.get("drawing_number") or bubble.get("drawing_id") or "").strip()
+    return drawing, str(handle_from_ref(bubble.get("source_record_id")) or "").upper()
+
+
+def _axis_label_circles(port: Any, bubbles: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
+    """Bubbles that are axis-number circles, read from the sheet itself: the circle is on an axis
+    layer, or its mark is an axis label drawn at the circle's place (a double axis circle such as
+    ``2`` over ``10`` on one axis line). Without a compiler root nothing is excluded."""
+
+    root = getattr(port, "root", None)
+    if root is None or not bubbles:
+        return set()
+    from cdm_ir.capabilities.sheet_entities import CompilerSheetEntityPort
+    from cdm_ir.disciplines.structure.extractors.readers import SheetNotFound, load_sheet, split_subviews
+
+    sheets = CompilerSheetEntityPort(root)
+    found: set[tuple[str, str]] = set()
+    by_drawing: dict[str, list[Mapping[str, Any]]] = {}
+    for bubble in bubbles:
+        by_drawing.setdefault(_bubble_place(bubble)[0], []).append(bubble)
+    for drawing, items in by_drawing.items():
+        try:
+            sheet = load_sheet(sheets, drawing)
+        except SheetNotFound:
+            continue
+        axes = [axis for view in split_subviews(sheet) for axis in view.axes if axis.label]
+        for bubble in items:
+            key = _bubble_place(bubble)
+            entity = sheet.entity(key[1])
+            if entity is None:
+                continue
+            if entity.role in AXIS_LABEL_ROLES:
+                found.add(key)
+                continue
+            if entity.kind != "circle" or entity.radius is None:
+                continue
+            center, mark = entity.center, str(bubble.get("mark") or "").strip()
+            if any(
+                axis.label == mark
+                and abs((center[0] if axis.orientation == "vertical" else center[1]) - axis.coord) <= entity.radius
+                for axis in axes
+            ):
+                found.add(key)
+    return found
 
 
 def _reconcile_one(

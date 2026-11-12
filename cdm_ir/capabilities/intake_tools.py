@@ -942,6 +942,7 @@ def make_title_block_extractor_executor(intake_port: IntakeCatalogPort | None = 
                 "sheet_name": title,
                 "discipline": discipline,
                 "scale": scale,
+                "frame_scale_factor": header.get("scale_factor"),
                 "field_source": field_source,
             }
             if field_refs:
@@ -1297,10 +1298,7 @@ def _merge_title_fields(
         )
     if not drawing_number:
         drawing_number = str(header.get("drawing_number") or "").strip() or None
-    if scale is None and header.get("scale_factor") is not None:
-        scale = str(header.get("scale_factor")).strip() or None
-        if field_source != "ladder_recovered":
-            field_source = "sheet_package"
+    # header.scale_factor is the frame's insertion factor, not a scale the title block states
     if not title:
         title = str(context_row.get("original_title") or "").strip()
         if title:
