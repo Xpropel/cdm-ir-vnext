@@ -5,9 +5,10 @@ by an open finding drops out; one a finding records only in part (one of two dif
 member's parameters, one of two drawing notes) or only quotes as background stays, with the finding next to
 it when it points at the same place; the same matter under another handle is recorded; a withdrawn finding
 records nothing; items left to a reader come after the urged ones; anchors pass the record tool's quote
-check; topics, paging, the response budget and input checks; the same call in one session answered as
-before until the findings change; the matching rule (object, then attribute and value) field by field; and
-the registration in catalog, constitution, DSH, renderer and the review flow.
+check; one requirement stated on several drawings is one item whose key holds across drawing batches;
+topics, paging, the response budget and input checks; the same call in one session answered as before
+until the findings change; the matching rule (object, then attribute and value) field by field; and the
+registration in catalog, constitution, DSH, renderer and the review flow.
 
 Run::
     python -m unittest tests.test_findings_pending -v
@@ -32,18 +33,23 @@ from cdm_ir.capabilities.column_slab_tools import SLAB_INSTANCE_KIND
 from cdm_ir.capabilities.envelope import host_rendered_bytes
 from cdm_ir.capabilities.findings_pending_tools import (
     GROUPS,
+    OVERVIEW_ID,
     PENDING_ID,
     _Finding,
     _finding,
     _Item,
     _objects,
+    _one_place,
+    _reach,
     _recorded,
+    _scan_items,
     _Terms,
     _terms,
     _titled,
     make_findings_pending_executor,
 )
 from cdm_ir.capabilities.review_findings_tools import find_quote, plan_text_rows
+from cdm_ir.plan.consistency import KIND_MATERIAL
 from cdm_ir.disciplines.structure.extractors.contracts import make_candidate, make_source, make_subject
 from cdm_ir.kernel import RecordScope
 from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox, parse_inbox_document_cached
@@ -205,13 +211,14 @@ class FindingsPendingTests(unittest.TestCase):
             prepared.append({**record, "plan_anchor": {**record["plan_anchor"], "paragraph_id": found[0].paragraph_id}})
         self.store.append(prepared)
 
-    def run_tool(self, parameters: dict | None = None, *, store=None, records=None, data: bytes | None = None) -> dict:
+    def run_tool(self, parameters: dict | None = None, *, store=None, records=None, data: bytes | None = None,
+                 session: str = "s") -> dict:
         execute = make_findings_pending_executor(
             findings_store=self.store if store is None else store,
             plan_inbox=MemoryPlanInbox([inbox_document(data or plan_docx(*PLAN))]),
             bound_index=GroundRows(GROUND if records is None else records), image_reads=Reads(),
         )
-        context = SimpleNamespace(scope=SCOPE, index=None, session_ref="s", action=None)
+        context = SimpleNamespace(scope=SCOPE, index=None, session_ref=session, action=None)
         arguments = {"inbox_entry_id": ENTRY_ID, **NAMED, **(parameters or {})}
         return execute({key: value for key, value in arguments.items() if value is not None}, context)
 
@@ -294,6 +301,43 @@ class FindingsPendingTests(unittest.TestCase):
         self.assertNotIn("FB1·板厚", found)
         self.assertIn("FB1·混凝土强度等级", found)  # recorded only in part
         self.assertEqual(found["FB1·混凝土强度等级"]["category"], "missing_in_plan")
+
+    def test_one_requirement_on_several_drawings_is_one_item(self) -> None:
+        notes = [note(5, "迎水面钢筋保护层厚度不应小于50mm。"), note(6, "地下室外墙迎水面钢筋保护层厚度不应小于50mm。", "D2"),
+                 note(7, "底板、外墙迎水面钢筋保护层厚度不应小于50mm。", "D3")]
+        every = {"drawing_ids": ["D1", "D2", "D3"]}
+        [merged] = [item for ref, item in self.listed(self.run_tool(every, records=notes)).items() if ref.startswith("concrete_cover")]
+        self.assertEqual(merged["ref"], "concrete_cover 第 1、2、3 项")
+        self.assertIn("3 张图写同一要求", merged["what"])
+        self.assertEqual([entry["drawing_id"] for entry in merged["evidence"]], ["01/20", "02/20", "03/20"])
+        self.record(finding(1, "地下室外墙迎水面保护层50mm未写", "图纸要求地下室外墙迎水面钢筋保护层50mm，方案未写。",
+                            category="missing_in_plan"))
+        self.assertIn(merged["ref"], self.listed(self.run_tool(every, records=notes)))  # one drawing's member only
+        self.record(finding(2, "迎水面钢筋保护层50mm方案未写", "图纸要求迎水面钢筋保护层不小于50mm，方案未写。",
+                            category="missing_in_plan"))
+        self.assertNotIn(merged["ref"], self.listed(self.run_tool(every, records=notes)))  # the requirement itself
+
+    def test_one_requirement_on_several_drawings_is_recorded_on_a_place_of_each(self) -> None:
+        notes = [note(5, "迎水面钢筋保护层厚度不应小于50mm。"), note(6, "地下室外墙迎水面钢筋保护层厚度不应小于50mm。", "D2"),
+                 note(7, "底板、外墙迎水面钢筋保护层厚度不应小于50mm。", "D3")]
+        every = {"drawing_ids": ["D1", "D2", "D3"]}
+        self.record(finding(1, "地下室外墙与底板迎水面保护层50mm未写", "方案未写。", category="missing_in_plan"))
+        self.assertEqual([ref for ref in self.listed(self.run_tool(every, records=notes)) if ref.startswith("concrete_cover")], [])
+
+    def test_a_key_follows_its_requirement_across_drawing_batches(self) -> None:
+        notes = [note(5, "迎水面钢筋保护层厚度不应小于50mm。"), note(6, "地下室外墙迎水面钢筋保护层厚度不应小于50mm。", "D2"),
+                 note(7, "底板、外墙迎水面钢筋保护层厚度不应小于50mm。", "D3")]
+        keys = []
+        for batch in (["D1"], ["D2", "D3"], ["D1", "D2", "D3"]):
+            found = self.listed(self.run_tool({"drawing_ids": batch}, records=notes, session=self.id()))
+            keys += [(item["ref"], item["key"]) for ref, item in found.items() if ref.startswith("concrete_cover")]
+        self.assertEqual([ref for ref, _key in keys], ["concrete_cover 第 1 项", "concrete_cover 第 1、2 项", "concrete_cover 第 1、2、3 项"])
+        self.assertEqual(len({key for _ref, key in keys}), 1, keys)
+        self.record({**finding(1, "保护层厚度未写", "方案未写。", category="missing_in_plan"),
+                     "source_finding_id": f"{PENDING_ID}:{keys[0][1]}"})
+        for batch in (["D2"], ["D1", "D2", "D3"]):
+            found = self.listed(self.run_tool({"drawing_ids": batch}, records=notes, session=self.id()))
+            self.assertEqual([ref for ref in found if ref.startswith("concrete_cover")], [], batch)
 
     def test_a_member_quoted_as_background_stays(self) -> None:
         self.record(finding(
@@ -526,7 +570,92 @@ class MatchingRuleTests(unittest.TestCase):
         self.assertFalse(_recorded(wall, [raft]))
         self.assertEqual(wall.same_place, [raft.title])
         self.assertTrue(_recorded(wall, [raft, recorded_by("地下室外墙迎水面保护层50mm未写", paragraph="p2")]))
-        self.assertTrue(_recorded(requirement("保护层厚度", "≥50mm", "迎水（土）面"), [raft]))  # its own object
+        general = requirement("保护层厚度", "≥50mm", "迎水（土）面", cites=frozenset({"h:01/20:H3"}))
+        self.assertFalse(_recorded(general, [raft]))  # the whole project's requirement, not the raft's
+        self.assertFalse(_recorded(general, [recorded_by("筏板迎水面保护层50mm未写", paragraph="p2", evidence=[cited("H3")])]))
+        self.assertTrue(_recorded(general, [recorded_by("迎水面保护层50mm方案未写", paragraph="p2")]))  # naming no member
+
+    def test_the_projects_requirement_is_also_recorded_where_the_plan_covers_it_in_part(self) -> None:
+        general = requirement("抗渗等级", "P8", verdict="plan_covers_subset", written=(("外墙",),))
+        self.assertTrue(_recorded(general, [recorded_by("抗渗等级只写到外墙，其余部位未写", "图纸要求本工程P8。")]))
+        self.assertTrue(_recorded(general, [recorded_by("抗渗等级P8只覆盖部分部位")]))
+        self.assertFalse(_recorded(general, [recorded_by("顶板抗渗P8方案未写", "图纸要求P8。")]))  # one more member of it
+
+    def test_a_title_with_another_grade_of_its_kind_is_about_another_requirement(self) -> None:
+        general = requirement("抗渗等级", "P8", verdict="plan_covers_subset", written=(("电梯井",),), said=frozenset({"P8"}))
+        self.assertFalse(_recorded(general, [recorded_by("电梯井抗渗等级P6未写", "方案只给电梯基坑写了P8。")]))
+        self.assertTrue(_recorded(general, [recorded_by("抗渗等级P8只写到电梯井", "图纸要求本工程P8。")]))
+        said = requirement("抗渗等级", "P8", verdict="stated_different", said=frozenset({"P6"}))
+        self.assertTrue(_recorded(said, [recorded_by("抗渗等级写成P6", "图纸要求P8。")]))  # what the plan wrote
+        rest = requirement("抗渗等级", "P6", "基础、外墙", said=frozenset({"P8"}))
+        self.assertTrue(_recorded(rest, [recorded_by("抗渗等级只写电梯基坑P8，其余基础、外墙未写", "图纸基础、外墙为P6。")]))
+        bars = requirement("钢筋牌号", "HRB400E", "框架梁")
+        self.assertTrue(_recorded(bars, [recorded_by("框架梁钢筋牌号只写HRB400", "图纸要求HRB400E。")]))
+
+    def test_a_material_candidate_is_recorded_by_its_grade_or_old_name_not_a_grade_ending_alike(self) -> None:
+        candidate = {"kind": KIND_MATERIAL, "statement": "正文写到“Ⅰ级钢筋”，方案自己的材料表只列 HRB400，没有这一牌号。",
+                     "material": "HPB300", "values": [{"value": "Ⅰ级钢筋", "places": [{"paragraph_id": "p3"}]}],
+                     "places": [{"paragraph_id": "p1"}]}
+        scan = _scan_items([candidate], [], "")[0]
+        self.assertFalse(_recorded(scan, [recorded_by("框架梁未写带E钢筋", "图例写明HRB400E级钢筋，材料表只写HRB400。")]))
+        self.assertTrue(_recorded(scan, [recorded_by("材料表未列正文用到的Ⅰ级钢筋", "正文写到Ⅰ级钢筋。", category="plan_internal")]))
+
+    def test_an_attribute_is_named_by_its_stem_or_with_its_value_in_one_clause(self) -> None:
+        room = requirement("防水等级", "一级", "地下室")
+        self.assertTrue(_recorded(room, [recorded_by("地下室防水一级，方案写二级", "图纸要求一级。")]))
+        self.assertTrue(_recorded(room, [recorded_by("地下室未按图纸分级", suggestion="按图纸写明地下室防水等级一级。")]))
+        self.assertFalse(_recorded(room, [recorded_by("地下室未按图纸分级", "图纸写了防水等级。方案另写一级钢筋。")]))
+        seismic = requirement("抗震等级", "三级")
+        self.assertFalse(_recorded(seismic, [recorded_by("抗震钢筋进场检验缺总伸长率", "本工程抗震等级为三级。方案只写了强屈比。")]))
+        self.assertTrue(_recorded(seismic, [recorded_by("方案未写抗震三级的构造取值")]))
+        beams = requirement("保护层厚度", "25mm", "梁、柱")
+        self.assertFalse(_recorded(beams, [recorded_by("附加钢筋网片做法未写",
+                                                       suggestion="补写梁柱边各延伸300的网宽、网片保护层25mm。")]))
+        plain = requirement("钢筋牌号", "HPB300")
+        self.assertFalse(_recorded(plain, [recorded_by("钢筋弯钩尺寸前后不一", suggestion="HPB300弯钩平直段统一按3d，并统一牌号叫法。")]))
+        self.assertTrue(_recorded(plain, [recorded_by("钢筋材料表不全", suggestion="材料表补列HPB300牌号。")]))
+        self.assertFalse(_recorded(requirement("混凝土强度等级", "C30", "地下室"), [recorded_by("地下室混凝土C30未写")]))
+        strength = requirement("混凝土强度等级", "C30", "地下室", others=("抗渗等级",))
+        self.assertFalse(_recorded(strength, [recorded_by("地下室混凝土抗渗等级方案未写", "方案未写地下室C30、P6的抗渗要求。")]))
+        self.assertTrue(_recorded(strength, [recorded_by("地下室混凝土等级方案未写", "图纸要求C30。")]))
+
+    def test_a_plan_internal_finding_does_not_record_what_the_drawings_are_checked_for(self) -> None:
+        def area() -> _Item:
+            return item(group="plan_overview", source=OVERVIEW_ID, own=frozenset({"p2"}), attribute=_terms("建筑面积", loose=True))
+
+        internal = recorded_by("建筑面积分项之和与合计不闭合", paragraph="p2", category="plan_internal")
+        listed = area()
+        self.assertFalse(_recorded(listed, [internal]))
+        self.assertEqual(listed.same_place, [internal.title])
+        self.assertTrue(_recorded(area(), [internal, recorded_by("建筑面积无法用结构图纸核对", paragraph="p2", category="needs_confirmation")]))
+        joints = requirement("机械连接接头等级", "A级接头", "机械连接接头")  # the plan's own two notations, on a requirement
+        self.assertTrue(_recorded(joints, [recorded_by("机械连接接头等级A级与1级两套写法混用", "方案一处写A级接头，一处写1级接头。",
+                                                       category="plan_internal")]))
+
+    def test_the_requirements_own_words_are_not_its_object(self) -> None:
+        tie = requirement("洞边构造柱", "洞口≥2100mm设构造柱")
+        self.assertTrue(_recorded(tie, [recorded_by("洞边设构造柱的洞口宽度方案写2m，图纸为2.1m", label="构造柱门槛值")]))
+        self.assertFalse(_recorded(tie, [recorded_by("圈梁处洞边构造柱门槛写2m", "图纸要求洞口≥2.1m设构造柱。")]))
+        edge = requirement("补强筋距洞边", "50mm")
+        self.assertTrue(_recorded(edge, [recorded_by("洞口补强未写：补强筋规格、距洞边50mm、梁上开洞位置")]))
+        self.assertFalse(_recorded(edge, [recorded_by("梁上开洞补强筋距洞边50mm未写")]))  # the beam's, where it states it
+        self.assertTrue(_recorded(tie, [recorded_by("隔墙门洞边构造柱的设置宽度写2m，图纸为2.1m",
+                                                    "图纸要求洞口≥2100mm设构造柱，方案写2000mm。")]))  # its number, alone
+        general = requirement("抗渗等级", "P8")
+        self.assertFalse(_recorded(general, [recorded_by("筏板抗渗等级未写清，图纸P6与P8两种说法并存")]))  # compares, states none
+        face = requirement("保护层厚度", "50mm", "迎水面")
+        self.assertTrue(_recorded(face, [recorded_by("梁、柱、板、墙的保护层厚度均未写", "图纸迎水面50mm。")]))  # the practice
+        self.assertFalse(_recorded(face, [recorded_by("顶板、梁保护层厚度未写", "图纸迎水面50mm。")]))
+        self.assertFalse(_recorded(general, [recorded_by("水池底板的板厚、垫层、强度未写", "方案未写水池抗渗等级P8。")]))  # one part's
+        joints = requirement("连接方式", "冷挤压或焊接接头", "直径>22mm", verdict="stated_different", written=(("梁",),))
+        self.assertTrue(_recorded(joints, [recorded_by("梁纵筋直径≥16一律用直螺纹，与图纸冷挤压或焊接接头不符")]))  # where the plan writes it
+
+    def test_drawings_naming_one_place_for_a_requirement_name_the_same(self) -> None:
+        def stated(scope: str) -> _Item:
+            return requirement("开洞位置", "跨中1/3区段", scope, reach=_reach(scope))
+
+        self.assertTrue(_one_place([stated("梁"), stated("")]))
+        self.assertFalse(_one_place([stated("地下室外墙；迎水（土）面"), stated("底板、外墙；迎水（土）面"), stated("迎水（土）面")]))
 
     def test_the_paragraph_where_the_plan_writes_a_requirement_does_not_name_its_member(self) -> None:
         written = recorded_by("外墙保护层50mm与图纸不符", paragraph="p1")

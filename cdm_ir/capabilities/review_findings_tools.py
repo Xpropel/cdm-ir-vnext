@@ -233,12 +233,12 @@ _RECORD_INPUT_WITH_LIMITS = {
                     "key": _text(PENDING_KEY_MAX, "review.findings.pending 待记项的 key，原样传入", min_length=2),
                     "title": _text(TITLE_MAX, f"可选：改写标题，≤{TITLE_MAX} 字", min_length=1),
                     "severity": {"type": "string", "enum": list(FINDING_SEVERITIES)},
-                    "reason": _text(REASON_MAX, "可选：一句理由，替换按该项生成的理由", min_length=1),
+                    "reason": _text(REASON_MAX, "可选：一句理由，替换按该项生成的理由；待复核项必填（读原文后的判断）", min_length=1),
                 },
             },
             "description": (
-                f"按 review.findings.pending 待记项的 key 直接记入，≤{MAX_ACCEPT_PER_CALL} 条；工具按该项生成"
-                "标题、理由、方案原文锚点与图纸证据，照常核对后落库。只收待记项，待复核项用 findings 自己写"
+                f"按 review.findings.pending 清单项的 key 直接记入，≤{MAX_ACCEPT_PER_CALL} 条；工具按该项生成"
+                "标题、理由、方案原文锚点与图纸证据，照常核对后落库。待复核项读原文能确认的才传，并带 reason"
             ),
         },
         "withdraw_finding_ids": {
@@ -481,7 +481,8 @@ def make_findings_record_executor(
             for record, outcome, position in zip(written, outcomes, placed)
         ]
         by_key = sum("pending_key" in row for row in recorded)
-        open_count = len(findings_store.query(inbox_entry_id=entry_id, status="open"))
+        open_records = findings_store.query(inbox_entry_id=entry_id, status="open")
+        open_count = len(open_records)
         data = {
             "inbox_entry_id": entry_id,
             "recorded": recorded,
@@ -512,6 +513,14 @@ def make_findings_record_executor(
             warnings.append("未知 finding_id 未撤回：" + ", ".join(withdraw_unknown[:5]))
         warnings.extend(list_notes)
         warnings.extend(basis_notes)
+        if given and session_ref:
+            left = _unrecorded_keys(findings_store, context, session_ref, entry_id, open_records, catalog)
+            if left:
+                warnings.append(
+                    f"本会话 review.findings.pending 列出的待记项还有 {len(left)} 条问题库没写到"
+                    f"（key：{'、'.join(left[:MAX_ACCEPT_PER_CALL])}{'…' if len(left) > MAX_ACCEPT_PER_CALL else ''}）："
+                    "同一问题不必自己写，把这些 key 传进 accept_pending 记入（主题外的也传，读原文确认不成立的才不传）。"
+                )
         capped = [entry for outcome in outcomes for entry in outcome["capped_boxes"]]
         if capped:
             warnings.append(_box_cap_warning(capped))
@@ -1061,8 +1070,8 @@ def _accepted_findings(
             detail = "本会话的待记清单里没有这个 key：照最近一次 review.findings.pending 列出的 key 原样传入。"
             rejected.append({**row, "reason": "pending_key_unknown", "detail": detail})
             continue
-        if not item.urged:
-            detail = f"这是待复核项（{item.ref}），不能按 key 记入：读原文能确认的，用 findings 自己写这一条。"
+        if not item.urged and not str(entry.get("reason") or "").strip():
+            detail = f"这是待复核项（{item.ref}）：读原文能确认的，按 key 传入时带一句 reason（读原文后的判断）。"
             rejected.append({**row, "reason": "pending_needs_review", "detail": detail})
             continue
         if key in findings:
@@ -1083,6 +1092,15 @@ def _accepted_findings(
             reason=str(entry.get("reason") or "").strip(),
         )
     return findings, rejected
+
+
+def _unrecorded_keys(
+    findings_store: Any, context: Any, session_ref: str, entry_id: str,
+    records: Sequence[Mapping[str, Any]], catalog: Mapping[str, Any],
+) -> list[str]:
+    from .findings_pending_tools import list_project, unrecorded_keys  # it imports this module
+
+    return unrecorded_keys(list_project(findings_store, context), session_ref, entry_id, records, catalog)
 
 
 def _duplicate_rejection(record: Mapping[str, Any], position: int, first: int) -> dict[str, Any]:

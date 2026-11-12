@@ -2,10 +2,11 @@
 
 A pending item of review.findings.pending is recorded by its key: the finding carries the item's category,
 severity, anchor and evidence, a title and reason worded from the item without field names, and passes the
-record tool's checks; the list then leaves it out. Keys hold across pages and filters. Items left to a
-reader, unknown keys, an item without an anchor, one recorded already and a session without a list are
-turned away in Chinese; keys mix with written findings in one call; the caller's title, severity and reason
-replace the generated ones.
+record tool's checks; the list then leaves it out. Keys hold across pages and filters. An item left to a
+reader is recorded by its key with the caller's reason; without one, unknown keys, an item without an
+anchor, one recorded already and a session without a list are turned away in Chinese; keys mix with
+written findings in one call; after written findings the record tool names the keys still to record; the
+caller's title, severity and reason replace the generated ones.
 
 Run::
     python -m unittest tests.test_accept_pending -v
@@ -127,7 +128,6 @@ class AcceptPendingTests(unittest.TestCase):
         listed = {item["ref"]: item for item in self.pending()["data"]["pending"]}
         item = listed["concrete_cover 第 2 项"]  # the outer wall's 50mm the plan never writes
         self.assertRegex(item["key"], KEY)
-        self.assertTrue(all("key" not in row for row in self.pending(topics=["concrete_cover", "plan_internal"])["data"]["review"]))
         result = self.record(accept_pending=[{"key": item["key"]}])
         self.assertEqual(result["status"], "ok", result)
         self.assertEqual(result["data"]["recorded"][0]["pending_key"], item["key"])
@@ -188,6 +188,34 @@ class AcceptPendingTests(unittest.TestCase):
         self.assertEqual(nothing["error"]["code"], "precondition_missing")
         self.assertIn("先调 review.findings.pending", nothing["error"]["message"])
         self.assertEqual(self.stored(), [])
+
+    def test_an_item_left_to_a_reader_is_recorded_by_its_key_with_a_reason(self) -> None:
+        [review] = self.pending()["data"]["review"]
+        self.assertRegex(review["key"], KEY)
+        bare = self.record(accept_pending=[{"key": review["key"]}])
+        self.assertEqual(bare["data"]["rejected"][0]["reason"], "pending_needs_review")
+        self.assertIn("reason", bare["data"]["rejected"][0]["detail"])
+        read = "读过两处原文：图纸写框架梁纵筋宜采用机械连接，方案写绑扎搭接。"
+        result = self.record(accept_pending=[{"key": review["key"], "reason": read}])
+        self.assertEqual(result["status"], "ok", result)
+        [record] = self.stored()
+        self.assertEqual((record["source_finding_id"], record["reason"]), (ACCEPT_SOURCE + review["key"], read))
+        self.assertEqual(self.pending()["data"]["review"], [])
+
+    def test_after_written_findings_the_record_tool_names_the_keys_still_to_record(self) -> None:
+        keys = self.keys(self.pending())
+        written = {
+            "title": "地下室外墙迎水面保护层50mm未写", "severity": "medium", "category": "missing_in_plan",
+            "reason": "图纸要求地下室外墙迎水面钢筋保护层50mm，方案未写。", "plan_anchor": {"quote": PLAN[0]},
+            "evidence": [{"drawing_id": "D1", "handles": ["1A2"]}],
+        }
+        result = self.record(findings=[written])
+        self.assertEqual(result["status"], "ok", result)
+        [reminder] = [warning for warning in result["warnings"] if "accept_pending" in warning]
+        self.assertNotIn(keys["concrete_cover 第 2 项"], reminder)  # the written finding records it
+        self.assertIn(keys["concrete_cover 第 1 项"], reminder)
+        later = self.record(session="restarted", findings=[{**written, "title": "地下室外墙保护层50mm方案未写"}])
+        self.assertEqual([warning for warning in later["warnings"] if "accept_pending" in warning], [])  # no list there
 
     def test_keys_and_written_findings_in_one_call(self) -> None:
         keys = self.keys(self.pending())
