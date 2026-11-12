@@ -7,6 +7,7 @@ from typing import Any
 
 from cdm_ir.capabilities.assist_tools import assist_resolve_spec, executors as assist_executors
 from cdm_ir.capabilities.column_slab_tools import column_extractor_spec, slab_extractor_spec
+from cdm_ir.capabilities.wall_tools import wall_extractor_spec
 from cdm_ir.capabilities.compute_tools import compute_executors
 from cdm_ir.capabilities.drawing_scope import DRAWING_IDS_FIELD, DRAWING_IDS_MAX, drawing_ids_property, per_drawing
 from cdm_ir.capabilities.envelope import (
@@ -199,6 +200,7 @@ PER_DRAWING_EXTRACTORS = (
     "extract.door_window_schedule_extractor",
     "extract.pingfa_beam_mark",
     "extract.section_index_reconcile",
+    "extract.structure_wall_band_extractor",
 )
 DRAWING_FACT_PAGE_INPUT = {
     "$schema": JSON_SCHEMA,
@@ -564,7 +566,6 @@ _EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
     ("extract.level_elevation", "common", "extract level elevations"),
     ("extract.vertical_system", "common", "extract vertical systems"),
     ("extract.beam_extractor", "structure", "extract beams"),
-    ("extract.structure_wall_band_extractor", "structure", "extract structure wall bands"),
     ("extract.structure_schedule_row_extractor", "structure", "extract structure schedule rows"),
     ("extract.wall_leaf_extractor", "architecture", "extract wall leaves"),
     ("extract.door_extractor", "architecture", "extract doors"),
@@ -599,10 +600,11 @@ def build_full_catalog(
 ) -> CapabilityRegistry:
     del view_scope, view_renderer
     del validation_engine, validation_context_resolver
+    overlay = assist.overlay(index=index) if assist is not None else None
     bound = {
         **extract_executors(
             index, intake_port=intake_port, compiler_outputs_dir=compiler_outputs_dir,
-            assist_overlay=assist.overlay(index=index) if assist is not None else None,
+            assist_overlay=overlay,
         ),
         **compute_executors(),
         **plan_executors(
@@ -615,6 +617,7 @@ def build_full_catalog(
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
             view_service=view_service,
+            assist_overlay=overlay,
         ),
         **plan_documents_executors(
             plan_inbox=plan_inbox,
@@ -705,6 +708,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
         True,
     ))
     rows.append((column_extractor_spec(), "llm", True))
+    rows.append((wall_extractor_spec(), "llm", True))
     rows.append((slab_extractor_spec(), "llm", True))
     rows.append((project_skeleton_spec(), "llm", True))
     for capability_id, discipline, purpose in _EXTRACT_STUBS:

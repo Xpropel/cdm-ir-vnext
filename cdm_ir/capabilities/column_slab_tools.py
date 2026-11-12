@@ -79,6 +79,7 @@ from .drawing_scope import (
     DrawingScopeError,
     catalog_with,
     drawing_ids_property,
+    elsewhere_warning,
     in_parallel,
     merged_warnings,
     resolve_drawing_scope,
@@ -5191,6 +5192,35 @@ def _level_hint(run: _Run, unresolved: int, names: Sequence[str], assisted: int 
         run.hint(ASSIST_TOOL, "规则未能确定名称标高的数值；可让辅助按图纸说明归并名称标高，之后再查本工具", {"task": LEVEL_ALIAS_TASK})
 
 
+def _column_elsewhere(run: _Run) -> None:
+    """The same mark on drawings the call did not name (instances and table rows), named once."""
+
+    args, build = run.args, run.build
+    if not args.mark_key or not run.drawing:
+        return
+    named = run.scope or frozenset({run.drawing})
+    found: dict[str, int] = {}
+    for fact in build.instances:
+        if fact.drawing_id not in named and _column_mark_match(fact.value, args.mark_key) != "no":
+            found[fact.drawing_id] = found.get(fact.drawing_id, 0) + 1
+    for fact in build.rows:
+        drawing = fact.value["drawing_id"]
+        if drawing not in named and _row_mark_match(fact.value, args.mark_key) != "no":
+            found[drawing] = found.get(drawing, 0) + 1
+    if not found:
+        return
+    catalog = catalog_with({}, (
+        (drawing, str(info.get("number") or ""), str(info.get("title") or "")) for drawing, info in build.drawings.items()
+    ))
+    text = elsewhere_warning(found, catalog, what=f"编号 {args.mark} 的柱实例或柱表行")
+    if text:
+        run.warn(text)
+        run.hint(run.capability_id, f"编号 {args.mark} 还在这些图上", {
+            DRAWING_IDS_FIELD: [run.number(drawing) for drawing in sorted(found, key=lambda key: build.order.get(key, 0))][:DRAWING_IDS_MAX],
+            "mark": args.mark,
+        })
+
+
 def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str, Any]:
     build: _ColumnBuild = run.build
     args = run.args
@@ -5261,6 +5291,7 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
         cards.append({**card, **notes})
     _paging_notes(run, total, len(cards), more)
     _match_warnings(run, found, "条" if kind != "instances" else "根")
+    _column_elsewhere(run)
     if kind == "types" and build.unreadable:
         run.warn(
             f"types_partial：柱类型由本次读到的柱表行汇总，{'、'.join(_numbers(run, build.unreadable))} 读取失败，"

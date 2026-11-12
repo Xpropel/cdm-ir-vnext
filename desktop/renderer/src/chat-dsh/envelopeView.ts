@@ -466,7 +466,27 @@ const EXTRACT_LINES: Readonly<Record<string, (data: Record<string, unknown>) => 
     if (!ref && data.result_kind === "types") return [scheduleItemLine(item, "柱"), ...assistedLevelLines(item)];
     return [];
   }),
+  "extract.structure_wall_band_extractor": (data) => [
+    ...asObjectList(data, ["items"]).map(wallItemLine),
+    ...asObjectList(data, ["table_rows"]).map(wallItemLine),
+  ],
 };
+
+/** A shear-wall item: its member, size and run, and whether code verified the model's reading (模型识别·已核对 / 待核对). */
+function wallItemLine(item: Record<string, unknown>): string {
+  const place = (value: unknown) => String(asRecord(value).grid ?? "").trim();
+  const run = [place(item.run_start), place(item.run_end)].filter(Boolean);
+  return joined(
+    `${String(item.category ?? "")} ${String(item.mark ?? "")}`.trim(),
+    String(item.drawing ?? "").trim(),
+    present(item.thickness_mm) && `墙厚 ${numText(item.thickness_mm)}`,
+    present(item.size_x_mm) && present(item.size_y_mm) && `截面 ${numText(item.size_x_mm)}×${numText(item.size_y_mm)}`,
+    present(item.shape) && String(item.shape),
+    run.length === 2 ? `${run[0]}～${run[1]}` : present(item.grid) && `${String(item.grid)} 附近`,
+    item.model_check === "一致" && "与规则墙厚带一致",
+    String(item.verification_label ?? "").trim(),
+  );
+}
 
 const CROSS_VALUE_REF = "ground.cross-sheet-value:";
 const CROSS_VALUE_LABEL = "跨图取值";
@@ -1561,7 +1581,7 @@ const EXTRACT_NAMES: Readonly<Record<string, string>> = {
   "extract.storey_height": "层高",
   "extract.structure_schedule_row_extractor": "结构表格行",
   "extract.structure_specialist_ground": "结构专项候选",
-  "extract.structure_wall_band_extractor": "结构墙带",
+  "extract.structure_wall_band_extractor": "剪力墙",
   "extract.table_extractor": "表格",
   "extract.title_block_extractor": "图签",
   "extract.vertical_system": "竖向体系",

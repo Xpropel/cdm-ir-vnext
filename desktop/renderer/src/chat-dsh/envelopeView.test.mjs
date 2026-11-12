@@ -1062,6 +1062,23 @@ assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "
   mark: "KZ-1", source: "table", elevation: "7.750 - 22.450", section_mm: "700x700",
   longitudinal: "16%%13920", stirrup: "%%13210@100", drawings: ["12/33"], instances: 2,
 }] }), ["柱 KZ-1 · 标高 7.750 - 22.450 · 截面 700×700 · 纵筋 16Φ20 · 箍筋 Φ10@100 · 柱表在 12/33"]);
+// Shear walls: each line says whether code verified the model's reading (已核对) or it is a clue (待核对).
+assert.deepEqual(formatExtractLines("extract.structure_wall_band_extractor", {
+  items: [
+    { category: "墙身", mark: "Q-1", drawing: "07/33", thickness_mm: 300, run_start: { grid: "3/C" }, run_end: { grid: "4/C" },
+      model_check: "一致", verification_label: "模型识别·已核对" },
+    { category: "墙柱", mark: "YBZ-9", drawing: "07/33", size_x_mm: 1175, size_y_mm: 750, shape: "T形", grid: "8/D",
+      verification_label: "模型识别·已核对" },
+    { category: "墙身", mark: null, drawing: "05/33", thickness_mm: 300, run_start: { grid: "1/A" }, run_end: { grid: "2/A" },
+      verification_label: "模型识别·待核对" },
+  ],
+  table_rows: [{ category: "表格行", mark: "Q-1(2排)", drawing: "07/33", verification_label: "模型识别·已核对" }],
+}), [
+  "墙身 Q-1 · 07/33 · 墙厚 300 · 3/C～4/C · 与规则墙厚带一致 · 模型识别·已核对",
+  "墙柱 YBZ-9 · 07/33 · 截面 1175×750 · T形 · 8/D 附近 · 模型识别·已核对",
+  "墙身 · 05/33 · 墙厚 300 · 1/A～2/A · 模型识别·待核对",
+  "表格行 Q-1(2排) · 07/33 · 模型识别·已核对",
+]);
 // Values taken from other drawings name where they were read; a conflict gives no value and lists every
 // statement; unsettled attributes keep the backend's words.
 assert.deepEqual(formatExtractLines("extract.slab_extractor", {

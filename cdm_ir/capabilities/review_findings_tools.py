@@ -24,8 +24,10 @@ from cdm_ir.capabilities.envelope import (
     wrap_truncated,
 )
 from cdm_ir.capabilities.drawing_scope import MISSING_HINT, MISSING_MESSAGE, TOO_MANY_HINT, drawing_ids_schema_message
+from cdm_ir.capabilities.member_recognition import UNVERIFIED_LABEL, VERIFIED_LABEL, recognised_handles
 from cdm_ir.capabilities.paging import limit_warnings as page_limit_warnings
 from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index
+from cdm_ir.disciplines.structure.extractors.readers.sheet_members import SHEAR_WALL_TASK_ID, VERIFIED
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
 from cdm_ir.review.drawing_absence import ABSENCE_CONTRADICTED, ABSENCE_HINT, contradicted_claim
@@ -318,6 +320,7 @@ def findings_executors(
     compiler_outputs_dir: Any | None = None,
     index: Any | None = None,
     view_service: Any | None = None,
+    assist_overlay: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
     return {
         RECORD_ID: make_findings_record_executor(
@@ -326,6 +329,7 @@ def findings_executors(
             compiler_outputs_dir=compiler_outputs_dir,
             bound_index=index,
             view_service=view_service,
+            assist_overlay=assist_overlay,
         ),
         LIST_ID: make_findings_list_executor(
             findings_store=findings_store,
@@ -341,11 +345,13 @@ def make_findings_record_executor(
     compiler_outputs_dir: Any | None = None,
     bound_index: Any | None = None,
     view_service: Any | None = None,
+    assist_overlay: Any | None = None,
 ):
     """Validate quotes against the plan text, resolve evidence boxes, append revisions.
 
     ``view_service`` (the project ``ViewService``) resolves evidence ``object_refs``;
-    without it every object ref is dropped as ``ledger_unavailable``.
+    without it every object ref is dropped as ``ledger_unavailable``. ``assist_overlay``
+    (read-only) stamps ``assist_basis`` (``_assist_basis``).
     """
 
     def execute_findings_record(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
@@ -429,6 +435,8 @@ def make_findings_record_executor(
         placed: list[int] = []
         rejected: list[dict[str, Any]] = []
         first_index: dict[str, int] = {}
+        recognitions: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
+        basis_notes: list[str] = []
         for position, raw in enumerate(findings):
             record, outcome, rejection = _prepare_finding(
                 raw,
@@ -452,6 +460,11 @@ def make_findings_record_executor(
                 rejected.append({**rejection, **({"pending_key": keys[position]} if position in keys else {})})
                 continue
             first_index[record["finding_id"]] = position
+            basis, note = _assist_basis(record, assist_overlay, project_ref, recognitions)
+            if basis:
+                record["assist_basis"] = basis
+            if note:
+                basis_notes.append(note)
             prepared.append(record)
             outcomes.append(outcome)
             placed.append(position)
@@ -498,6 +511,7 @@ def make_findings_record_executor(
         if withdraw_unknown:
             warnings.append("未知 finding_id 未撤回：" + ", ".join(withdraw_unknown[:5]))
         warnings.extend(list_notes)
+        warnings.extend(basis_notes)
         capped = [entry for outcome in outcomes for entry in outcome["capped_boxes"]]
         if capped:
             warnings.append(_box_cap_warning(capped))
@@ -655,6 +669,7 @@ def finding_card(record: Mapping[str, Any], catalog: Mapping[str, DrawingInfo]) 
         "inbox_entry_id": record.get("inbox_entry_id"),
         "recorded_at": record.get("recorded_at"),
         "status": record.get("status"),
+        **({"assist_basis": list(record["assist_basis"])} if record.get("assist_basis") else {}),
     }
 
 
@@ -927,6 +942,57 @@ def _prepare_finding(
         "capped_boxes": [(position, slot, count) for slot, count in resolved.capped],
         "also_boxed_on": [item["drawing_id"] for item in spread],
     }, None
+
+
+def _assist_basis(
+    record: Mapping[str, Any],
+    overlay: Any | None,
+    project_ref: str,
+    recognitions: dict[tuple[str, str], dict[str, list[dict[str, Any]]]],
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The stored model recognitions the finding's cited handles belong to (§4.2), one entry
+    per recognised item: ``status`` ``verified`` (code-verified, drawing evidence through
+    those handles) or ``unverified`` (a clue). When some cited handle belongs to clues only and
+    the finding is neither ``needs_confirmation`` nor says the scope is the model's, the note
+    asks for one of them. ``recognitions`` caches each drawing's lookup for the call."""
+
+    if overlay is None:
+        return [], None
+    entries: dict[tuple[Any, ...], dict[str, Any]] = {}
+    clue_only: set[tuple[str, str]] = set()
+    for item in record.get("evidence") or ():
+        drawing = str(item.get("drawing_id") or "")
+        cited = sorted({str(handle).upper() for handle in item.get("handles") or ()})
+        if not drawing or not cited:
+            continue
+        key = (SHEAR_WALL_TASK_ID, drawing)
+        if key not in recognitions:
+            recognitions[key] = recognised_handles(overlay, SHEAR_WALL_TASK_ID, project_ref, drawing)
+        for handle in cited:
+            found = recognitions[key].get(handle, ())
+            if found and not any(entry["status"] == VERIFIED for entry in found):
+                clue_only.add((drawing, handle))
+            for entry in found:
+                slot = (drawing, entry["status"], entry.get("assist_ref"), entry.get("category"), entry.get("mark"), tuple(entry["handles"]))
+                stamp = entries.setdefault(slot, {
+                    "kind": "drawing_recognition",
+                    "status": entry["status"],
+                    "label": VERIFIED_LABEL if entry["status"] == VERIFIED else UNVERIFIED_LABEL,
+                    "task_id": SHEAR_WALL_TASK_ID,
+                    "drawing_id": drawing,
+                    "assist_ref": entry.get("assist_ref"),
+                    "category": entry.get("category"),
+                    "mark": entry.get("mark"),
+                    "handles": [],
+                })
+                stamp["handles"].append(handle)
+    note = None
+    if clue_only and record.get("category") != "needs_confirmation" and "模型辅助判定" not in str(record.get("reason") or ""):
+        note = (
+            f"assist_clue_basis：问题「{record.get('title')}」引用的 {len(clue_only)} 个句柄只出自“模型识别·待核对”的线索；"
+            "结论依赖这些构件关联时，问题类别改为 needs_confirmation，或在理由里写明“范围为模型辅助判定”（重新记录同一问题即可）。"
+        )
+    return list(entries.values()), note
 
 
 def _absence_rejection(
@@ -1277,6 +1343,11 @@ class _Listing:
             "unresolved_refs": unresolved["unresolved_refs"],
             "unresolved_count": unresolved["unresolved_count"],
         }
+        if record.get("assist_basis"):
+            row["assist_basis"] = [
+                {key: entry[key] for key in ("status", "label", "category", "mark", "drawing_id") if entry.get(key) is not None}
+                for entry in record["assist_basis"]
+            ]
         if notes:
             row["unlisted"] = "；".join(notes) + "。"
         return row

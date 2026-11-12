@@ -97,6 +97,7 @@ TASK_MODULE_FILENAME = "assist_tasks.py"
 VALUE_KEY_SUFFIX = ":value"
 PROVENANCE = "llm_assisted"
 SCOPE_KINDS = ("facts", "project", "drawing")
+DEMAND_POLL_S = 2.0  # how often the demand thread looks whether its services closed
 _CALL_LOCAL_KEYS = frozenset({"case_id", "item_id"})
 _MEMO_SIZE = 64
 
@@ -769,6 +770,7 @@ class AssistServices:
         self._job_workers = job_workers
         self._jobs: AssistJobs | None = None
         self._background: Any = None
+        self._demands: Any = None
         self._closed = False
         self.provider_error: str | None = None
 
@@ -830,7 +832,37 @@ class AssistServices:
         from .assist_overlay import AssistOverlay
 
         journal = self.jobs_path if self._background_on else None
-        return AssistOverlay(self.reads, index=index, jobs=JobStates(journal, self._job_options()))
+        return AssistOverlay(self.reads, index=index, jobs=JobStates(journal, self._job_options()), demands=self.demands())
+
+    def demands(self) -> Any:
+        """The queue of drawings deterministic tools asked to be read (``AssistDemands``),
+        served by a daemon thread of these services that submits them (``AssistBackground.demand``);
+        None without a background or once closed."""
+
+        if not self._background_on or self._closed:
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            if self._demands is None:
+                from .assist_overlay import AssistDemands
+
+                self._demands = AssistDemands()
+                threading.Thread(target=self._serve_demands, args=(self._demands,), name="assist-demands", daemon=True).start()
+            return self._demands
+
+    def _serve_demands(self, demands: Any) -> None:
+        while not self._closed:
+            key = demands.take(DEMAND_POLL_S)
+            if key is None:
+                continue
+            try:
+                answer = self.background.demand(*key)
+            except Exception as error:  # noqa: BLE001 - a demand that cannot be met is reported, never raised
+                from cdm_ir.vnext.credentials import redact
+
+                answer = {"state": "not_run", "reason": redact(f"{type(error).__name__}: {error}")[:200]}
+            demands.settle(key, answer)
 
     # -- the model side -------------------------------------------------------
 
@@ -941,6 +973,9 @@ class AssistServices:
                 return
             self._closed = True
             jobs, self._jobs = self._jobs, None
+            demands, self._demands = self._demands, None
+        if demands is not None:
+            demands.close()
         if jobs is not None:
             release_jobs(jobs, timeout=timeout)
 

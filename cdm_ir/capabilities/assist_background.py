@@ -29,6 +29,10 @@ built from the current inputs. ``AssistBackground`` (``AssistServices.background
 - ``prewarm()``: from a daemon thread, every enabled project and drawing task on every
   scope it has questions for, unless answered or running. Never raises; does nothing when
   assist is off.
+- ``demand(task_id, drawing_id)``: the same for one drawing task on one drawing a
+  deterministic tool met unread (``AssistOverlay.demand`` queues it, the services' own
+  thread submits it): the tool returns its rules' result at once and the model's comes with
+  a later call.
 
 A job stops sending (cross-sheet design §5.4, "停止") when the table closes, when assist is
 switched off for its task, or when its drawings are imported again; the switches and the
@@ -111,6 +115,7 @@ logger = logging.getLogger(__name__)
 
 ORIGIN_TOOL = "assist.resolve"
 ORIGIN_PREWARM = "assist.prewarm"
+ORIGIN_DEMAND = "assist.demand"  # a deterministic tool met an unread drawing (``AssistOverlay.demand``)
 FAILURE_COOLDOWN_S = 1800.0  # a unit whose run failed or stopped short is not asked again sooner
 PROJECT_MAX_CALLS = 40  # model requests of all jobs per drawings version (suggested value, §3.11)
 PROJECT_BUDGET = "project_budget"
@@ -680,6 +685,34 @@ class AssistBackground:
                 if not joined:
                     submitted.append(view)
         return submitted
+
+    # -- on demand -------------------------------------------------------------
+
+    def demand(self, task_id: str, drawing_id: str) -> dict[str, Any]:
+        """Submits the drawing task ``task_id`` on ``drawing_id`` that a deterministic tool met
+        unread (``AssistServices.demands``): the prewarm's unit, status rule and project budget,
+        origin ``assist.demand``. Says what happened as ``{"state", "job"?, "reason"?}``."""
+
+        if not self._switched_on():
+            return {"state": "disabled"}
+        entry = self.services.registry().find(task_id)
+        if entry is None or entry.scope != "drawing":
+            return {"state": "not_applicable"}
+        off = self._switched_off(entry)
+        if off is not None:
+            return {"state": "disabled", "reason": off}
+        unit = self.unit(entry, "drawing", drawing_id=drawing_id)
+        if unit is None:
+            return {"state": "not_applicable"}
+        status = self.status(unit)
+        if status.kind in ("active", "elsewhere"):
+            return {"state": "running", "job": status.job.block() if status.job is not None else None}
+        if status.kind in ("answered", "cooling"):
+            return {"state": status.kind, "reason": status.job.reason if status.job is not None else None}
+        if self.project_calls_left() <= 0:
+            return {"state": "budget_exhausted", "reason": PROJECT_BUDGET}
+        view, _joined = self.submit(unit, origin=ORIGIN_DEMAND)
+        return {"state": "running" if view.state == RUNNING else "queued", "job": view.block()}
 
 
 class _JobStop:

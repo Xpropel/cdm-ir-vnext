@@ -411,7 +411,11 @@ def normalize_finding_record(
         "evidence": evidence,
         "source_finding_id": _text_or_none(raw.get("source_finding_id")),
     }
-    return {key: record[key] for key in RECORD_FIELDS}
+    normalized = {key: record[key] for key in RECORD_FIELDS}
+    basis = [dict(entry) for entry in raw.get("assist_basis") or () if isinstance(entry, Mapping)]
+    if basis:
+        normalized["assist_basis"] = basis
+    return normalized
 
 
 def finding_display_item(

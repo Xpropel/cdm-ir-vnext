@@ -2826,7 +2826,7 @@ class SwitchTests(AssistTestCase):
         self.assertEqual((config.project.vision, config.new_session_quota().max_tool_calls), (True, 5))
         self.assertTrue(config.task_enabled("drawing.candidate_resolve", enabled_by_default=False))
         default = resolve_assist_config({})
-        self.assertEqual((default.assist_enabled, default.real_llm_disabled, default.max_concurrency), (False, False, 4))
+        self.assertEqual((default.assist_enabled, default.real_llm_disabled, default.max_concurrency), (False, False, 5))
         self.assertEqual(default.new_session_quota().max_tool_calls, 12)
         self.assertTrue(resolve_assist_config({"CDM_IR_REAL_LLM_DISABLED": "1"}).real_llm_disabled)
         typo = resolve_assist_config({"CDM_IR_ASSIST": "1"}, project_block={"enable": True})

@@ -380,6 +380,7 @@ class Harness:
         background: bool = True,
         wait_cap_s: float | None = None,
         cache: bool = False,
+        job_workers: int = jobs_module.DEFAULT_JOB_WORKERS,
     ) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="assist-capability-")
         case.addCleanup(tmp.cleanup)
@@ -400,6 +401,7 @@ class Harness:
         self.background = background
         self.wait_cap_s = wait_cap_s
         self.cache = cache
+        self.job_workers = job_workers
         self.restart()
 
     def restart(self, **overrides: Any) -> AssistServices:
@@ -426,6 +428,7 @@ class Harness:
             wall_clock=self.wall_clock,
             background=self.background,
             wait_cap_s=self.wait_cap_s,
+            job_workers=self.job_workers,
         )
         self.case.addCleanup(self.services.close)
         self.catalog = CapabilityRegistry()
@@ -1623,7 +1626,7 @@ class UnitLifecycleTests(unittest.TestCase):
         self.assertEqual(len(harness.provider.calls), 2)
 
     def test_a_queued_job_checks_the_switches_when_it_starts(self) -> None:
-        harness, hold = held(self, sheets=sheets_of(3))
+        harness, hold = held(self, sheets=sheets_of(3), job_workers=2)
         output = harness.call({"task": "drawing.note_value"})
         ids = [row["job"]["job_id"] for row in output["data"]["runs"] if row["status"] == "running"]
         self.assertEqual(len(ids), 3)
@@ -1650,12 +1653,12 @@ class UnitLifecycleTests(unittest.TestCase):
         self.assertTrue(hold.sent.wait(5.0))
         clock.now += 1_000.0  # far past its typical time: the ETA bottoms out
         self.assertEqual(harness.call({"task": "drawing.note_value"})["data"]["assist"]["poll_after_s"], POLL_MIN_S)
-        harness, _hold = held(self, sheets=sheets_of(5), clock=FakeClock())
+        harness, _hold = held(self, sheets=sheets_of(5), clock=FakeClock(), job_workers=2)
         queued = harness.call({"task": "drawing.note_value"})  # two run, three wait behind them
         self.assertEqual(queued["data"]["assist"]["poll_after_s"], POLL_MAX_S)
 
     def test_jobs_closed_while_a_call_waits_read_as_interrupted(self) -> None:
-        harness, hold = held(self, sheets=sheets_of(3), wait_cap_s=5.0)
+        harness, hold = held(self, sheets=sheets_of(3), wait_cap_s=5.0, job_workers=2)
         result: dict[str, Any] = {}
         caller = threading.Thread(target=lambda: result.update(output=harness.call({"task": "drawing.note_value"})))
         caller.start()

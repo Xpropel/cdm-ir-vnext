@@ -91,7 +91,7 @@ RECORD_JOB = "assist_job"
 RECORD_CHARGE = "assist_charge"
 BUDGET_JOURNAL = "budget.jsonl"  # beside the jobs journal
 LOCKS_DIR = "locks"  # beside the jobs journal
-DEFAULT_JOB_WORKERS = 2
+DEFAULT_JOB_WORKERS = 5  # = config.DEFAULT_MAX_CONCURRENCY: one drawing task is one request
 CLOSE_JOIN_S = 5.0
 HISTORY_RUNS = 20  # completed runs per task the ETA median looks at
 MIN_ETA_S = 5.0

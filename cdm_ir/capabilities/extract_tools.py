@@ -96,9 +96,10 @@ def column_slab_executors(
     *,
     assist_overlay: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
-    """``extract.column_extractor`` and ``extract.slab_extractor`` on one sheet port.
+    """``extract.column_extractor``, ``extract.slab_extractor`` and the wall tool
+    ``extract.structure_wall_band_extractor`` on one sheet port.
 
-    Without compiler outputs both stay enabled and answer ``precondition_missing``.
+    Without compiler outputs they stay enabled and answer ``precondition_missing``.
     ``assist_overlay`` is the read-only proposal reader, never a model runner.
     """
 
@@ -109,11 +110,13 @@ def column_slab_executors(
         make_slab_extractor_executor,
     )
     from cdm_ir.capabilities.sheet_entities import CompilerSheetEntityPort
+    from cdm_ir.capabilities.wall_tools import WALL_EXTRACTOR_ID, make_wall_extractor_executor
 
     port = CompilerSheetEntityPort(compiler_outputs_dir) if compiler_outputs_dir else None
     return {
         COLUMN_EXTRACTOR_ID: make_column_extractor_executor(port, assist_overlay=assist_overlay),
         SLAB_EXTRACTOR_ID: make_slab_extractor_executor(port, assist_overlay=assist_overlay),
+        WALL_EXTRACTOR_ID: make_wall_extractor_executor(port, assist_overlay=assist_overlay),
     }
 
 

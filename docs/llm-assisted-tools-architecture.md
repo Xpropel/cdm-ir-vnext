@@ -234,11 +234,13 @@ D2 做完后，如果还有表头认不出，把它作为 U2 的一个闭集任�
 | `extract.column_schedule_table` | 不加模型；确定性调整 | 本项目柱表是截面大样式，现有行列式解析读不出。柱/板文档 6.4 用规则解决（210/211），不需要模型。 |
 | `extract.door_window_schedule_extractor` | 不升级 | 建筑专业，官方图无数据。 |
 | `extract.structure_specialist_ground` | 保持确定性 | 它是 Ground 发布者。U2 放在它旁边，不放进它里面。 |
-| `extract.column_extractor` `extract.slab_extractor`（桩） | **启用**，确定性，只读叠加 | U3。自己不调模型，只读已存的 A1、A2 提案。 |
+| `extract.column_extractor` | **启用**，确定性，只读叠加；**不接识图** | U3。自己不调模型，只读已存的 A1 提案。柱和柱表规则已读对（10/33 柱 66 根），不需要模型识图。按 mark 查时同一编号在没传的图上的，点名这些图并给出再查参数。墙柱属于剪力墙，指向剪力墙工具。 |
+| `extract.slab_extractor` | **启用**，确定性，只读叠加 | U3。自己不调模型，只读已存的 A2 提案。 |
+| `extract.structure_wall_band_extractor` | **启用**：确定性墙厚带 + 只读叠加剪力墙识图 | 唯一接“按张读图”的工具。规则只认得成对的直墙线（墙线或墙层上的两点多段线，无编号），07/33 的 45 个墙柱、25 段墙、19 行墙表规则读出 0。识图任务 `structure.shear_wall_members`（每张图一次，sheet-pack/2 全量数据包，深度思考）在后台跑：开辅助的项目入库后按通用选图规则预热（标题含“墙”的平面或表，或含墙平面全部带号轴线、且标高在墙的范围内的平面），工具点到没读过的图时提交后台、本次返回规则结果和 `poll_after_s`。模型只给别名，尺寸、位置、核对全由代码做：编号文字、引线、轮廓或两条墙边线（整段画成闭合细长矩形的取其长边）、墙厚对墙身表、墙柱截面对墙柱表（表写了 b×h 时）、墙梁宽对墙梁表；核对通过的是“模型识别·已核对”，可凭所引句柄当图纸证据，其余是“待核对”线索；墙身与规则墙厚带合并为一致 / 仅模型 / 仅规则。 |
 | `extract.table_extractor`（桩） | 不启用为工具 | 问题在编译层，由 D2 修。 |
 | `extract.beam_extractor`（桩） | 不建 | 梁已由编译层产出。 |
 | `extract.level_elevation` `extract.storey_height` `extract.vertical_system`（桩） | 不建，看 E1 | — |
-| `extract.structure_schedule_row_extractor` `extract.structure_wall_band_extractor`（桩） | 不建 | 没有测到需求。 |
+| `extract.structure_schedule_row_extractor`（桩） | 不建 | 没有测到需求。 |
 | 其余 14 个桩：`annotation_extractor` `area_note_extractor` `axis_extractor` `block_census_extractor` `dimension_extractor` `door_extractor` `index_bubble` `index_crossref` `legend` `line_bucket_extractor` `opening_sill_height` `opening_symbol_extractor` `wall_leaf_extractor` `window_extractor`，以及管理用的 `parser_pack_ground` | 不建 | 不为对称而建。多数属建筑专业或已有等价能力。 |
 
 **其余**
@@ -819,14 +821,15 @@ class AssistOutcome:
 
 四条规则：
 
-1. 辅助条目是线索，不是图纸事实。可以用来定位和排序。
+1. 辅助条目是线索，不是图纸事实。可以用来定位和排序。**例外**：识图结果经代码核对通过的（编号文字、引线、轮廓/墙线对得上，尺寸与本图表格一致；剪力墙工具里标“模型识别·已核对”，`verification: verified`），可以当图纸证据用，证据引用它底层的 CAD 句柄；没核对上的（“模型识别·待核对”）仍是线索。
 2. 用辅助取值支撑问题时，证据要引用**底层的 handle 或方案原文**。取值已逐字核对过，底层证据里一定有。
-3. 结论依赖"关联"（哪个构件、哪个范围）而这个关联来自辅助时，问题类别用 `needs_confirmation`，或在理由里写明"范围为模型辅助判定"。
+3. 结论依赖"关联"（哪个构件、哪个范围）而这个关联来自辅助（不含第 1 条的已核对识图结果）时，问题类别用 `needs_confirmation`，或在理由里写明"范围为模型辅助判定"。
 4. 辅助不可用时继续用确定性结果，并在结论里说明没做辅助复核。
 
 **这些规则主要靠服务端落实，不靠模型自觉：**
 
 - `review.findings.record` 在记录时自己判断并盖章 `assist_basis`（WP1-6）：
+  - 证据引用的句柄属于已存的识图结果（`structure.shear_wall_members`）→ `kind: drawing_recognition`，每个被引构件一条，`status` 为 `verified`（模型识别·已核对，不强制 `needs_confirmation`）或 `unverified`（模型识别·待核对）。有句柄只出自待核对线索、而问题既不是 `needs_confirmation`、理由里也没写“范围为模型辅助判定”的，照常记录并返回警告 `assist_clue_basis`，要求按第 3 条改。盖章只读已存结果，不会触发识图。
   - 证据引用的事实靠确定性结果站不住（候选不合格，或柱/板事实里被引的字段未解出），而它上面有生效的辅助提案 → `drawing_assist_proposal`。
   - 方案锚点带 `image_id` → `plan_image_transcript`。
 - 图片锚点的校验：`plan_anchor.quote` 仍然必须逐字出自方案正文（用图片前的引导句，如"1）混凝土结构各部位砼强度等级详见下表："）；新增可选的 `image_id`（必须是该方案的图片）和 `transcript_quote`（必须逐字出自**已存的转写**）。现在的实现会把出自图片的引文判为 `quote_not_found`，不改这里 U1 就走不通。
