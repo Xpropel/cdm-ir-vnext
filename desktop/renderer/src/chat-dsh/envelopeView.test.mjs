@@ -723,6 +723,7 @@ assert.equal(cutSearch.countsLine, "12/30 · 还有更多");
 // Warnings: known codes in Chinese (bare or inside a sentence), a "code：说明" tag dropped, unknown codes kept.
 assert.equal(warningText("frontend_not_connected"), "界面未连接");
 assert.equal(warningText("部分问题被拒绝：#1 quote_not_found；#3 evidence_unresolved"), "部分问题被拒绝：#1 方案原文未找到；#3 图纸证据无法定位");
+assert.equal(warningText("部分问题被拒绝：#2 absence_contradicted"), "部分问题被拒绝：#2 图纸上查到了所说的对象");
 assert.equal(warningText("index_rebuild_required：Ground 索引需要整库重建。"), "Ground 索引需要整库重建。");
 assert.equal(warningText("brand_new_code"), "brand_new_code");
 assert.equal(warningText("hint=handle_absent_from_sheet 所问句柄不在本图。"), "hint=handle_absent_from_sheet 所问句柄不在本图。");

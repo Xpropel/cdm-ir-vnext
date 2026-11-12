@@ -1421,7 +1421,7 @@ def _findings_record_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         invalidation=("review_findings", "inbox_reference"),
         failure_modes=(
             "invalid_input", "not_found", "precondition_missing",
-            "quote_not_found", "evidence_unresolved",
+            "quote_not_found", "evidence_unresolved", "absence_contradicted",
         ),
         evidence_requirements=("permission_header", "scope", "inbox_reference"),
         derivation_outputs=("ReviewFinding",),

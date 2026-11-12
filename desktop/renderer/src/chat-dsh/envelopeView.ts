@@ -1203,6 +1203,7 @@ const CATEGORY_LABELS: Readonly<Record<string, string>> = {
 const REASON_LABELS: Readonly<Record<string, string>> = {
   quote_not_found: "方案原文未找到",
   evidence_unresolved: "图纸证据无法定位",
+  absence_contradicted: "图纸上查到了所说的对象",
   duplicate_in_call: "与本次调用中的另一条重复",
   not_found: "问题库中没有这条问题",
   withdrawn: "问题已撤回",
@@ -1214,6 +1215,7 @@ const WARNING_LABELS: Readonly<Record<string, string>> = {
   frontend_not_connected: REASON_LABELS.frontend_not_connected,
   quote_not_found: REASON_LABELS.quote_not_found,
   evidence_unresolved: REASON_LABELS.evidence_unresolved,
+  absence_contradicted: REASON_LABELS.absence_contradicted,
   duplicate_in_call: REASON_LABELS.duplicate_in_call,
   renderer_unavailable: "界面无法显示这张图",
   unknown_region: "图纸区域未知",

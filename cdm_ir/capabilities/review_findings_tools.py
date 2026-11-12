@@ -27,6 +27,7 @@ from cdm_ir.capabilities.paging import limit_warnings as page_limit_warnings
 from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
+from cdm_ir.review.drawing_absence import ABSENCE_CONTRADICTED, ABSENCE_HINT, contradicted_claim
 from cdm_ir.review.evidence_boxes import (
     CROSS_DRAWING_FACT_KINDS,
     CROSS_SHEET_VALUE_LABEL,
@@ -400,6 +401,10 @@ def make_findings_record_executor(
                 plan_title=plan_title,
                 session_ref=session_ref,
             )
+            if rejection is None:
+                rejection = _absence_rejection(
+                    raw, position, index=index, project_ref=project_ref, catalog=catalog,
+                )
             if rejection is None and record["finding_id"] in first_index:
                 rejection = _duplicate_rejection(record, position, first_index[record["finding_id"]])
             if rejection is not None:
@@ -436,7 +441,7 @@ def make_findings_record_executor(
             return wrap_error(
                 RECORD_ID, "invalid_args",
                 "没有问题被记录或撤回：" + _rejection_digest(rejected, withdraw_unknown),
-                recovery_hint=RECOVERY_HINT,
+                recovery_hint=_recovery_hint(rejected),
                 details={"rejected_count": len(rejected), "withdraw_unknown": withdraw_unknown},
                 data=data,
                 warnings=list_notes,
@@ -867,6 +872,38 @@ def _prepare_finding(
         "capped_boxes": [(position, slot, count) for slot, count in resolved.capped],
         "also_boxed_on": [item["drawing_id"] for item in spread],
     }, None
+
+
+def _absence_rejection(
+    raw: Mapping[str, Any],
+    position: int,
+    *,
+    index: Any,
+    project_ref: str,
+    catalog: Mapping[str, DrawingInfo],
+) -> dict[str, Any] | None:
+    """The finding says the drawings lack something that drawing text shows."""
+
+    found = contradicted_claim(raw, index=index, project_ref=project_ref, catalog=catalog)
+    if found is None:
+        return None
+    where = "、".join(dict.fromkeys(hit.get("drawing_number") or hit["drawing_id"] for hit in found["hits"]))
+    return {
+        "index": position,
+        "reason": ABSENCE_CONTRADICTED,
+        "title": str(raw.get("title") or "").strip(),
+        "detail": f"写的是“{found['claim']}”，但 {where} 上有“{found['object']}”。{ABSENCE_HINT}",
+        "claim": found["claim"],
+        "object": found["object"],
+        "hits": found["hits"],
+    }
+
+
+def _recovery_hint(rejected: Sequence[Mapping[str, Any]]) -> str:
+    reasons = {row.get("reason") for row in rejected}
+    if ABSENCE_CONTRADICTED not in reasons:
+        return RECOVERY_HINT
+    return ABSENCE_HINT if reasons == {ABSENCE_CONTRADICTED} else RECOVERY_HINT + ABSENCE_HINT
 
 
 def _duplicate_rejection(record: Mapping[str, Any], position: int, first: int) -> dict[str, Any]:
