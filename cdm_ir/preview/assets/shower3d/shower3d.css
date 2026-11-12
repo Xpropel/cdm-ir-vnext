@@ -249,5 +249,6 @@ button:hover { border-color: var(--accent); }
 .finding-item { margin: 6px 0; padding: 7px 9px; border-left: 3px solid var(--danger); background: rgba(255,104,116,.06); border-radius: 4px; font-size: 12px; line-height: 1.5; }
 .finding-item.assembly { border-left-color: var(--warn); background: rgba(247,185,85,.06); }
 .finding-item small { display: block; color: var(--muted); font-size: 10px; }
+.finding-item .link-chip { margin-top: 5px; }
 .card-group details summary { cursor: pointer; color: var(--muted); font-size: 11px; }
 .card-group pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 10px; }

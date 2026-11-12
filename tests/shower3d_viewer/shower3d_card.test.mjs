@@ -161,6 +161,40 @@ test('host findings are indexed by whichever id they name', () => {
   assert.equal(Card.indexFindings(null).size, 0)
 })
 
+test('a finding that cites drawing entities lands on the members read from them', () => {
+  const column = {
+    scene_object_id: 'col-1', solid_type: 'column',
+    display: { source: { drawing_ids: ['57C41', '57F92'], handles: ['4B4AB', '4b6c4'] } },
+  }
+  const wall = { scene_object_id: 'wall-1', solid_type: 'wall_leaf', evidence_refs: ['cad-entity:57C41:AAAA'] }
+  assert.deepEqual(Card.sourceKeys(column), [
+    Card.sourceKey('57C41', '4B4AB'), Card.sourceKey('57C41', '4B6C4'),
+    Card.sourceKey('57F92', '4B4AB'), Card.sourceKey('57F92', '4B6C4'),
+  ])
+  assert.deepEqual(Card.sourceKeys({ scene_object_id: 'n' }), [])
+  const bySource = new Map()
+  for (const object of [column, wall]) {
+    for (const key of Card.sourceKeys(object)) bySource.set(key, (bySource.get(key) || []).concat(object.scene_object_id))
+  }
+  const findings = [
+    { finding_id: 'F1', title: '柱截面与柱表不符', evidence: [{ drawing_id: '57C41', handles: ['4b4ab', '4B6C4', 'ZZZZ'] }] },
+    { finding_id: 'F2', title: '墙厚未注', drawing_id: '57C41', handles: ['aaaa'] },
+    { finding_id: 'F3', title: '同号不同图', evidence: [{ drawing_id: 'OTHER', handles: ['4B4AB'] }] },
+    { finding_id: 'F4', title: '点名构件的不再按图元归并', scene_object_ids: ['wall-1'], evidence: [{ drawing_id: '57C41', handles: ['4B4AB'] }] },
+    { finding_id: 'F5', title: '没有句柄', evidence: [{ drawing_id: '57C41', handles: [] }, 'junk', null] },
+  ]
+  const index = Card.indexFindings(findings, (id) => (id === 'wall-1' ? id : ''), (key) => bySource.get(key))
+  assert.deepEqual(index.get('col-1').map((item) => item.finding_id), ['F1'], 'two cited handles of one member are one finding on it')
+  assert.deepEqual(index.get('wall-1').map((item) => item.finding_id), ['F2', 'F4'])
+  assert.equal(index.size, 2, 'the same handle on another drawing is another entity')
+  assert.equal(Card.indexFindings(findings, null).size, 1, 'without a source index only named members are found')
+  // The card carries the drawing the finding is on, for the jump to it.
+  const shown = Card.findingsOf(column, index.get('col-1'))
+  assert.equal(shown[0].drawing_id, '57C41')
+  assert.deepEqual(Card.findingEvidence(findings[1]), [{ drawing_id: '57C41', handles: ['aaaa'] }])
+  assert.deepEqual(Card.findingEvidence('text'), [])
+})
+
 test('search matches mark, family name and ids, case-insensitively', () => {
   const object = beam()
   assert.equal(Card.matchesSearch(object, 'kl1'), true)

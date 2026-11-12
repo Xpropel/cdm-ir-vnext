@@ -1,17 +1,24 @@
 /**
- * The 3D viewer's "open the source drawing" message and what the host does
- * with it.
+ * Messages that tie the 3D viewer to the 2D drawings.
  *
- * A component card in the viewer names the drawings the component was read
- * from and the CAD handles of its entities. Its button posts
- * `cdm-shower3d-open-source`; the host opens that sheet in the 2D view and
- * highlights those entities. The viewer runs in a sandboxed iframe, so nothing
- * in the message is trusted: ids are strings or dropped, lists are bounded.
+ * Viewer → host, `cdm-shower3d-open-source`: a component card names the
+ * drawings the component was read from and the CAD handles of its entities;
+ * the host opens that sheet in the 2D view and highlights those entities.
+ *
+ * Host → viewer, `cdm-shower3d-findings`: the project's review findings with
+ * the drawing entities each one cites; the viewer pins a finding on the
+ * components read from those entities.
+ *
+ * Viewer → host, `cdm-shower3d-open-finding`: a finding on a component card;
+ * the host opens the finding on its sheet.
+ *
+ * The viewer runs in a sandboxed iframe, so nothing it sends is trusted: ids
+ * are strings or dropped, lists are bounded.
  */
 
 export const SCENE_SOURCE_TYPE = "cdm-shower3d-open-source";
-export const SCENE_VIEW_PRESETS = ["iso", "top", "front", "back", "left", "right"] as const;
-export type SceneViewPreset = (typeof SCENE_VIEW_PRESETS)[number];
+export const SCENE_FINDINGS_TYPE = "cdm-shower3d-findings";
+export const SCENE_FINDING_TYPE = "cdm-shower3d-open-finding";
 
 const MAX_DRAWINGS = 16;
 const MAX_HANDLES = 512;
@@ -106,4 +113,66 @@ export function sourceJumpHint(outcome: SourceJumpOutcome, label: string | null)
   if (outcome.status === "opened_without_index") return `已打开${name}的来源图；本页点选索引未就绪，无法高亮来源图元`;
   if (outcome.status === "opened_no_match") return `已打开${name}的来源图；本页点选索引里没有它的 ${outcome.wanted} 个来源图元`;
   return `本工程没有${name}的来源图`;
+}
+
+export type SceneFindingInput = {
+  finding_id: string;
+  drawing_id: string;
+  severity: string;
+  title: string;
+  evidence: readonly { drawing_id: string; handles: readonly string[] }[];
+};
+
+export type SceneFindingsMessage = {
+  type: typeof SCENE_FINDINGS_TYPE;
+  findings: {
+    finding_id: string;
+    title: string;
+    severity: string;
+    drawing_id: string;
+    evidence: { drawing_id: string; handles: string[] }[];
+  }[];
+};
+
+const MAX_FINDINGS = 2000;
+
+/**
+ * The review findings the viewer can place: each with the drawing entities it
+ * cites. A finding that cites no entity has nothing to be joined by and is
+ * left out; it stays on its sheet in the 2D view.
+ */
+export function sceneFindingsMessage(marks: readonly SceneFindingInput[]): SceneFindingsMessage {
+  const findings: SceneFindingsMessage["findings"] = [];
+  const seen = new Set<string>();
+  for (const mark of marks) {
+    if (findings.length >= MAX_FINDINGS) break;
+    if (!mark.finding_id || seen.has(mark.finding_id)) continue;
+    const evidence = mark.evidence
+      .map((entry) => ({ drawing_id: entry.drawing_id, handles: cleanList([...entry.handles], MAX_HANDLES) }))
+      .filter((entry) => entry.drawing_id && entry.handles.length > 0);
+    if (!evidence.length) continue;
+    seen.add(mark.finding_id);
+    findings.push({
+      finding_id: mark.finding_id,
+      title: mark.title,
+      severity: mark.severity,
+      drawing_id: mark.drawing_id || evidence[0].drawing_id,
+      evidence,
+    });
+  }
+  return { type: SCENE_FINDINGS_TYPE, findings };
+}
+
+export type SceneFindingMessage =
+  | { kind: "open"; finding_id: string; drawing_id: string }
+  | { kind: "ignore" };
+
+export function classifySceneFindingMessage(data: unknown): SceneFindingMessage {
+  if (!data || typeof data !== "object") return { kind: "ignore" };
+  const record = data as Record<string, unknown>;
+  if (record.type !== SCENE_FINDING_TYPE) return { kind: "ignore" };
+  const findingId = cleanText(record.finding_id);
+  const drawingId = cleanText(record.drawing_id);
+  if (!findingId || !drawingId) return { kind: "ignore" };
+  return { kind: "open", finding_id: findingId, drawing_id: drawingId };
 }

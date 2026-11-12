@@ -290,6 +290,7 @@
     if (!isPlainObject(item)) return null;
     const title = text(item.title) || text(item.summary) || text(item.message) || text(item.text) || text(item.detail) || text(item.code);
     if (!title) return null;
+    const cited = findingEvidence(item)[0];
     return {
       kind: kind,
       id: text(item.finding_id) || text(item.id) || kind + ":" + index,
@@ -297,8 +298,39 @@
       title: title,
       severity: text(item.severity) || text(item.level),
       status: text(item.status),
-      drawing_id: text(item.drawing_id)
+      drawing_id: text(item.drawing_id) || (cited ? cited.drawing_id : "")
     };
+  }
+
+  // Where a finding points on the drawings: [{drawing_id, handles}] from `evidence`, or from the
+  // finding's own drawing_id and handles.
+  function findingEvidence(item) {
+    const out = [];
+    const add = (drawingId, handles) => {
+      const drawing = text(drawingId);
+      const list = (Array.isArray(handles) ? handles : []).map(text).filter(Boolean);
+      if (drawing && list.length) out.push({ drawing_id: drawing, handles: list });
+    };
+    if (!isPlainObject(item)) return out;
+    (Array.isArray(item.evidence) ? item.evidence : []).forEach((entry) => {
+      if (isPlainObject(entry)) add(entry.drawing_id, entry.handles);
+    });
+    add(item.drawing_id, item.handles);
+    return out;
+  }
+
+  function sourceKey(drawingId, handle) {
+    return text(drawingId) + "\u0001" + text(handle).toUpperCase();
+  }
+
+  // The (drawing, CAD handle) pairs a member was read from, as keys for joining with findings.
+  function sourceKeys(object) {
+    const source = sourceOf(object);
+    const keys = [];
+    source.drawings.forEach((drawing) => {
+      source.handles.forEach((handle) => keys.push(sourceKey(drawing.drawing_id, handle)));
+    });
+    return keys;
   }
 
   // Review findings (from the plan review) and assembly issues (found while placing the member).
@@ -320,21 +352,29 @@
     return out;
   }
 
-  // Scene- or host-level findings ({finding_id, title, component_ids | scene_object_ids |
-  // building_object_ids}) → map of scene object id → findings. `resolve` turns any id into the
-  // scene object id it names (or "").
-  function indexFindings(findings, resolve) {
+  // Scene- or host-level findings → map of scene object id → findings. A finding names its
+  // members directly ({component_ids | scene_object_ids | building_object_ids}; `resolve` turns
+  // any of those ids into a scene object id, or "") or through the drawing entities it cites
+  // ({evidence: [{drawing_id, handles}]}; `bySource(key)` lists the scene objects read from that
+  // entity, keys as in sourceKeys). A finding that names members is not also joined by entity.
+  function indexFindings(findings, resolve, bySource) {
     const map = new Map();
+    const attach = (id, item) => {
+      if (!id) return;
+      if (!map.has(id)) map.set(id, []);
+      if (map.get(id).indexOf(item) < 0) map.get(id).push(item);
+    };
     (Array.isArray(findings) ? findings : []).forEach((item) => {
       if (!isPlainObject(item)) return;
       const targets = []
         .concat(item.component_ids || [], item.scene_object_ids || [], item.building_object_ids || [], item.object_ids || [])
         .concat(item.component_id ? [item.component_id] : [], item.scene_object_id ? [item.scene_object_id] : []);
-      targets.forEach((target) => {
-        const id = resolve ? resolve(text(target)) : text(target);
-        if (!id) return;
-        if (!map.has(id)) map.set(id, []);
-        map.get(id).push(item);
+      targets.forEach((target) => attach(resolve ? resolve(text(target)) : text(target), item));
+      if (targets.length || typeof bySource !== "function") return;
+      findingEvidence(item).forEach((entry) => {
+        entry.handles.forEach((handle) => {
+          (bySource(sourceKey(entry.drawing_id, handle)) || []).forEach((id) => attach(id, item));
+        });
       });
     });
     return map;
@@ -450,6 +490,7 @@
     familyInfo,
     familyLabel,
     familyOf,
+    findingEvidence,
     findingsOf,
     formatElevation,
     hexToRgb,
@@ -461,6 +502,8 @@
     searchText,
     sectionOf,
     sourceJump,
+    sourceKey,
+    sourceKeys,
     sourceOf,
     titleOf,
     verificationOf,

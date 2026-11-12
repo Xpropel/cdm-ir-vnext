@@ -124,6 +124,7 @@
     storeyModel: { kind: "none", storeys: [] },
     section: { enabled: false, bounds: null, min: [0, 0, 0], max: [0, 0, 0] },
     hostFindings: [],
+    sourceIndex: null,
     pins: [],
     raf: 0,
     hoverRaf: 0,
@@ -644,6 +645,7 @@
       .concat(scene.context_objects.map((object) => makeRecord(object, true)));
     records.forEach((record, index) => { record.index = index; });
     state.allRecords = records;
+    state.sourceIndex = null;
     state.byId = new Map(records.map((record) => [record.object.scene_object_id, record]));
     state.buffers = Engine.buildBuffers(records);
     records.forEach((record) => {
@@ -1557,9 +1559,25 @@
 
   // Review findings and assembly issues per record: from the object's own display fields, from
   // an optional scene-level list, and from what the host posted.
+  // Scene objects by the (drawing, CAD handle) they were read from: how a finding that cites
+  // drawing entities finds its members. Built once per scene, on the first such finding.
+  function membersBySource(key) {
+    if (!state.sourceIndex) {
+      const index = new Map();
+      state.allRecords.forEach((record) => {
+        Card.sourceKeys(record.object).forEach((sourceKey) => {
+          if (!index.has(sourceKey)) index.set(sourceKey, []);
+          index.get(sourceKey).push(record.object.scene_object_id);
+        });
+      });
+      state.sourceIndex = index;
+    }
+    return state.sourceIndex.get(key);
+  }
+
   function indexFindings() {
-    const sceneLevel = Card.indexFindings((state.scene && state.scene.review_findings) || [], resolveSceneId);
-    const hostLevel = Card.indexFindings(state.hostFindings, resolveSceneId);
+    const sceneLevel = Card.indexFindings((state.scene && state.scene.review_findings) || [], resolveSceneId, membersBySource);
+    const hostLevel = Card.indexFindings(state.hostFindings, resolveSceneId, membersBySource);
     state.allRecords.forEach((record) => {
       const id = record.object.scene_object_id;
       const extra = (sceneLevel.get(id) || []).concat(hostLevel.get(id) || []);
@@ -2145,7 +2163,10 @@
       : "—";
 
     const findings = model.review_findings.concat(model.assembly_issues).map((finding) =>
-      `<div class="finding-item ${finding.kind === "assembly" ? "assembly" : ""}">${html(finding.title)}<small>${finding.kind === "assembly" ? "组装问题" : "审查问题"}${finding.code ? " · " + html(finding.code) : ""}${finding.severity ? " · " + html(finding.severity) : ""}${finding.status ? " · " + html(finding.status) : ""}</small></div>`
+      `<div class="finding-item ${finding.kind === "assembly" ? "assembly" : ""}">${html(finding.title)}<small>${finding.kind === "assembly" ? "组装问题" : "审查问题"}${finding.code ? " · " + html(finding.code) : ""}${finding.severity ? " · " + html(finding.severity) : ""}${finding.status ? " · " + html(finding.status) : ""}</small>${
+        finding.kind === "review" && finding.drawing_id
+          ? `<button type="button" class="link-chip" data-open-finding="${attr(finding.id)}" data-finding-drawing="${attr(finding.drawing_id)}" title="在二维图纸中打开这条审查问题">在图纸中查看 ↗</button>`
+          : ""}</div>`
     ).join("") || '<p class="empty">没有关联的审查问题。</p>';
 
     const status = model.status;
@@ -2202,6 +2223,11 @@
       openSource(record, drawing.dataset.openDrawing);
       return;
     }
+    const finding = event.target.closest("[data-open-finding]");
+    if (finding) {
+      openFinding(record, finding.dataset.openFinding, finding.dataset.findingDrawing);
+      return;
+    }
     const action = event.target.closest("[data-action]");
     if (!action) return;
     if (action.dataset.action === "open-source") openSource(record, "");
@@ -2226,6 +2252,18 @@
       return null;
     }
     state.lastSourceJump = payload;
+    if (!postToParent(payload)) showToast("独立打开的查看器无法跳转图纸：" + payload.drawing_id);
+    return payload;
+  }
+
+  // Hand a review finding to the host, which opens its sheet with the finding's marks.
+  function openFinding(record, findingId, drawingId) {
+    const payload = {
+      type: "cdm-shower3d-open-finding",
+      finding_id: String(findingId || ""),
+      drawing_id: String(drawingId || ""),
+      scene_object_id: record.object.scene_object_id
+    };
     if (!postToParent(payload)) showToast("独立打开的查看器无法跳转图纸：" + payload.drawing_id);
     return payload;
   }

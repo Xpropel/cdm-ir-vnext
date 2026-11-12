@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import {
+  SCENE_FINDING_TYPE,
+  SCENE_FINDINGS_TYPE,
   SCENE_SOURCE_TYPE,
   chooseSourceDrawing,
+  classifySceneFindingMessage,
   classifySceneSourceMessage,
   matchSourceEntities,
+  sceneFindingsMessage,
   sourceJumpHint,
 } from "./sceneSourceMessage.ts";
 
@@ -95,5 +99,55 @@ assert.match(sourceJumpHint({ status: "opened_without_handles" }, null), /该构
 assert.match(sourceJumpHint({ status: "opened_without_index" }, "KL3"), /KL3.*点选索引未就绪/);
 assert.match(sourceJumpHint({ status: "opened_no_match", wanted: 3 }, "KL3"), /3 个来源图元/);
 assert.match(sourceJumpHint({ status: "unknown_drawing" }, "KL3"), /没有「KL3」的来源图/);
+
+// Review findings for the viewer: only what it can join by drawing entity, once each.
+const mark = (id, evidence, extra = {}) => ({
+  finding_id: id, drawing_id: "57C41", severity: "major", title: `finding ${id}`, evidence, ...extra,
+});
+assert.deepEqual(
+  sceneFindingsMessage([
+    mark("F1", [{ drawing_id: "57C41", handles: ["4B4AB", "4B4AB", " 4B6C4 "] }, { drawing_id: "57F92", handles: [] }]),
+    mark("F2", []),
+    mark("F3", [{ drawing_id: "", handles: ["AAAA"] }]),
+    mark("F1", [{ drawing_id: "57C41", handles: ["FFFF"] }]),
+    mark("F4", [{ drawing_id: "239FD", handles: ["BEEF"] }], { drawing_id: "" }),
+    mark("", [{ drawing_id: "57C41", handles: ["AAAA"] }]),
+  ]),
+  {
+    type: SCENE_FINDINGS_TYPE,
+    findings: [
+      {
+        finding_id: "F1", title: "finding F1", severity: "major", drawing_id: "57C41",
+        evidence: [{ drawing_id: "57C41", handles: ["4B4AB", "4B6C4"] }],
+      },
+      {
+        finding_id: "F4", title: "finding F4", severity: "major", drawing_id: "239FD",
+        evidence: [{ drawing_id: "239FD", handles: ["BEEF"] }],
+      },
+    ],
+  },
+);
+assert.deepEqual(sceneFindingsMessage([]), { type: SCENE_FINDINGS_TYPE, findings: [] });
+assert.equal(
+  sceneFindingsMessage(
+    Array.from({ length: 2500 }, (_, index) => mark(`F${index}`, [{ drawing_id: "D", handles: ["H"] }])),
+  ).findings.length,
+  2000,
+);
+
+// A finding on a component card asks for its sheet.
+assert.deepEqual(
+  classifySceneFindingMessage({ type: SCENE_FINDING_TYPE, finding_id: " RF-1 ", drawing_id: "57C41", scene_object_id: "s" }),
+  { kind: "open", finding_id: "RF-1", drawing_id: "57C41" },
+);
+for (const data of [
+  null,
+  { type: SCENE_SOURCE_TYPE, finding_id: "RF-1", drawing_id: "57C41" },
+  { type: SCENE_FINDING_TYPE, finding_id: "RF-1" },
+  { type: SCENE_FINDING_TYPE, drawing_id: "57C41" },
+  { type: SCENE_FINDING_TYPE, finding_id: 7, drawing_id: "57C41" },
+]) {
+  assert.deepEqual(classifySceneFindingMessage(data), { kind: "ignore" });
+}
 
 console.log("sceneSourceMessage classification tests passed");

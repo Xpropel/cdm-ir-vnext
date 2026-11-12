@@ -1,13 +1,21 @@
 import { useEffect, useRef } from "react";
 import { classifyScenePickMessage } from "./scenePickMessage";
-import { SCENE_SOURCE_TYPE, classifySceneSourceMessage } from "./sceneSourceMessage";
+import {
+  SCENE_FINDING_TYPE,
+  SCENE_SOURCE_TYPE,
+  classifySceneFindingMessage,
+  classifySceneSourceMessage,
+  sceneFindingsMessage,
+} from "./sceneSourceMessage";
 import {
   applyScenePick,
   clearScenePick,
   clearSceneFocus,
   focusSceneObject,
   getState,
+  loadFindingIndex,
   openSceneSource,
+  revealStoredFinding,
   SCENE_CAMERA_EVENT,
   setSceneBoxSelect,
   showBuildingModel,
@@ -57,6 +65,7 @@ export function Model3DTab() {
     activeObject,
     sceneBoxSelect,
     sceneSourceNote,
+    findingIndex,
   } = useApp();
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -67,6 +76,12 @@ export function Model3DTab() {
 
   function postSceneCommand(command: SceneCameraCommand): void {
     postCamera({ type: CAMERA_TYPE, ...command });
+  }
+
+  /** The project's review findings, for the viewer to pin on the components they cite. */
+  function postFindings(): void {
+    const marks = getState().findingIndex.groups.flatMap((group) => group.marks);
+    frameRef.current?.contentWindow?.postMessage(sceneFindingsMessage(marks), "*");
   }
 
   useEffect(() => {
@@ -86,6 +101,15 @@ export function Model3DTab() {
         if (snapshot.sceneBoxSelect) {
           postCamera({ type: CAMERA_TYPE, action: "select_box", enabled: true });
         }
+        // The findings list is fetched when something first needs it; the
+        // effect below posts it once it arrives.
+        if (snapshot.findingIndex.status === "idle") void loadFindingIndex();
+        else postFindings();
+        return;
+      }
+      if (type === SCENE_FINDING_TYPE) {
+        const finding = classifySceneFindingMessage(data);
+        if (finding.kind === "open") void revealStoredFinding(finding.finding_id, finding.drawing_id);
         return;
       }
       if (type === SCENE_SOURCE_TYPE) {
@@ -115,6 +139,10 @@ export function Model3DTab() {
       window.removeEventListener(SCENE_CAMERA_EVENT, onSceneCamera);
     };
   }, []);
+
+  useEffect(() => {
+    if (sceneUrl) postFindings();
+  }, [findingIndex, sceneUrl]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
