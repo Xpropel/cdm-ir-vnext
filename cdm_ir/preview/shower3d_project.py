@@ -193,7 +193,7 @@ def load_project_scene_inputs(
             )
         )
 
-    candidate_index = _unique_index(candidates, "candidate_group_id", CANDIDATES_REL)
+    candidate_index, conflicted_candidates = _exact_index(candidates, "candidate_group_id")
     object_index = _building_object_index(building_objects)
     relation_out = _relations_by_source(relations)
     storey_order = _storey_order(vertical)
@@ -202,6 +202,17 @@ def load_project_scene_inputs(
     if clip_omission is not None:
         omissions.append(clip_omission)
 
+    solid_index, conflicted_solids = _exact_index(solids, "solid_id")
+    for solid_id in sorted(conflicted_solids):
+        omissions.append(
+            OmissionRecord(
+                reason="solid_id_conflict",
+                project_ref=ref,
+                namespace="solid_id",
+                object_ref=solid_id,
+                detail="several solid rows with different content share this solid_id; none is bound",
+            )
+        )
     inputs: list[AdapterInput] = []
     seen_solids: set[str] = set()
     for solid in solids:
@@ -215,10 +226,24 @@ def load_project_scene_inputs(
                 )
             )
             continue
-        if solid_id in seen_solids:
-            raise ProjectLoadError(f"duplicate solid_id in {solids_path}: {solid_id}")
+        if solid_id in seen_solids or solid_id not in solid_index:
+            continue
         seen_solids.add(solid_id)
         candidate_ids = _solid_candidate_ids(solid)
+        conflicted = sorted(set(candidate_ids) & conflicted_candidates)
+        if conflicted:
+            omissions.append(
+                OmissionRecord(
+                    reason="candidate_group_id_conflict",
+                    project_ref=ref,
+                    namespace="solid_id",
+                    object_ref=solid_id,
+                    detail="candidate rows with different content share "
+                    + ", ".join(conflicted)
+                    + "; the solid is not bound",
+                )
+            )
+            continue
         candidate = _primary_candidate(solid, candidate_ids, candidate_index)
         if candidate is None:
             omissions.append(
@@ -727,18 +752,30 @@ def _read_json(path: Path) -> dict[str, Any]:
     return payload
 
 
-def _unique_index(
-    rows: Sequence[Mapping[str, Any]], key: str, source: Path
-) -> dict[str, Mapping[str, Any]]:
+def _exact_index(
+    rows: Sequence[Mapping[str, Any]], key: str
+) -> tuple[dict[str, Mapping[str, Any]], frozenset[str]]:
+    """Rows by ``key``.  Repeats of an identical row are one row; an id carried by rows that
+    differ is ambiguous, so it is left out of the index and returned as conflicted."""
+
     result: dict[str, Mapping[str, Any]] = {}
+    conflicted: set[str] = set()
     for row in rows:
         token = str(row.get(key) or "").strip()
         if not token:
             continue
-        if token in result:
-            raise ProjectLoadError(f"duplicate {key} in {source}: {token}")
-        result[token] = row
-    return result
+        previous = result.get(token)
+        if previous is None:
+            result[token] = row
+        elif _canonical_row(previous) != _canonical_row(row):
+            conflicted.add(token)
+    for token in conflicted:
+        del result[token]
+    return result, frozenset(conflicted)
+
+
+def _canonical_row(row: Mapping[str, Any]) -> str:
+    return json.dumps(row, ensure_ascii=False, sort_keys=True)
 
 
 def _building_object_index(
