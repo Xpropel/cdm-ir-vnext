@@ -128,6 +128,10 @@
             <span><i class="swatch context"></i>上下文</span>
             <span><i class="swatch void"></i>洞口</span>
           </div>
+          <label id="indicative-row" class="legend-toggle" hidden title="图上依据不足、按说明示意画出的构件：半透明、斜纹、虚线边">
+            <input id="indicative-toggle" type="checkbox" checked>
+            <i class="swatch indicative"></i><span>示意（待确认）</span><span id="indicative-count" class="count"></span>
+          </label>
         </section>
         <section id="omissions-section">
           <h2>未展示记录</h2>
@@ -139,6 +143,7 @@
         <canvas id="viewport"></canvas>
         <canvas id="overlay" class="overlay-canvas" aria-hidden="true"></canvas>
         <div id="hud" class="hud" aria-live="off"></div>
+        <div id="canvas-legend" class="canvas-legend" hidden aria-label="图例"></div>
         <div id="hover-tip" class="hover-tip" hidden></div>
         <div class="viewport-hint">拖拽旋转 · Shift/右键/中键平移 · 滚轮缩放 · 单击选择 · 双击聚焦 · Alt 拖拽框选</div>
         <div id="loading" class="loading">载入 SceneBundle…</div>
@@ -162,7 +167,7 @@
 
     <footer class="statusbar">
       <span id="status-left">等待场景</span>
-      <span id="status-right">Viewer 2.0.0 · 本地 SceneBundle</span>
+      <span id="status-right">Viewer 2.1.0 · 本地 SceneBundle</span>
     </footer>
   </main>
 

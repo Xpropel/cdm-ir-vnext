@@ -204,3 +204,146 @@ test('search matches mark, family name and ids, case-insensitively', () => {
   assert.equal(Card.matchesSearch(object, 'KZ'), false)
   assert.equal(Card.matchesSearch(object, ''), true)
 })
+
+// ---- viewer 2.1: layer groups, indicative members, members made of parts ----
+
+const footing = () => ({
+  scene_object_id: 'cmp:footing:1', solid_type: 'footing', z_bottom_m: -3, z_top_m: -2, render_mode: 'solid',
+  geometry: {
+    kind: 'opening_assembly', length_unit: 'm',
+    footing_slope: { note: '坡面按台阶近似' },
+    representations: [
+      { role: 'footing_plate', axis: { start: [0, 0], end: [5.7, 0] }, depth_m: 5.7, z_bottom_m: -3, z_top_m: -2.65 },
+      { role: 'footing_slope_step', axis: { start: [1, 0], end: [4.7, 0] }, depth_m: 3.7, z_bottom_m: -2.65, z_top_m: -2.4 },
+      { role: 'footing_slope_step', axis: { start: [2, 0], end: [3.7, 0] }, depth_m: 1.7, z_bottom_m: -2.4, z_top_m: -2 },
+    ],
+  },
+  display: {
+    label: 'DJP04 独立基础', mark: 'DJP04', family: 'footing', family_label: '独立基础', layer_group: '基础',
+    section: { cup: null, form: 'sloped', h_mm: [350, 650], h_total_mm: 1000, plan_sizes_mm: [[5700, 5700]], top_sizes_mm: [[900, 700]] },
+    material: { basis: 'general_notes_material_table', concrete: 'C35', drawing_id: '84944', handles: ['93EEC'], row_text: '基础', status: 'resolved' },
+    params: { formal_number: 4 },
+  },
+})
+
+test('the new families have a name, a colour of their own and a layer group', () => {
+  const byId = Object.fromEntries(Card.FAMILIES.map((family) => [family.id, family]))
+  const expected = { footing: ['独立基础', 'foundation'], sump: ['集水坑', 'foundation'], foundation_beam: ['基础梁', 'foundation'], raft: ['筏板', 'foundation'], stair: ['楼梯', 'stair'], post_pour_strip: ['后浇带', 'post_pour'] }
+  for (const [id, [label, group]] of Object.entries(expected)) {
+    assert.equal(byId[id].label, label)
+    assert.equal(byId[id].group, group)
+    assert.equal(Card.familyLabel({ solid_type: id }), label)
+  }
+  assert.equal(new Set(Card.FAMILIES.map((family) => family.color)).size, Card.FAMILIES.length, 'no two families share a colour')
+  const groups = new Set(Card.GROUPS.map((group) => group.id))
+  for (const family of Card.FAMILIES) {
+    assert.ok(groups.has(family.group), `${family.id} sits in a known group`)
+    assert.ok([0, 1, 2].includes(family.depth), `${family.id} has a depth rank`)
+  }
+  assert.deepEqual(Card.GROUPS.filter((group) => ['foundation', 'stair', 'post_pour'].includes(group.id)).map((group) => [group.label, group.layer]),
+    [['基础', 'foundation'], ['楼梯', 'stairs'], ['后浇带', 'post_pour']])
+  // a slab gives way to what lies in its plane; a sump and a pour strip show on top
+  assert.ok(byId.slab.depth < byId.beam.depth && byId.raft.depth < byId.sump.depth && byId.slab.depth < byId.post_pour_strip.depth)
+})
+
+test('a member is grouped by display.layer_group, and by its family without one', () => {
+  assert.equal(Card.groupOf({ solid_type: 'beam' }), 'structure')
+  assert.equal(Card.groupOf({ solid_type: 'footing' }), 'foundation')
+  assert.equal(Card.groupOf({ solid_type: 'stair' }), 'stair')
+  assert.equal(Card.groupOf({ solid_type: 'post_pour_strip' }), 'post_pour')
+  assert.equal(Card.groupOf({ solid_type: 'beam', display: { layer_group: '基础' } }), 'foundation')
+  assert.equal(Card.groupOf({ solid_type: 'slab', display: { layer_group: '楼梯' } }), 'stair')
+  assert.equal(Card.groupOf({ solid_type: 'slab', display: { layer_group: '后浇带' } }), 'post_pour')
+  assert.equal(Card.groupOf({ solid_type: 'beam', display: { layer_group: '没听过的图层' } }), 'structure')
+  assert.equal(Card.groupOf(null), 'other')
+  assert.equal(Card.groupInfo('foundation').label, '基础')
+  assert.equal(Card.groupInfo('nope').id, 'other')
+})
+
+test('an indicative member is read from display.indicative and leads its card', () => {
+  const object = beam()
+  assert.equal(Card.indicativeOf(object), null)
+  object.display.indicative = {
+    label: '板图写的是建筑找坡标高，按柱图图名示意，待确认', basis: 'level_alias_by_column_schedule_title',
+    evidence: [{ drawing_id: 'S29', handles: ['364B2', '364B6'] }, { drawing_id: '', handles: ['X'] }, 'junk'],
+  }
+  const indicative = Card.indicativeOf(object)
+  assert.equal(indicative.label, '板图写的是建筑找坡标高，按柱图图名示意，待确认')
+  assert.equal(indicative.basis, 'level_alias_by_column_schedule_title')
+  assert.deepEqual(indicative.evidence, [{ drawing_id: 'S29', handles: ['364B2', '364B6'] }])
+  // shorthand forms the builder may write
+  assert.deepEqual(Card.indicativeOf({ display: { indicative: true } }), { label: '', basis: '', evidence: [], value_m: null })
+  assert.equal(Card.indicativeOf({ display: { indicative: { label: 'x', value_m: 28.25 } } }).value_m, 28.25)
+  // an end drawn at an indicative value says so in its row
+  const ended = beam()
+  ended.display.vertical.top = { symbol: 'level:屋面', status: 'unresolved', value_m: null, drawn_to_m: 28.25, indicative: true, note: '示意：按柱图图名画到 +28.250' }
+  assert.equal(Card.cardModel(ended, {}).fields.find((item) => item.key === 'top').value, 'level:屋面 = 未解，示意画到 +28.250 m')
+  assert.equal(Card.indicativeOf({ display: { indicative: '按 100 厚示意' } }).label, '按 100 厚示意')
+  assert.equal(Card.indicativeOf({ display: { indicative: false } }), null)
+  assert.equal(Card.indicativeOf({ display: { indicative: null } }), null)
+  assert.equal(Card.indicativeOf({}), null)
+
+  const model = Card.cardModel(object, {})
+  assert.equal(model.indicative.label, indicative.label)
+  assert.equal(model.fields[0].key, 'indicative', 'the indicative note is the first thing on the card')
+  assert.ok(field(model, 'indicative').value.startsWith(Card.INDICATIVE_TAG))
+  assert.ok(field(model, 'indicative').value.includes('待确认'))
+  assert.equal(field(Card.cardModel(beam(), {}), 'indicative').present, false)
+  // being indicative does not change what the card counts as complete
+  assert.equal(Card.cardCompleteness(model).ratio, Card.cardCompleteness(Card.cardModel(beam(), {})).ratio)
+  assert.ok(Card.matchesSearch(object, '示意'))
+  assert.equal(Card.matchesSearch(beam(), '示意'), false)
+
+  assert.deepEqual(Card.evidenceJump(object, indicative.evidence[0]), {
+    type: 'cdm-shower3d-open-source', scene_object_id: 'cmp:beam:1', component_id: 'cmp:beam:1',
+    drawing_id: 'S29', drawing_ids: ['S29'], handles: ['364B2', '364B6'], label: 'KL1(10)', family: 'beam',
+  })
+  assert.equal(Card.evidenceJump(object, { handles: ['1'] }), null)
+  assert.equal(Card.evidenceJump(object, undefined), null)
+})
+
+test('a member made of solid parts lists them, and the foundation families write their own section', () => {
+  const object = footing()
+  assert.deepEqual(Card.partsOf(object), [{ role: 'footing_plate', label: '底板', count: 1 }, { role: 'footing_slope_step', label: '坡面台阶', count: 2 }])
+  assert.deepEqual(Card.partsOf(beam()), [])
+  const model = Card.cardModel(object, {})
+  assert.equal(model.group, 'foundation')
+  assert.equal(field(model, 'layer_group').value, '基础')
+  assert.equal(field(model, 'parts').value, '底板 1 + 坡面台阶 2')
+  assert.equal(field(model, 'representation').value, '坡面按台阶近似')
+  assert.equal(field(model, 'section').value, '5700×5700，坡形 h1/h2 350/650，总高 1000，顶面 900×700 mm')
+  assert.equal(field(model, 'material').value, 'C35')
+  assert.equal(field(model, 'material').note, '材料表「基础」一行')
+  assert.ok(!/formal_number/.test(field(model, 'section').value))
+
+  const sump = Card.cardModel({ solid_type: 'sump', z_bottom_m: -3.3, z_top_m: -2.5, display: { section: { a_mm: 800, b_mm: 800, depth_mm: 800 } } }, {})
+  assert.equal(field(sump, 'section').value, '800×800，深 800 mm')
+  const strip = Card.cardModel({ solid_type: 'post_pour_strip', z_bottom_m: 18.73, z_top_m: 18.85, display: { section: { thickness_mm: 120, width_mm: 800 }, material: { reason: 'per_general_notes_detail_not_read', status: 'unresolved' } } }, {})
+  assert.equal(field(strip, 'section').value, '宽 800，厚 120 mm')
+  assert.equal(field(strip, 'height').label, '厚度')
+  assert.equal(field(strip, 'material').value, '未写明')
+  assert.equal(field(strip, 'material').warn, true)
+  assert.equal(field(strip, 'layer_group').present, false, 'a one-family group is not repeated as a layer')
+
+  const flight = Card.cardModel({
+    solid_type: 'stair', z_bottom_m: 11.5, z_top_m: 13.375,
+    geometry: { kind: 'opening_assembly', stair_flight: { note: '斜板按踏步分段近似' }, representations: [{ role: 'stair_step' }, { role: 'stair_step' }, { role: 'stair_step' }] },
+    display: { family: 'stair', section: { shapes: [{ riser_mm: 156.25, risers: 12, tread_mm: 270, treads: 11 }], width_mm: null }, params: { part: 'flight', stair: '楼梯3' } },
+  }, {})
+  assert.equal(field(flight, 'part').value, '楼梯3 · 梯段')
+  assert.equal(field(flight, 'parts').value, '踏步 3')
+  assert.equal(field(flight, 'representation').value, '斜板按踏步分段近似')
+  assert.match(field(flight, 'section').value, /11×270/)
+  assert.match(field(flight, 'section').value, /12×156\.25/)
+  const landing = Card.cardModel({ solid_type: 'stair', z_bottom_m: 4.05, z_top_m: 4.15, display: { family: 'stair', section: null, params: { part: 'landing', stair: '楼梯3' } } }, {})
+  assert.equal(field(landing, 'part').value, '楼梯3 · 平台')
+  assert.equal(field(landing, 'section').value, '厚 100 mm（按几何）', 'no written section: the thickness the solid was drawn with')
+})
+
+test('material is written as a grade, not as a dump of the record', () => {
+  assert.deepEqual(Card.materialOf('C30'), { value: 'C30', note: '', unresolved: false })
+  assert.equal(Card.materialOf({ concrete: 'C35', impermeability: 'P6' }).value, 'C35 · 抗渗 P6')
+  assert.equal(Card.materialOf({ reason: 'grade_not_stated_for_stairs', status: 'unresolved' }).note, '总说明未写楼梯的混凝土等级')
+  assert.equal(Card.materialOf({ something: 'else', handles: ['1'] }).value, 'else')
+  assert.equal(Card.materialOf(null).value, '')
+})

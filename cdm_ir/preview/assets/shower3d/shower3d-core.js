@@ -5,7 +5,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  const VERSION = "2.0.0";
+  const VERSION = "2.1.0";
   const EPS = 1e-9;
   const LAYER_BY_SOLID_TYPE = {
     wall_leaf: "walls",
@@ -14,8 +14,17 @@
     opening_void: "openings",
     beam: "beams",
     column: "columns",
-    slab: "slabs"
+    slab: "slabs",
+    raft: "foundation",
+    footing: "foundation",
+    sump: "foundation",
+    foundation_beam: "foundation",
+    stair: "stairs",
+    post_pour_strip: "post_pour"
   };
+  // Parts of an `opening_assembly` that are solid pieces of a member (the steps of a stair
+  // flight, the plate and the slope steps of a pad footing), not openings cut into a host.
+  const SOLID_PART_ROLES = { stair_step: true, footing_plate: true, footing_slope_step: true };
   const DISCIPLINE_SCOPE_IDS = "architecture|structure|electrical|hvac|plumbing";
   const SCENE_SCOPE_RE = new RegExp(
     "^(project|building|discipline:(" + DISCIPLINE_SCOPE_IDS + ")|storey:(?!\\.+$)[A-Za-z0-9._-]+|discipline:(" + DISCIPLINE_SCOPE_IDS + ")\\+storey:(?!\\.+$)[A-Za-z0-9._-]+)$"
@@ -176,6 +185,7 @@
           axis: polygon ? null : axisPoints(axis, repScale),
           range: repRange,
           role: representation.role || representation.kind || "opening",
+          solid: Boolean(SOLID_PART_ROLES[representation.role]),
           surface: !polygon,
           status: representation.status || ""
         });
@@ -494,12 +504,21 @@
     return /(conflict|ambiguous|disputed|冲突|歧义)/i.test(String(value || ""));
   }
 
+  // True when every part of an `opening_assembly` is a solid piece (stair steps, footing plate
+  // and slope steps): the member is drawn as a body whatever its render mode says.
+  function isSolidAssembly(object) {
+    const geometry = (object && object.geometry) || {};
+    if ((geometry.kind || geometry.shape) !== "opening_assembly") return false;
+    const representations = Array.isArray(geometry.representations) ? geometry.representations : [];
+    return representations.length > 0 && representations.every((item) => item && SOLID_PART_ROLES[item.role]);
+  }
+
   function visualState(object, context) {
     const fields = [object.status, object.geometry_status, object.z_status, object.identity_status];
     if (fields.some(containsConflict)) return "conflicted";
     if (!objectRenderStatus(object).drawable) return "omitted";
     if (context || object.render_mode === "ghost") return "context";
-    if (object.render_mode === "void") return "void";
+    if (object.render_mode === "void" && !isSolidAssembly(object)) return "void";
     if (object.render_mode === "outline") return "outline";
     if (object.render_mode === "skip" || String(object.geometry_status || "").startsWith("skipped")) return "omitted";
     return "solid";
@@ -532,6 +551,7 @@
     explodeOffsetZ,
     firstPaintScopes,
     formatDimension,
+    isSolidAssembly,
     isWideScope,
     layerId,
     lodDecision,

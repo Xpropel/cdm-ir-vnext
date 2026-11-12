@@ -262,3 +262,112 @@ test('storeys come from storey_refs when the package has them, from elevation ba
 
   assert.equal(Engine.deriveStoreys(records([column('only', 0, 0, 0, 3)]), []).kind, 'none')
 })
+
+// ---- viewer 2.1: fitting beside the info card, the front face for the painter fallback ----
+
+test('fitCamera keeps the model clear of a covered side of the viewport and centres it in the rest', () => {
+  const bounds = { min: [-3, 10, -2], max: [85, 60, 31] }
+  const inset = { right: 364 }
+  for (const name of Object.keys(Engine.VIEW_PRESETS)) {
+    const preset = Engine.VIEW_PRESETS[name]
+    const start = { azimuth: preset.azimuth, elevation: preset.elevation, target: [0, 0, 0], zoom: 1, pan: [0, 0] }
+    const plain = Engine.fitCamera(start, bounds, 1200, 700)
+    const fitted = Engine.fitCamera(start, bounds, 1200, 700, null, inset)
+    const corners = Engine.boundsCorners(bounds).map((corner) => Engine.projectPoint(fitted, 1200, 700, corner))
+    const xs = corners.map((p) => p[0])
+    const ys = corners.map((p) => p[1])
+    assert.ok(Math.min(...xs) >= -0.5 && Math.max(...xs) <= 1200 - 364 + 0.5, `${name}: x ${Math.min(...xs)}..${Math.max(...xs)} stays left of the card`)
+    assert.ok(Math.min(...ys) >= -0.5 && Math.max(...ys) <= 700.5, `${name}: inside top and bottom`)
+    assert.ok(close((Math.min(...xs) + Math.max(...xs)) / 2, (1200 - 364) / 2, 0.5), `${name}: centred in the free width`)
+    assert.ok(close((Math.min(...ys) + Math.max(...ys)) / 2, 350, 0.5), `${name}: centred in the height`)
+    assert.ok(fitted.zoom <= plain.zoom + 1e-9, `${name}: never larger than without the card`)
+    assert.deepEqual(plain.pan, [0, 0])
+  }
+  // no inset, an empty one and a nonsense one all mean the whole viewport
+  const start = { azimuth: 0.3, elevation: 0.5, target: [0, 0, 0], zoom: 1, pan: [0, 0] }
+  const whole = Engine.fitCamera(start, bounds, 1200, 700)
+  assert.deepEqual(Engine.fitCamera(start, bounds, 1200, 700, null, null), whole)
+  assert.deepEqual(Engine.fitCamera(start, bounds, 1200, 700, null, {}), whole)
+  assert.deepEqual(Engine.fitCamera(start, bounds, 1200, 700, null, { right: -5, left: NaN }), whole)
+  // all four sides
+  const boxed = Engine.fitCamera(start, bounds, 1200, 700, 1, { left: 100, right: 300, top: 50, bottom: 150 })
+  const points = Engine.boundsCorners(bounds).map((corner) => Engine.projectPoint(boxed, 1200, 700, corner))
+  assert.ok(Math.min(...points.map((p) => p[0])) >= 99.5 && Math.max(...points.map((p) => p[0])) <= 900.5)
+  assert.ok(Math.min(...points.map((p) => p[1])) >= 49.5 && Math.max(...points.map((p) => p[1])) <= 550.5)
+})
+
+test('frontFaceAt picks the face in front, and the member lying on a slab where their tops are level', () => {
+  // screen faces [[x, y, depth]], depth growing towards the viewer
+  const square = (x0, y0, x1, y1, depth) => [[x0, y0, depth], [x1, y0, depth], [x1, y1, depth], [x0, y1, depth]]
+  const slab = { points: square(0, 0, 100, 100, 5), rank: 0 }
+  const beam = { points: square(40, 0, 60, 100, 5), rank: 1 }
+  const column = { points: square(45, 45, 55, 55, 9), rank: 1 }
+  const below = { points: square(0, 0, 100, 100, 1), rank: 1 }
+
+  // level tops: the beam, in whichever order the painter drew them
+  assert.equal(Engine.frontFaceAt([slab, beam], 50, 20), 1)
+  assert.equal(Engine.frontFaceAt([beam, slab], 50, 20), 0)
+  // two pixels inside the slab, next to the beam: still the slab (no reach around an edge)
+  assert.equal(Engine.frontFaceAt([slab, beam], 38, 20), 0)
+  assert.equal(Engine.frontFaceAt([slab, beam], 62, 20), 0)
+  // nearer beats rank and size
+  assert.equal(Engine.frontFaceAt([below, slab, beam, column], 50, 50), 3)
+  assert.equal(Engine.frontFaceAt([below, slab], 10, 10), 1)
+  // equal rank in one plane: the smaller face
+  const strip = { points: square(10, 10, 30, 90, 5), rank: 0 }
+  assert.equal(Engine.frontFaceAt([slab, strip], 20, 50), 1)
+  // nothing under the point, or nothing at all
+  assert.equal(Engine.frontFaceAt([slab, beam], 150, 50), -1)
+  assert.equal(Engine.frontFaceAt([], 1, 1), -1)
+  // a face seen edge-on has no area to hit
+  assert.equal(Engine.frontFaceAt([{ points: [[0, 0, 1], [10, 0, 2], [20, 0, 3]], rank: 5 }], 5, 0), -1)
+
+  // a sloping face: its depth at the point decides, not its mean depth
+  const ramp = { points: [[0, 0, 0], [100, 0, 20], [100, 100, 20], [0, 100, 0]], rank: 1 }
+  const flat = { points: square(0, 0, 100, 100, 10), rank: 1 }
+  assert.equal(Engine.frontFaceAt([ramp, flat], 20, 50), 1, 'left of the crossing the flat face is in front')
+  assert.equal(Engine.frontFaceAt([ramp, flat], 80, 50), 0, 'right of it the ramp is')
+  assert.ok(close(Engine.faceDepthAt(ramp.points, 25, 50), 5))
+  assert.ok(close(Engine.faceArea(slab.points), 10000))
+})
+
+test('expandBoxes writes each instanced box out as eight corners in box order', () => {
+  const stride = Engine.BOX_STRIDE
+  const angle = Math.PI / 6
+  // cx, cy, z0, hx, hy, h, cos, sin, object index
+  const boxes = new Float32Array([
+    10, 20, 3, 0.25, 0.3, 4.2, 1, 0, 0,
+    -5, 8, -1.5, 2, 0.15, 0.6, Math.cos(angle), Math.sin(angle), 7
+  ])
+  const plain = Engine.expandBoxes(boxes, 2)
+  const template = Engine.unitBox()
+  assert.equal(plain.vertices.length, 2 * 8 * 4)
+  assert.equal(plain.triangles.length, 2 * 36)
+  assert.equal(plain.edges.length, 2 * 24)
+  // the corner positions are the ones the instanced vertex shader computes
+  for (let box = 0; box < 2; box += 1) {
+    const at = box * stride
+    for (let corner = 0; corner < 8; corner += 1) {
+      const lx = template.positions[corner * 3] * boxes[at + 3]
+      const ly = template.positions[corner * 3 + 1] * boxes[at + 4]
+      const want = [
+        boxes[at] + lx * boxes[at + 6] - ly * boxes[at + 7],
+        boxes[at + 1] + lx * boxes[at + 7] + ly * boxes[at + 6],
+        boxes[at + 2] + template.positions[corner * 3 + 2] * boxes[at + 5],
+        boxes[at + 8]
+      ]
+      const got = Array.from(plain.vertices.subarray((box * 8 + corner) * 4, (box * 8 + corner) * 4 + 4))
+      want.forEach((value, axis) => assert.ok(close(got[axis], value, 1e-4), `box ${box} corner ${corner} axis ${axis}`))
+    }
+  }
+  // the second box: a 4 m long, 0.3 m wide, 0.6 m deep member turned 30 degrees
+  const second = Array.from({ length: 8 }, (_, corner) => Array.from(plain.vertices.subarray((8 + corner) * 4, (8 + corner) * 4 + 3)))
+  assert.ok(close(Math.hypot(second[1][0] - second[0][0], second[1][1] - second[0][1]), 4, 1e-4))
+  assert.ok(close(Math.hypot(second[3][0] - second[0][0], second[3][1] - second[0][1]), 0.3, 1e-4))
+  assert.ok(close(second[4][2] - second[0][2], 0.6, 1e-5))
+  // indices: the unit box template shifted by eight per box, so a run of boxes is one index range
+  assert.deepEqual(Array.from(plain.triangles.subarray(36, 72)), Array.from(template.triangles, (index) => index + 8))
+  assert.deepEqual(Array.from(plain.edges.subarray(0, 24)), Array.from(template.edges))
+  assert.ok(Array.from(plain.triangles.subarray(36)).every((index) => plain.vertices[index * 4 + 3] === 7))
+  assert.equal(Engine.expandBoxes(new Float32Array(0), 0).vertices.length, 0)
+})

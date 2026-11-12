@@ -19,7 +19,7 @@ from typing import Any, Mapping, Sequence
 
 WEB_MANIFEST_SCHEMA_ID = "cdm.shower3d_web_manifest/1.1.0"
 WEB_MANIFEST_SCHEMA_VERSION = "1.1.0"
-WEB_VIEWER_VERSION = "2.0.0"
+WEB_VIEWER_VERSION = "2.1.0"
 SCOPE_KIND_ORDER = (
     "project",
     "discipline",

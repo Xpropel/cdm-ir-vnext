@@ -269,6 +269,35 @@
     return { positions: positions, triangles: triangles, edges: edges };
   }
 
+  // The instanced boxes written out as ordinary geometry: eight corners per box (x, y, z, object
+  // index), with triangle and edge indices in box order, so that boxes `start .. start + count`
+  // are the index range `start * 36 .. (start + count) * 36` (24 per box for the edges). A
+  // software GL draws an instanced call one instance at a time; this is the same picture in
+  // one call.
+  function expandBoxes(boxes, boxCount) {
+    const template = unitBox();
+    const vertices = new Float32Array(boxCount * 32);
+    const triangles = new Uint32Array(boxCount * 36);
+    const edges = new Uint32Array(boxCount * 24);
+    for (let box = 0; box < boxCount; box += 1) {
+      const at = box * BOX_STRIDE;
+      const cos = boxes[at + 6];
+      const sin = boxes[at + 7];
+      for (let corner = 0; corner < 8; corner += 1) {
+        const x = template.positions[corner * 3] * boxes[at + 3];
+        const y = template.positions[corner * 3 + 1] * boxes[at + 4];
+        const out = (box * 8 + corner) * 4;
+        vertices[out] = boxes[at] + x * cos - y * sin;
+        vertices[out + 1] = boxes[at + 1] + x * sin + y * cos;
+        vertices[out + 2] = boxes[at + 2] + template.positions[corner * 3 + 2] * boxes[at + 5];
+        vertices[out + 3] = boxes[at + 8];
+      }
+      for (let index = 0; index < 36; index += 1) triangles[box * 36 + index] = box * 8 + template.triangles[index];
+      for (let index = 0; index < 24; index += 1) edges[box * 24 + index] = box * 8 + template.edges[index];
+    }
+    return { vertices: vertices, triangles: triangles, edges: edges };
+  }
+
   // GPU-ready buffers for a list of records ({object, context}); the record position is the
   // object index used by the pick pass, the state texture and the colour texture.
   function buildBuffers(records, options) {
@@ -557,8 +586,17 @@
   }
 
   // Zoom and target that put the bounds inside the viewport, keeping the camera angles.
-  function fitCamera(camera, bounds, width, height, fill) {
+  // `inset` ({left, right, top, bottom} in CSS pixels) is the part of the viewport something
+  // else covers (the open info card): the bounds are fitted to, and centred in, what is left.
+  function fitCamera(camera, bounds, width, height, fill, inset) {
     if (!bounds) return Object.assign({}, camera, { target: [0, 0, 0], zoom: 40, pan: [0, 0] });
+    const edge = (name) => (inset && finite(inset[name]) && inset[name] > 0 ? inset[name] : 0);
+    const left = edge("left");
+    const right = edge("right");
+    const top = edge("top");
+    const bottom = edge("bottom");
+    const freeWidth = Math.max(width - left - right, 1);
+    const freeHeight = Math.max(height - top - bottom, 1);
     const target = [0, 1, 2].map((axis) => (bounds.min[axis] + bounds.max[axis]) / 2);
     const probe = { azimuth: camera.azimuth, elevation: camera.elevation, target: target, zoom: 1, pan: [0, 0] };
     let minX = Infinity; let maxX = -Infinity; let minY = Infinity; let maxY = -Infinity;
@@ -569,8 +607,82 @@
       if (p[1] < minY) minY = p[1];
       if (p[1] > maxY) maxY = p[1];
     });
-    const zoom = (fill == null ? 0.78 : fill) * Math.min(width / Math.max(maxX - minX, 0.01), height / Math.max(maxY - minY, 0.01));
-    return { azimuth: camera.azimuth, elevation: camera.elevation, target: target, zoom: zoom, pan: [0, 0] };
+    const zoom = (fill == null ? 0.78 : fill) * Math.min(freeWidth / Math.max(maxX - minX, 0.01), freeHeight / Math.max(maxY - minY, 0.01));
+    // The box centre projects to the middle of the projected box: shift it to the middle of
+    // the free area.
+    return { azimuth: camera.azimuth, elevation: camera.elevation, target: target, zoom: zoom, pan: [(left - right) / 2, (top - bottom) / 2] };
+  }
+
+  // ---------------------------------------------------------------- painter picking
+
+  // Depth towards the viewer of a projected flat face ([[x, y, depth], ...]) at a screen point:
+  // the plane through three of its corners that span an area. null for a face seen edge-on.
+  function faceDepthAt(points, x, y) {
+    const a = points[0];
+    for (let i = 1; i + 1 < points.length; i += 1) {
+      const b = points[i];
+      const c = points[i + 1];
+      const det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+      if (Math.abs(det) < 1e-9) continue;
+      const u = ((x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (y - a[1])) / det;
+      const v = ((b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1])) / det;
+      return a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]);
+    }
+    return null;
+  }
+
+  function pointInFace(points, x, y) {
+    let inside = false;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+      const a = points[i];
+      const b = points[j];
+      if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+    }
+    return inside;
+  }
+
+  function faceArea(points) {
+    let sum = 0;
+    for (let i = 0; i < points.length; i += 1) {
+      const a = points[i];
+      const b = points[(i + 1) % points.length];
+      sum += a[0] * b[1] - b[0] * a[1];
+    }
+    return Math.abs(sum) / 2;
+  }
+
+  // The face in front at a screen point, for the painter fallback that has no depth buffer:
+  // faces are [{points: [[x, y, depth], ...], rank}], depth growing towards the viewer. Of the
+  // faces under the point the nearest one wins; faces within `tolerance` of the nearest lie in
+  // one plane (a beam flush with its slab), and there the higher rank, then the smaller face,
+  // wins, so that the beam is not lost under the slab. Returns the index, or -1.
+  function frontFaceAt(faces, x, y, tolerance) {
+    const slack = tolerance == null ? 2e-3 : tolerance;
+    const hits = [];
+    let nearest = -Infinity;
+    for (let index = 0; index < faces.length; index += 1) {
+      const points = faces[index].points;
+      if (!points || points.length < 3 || !pointInFace(points, x, y)) continue;
+      const depth = faceDepthAt(points, x, y);
+      if (depth == null) continue;
+      hits.push({ index: index, depth: depth });
+      if (depth > nearest) nearest = depth;
+    }
+    let best = -1;
+    let bestRank = -Infinity;
+    let bestArea = Infinity;
+    hits.forEach((hit) => {
+      if (hit.depth < nearest - slack) return;
+      const face = faces[hit.index];
+      const rank = finite(face.rank) ? face.rank : 0;
+      const area = finite(face.area) ? face.area : faceArea(face.points);
+      if (rank > bestRank || (rank === bestRank && area < bestArea)) {
+        best = hit.index;
+        bestRank = rank;
+        bestArea = area;
+      }
+    });
+    return best;
   }
 
   // Is any part of the box inside the viewport (and inside the section box, when one is set)?
@@ -689,6 +801,7 @@
   return Object.freeze({
     ASSUMED_STOREY_HEIGHT_M,
     BOX_STRIDE,
+    expandBoxes,
     ISO_ELEVATION,
     MAX_ELEVATION,
     MAX_PICK_INDEX,
@@ -703,7 +816,10 @@
     decodePickColor,
     deriveStoreys,
     encodePickColor,
+    faceArea,
+    faceDepthAt,
     fitCamera,
+    frontFaceAt,
     hasCompleteZ,
     mergeBounds,
     nearestPick,

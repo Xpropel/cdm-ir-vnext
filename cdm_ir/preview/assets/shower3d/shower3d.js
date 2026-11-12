@@ -5,7 +5,7 @@
   const Engine = window.CDMIR3DEngine;
   const Card = window.CDMIR3DCard;
   const GL = window.CDMIR3DGL;
-  const VIEWER_VERSION = "2.0.0";
+  const VIEWER_VERSION = "2.1.0";
   const BOOT_AT = performance.now();
   const DISCIPLINE_LABELS = {
     architecture: "建筑",
@@ -46,6 +46,10 @@
     searchIsolate: document.getElementById("search-isolate"),
     isolateClear: document.getElementById("isolate-clear"),
     layerToggles: document.getElementById("layer-toggles"),
+    indicativeToggle: document.getElementById("indicative-toggle"),
+    indicativeRow: document.getElementById("indicative-row"),
+    indicativeCount: document.getElementById("indicative-count"),
+    canvasLegend: document.getElementById("canvas-legend"),
     storeyToggles: document.getElementById("storey-toggles"),
     sectionEnable: document.getElementById("section-enable"),
     sectionControls: document.getElementById("section-controls"),
@@ -106,6 +110,7 @@
     byId: new Map(),
     visible: [],
     hitRegions: [],
+    hitFaces: [],
     camera: { azimuth: -0.78, elevation: 0.58, target: [0, 0, 0], zoom: 40, pan: [0, 0] },
     drag: null,
     needsFit: true,
@@ -126,6 +131,7 @@
     hostFindings: [],
     sourceIndex: null,
     pins: [],
+    pinsPartial: false,
     raf: 0,
     hoverRaf: 0,
     hoverPoint: null,
@@ -135,7 +141,7 @@
     outbox: [],
     outboxTotal: 0,
     frames: { last: 0, samples: [], fps: null },
-    quality: { scale: 1, level: 0, moving: false, pace: 0, slow: 0, fast: 0, check: 0, before: 0, failed: -1, frozen: false, camera: "", timer: 0, locked: false }
+    quality: { scale: 1, level: 0, moving: false, pace: 0, slow: 0, fast: 0, check: 0, before: 0, failed: -1, frozen: false, camera: "", timer: 0, locked: false, softScale: 0.5, softOverlay: "review" }
   };
 
   // ------------------------------------------------------------------ boot and scene loading
@@ -215,8 +221,14 @@
       try {
         state.gl = GL.createRenderer(dom.canvas, {
           antialias: params.get("msaa") !== "0",
+          plainBoxes: params.has("boxes") ? params.get("boxes") === "plain" : null,
           onRestore: () => { state.lastStates = null; syncColors(); invalidate(); }
         });
+        // A software GL is given a context without multisampling, which takes a fresh canvas.
+        if (state.gl && state.gl.canvas && state.gl.canvas !== dom.canvas) {
+          dom.canvas.replaceWith(state.gl.canvas);
+          dom.canvas = state.gl.canvas;
+        }
       } catch (error) {
         state.gl = null;
         state.glError = String(error && error.message || error);
@@ -408,6 +420,8 @@
       });
     }
     if (params.get("panel") === "0") dom.workspace.classList.add("left-collapsed");
+    if (params.get("indicative") === "0" && dom.indicativeToggle) dom.indicativeToggle.checked = false;
+    if (params.get("legend") === "0" && dom.canvasLegend) dom.canvasLegend.dataset.off = "1";
   }
 
   function showShardBanner(message) {
@@ -516,6 +530,7 @@
     if (entry) dom.sceneSelect.value = entry.scene_id;
     if (!(options && options.keepFacets)) syncFacetControls(entry);
     renderFamilyToggles();
+    renderLegend();
     renderStoreyToggles();
     resetSection();
     indexFindings();
@@ -615,6 +630,10 @@
       context: context,
       index: -1,
       family: Card.familyOf(object),
+      group: Card.groupOf(object),
+      indicative: Card.indicativeOf(object),
+      filterKey: "",
+      style: 0,
       lead: Card.isLead(object),
       storeys: [],
       storeyIndex: 0,
@@ -625,6 +644,12 @@
       drawable: false,
       haystack: null
     };
+    record.filterKey = record.group + "/" + record.family;
+    // What the renderer needs to know beyond colour and alpha: an indicative member is hatched,
+    // and of two faces in one plane the higher depth rank shows (a beam over the slab it is
+    // flush with, a sump or a pour strip over the slab it sits in).
+    record.depthRank = Card.familyInfo(record.family).depth;
+    record.style = (record.indicative ? 1 : 0) | ((record.depthRank == null ? 1 : record.depthRank) << 1);
     let mesh = null;
     // The face mesh is only needed by the Canvas 2D painter and by box selection there.
     Object.defineProperty(record, "mesh", {
@@ -714,8 +739,12 @@
       updateRuntime();
     });
     dom.isolateClear.addEventListener("click", clearIsolation);
-    dom.layerToggles.addEventListener("change", onLayerChange);
+    dom.layerToggles.addEventListener("change", onFamilyToggle);
     dom.storeyToggles.addEventListener("change", onLayerChange);
+    if (dom.indicativeToggle) dom.indicativeToggle.addEventListener("change", () => setIndicativeShown(dom.indicativeToggle.checked));
+    if (dom.canvasLegend) dom.canvasLegend.addEventListener("click", (event) => {
+      if (event.target.closest("[data-indicative-toggle]")) setIndicativeShown(!indicativeShown());
+    });
     document.querySelectorAll("button[data-all]").forEach((button) => button.addEventListener("click", () => {
       const host = button.dataset.all === "family" ? dom.layerToggles : dom.storeyToggles;
       host.querySelectorAll("input[type=checkbox]").forEach((box) => { box.checked = button.dataset.value === "1"; });
@@ -743,7 +772,44 @@
     if (typeof ResizeObserver !== "undefined") new ResizeObserver(resizeCanvas).observe(dom.canvas.parentElement);
   }
 
+  // A group header switches every row of its group.
+  function onFamilyToggle(event) {
+    const head = event && event.target && event.target.dataset ? event.target.dataset.groupToggle : "";
+    if (head) {
+      dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => {
+        if (box.dataset.group === head) box.checked = event.target.checked;
+      });
+    }
+    onLayerChange();
+  }
+
+  // A header is ticked when all of its rows are, and half-ticked when only some are.
+  function syncGroupHeads() {
+    dom.layerToggles.querySelectorAll("input[data-group-toggle]").forEach((head) => {
+      const rows = [...dom.layerToggles.querySelectorAll("input[data-family]")].filter((box) => box.dataset.group === head.dataset.groupToggle);
+      const on = rows.filter((box) => box.checked).length;
+      head.checked = on > 0 && on === rows.length;
+      head.indeterminate = on > 0 && on < rows.length;
+    });
+  }
+
+  function indicativeShown() {
+    return !dom.indicativeToggle || dom.indicativeToggle.checked;
+  }
+
+  // One switch for every member that is drawn for orientation only and awaits confirmation.
+  function setIndicativeShown(shown) {
+    if (dom.indicativeToggle) dom.indicativeToggle.checked = Boolean(shown);
+    renderLegend();
+    renderObjectList();
+    updateRuntime();
+    updateQuery(state.sceneEntry && state.sceneEntry.scene_id);
+    invalidate();
+    return indicativeShown();
+  }
+
   function onLayerChange() {
+    syncGroupHeads();
     renderObjectList();
     fitVisible();
     updateRuntime();
@@ -972,13 +1038,21 @@
       const hit = state.gl.pickAt(frameInfo(), x, y, 2);
       return hit >= 0 ? state.allRecords[hit] || null : null;
     }
+    // The painter has no depth buffer: the face in front at the point, worked out from the
+    // projected faces; an edge within reach only where no face is under the pointer (members
+    // drawn as outlines), so that the edge of a slab does not take a click on the beam beside it.
+    const front = Engine.frontFaceAt(state.hitFaces, x, y);
+    if (front >= 0) return state.byId.get(state.hitFaces[front].objectId) || null;
+    let nearest = null;
+    let reach = 6;
     for (let index = state.hitRegions.length - 1; index >= 0; index -= 1) {
       const hit = state.hitRegions[index];
-      if ((hit.path && ctx.isPointInPath(hit.path, x, y)) || hit.segments.some((segment) => distanceToSegment([x, y], segment[0], segment[1]) <= 6)) {
-        return state.byId.get(hit.objectId) || null;
+      for (let at = 0; at < hit.segments.length; at += 1) {
+        const distance = distanceToSegment([x, y], hit.segments[at][0], hit.segments[at][1]);
+        if (distance < reach) { reach = distance; nearest = hit; }
       }
     }
-    return null;
+    return nearest ? state.byId.get(nearest.objectId) || null : null;
   }
 
   function hitSelect(event) {
@@ -1002,7 +1076,7 @@
     const id = record ? record.object.scene_object_id : null;
     dom.canvas.classList.toggle("pointing", Boolean(id));
     if (id && point) {
-      dom.hoverTip.textContent = Card.titleOf(record.object) + " · " + Card.familyLabel(record.object);
+      dom.hoverTip.textContent = Card.titleOf(record.object) + " · " + Card.familyLabel(record.object) + (record.indicative ? " · " + Card.INDICATIVE_TAG : "");
       dom.hoverTip.style.left = Math.min(point[0] + 14, viewSize()[0] - 160) + "px";
       dom.hoverTip.style.top = (point[1] + 16) + "px";
       dom.hoverTip.hidden = false;
@@ -1200,17 +1274,55 @@
     render();
   }
 
+  // One row per (layer group, family) in the scene. A group of several families (主体结构, 基础)
+  // gets a header that switches all of its rows; a group that is one family (楼梯, 后浇带) is
+  // one row. A member is grouped by its display.layer_group, or by its family without one.
   function renderFamilyToggles() {
     const counts = new Map();
-    state.allRecords.forEach((record) => counts.set(record.family, (counts.get(record.family) || 0) + 1));
-    const previous = new Map([...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => [box.dataset.family, box.checked]));
+    state.allRecords.forEach((record) => counts.set(record.filterKey, (counts.get(record.filterKey) || 0) + 1));
+    const previous = new Map([...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => [box.dataset.group + "/" + box.dataset.family, box.checked]));
     const allowed = state.urlLayers && state.urlLayers.length ? new Set(state.urlLayers) : null;
-    dom.layerToggles.innerHTML = Card.FAMILIES.filter((family) => counts.has(family.id)).map((family) => {
-      let checked = previous.has(family.id) ? previous.get(family.id) : true;
-      if (allowed && !previous.has(family.id)) checked = allowed.has(family.layer);
-      return `<label class="check-row"><input id="layer-${attr(family.id)}" type="checkbox" data-family="${attr(family.id)}" data-layer="${attr(family.layer)}"${checked ? " checked" : ""}>
-        <i class="chip" style="--chip:${family.color}"></i><span>${html(family.label)}</span><span class="count">${counts.get(family.id)}</span></label>`;
-    }).join("") || '<p class="empty">场景中没有构件。</p>';
+    const blocks = [];
+    Card.GROUPS.forEach((group) => {
+      const families = Card.FAMILIES.filter((family) => counts.has(group.id + "/" + family.id));
+      if (!families.length) return;
+      const headed = families.length > 1 || families[0].label !== group.label;
+      const rows = families.map((family) => {
+        const key = group.id + "/" + family.id;
+        const layer = family.group === group.id ? family.layer : (group.layer || family.layer);
+        let checked = previous.has(key) ? previous.get(key) : true;
+        if (allowed && !previous.has(key)) checked = allowed.has(layer);
+        const id = family.group === group.id ? family.id : group.id + "-" + family.id;
+        return `<label class="check-row${headed ? " in-group" : ""}"><input id="layer-${attr(id)}" type="checkbox" data-family="${attr(family.id)}" data-group="${attr(group.id)}" data-layer="${attr(layer)}"${checked ? " checked" : ""}>
+        <i class="chip" style="--chip:${family.color}"></i><span>${html(family.label)}</span><span class="count">${counts.get(key)}</span></label>`;
+      });
+      if (headed) {
+        const total = families.reduce((sum, family) => sum + counts.get(group.id + "/" + family.id), 0);
+        rows.unshift(`<label class="check-row group-head"><input type="checkbox" data-group-toggle="${attr(group.id)}" checked><span>${html(group.label)}</span><span class="count">${total}</span></label>`);
+      }
+      blocks.push(rows.join(""));
+    });
+    dom.layerToggles.innerHTML = blocks.join("") || '<p class="empty">场景中没有构件。</p>';
+    syncGroupHeads();
+  }
+
+  // The legend on the canvas: the families in the scene by colour, and the switch for the
+  // indicative members. It is what a screenshot carries when the side panel is closed.
+  function renderLegend() {
+    const indicative = state.allRecords.filter((record) => record.indicative && !record.context).length;
+    const shown = indicativeShown();
+    if (dom.indicativeRow) dom.indicativeRow.hidden = !indicative;
+    if (dom.indicativeCount) dom.indicativeCount.textContent = indicative ? String(indicative) : "";
+    if (!dom.canvasLegend) return;
+    const present = new Set(state.allRecords.map((record) => record.family));
+    const items = Card.FAMILIES.filter((family) => present.has(family.id)).map((family) =>
+      `<span class="legend-item" data-legend-family="${attr(family.id)}"><i class="chip" style="--chip:${family.color}"></i>${html(family.label)}</span>`);
+    if (indicative) {
+      items.push(`<button type="button" class="legend-item legend-indicative" data-indicative-toggle aria-pressed="${shown}" title="${shown ? "隐藏" : "显示"}示意构件：图上依据不足，按说明示意画出，待确认">
+        <i class="swatch indicative"></i>${html(Card.INDICATIVE_TAG)}<span class="count">${indicative}</span><em>${shown ? "显示中" : "已隐藏"}</em></button>`);
+    }
+    dom.canvasLegend.innerHTML = items.join("");
+    dom.canvasLegend.hidden = !items.length || dom.canvasLegend.dataset.off === "1";
   }
 
   function renderStoreyToggles() {
@@ -1236,7 +1348,7 @@
     let anyFamilyBox = false;
     dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => {
       anyFamilyBox = true;
-      if (box.checked) families.add(box.dataset.family);
+      if (box.checked) families.add(box.dataset.group + "/" + box.dataset.family);
     });
     const storeyBoxes = [...dom.storeyToggles.querySelectorAll("input.storey-box")];
     const checked = storeyBoxes.filter((box) => box.checked).map((box) => box.dataset.storey);
@@ -1248,6 +1360,7 @@
       disciplines: disciplineBoxes.length && disciplines.length < disciplineBoxes.length ? new Set(disciplines) : null,
       noDiscipline: disciplineBoxes.length > 0 && disciplines.length === 0,
       context: dom.contextToggle.checked,
+      indicative: indicativeShown(),
       cut: dom.sectionStorey ? dom.sectionStorey.value : ""
     };
   }
@@ -1261,7 +1374,8 @@
 
   function recordShown(record, filters) {
     if (record.context && !filters.context) return false;
-    if (filters.families && !filters.families.has(record.family)) return false;
+    if (filters.families && !filters.families.has(record.filterKey)) return false;
+    if (record.indicative && !filters.indicative) return false;
     if (filters.noDiscipline) return false;
     if (filters.disciplines && !filters.disciplines.has(record.object.discipline)) return false;
     if (filters.cut && !Core.objectOnStorey(record.object, filters.cut)) return false;
@@ -1280,9 +1394,19 @@
     return state.records.filter((record) => recordShown(record, filters));
   }
 
+  const INDICATIVE_ALPHA = 118;
+  // The builder's basis codes in words; an unknown one is shown as written.
+  const INDICATIVE_BASIS = {
+    architectural_note_vs_column_plan_title: "板图标的是建筑标高，结构标高按柱平面图图名取",
+    level_alias_by_column_schedule_title: "标高名按柱图图名对应",
+    landing_thickness_not_drawn: "平台板厚图上未写"
+  };
+
   function alphaFor(record, visual) {
     if (state.focusedId && record.object.scene_object_id !== state.focusedId) return 24;
     if (record.context || visual === "context") return 70;
+    // Indicative members stay see-through whatever else they are; the hatch marks them.
+    if (record.indicative) return INDICATIVE_ALPHA;
     if (visual === "void") return 90;
     if (record.lead) return 96;
     if (record.assumed || visual === "omitted" || visual === "outline") return 84;
@@ -1311,6 +1435,7 @@
       bytes[at] = flags;
       bytes[at + 1] = alphaFor(record, Core.visualState(record.object, record.context));
       bytes[at + 2] = record.storeyIndex;
+      bytes[at + 3] = record.style;
     });
     const last = state.lastStates;
     let changed = !last || last.length !== bytes.length;
@@ -1413,9 +1538,22 @@
     return state.records.filter((record) => Card.matchesSearch(record.object, query));
   }
 
+  // What the open info card covers of the viewport, so that a fitted view is not put under it.
+  // A card that takes most of the width (a narrow window) is not allowed for: nothing would fit.
+  function viewInset() {
+    if (!dom.infoCard || dom.infoCard.hidden) return null;
+    const size = viewSize();
+    const card = dom.infoCard.getBoundingClientRect();
+    const canvas = dom.canvas.getBoundingClientRect();
+    if (!card.width || !card.height) return null;
+    const right = Math.min(size[0], Math.max(0, canvas.right - card.left));
+    if (right <= 0 || size[0] - right < Math.max(220, size[0] * 0.4)) return null;
+    return { right: right };
+  }
+
   function applyFitBounds(bounds, fill, animate) {
     const size = viewSize();
-    const next = Engine.fitCamera(state.camera, bounds, size[0], size[1], fill);
+    const next = Engine.fitCamera(state.camera, bounds, size[0], size[1], fill, viewInset());
     if (animate && state.mode === "webgl2") {
       tweenCamera(next);
       return;
@@ -1440,7 +1578,7 @@
     const size = viewSize();
     const aimed = Engine.fitCamera(
       { azimuth: preset.azimuth, elevation: preset.elevation, target: state.camera.target, zoom: state.camera.zoom, pan: [0, 0] },
-      visibleBounds(), size[0], size[1]
+      visibleBounds(), size[0], size[1], null, viewInset()
     );
     dom.viewPresets.querySelectorAll("button[data-view]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.view === name)));
     if (options && options.animate && state.mode === "webgl2") {
@@ -1708,6 +1846,10 @@
 
   function drawWebgl() {
     const size = viewSize();
+    // A software GL does everything on the CPU: while the camera moves it draws a quarter of the
+    // pixels (half the resolution each way) without edge lines, and the full picture once the
+    // view rests.
+    const softwareMoving = Boolean(state.quality.moving && state.gl.info.software);
     syncStates();
     const selected = [];
     const review = [];
@@ -1722,16 +1864,29 @@
       width: size[0],
       height: size[1],
       clip: activeClip(),
-      edges: dom.edgeToggle.checked && !(state.quality.moving && state.gl.info.software),
+      edges: dom.edgeToggle.checked && !softwareMoving,
+      offscreen: softwareMoving ? state.quality.softScale : 0,
       lighting: dom.lightToggle.checked,
       findingTint: dom.findingToggle.checked ? 0.55 : 0,
       explode: explodeGap(),
       selected: selected,
       review: review
     });
+    // Without a GPU the overlay is painted on the CPU as well. While the camera moves it keeps
+    // the review pins and leaves the hundreds of assembly dots until the view rests
+    // (softOverlay "review"); true paints everything, false leaves the overlay empty.
+    // pinsPartial: the markers on screen (and the ones a click can hit) are not all of them.
+    if (softwareMoving && !state.quality.softOverlay && !state.marquee) {
+      if (!state.overlayStale) { ctx.clearRect(0, 0, size[0], size[1]); state.overlayStale = true; }
+      state.pins = [];
+      state.pinsPartial = true;
+      return;
+    }
+    state.overlayStale = false;
+    state.pinsPartial = softwareMoving && state.quality.softOverlay === "review";
     ctx.clearRect(0, 0, size[0], size[1]);
     if (!state.scene) return;
-    drawPins();
+    drawPins(state.pinsPartial);
     drawDimensions();
     drawAxes(size[0], size[1]);
     drawMarquee();
@@ -1758,10 +1913,10 @@
   // Markers over members: a review finding is a red pin with its count; an assembly issue (a
   // level the builder could not resolve, say) is a small amber dot, so that hundreds of them do
   // not bury the model or the review findings.
-  function drawPins() {
+  function drawPins(reviewOnly) {
     state.pins = [];
     if (!dom.findingToggle.checked) return;
-    const marked = state.visible.filter((record) => record.bounds && (record.review.length || record.assembly.length));
+    const marked = state.visible.filter((record) => record.bounds && (record.review.length || !reviewOnly && record.assembly.length));
     if (!marked.length) return;
     marked.sort((a, b) => b.review.length - a.review.length);
     const clip = activeClip();
@@ -1806,6 +1961,7 @@
     drawBackground(width, height);
     if (!state.scene) return;
     state.hitRegions = [];
+    state.hitFaces = [];
     drawGround(width, height);
     const visible = syncStates();
     const faces = [];
@@ -1813,10 +1969,11 @@
       record.mesh.faces.forEach((face, faceIndex) => {
         const projected = face.map((point) => project(displayPoint(point, record.object)));
         const depth = projected.reduce((sum, point) => sum + point[2], 0) / projected.length;
-        faces.push({ record, faceIndex, projected, depth });
+        faces.push({ record, faceIndex, projected, depth, rank: record.depthRank == null ? 1 : record.depthRank });
       });
     });
-    faces.sort((a, b) => a.depth - b.depth);
+    // Back to front; of faces at one depth the lower rank first, so the higher one shows.
+    faces.sort((a, b) => a.depth - b.depth || a.rank - b.rank);
     faces.forEach(drawFace);
     visible.forEach(drawEdges);
     drawPins();
@@ -1874,7 +2031,7 @@
 
   function drawFace(item) {
     const object = item.record.object;
-    const style = faceStyle(object, item.record.context, item.faceIndex);
+    const style = faceStyle(object, item.record.context, item.faceIndex, item.record.indicative);
     const path = pathFor(item.projected);
     ctx.save();
     ctx.globalAlpha = style.alpha;
@@ -1886,6 +2043,7 @@
     ctx.stroke(path);
     ctx.restore();
     state.hitRegions.push({ objectId: object.scene_object_id, path, segments: projectedSegments(item.projected) });
+    state.hitFaces.push({ objectId: object.scene_object_id, points: item.projected, rank: item.rank });
   }
 
   function drawEdges(record) {
@@ -1901,6 +2059,10 @@
     ctx.globalAlpha = edgeAlpha;
     ctx.lineWidth = highlighted ? 2.4 : 1;
     if (["outline", "omitted", "context"].includes(visual)) ctx.setLineDash(visual === "context" ? [3, 6] : [7, 5]);
+    if (record.indicative && !highlighted) {
+      ctx.strokeStyle = lighten(color, 0.62);
+      ctx.setLineDash([6, 4]);
+    }
     record.mesh.edges.forEach((edge) => {
       const a = project(displayPoint(edge[0], object));
       const b = project(displayPoint(edge[1], object));
@@ -2018,7 +2180,32 @@
     ctx.restore();
   }
 
-  function faceStyle(object, context, faceIndex) {
+  function lighten(hex, amount) {
+    const rgb = Card.hexToRgb(hex).map((value) => Math.round(value + (255 - value) * amount));
+    return "rgb(" + rgb.join(",") + ")";
+  }
+
+  // Diagonal hatch in the member's colour: the Canvas 2D look of an indicative member.
+  const hatchPatterns = new Map();
+  function hatchPattern(hex) {
+    if (hatchPatterns.has(hex)) return hatchPatterns.get(hex);
+    const tile = document.createElement("canvas");
+    tile.width = 9;
+    tile.height = 9;
+    const pen = tile.getContext("2d");
+    pen.fillStyle = hex;
+    pen.globalAlpha = 0.55;
+    pen.fillRect(0, 0, 9, 9);
+    pen.globalAlpha = 1;
+    pen.strokeStyle = lighten(hex, 0.6);
+    pen.lineWidth = 2.4;
+    [-9, 0, 9].forEach((shift) => { pen.beginPath(); pen.moveTo(shift - 1, 10); pen.lineTo(shift + 10, -1); pen.stroke(); });
+    const pattern = ctx.createPattern(tile, "repeat");
+    hatchPatterns.set(hex, pattern);
+    return pattern;
+  }
+
+  function faceStyle(object, context, faceIndex, indicative) {
     const visual = Core.visualState(object, context);
     const base = colorFor(object, visual);
     const selected = object.scene_object_id === state.selectedId || isMultiSelected(object);
@@ -2027,6 +2214,14 @@
       : Math.max(0.04, Core.disciplineFillAlpha(object, visual, context) - (faceIndex % 3) * 0.03);
     // Focus mode: everything except the focused object fades to a ghost so
     // the highlighted target reads instantly.
+    if (indicative && visual !== "void") {
+      return {
+        fill: hatchPattern(base),
+        stroke: selected ? COLORS.selected : lighten(base, 0.62),
+        alpha: isDimmedByFocus(object) ? 0.06 : (selected ? 0.72 : 0.58),
+        dash: [6, 4]
+      };
+    }
     if (isDimmedByFocus(object)) alpha = Math.min(alpha, 0.06);
     return {
       fill: visual === "void" ? null : base,
@@ -2099,7 +2294,7 @@
       const visual = Core.visualState(object, record.context);
       const renderStatus = Core.objectRenderStatus(object);
       return `<button class="object-row" role="option" data-object-id="${attr(object.scene_object_id)}" aria-selected="${object.scene_object_id === state.selectedId}" style="--dot:${colorFor(object, visual)}">
-        <i></i><span><strong>${html(Card.titleOf(object))}</strong><small>${html(Card.familyLabel(object))} · ${record.context ? "上下文" : html(object.discipline)}${renderStatus.drawable ? "" : ` · ${html(renderStatus.label)}`}</small></span>
+        <i></i><span><strong>${html(Card.titleOf(object))}</strong><small>${html(Card.familyLabel(object))} · ${record.context ? "上下文" : html(object.discipline)}${renderStatus.drawable ? "" : ` · ${html(renderStatus.label)}`}${record.indicative ? ' · <b class="tag-indicative">示意</b>' : ""}</small></span>
       </button>`;
     }).join("") + (rows.length > shown.length ? `<p class="empty">另有 ${rows.length - shown.length} 个，输入编号缩小范围。</p>` : "");
     dom.objectList.querySelectorAll("[data-object-id]").forEach((button) => button.addEventListener("click", () => focusRecord(button.dataset.objectId)));
@@ -2129,16 +2324,33 @@
     dom.infoCard.hidden = state.infoDismissed;
     dom.selectionTitle.textContent = model.title;
     const multi = state.multiIds && state.multiIds.size > 1 ? ` · 框选 ${state.multiIds.size} 个` : "";
-    dom.selectionSubtitle.textContent = `${model.family_label} · ${record.context ? "上下文层" : "选择层"}${multi}`;
+    dom.selectionSubtitle.textContent = `${model.family_label}${model.indicative ? " · " + Card.INDICATIVE_TAG : ""} · ${record.context ? "上下文层" : "选择层"}${multi}`;
+    dom.infoCard.classList.toggle("indicative", Boolean(model.indicative));
 
     const chips = [`<span class="card-chip"><i style="--chip:${model.color}"></i>${html(model.family_label)}</span>`];
+    if (model.indicative) chips.unshift(`<span class="card-chip indicative">${html(Card.INDICATIVE_TAG)}</span>`);
+    // An indicative member says so before anything else on its card: what it stands for, on
+    // what basis it was drawn, and the drawing entities that note rests on.
+    let banner = "";
+    if (model.indicative) {
+      const names = new Map(model.source.drawings.map((item) => [item.drawing_id, item.label]));
+      const cited = model.indicative.evidence.map((entry, index) =>
+        `<button type="button" class="link-chip" data-open-evidence="${index}" title="在二维图纸中打开这条说明的依据图元">${html(names.get(entry.drawing_id) || entry.drawing_id)}${entry.handles.length ? " · " + entry.handles.length + " 个图元" : ""} ↗</button>`).join("");
+      banner = `<div class="indicative-banner" data-field="indicative" data-present="1">
+        <strong>示意 · 待确认</strong>
+        <p>${html(model.indicative.label || "该构件依据不足，按示意画出，尺寸与位置待确认。")}</p>
+        ${model.indicative.value_m != null ? `<small>示意标高：${html(Card.formatElevation(model.indicative.value_m))} m</small>` : ""}
+        ${model.indicative.basis ? `<small>依据：${html(INDICATIVE_BASIS[model.indicative.basis] || model.indicative.basis)}</small>` : ""}
+        ${cited ? `<div class="indicative-evidence">${cited}</div>` : ""}
+      </div>`;
+    }
     if (model.verification) chips.push(`<span class="card-chip ${attr(model.verification.tone)}">${html(model.verification.label)}</span>`);
     else chips.push('<span class="card-chip">核对状态未提供</span>');
     if (model.review_findings.length) chips.push(`<span class="card-chip danger">审查问题 ${model.review_findings.length}</span>`);
     if (model.assembly_issues.length) chips.push(`<span class="card-chip warn">组装问题 ${model.assembly_issues.length}</span>`);
     if (record.assumed) chips.push('<span class="card-chip warn">缺标高·按假定层高画</span>');
 
-    const fieldRows = model.fields.filter((field) => !(field.optional && !field.present) && !["relations", "source_drawings", "handles", "review_findings"].includes(field.key)).map((field) => {
+    const fieldRows = model.fields.filter((field) => !(field.optional && !field.present) && !["relations", "source_drawings", "handles", "review_findings", "indicative"].includes(field.key)).map((field) => {
       const classes = [field.present ? "" : "missing", field.warn ? "warn" : ""].filter(Boolean).join(" ");
       const note = field.note ? `<small>${html(field.note)}</small>` : "";
       return `<dt>${html(field.label)}</dt><dd class="${classes}" data-field="${attr(field.key)}" data-present="${field.present ? 1 : 0}">${field.present ? html(field.value) : "—"}${note}</dd>`;
@@ -2192,6 +2404,7 @@
 
     dom.selectionCard.innerHTML = `
       <div class="card-chips">${chips.join("")}</div>
+      ${banner}
       <div class="card-actions">
         <button type="button" class="primary" data-action="open-source"${source.drawings.length ? "" : " disabled"} title="在二维图纸中打开来源图并高亮句柄">在图纸中查看</button>
         <button type="button" data-action="focus">聚焦</button>
@@ -2216,6 +2429,11 @@
     const goto = event.target.closest("[data-goto]");
     if (goto) {
       focusRecord(goto.dataset.goto);
+      return;
+    }
+    const evidence = event.target.closest("[data-open-evidence]");
+    if (evidence) {
+      openEvidence(record, Number(evidence.dataset.openEvidence));
       return;
     }
     const drawing = event.target.closest("[data-open-drawing]");
@@ -2251,6 +2469,16 @@
       showToast("场景包没有给出该构件的来源图");
       return null;
     }
+    state.lastSourceJump = payload;
+    if (!postToParent(payload)) showToast("独立打开的查看器无法跳转图纸：" + payload.drawing_id);
+    return payload;
+  }
+
+  // Hand the drawing entities behind an indicative member's note to the host.
+  function openEvidence(record, index) {
+    const indicative = record.indicative;
+    const payload = indicative ? Card.evidenceJump(record.object, indicative.evidence[index]) : null;
+    if (!payload) return null;
     state.lastSourceJump = payload;
     if (!postToParent(payload)) showToast("独立打开的查看器无法跳转图纸：" + payload.drawing_id);
     return payload;
@@ -2400,6 +2628,8 @@
       const layers = enabledLayers();
       if (layers.on.length && layers.on.length < layers.all.length) url.searchParams.set("layers", layers.on.join(","));
       else url.searchParams.delete("layers");
+      if (indicativeShown()) url.searchParams.delete("indicative");
+      else url.searchParams.set("indicative", "0");
       history.replaceState(null, "", url);
     } catch (_) {
       /* file:// implementations may disallow history mutation; scene still loads. */
@@ -2415,7 +2645,14 @@
     if (options.families) {
       const wanted = new Set(options.families);
       dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => { box.checked = wanted.has(box.dataset.family); });
+      syncGroupHeads();
     }
+    if (options.groups) {
+      const wanted = new Set(options.groups);
+      dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => { box.checked = wanted.has(box.dataset.group); });
+      syncGroupHeads();
+    }
+    if (options.indicative !== undefined && dom.indicativeToggle) dom.indicativeToggle.checked = Boolean(options.indicative);
     if (options.storeys) {
       const wanted = new Set(options.storeys);
       dom.storeyToggles.querySelectorAll("input.storey-box").forEach((box) => { box.checked = wanted.has(box.dataset.storey); });
@@ -2427,6 +2664,8 @@
 
   function showAll() {
     dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => { box.checked = true; });
+    syncGroupHeads();
+    if (dom.indicativeToggle && !dom.indicativeToggle.checked) { dom.indicativeToggle.checked = true; renderLegend(); }
     dom.storeyToggles.querySelectorAll("input.storey-box").forEach((box) => { box.checked = true; });
     dom.contextToggle.checked = true;
     state.isolateIds = null;
@@ -2444,6 +2683,9 @@
     const record = state.byId.get(id);
     if (!record) return { status: "unknown" };
     if (state.mode !== "webgl2") return { status: "no_webgl" };
+    // The resting picture, with every marker: a frame drawn while the camera moved may have
+    // left some out, and the point must stay clear of all of them.
+    for (let pass = 0; pass < 2 && state.pinsPartial; pass += 1) render();
     syncStates();
     if (!record.drawable || state.visible.indexOf(record) < 0) return { status: "hidden" };
     const image = state.gl.pickImage(frameInfo());
@@ -2548,7 +2790,8 @@
             cpu_ms_mean: gaps.length ? cpu / (gaps.length + 1) : null,
             render_scale_mean: scales.reduce((sum, value) => sum + value, 0) / scales.length,
             render_scale_min: Math.min(...scales),
-            edges_while_moving: !(state.gl && state.gl.info.software) && dom.edgeToggle.checked
+            edges_while_moving: !(state.gl && state.gl.info.software) && dom.edgeToggle.checked,
+            offscreen_scale: state.gl && state.gl.info.software ? state.quality.softScale : 1
           });
         }
       };
@@ -2557,10 +2800,12 @@
   }
 
   // Frames drawn back to back with a GPU flush after each: the cost of one frame without vsync.
-  function renderSync(count) {
+  // With `moving` the frames are drawn the way they are while the camera moves (a software GL
+  // then leaves the edges out and draws at the reduced resolution).
+  function renderSync(count, moving) {
     const times = [];
     state.quality.locked = true;
-    state.quality.moving = false;
+    state.quality.moving = Boolean(moving);
     if (state.mode === "webgl2") setRenderScale(1);
     for (let index = 0; index < (count || 30); index += 1) {
       state.camera.azimuth += 0.02;
@@ -2570,6 +2815,7 @@
       times.push(performance.now() - started);
     }
     state.quality.locked = false;
+    state.quality.moving = false;
     const sorted = times.slice().sort((a, b) => a - b);
     const mean = times.reduce((sum, value) => sum + value, 0) / times.length;
     return { frames: times.length, mean_ms: mean, median_ms: sorted[Math.floor(sorted.length / 2)], max_ms: sorted[sorted.length - 1], fps: 1000 / mean };
@@ -2626,13 +2872,54 @@
       gl: state.gl ? Object.assign({}, state.gl.stats) : null,
       heap_bytes: performance.memory ? performance.memory.usedJSHeapSize : null,
       storeys: state.storeyModel.storeys.map((storey) => ({ id: storey.id, label: storey.label })),
-      families: [...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => box.dataset.family)
+      families: [...new Set([...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => box.dataset.family))],
+      groups: [...new Set([...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => box.dataset.group))],
+      indicative: state.allRecords.filter((record) => record.indicative).length
     }),
     objects: () => state.allRecords.map((record) => ({
       id: record.object.scene_object_id, label: Card.titleOf(record.object), family: record.family,
       storeys: record.storeys, drawable: record.drawable, context: record.context,
-      review: record.review.length, assembly: record.assembly.length
+      review: record.review.length, assembly: record.assembly.length,
+      group: record.group, indicative: Boolean(record.indicative)
     })),
+    // The category rows as the panel shows them: family, layer group, layer token, label, state.
+    layers: () => [...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => ({
+      family: box.dataset.family, group: box.dataset.group, layer: box.dataset.layer,
+      label: box.closest("label").querySelector("span").textContent, group_label: Card.groupInfo(box.dataset.group).label,
+      color: Card.familyInfo(box.dataset.family).color, checked: box.checked,
+      count: Number(box.closest("label").querySelector(".count").textContent)
+    })),
+    legend: () => ({
+      shown: Boolean(dom.canvasLegend && !dom.canvasLegend.hidden),
+      items: dom.canvasLegend ? [...dom.canvasLegend.querySelectorAll(".legend-item")].map((node) => node.textContent.replace(/\s+/g, " ").trim()) : [],
+      indicative: { count: state.allRecords.filter((record) => record.indicative).length, shown: indicativeShown(), tag: Card.INDICATIVE_TAG }
+    }),
+    setIndicative: (shown) => { setIndicativeShown(shown); syncStates(); return state.visible.length; },
+    toggleIndicative: () => { const button = dom.canvasLegend && dom.canvasLegend.querySelector("[data-indicative-toggle]"); if (!button) return null; button.click(); syncStates(); return indicativeShown(); },
+    // What the renderer was told about one member: flags, alpha (0..255), style bits.
+    renderState: (id) => {
+      const record = state.byId.get(id);
+      if (!record) return null;
+      syncStates();
+      const shown = state.visible.indexOf(record) >= 0;
+      const at = record.index * 4;
+      const bytes = state.stateBytes;
+      return state.mode === "webgl2" && bytes
+        ? { shown: shown, flags: bytes[at], alpha: bytes[at + 1], style: bytes[at + 3], indicative: Boolean(bytes[at + 3] & 1), depth_rank: (bytes[at + 3] >> 1) & 3 }
+        : { shown: shown, flags: null, alpha: record.indicative ? INDICATIVE_ALPHA : 255, style: record.style, indicative: Boolean(record.indicative), depth_rank: record.depthRank };
+    },
+    viewInset: () => viewInset(),
+    // Bounds of what shows, projected to client pixels: where a fitted view put the model.
+    visibleBox: () => {
+      syncStates();
+      const bounds = visibleBounds();
+      if (!bounds) return null;
+      const rect = dom.canvas.getBoundingClientRect();
+      const points = Engine.boundsCorners(bounds).map(project);
+      return { left: rect.left + Math.min(...points.map((p) => p[0])), right: rect.left + Math.max(...points.map((p) => p[0])), top: rect.top + Math.min(...points.map((p) => p[1])), bottom: rect.top + Math.max(...points.map((p) => p[1])) };
+    },
+    softwareMotion: (options) => { if (options) Object.assign(state.quality, { softScale: options.scale == null ? state.quality.softScale : options.scale, softOverlay: options.overlay == null ? state.quality.softOverlay : options.overlay === "review" ? "review" : Boolean(options.overlay) }); return { scale: state.quality.softScale, overlay: state.quality.softOverlay }; },
+    parts: (id) => { const record = state.byId.get(id); return record ? Engine.objectPrisms(record.object).prisms.map((prism) => ({ role: prism.role || "", ring: prism.ring, z0: prism.z0, z1: prism.z1 })) : null; },
     camera: () => JSON.parse(JSON.stringify(state.camera)),
     setView: (name) => setView(name, { animate: false }),
     setCamera: (azimuth, elevation) => { stopTween(); state.camera.azimuth = azimuth; state.camera.elevation = elevation; fitVisible(); return true; },
@@ -2656,7 +2943,10 @@
     openSource: () => { const record = state.byId.get(state.selectedId); return record ? openSource(record, "") : null; },
     lastSourceJump: () => state.lastSourceJump || null,
     setFindings: (findings) => { state.hostFindings = findings || []; indexFindings(); renderFindingList(); renderSelectionCard(); render(); return state.allRecords.filter((record) => record.review.length).length; },
-    pins: () => state.pins.map((pin) => ({ x: pin.x, y: pin.y, id: pin.record.object.scene_object_id })),
+    pins: () => {
+      for (let pass = 0; pass < 2 && state.pinsPartial; pass += 1) render();
+      return state.pins.map((pin) => ({ x: pin.x, y: pin.y, id: pin.record.object.scene_object_id }));
+    },
     render: () => { render(); return true; },
     orbit: orbit,
     renderSync: renderSync,

@@ -112,3 +112,70 @@ test('the three scripts agree on the viewer version and the page loads them in o
   const generated = /^(layer|storey)-/
   for (const id of wanted) assert.ok(ids.has(id) || generated.test(id), `index.html has #${id}`)
 })
+
+// ---- viewer 2.1: layers of the new categories, members made of solid parts ----
+
+const flight = (extra = {}) => ({
+  scene_object_id: 'cmp:stair:1', solid_type: 'stair', z_bottom_m: 11.5, z_top_m: 12, render_mode: 'solid',
+  geometry: {
+    kind: 'opening_assembly', length_unit: 'm', axis: { start: [4.77, 1.745], end: [1.8, 1.745] },
+    representations: [
+      { role: 'stair_step', axis: { start: [4.77, 1.745], end: [4.5, 1.745] }, depth_m: 3.27, length_unit: 'm', z_bottom_m: 11.5, z_top_m: 11.6562 },
+      { role: 'stair_step', axis: { start: [4.5, 1.745], end: [4.23, 1.745] }, depth_m: 3.27, length_unit: 'm', z_bottom_m: 11.5, z_top_m: 11.8125 },
+      { role: 'stair_step', axis: { start: [4.23, 1.745], end: [3.96, 1.745] }, depth_m: 3.27, length_unit: 'm', z_bottom_m: 11.6562, z_top_m: 11.9688 },
+    ],
+  },
+  ...extra,
+})
+
+test('the new categories have layers of their own', () => {
+  for (const type of ['raft', 'footing', 'sump', 'foundation_beam']) assert.equal(Core.layerId(type), 'foundation', type)
+  assert.equal(Core.layerId('stair'), 'stairs')
+  assert.equal(Core.layerId('post_pour_strip'), 'post_pour')
+  assert.equal(Core.layerId('beam'), 'beams')
+  assert.equal(Core.layerId('slab'), 'slabs')
+})
+
+test('a stair flight or a sloped footing is a body made of parts, not a set of openings', () => {
+  const parts = Core.directGeometryParts(flight())
+  assert.equal(parts.length, 3)
+  for (const part of parts) {
+    assert.equal(part.role, 'stair_step')
+    assert.equal(part.solid, true)
+    assert.equal(part.surface, false)
+    assert.equal(part.polygon.length, 4)
+  }
+  assert.deepEqual(parts.map((part) => [part.range.bottom, part.range.top]), [[11.5, 11.6562], [11.5, 11.8125], [11.6562, 11.9688]])
+  assert.equal(Core.isSolidAssembly(flight()), true)
+  // drawn as a body whatever render mode the package wrote
+  assert.equal(Core.visualState(flight(), false), 'solid')
+  assert.equal(Core.visualState(flight({ render_mode: 'void' }), false), 'solid')
+
+  // a real opening assembly stays an opening
+  const door = {
+    scene_object_id: 'door', solid_type: 'door_void', z_bottom_m: 0, z_top_m: 2.1, render_mode: 'void',
+    geometry: { kind: 'opening_assembly', length_unit: 'm', representations: [{ role: 'opening', axis: { start: [0, 0], end: [1, 0] }, depth_m: 0.2, z_bottom_m: 0, z_top_m: 2.1 }] },
+  }
+  assert.equal(Core.isSolidAssembly(door), false)
+  assert.equal(Core.visualState(door, false), 'void')
+  assert.equal(Core.directGeometryParts(door)[0].solid, false)
+  assert.equal(Core.isSolidAssembly(column('a')), false)
+  // one opening among the parts and the member is not a body
+  const mixed = flight()
+  mixed.geometry.representations.push({ role: 'opening', axis: { start: [0, 0], end: [1, 0] }, depth_m: 0.2, z_bottom_m: 11.5, z_top_m: 12 })
+  assert.equal(Core.isSolidAssembly(mixed), false)
+
+  // the engine draws every part and tags all of them with the one member
+  const built = Engine.buildBuffers([{ object: flight(), context: false, index: 0 }, { object: column('c'), context: false, index: 1 }])
+  const prisms = Engine.objectPrisms(flight()).prisms
+  assert.equal(prisms.length, 3)
+  assert.ok(prisms.every((prism) => prism.role === 'stair_step'))
+  assert.equal(built.objects[0].drawable, true)
+  const stride = Engine.BOX_STRIDE
+  const owners = []
+  for (let at = 0; at < built.boxCount; at += 1) owners.push(built.boxes[at * stride + 8])
+  for (let at = 0; at < built.vertexCount; at += 1) owners.push(built.vertices[at * 4 + 3])
+  assert.ok(owners.filter((owner) => owner === 0).length >= 3, 'the three steps all carry the flight as their object')
+  assert.equal(built.objects[0].bounds.max[2], 11.9688)
+  assert.equal(built.objects[0].bounds.min[2], 11.5)
+})

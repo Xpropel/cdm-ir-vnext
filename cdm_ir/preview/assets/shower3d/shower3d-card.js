@@ -9,25 +9,53 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  // Family → label, colour (sRGB) and the layer toggle it belongs to. Order is the legend order.
+  // Layer groups of the category filter, in legend order. `layer` is the token of the `layers=`
+  // URL parameter; `aliases` are the names a scene may put in display.layer_group.
+  const GROUPS = [
+    { id: "structure", label: "主体结构", layer: "", aliases: ["主体结构", "主体", "结构"] },
+    { id: "foundation", label: "基础", layer: "foundation", aliases: ["基础"] },
+    { id: "stair", label: "楼梯", layer: "stairs", aliases: ["楼梯"] },
+    { id: "post_pour", label: "后浇带", layer: "post_pour", aliases: ["后浇带"] },
+    { id: "opening", label: "洞口", layer: "openings", aliases: ["洞口"] },
+    { id: "other", label: "其他", layer: "other", aliases: ["其他", "其它"] }
+  ];
+  const GROUP_BY_ID = {};
+  const GROUP_BY_ALIAS = {};
+  GROUPS.forEach((group) => {
+    GROUP_BY_ID[group.id] = group;
+    group.aliases.concat([group.id, group.layer]).forEach((alias) => { if (alias) GROUP_BY_ALIAS[alias] = group; });
+  });
+
+  // Family → label, colour (sRGB), the layer token and the layer group it belongs to when the
+  // scene does not say (display.layer_group). Order is the legend order. `depth` settles faces
+  // that lie in one plane: 0 gives way (slab, raft), 2 shows on top (a strip cast in a slab, a
+  // pit in the raft), so a beam flush with its slab stays visible and pickable from above.
   const FAMILIES = [
-    { id: "column", label: "柱", color: "#e3a857", layer: "columns" },
-    { id: "beam", label: "梁", color: "#5aa9e6", layer: "beams" },
-    { id: "slab", label: "板", color: "#b9c6d3", layer: "slabs" },
-    { id: "wall", label: "墙", color: "#86c79a", layer: "walls" },
-    { id: "wall_column", label: "墙柱", color: "#d7829b", layer: "columns" },
-    { id: "wall_beam", label: "墙梁", color: "#6fd0c5", layer: "beams" },
-    { id: "raft", label: "筏板", color: "#9a846c", layer: "slabs" },
-    { id: "footing", label: "独立基础", color: "#b3946a", layer: "other" },
-    { id: "sump", label: "集水坑", color: "#6f8fc4", layer: "other" },
-    { id: "foundation_beam", label: "基础梁", color: "#4f82b8", layer: "beams" },
-    { id: "stair", label: "楼梯", color: "#b99cf0", layer: "other" },
-    { id: "post_pour_strip", label: "后浇带", color: "#f0d264", layer: "other" },
-    { id: "opening", label: "洞口", color: "#57dfcf", layer: "openings" },
-    { id: "other", label: "其他", color: "#9aa7b8", layer: "other" }
+    { id: "column", label: "柱", color: "#e3a857", layer: "columns", group: "structure", depth: 1 },
+    { id: "beam", label: "梁", color: "#5aa9e6", layer: "beams", group: "structure", depth: 1 },
+    { id: "slab", label: "板", color: "#b9c6d3", layer: "slabs", group: "structure", depth: 0 },
+    { id: "wall", label: "墙", color: "#86c79a", layer: "walls", group: "structure", depth: 1 },
+    { id: "wall_column", label: "墙柱", color: "#d7829b", layer: "columns", group: "structure", depth: 1 },
+    { id: "wall_beam", label: "墙梁", color: "#6fd0c5", layer: "beams", group: "structure", depth: 1 },
+    { id: "raft", label: "筏板", color: "#8f7d6b", layer: "foundation", group: "foundation", depth: 0 },
+    { id: "footing", label: "独立基础", color: "#c79a62", layer: "foundation", group: "foundation", depth: 1 },
+    { id: "sump", label: "集水坑", color: "#5f7fa6", layer: "foundation", group: "foundation", depth: 2 },
+    { id: "foundation_beam", label: "基础梁", color: "#a6714b", layer: "foundation", group: "foundation", depth: 1 },
+    { id: "stair", label: "楼梯", color: "#b99cf0", layer: "stairs", group: "stair", depth: 1 },
+    { id: "post_pour_strip", label: "后浇带", color: "#f0d264", layer: "post_pour", group: "post_pour", depth: 2 },
+    { id: "opening", label: "洞口", color: "#57dfcf", layer: "openings", group: "opening", depth: 1 },
+    { id: "other", label: "其他", color: "#9aa7b8", layer: "other", group: "other", depth: 1 }
   ];
   const FAMILY_BY_ID = {};
   FAMILIES.forEach((family) => { FAMILY_BY_ID[family.id] = family; });
+  // Parts of an `opening_assembly` that are solid pieces of a member, not openings.
+  const PART_ROLES = {
+    stair_step: "踏步",
+    footing_plate: "底板",
+    footing_slope_step: "坡面台阶"
+  };
+  const STAIR_PARTS = { flight: "梯段", landing: "平台" };
+  const INDICATIVE_TAG = "示意（待确认）";
   const FAMILY_BY_SOLID_TYPE = {
     wall_leaf: "wall",
     door_void: "opening",
@@ -93,6 +121,51 @@
     return text(display.family_label) || familyInfo(familyOf(object)).label;
   }
 
+  // The layer group of a member: what the scene says (display.layer_group), else its family's.
+  function groupOf(object) {
+    const display = (object && object.display) || {};
+    const named = text(display.layer_group);
+    if (named && GROUP_BY_ALIAS[named]) return GROUP_BY_ALIAS[named].id;
+    return familyInfo(familyOf(object)).group;
+  }
+
+  function groupInfo(id) {
+    return GROUP_BY_ID[id] || GROUP_BY_ID.other;
+  }
+
+  // A member drawn for orientation only (display.indicative): {label, basis, evidence} or null.
+  // The owner's rule: such members are drawn, translucent, and marked as awaiting confirmation.
+  function indicativeOf(object) {
+    const raw = object && object.display ? object.display.indicative : null;
+    if (!raw) return null;
+    if (raw === true) return { label: "", basis: "", evidence: [], value_m: null };
+    if (typeof raw === "string") return raw.trim() ? { label: raw.trim(), basis: "", evidence: [], value_m: null } : null;
+    if (!isPlainObject(raw)) return null;
+    const evidence = [];
+    (Array.isArray(raw.evidence) ? raw.evidence : []).forEach((entry) => {
+      if (!isPlainObject(entry) || !text(entry.drawing_id)) return;
+      evidence.push({ drawing_id: text(entry.drawing_id), handles: (Array.isArray(entry.handles) ? entry.handles : []).map(text).filter(Boolean) });
+    });
+    // value_m: the elevation the indicative end was drawn at, when the builder gives it
+    return { label: text(raw.label) || text(raw.note), basis: text(raw.basis), evidence: evidence, value_m: finite(raw.value_m) ? raw.value_m : null };
+  }
+
+  // Solid pieces of a multi-part member (stair steps, the plate and slope steps of a pad
+  // footing): [{role, label, count}], empty for one-piece members and for real openings.
+  function partsOf(object) {
+    const geometry = (object && object.geometry) || {};
+    if (text(geometry.kind || geometry.shape) !== "opening_assembly") return [];
+    const counts = {};
+    const order = [];
+    (Array.isArray(geometry.representations) ? geometry.representations : []).forEach((item) => {
+      const role = text(item && item.role);
+      if (!PART_ROLES[role]) return;
+      if (!counts[role]) { counts[role] = 0; order.push(role); }
+      counts[role] += 1;
+    });
+    return order.map((role) => ({ role: role, label: PART_ROLES[role], count: counts[role] }));
+  }
+
   function verificationOf(object) {
     const source = isPlainObject(object && object.display && object.display.source) ? object.display.source : {};
     const code = text(source.verification);
@@ -116,11 +189,69 @@
     return (value > 0 ? "+" : value < 0 ? "−" : "±") + Math.abs(value).toFixed(3);
   }
 
+  function formatSize(value) {
+    return finite(value) ? String(Math.round(value * 100) / 100) : "";
+  }
+
+  function sizePair(pair) {
+    return Array.isArray(pair) && finite(pair[0]) && finite(pair[1]) ? formatSize(pair[0]) + "×" + formatSize(pair[1]) : "";
+  }
+
+  // Section text of the foundation and detail members, whose sizes are not a plain b×h: pad
+  // footings (plan, plate and slope heights, top outline), pits, post-pour strips, stair flights
+  // (treads and risers) and landings. "" when the scene gives none of these.
+  function familySection(object, family) {
+    const display = (object && object.display) || {};
+    const section = isPlainObject(display.section) ? display.section : {};
+    const params = isPlainObject(display.params) ? display.params : {};
+    const read = isPlainObject(params.section_mm) ? params.section_mm : {};
+    const first = function () { return Array.prototype.slice.call(arguments).find(finite); };
+    const parts = [];
+    if (family === "footing") {
+      const plan = sizePair((Array.isArray(section.plan_sizes_mm) ? section.plan_sizes_mm : [])[0]) || sizePair([read.a, read.b]);
+      if (plan) parts.push(plan);
+      const stated = Array.isArray(section.h_mm) ? section.h_mm : Array.isArray(read.h_mm) ? read.h_mm : [];
+      const heights = stated.filter(finite);
+      const form = text(section.form) || text(read.form);
+      const total = finite(section.h_total_mm) ? section.h_total_mm : heights.reduce((sum, value) => sum + value, 0);
+      if (form === "sloped" && heights.length >= 2) parts.push("坡形 h1/h2 " + heights.map(formatSize).join("/") + "，总高 " + formatSize(total));
+      else if (heights.length >= 2) parts.push("阶形 " + heights.map(formatSize).join("+") + "，总高 " + formatSize(total));
+      else if (total) parts.push("高 " + formatSize(total));
+      const top = sizePair((Array.isArray(section.top_sizes_mm) ? section.top_sizes_mm : [])[0]);
+      if (top) parts.push("顶面 " + top);
+    } else if (family === "sump") {
+      const plan = sizePair([first(section.a_mm, read.a), first(section.b_mm, read.b)]);
+      const depth = first(section.depth_mm, read.depth);
+      if (plan) parts.push(plan);
+      if (finite(depth)) parts.push("深 " + formatSize(depth));
+    } else if (family === "post_pour_strip") {
+      const width = first(section.width_mm, read.width);
+      const thickness = first(section.thickness_mm, read.thickness);
+      if (finite(width)) parts.push("宽 " + formatSize(width));
+      if (finite(thickness)) parts.push("厚 " + formatSize(thickness));
+    } else if (family === "stair") {
+      const shape = Array.isArray(section.shapes) && isPlainObject(section.shapes[0]) ? section.shapes[0] : {};
+      const treads = first(read.treads, shape.treads);
+      const tread = first(read.tread, shape.tread_mm);
+      const risers = first(read.risers, shape.risers);
+      const riser = first(read.riser, shape.riser_mm);
+      const width = first(section.width_mm, read.width);
+      const thickness = first(section.thickness_mm, read.thickness);
+      if (finite(treads) && finite(tread)) parts.push("踏步 " + treads + "×" + formatSize(tread));
+      if (finite(risers) && finite(riser)) parts.push("踢面 " + risers + "×" + formatSize(riser));
+      if (finite(width)) parts.push("宽 " + formatSize(width));
+      if (finite(thickness)) parts.push("厚 " + formatSize(thickness));
+    }
+    return parts.join("，");
+  }
+
   // Section text from the type card (`display.section`), else from the instance parameters, else
   // read off the drawn geometry (flagged as such).
   function sectionOf(object) {
     const display = (object && object.display) || {};
-    const fromDict = (section) => {
+    const special = familySection(object, familyOf(object));
+    if (special) return { value: special + (/[0-9]$/.test(special) ? " mm" : ""), derived: false };
+    const fromDict = (section, sizesOnly) => {
       if (typeof section === "string" && section.trim()) return section.trim();
       if (!isPlainObject(section)) return "";
       const b = [section.b_mm, section.b, section.width_mm, section.width].find(finite);
@@ -132,7 +263,7 @@
       else if (finite(d)) parts.push("Φ" + formatMillimetres(d));
       if (finite(t)) parts.push("厚 " + formatMillimetres(t));
       if (!parts.length && text(section.text)) parts.push(text(section.text));
-      if (!parts.length) {
+      if (!parts.length && !sizesOnly) {
         Object.keys(section).forEach((key) => {
           const value = section[key];
           if (value == null || isPlainObject(value) || Array.isArray(value)) return;
@@ -141,7 +272,8 @@
       }
       return parts.join("，");
     };
-    const stated = fromDict(display.section) || fromDict(display.params && display.params.section) || fromDict(display.params);
+    // The instance parameters are a mixed bag: only take real sizes from them, never a key dump.
+    const stated = fromDict(display.section) || fromDict(display.params && display.params.section) || fromDict(display.params, true);
     if (stated) return { value: stated + (/[0-9]$/.test(stated) ? " mm" : ""), derived: false };
     const geometry = (object && object.geometry) || {};
     const profile = geometry.profile || {};
@@ -154,7 +286,9 @@
     const thickness = [geometry.thickness_m, geometry.depth_m].find(finite);
     if (finite(thickness)) return { value: "厚 " + formatMillimetres(thickness * 1000) + " mm（按几何）", derived: true };
     const family = familyOf(object);
-    if ((family === "slab" || family === "raft") && finite(object.z_top_m) && finite(object.z_bottom_m)) {
+    const flat = family === "slab" || family === "raft" || family === "post_pour_strip"
+      || (family === "stair" && text(display.params && display.params.part) === "landing");
+    if (flat && finite(object.z_top_m) && finite(object.z_bottom_m)) {
       return { value: "厚 " + formatMillimetres((object.z_top_m - object.z_bottom_m) * 1000) + " mm（按几何）", derived: true };
     }
     return { value: "", derived: false };
@@ -171,11 +305,12 @@
       const symbol = text(end.symbol);
       if (symbol) parts.push(symbol + (finite(end.offset_mm) && end.offset_mm ? (end.offset_mm > 0 ? " +" : " −") + Math.abs(end.offset_mm) + " mm" : ""));
       if (finite(end.value_m)) parts.push(formatElevation(end.value_m) + " m");
-      else if (finite(end.drawn_to_m)) parts.push("未解，画到 " + formatElevation(end.drawn_to_m) + " m");
-      else if (finite(drawn)) parts.push("未解，画到 " + formatElevation(drawn) + " m");
+      // An end drawn at an indicative value says so in the value itself, not only in the note.
+      else if (finite(end.drawn_to_m)) parts.push((end.indicative ? "未解，示意画到 " : "未解，画到 ") + formatElevation(end.drawn_to_m) + " m");
+      else if (finite(drawn)) parts.push((end.indicative ? "未解，示意画到 " : "未解，画到 ") + formatElevation(drawn) + " m");
       const status = text(end.status);
       const unresolved = !finite(end.value_m) || /unresolved|assumed|bound/i.test(status);
-      return { value: parts.join(" = ") || "", status: status, note: text(end.note) || text(end.basis), unresolved: unresolved };
+      return { value: parts.join(" = ") || "", status: status, note: text(end.note) || text(end.basis), unresolved: unresolved, indicative: Boolean(end.indicative) };
     }
     if (!finite(drawn)) return { value: "", status: "", note: "", unresolved: true };
     const assumed = /assum/i.test(text(object.z_status)) && which === "bottom";
@@ -274,6 +409,22 @@
       drawing_id: wanted,
       drawing_ids: source.drawings.map((item) => item.drawing_id),
       handles: source.handles.slice(),
+      label: text(display.mark) || text(display.label),
+      family: familyOf(object)
+    };
+  }
+
+  // The same message for the drawing entities the note of an indicative member cites.
+  function evidenceJump(object, entry) {
+    if (!isPlainObject(entry) || !text(entry.drawing_id)) return null;
+    const display = (object && object.display) || {};
+    return {
+      type: "cdm-shower3d-open-source",
+      scene_object_id: text(object && object.scene_object_id),
+      component_id: text(display.component_id) || text(object && object.scene_object_id),
+      drawing_id: text(entry.drawing_id),
+      drawing_ids: [text(entry.drawing_id)],
+      handles: (Array.isArray(entry.handles) ? entry.handles : []).map(text).filter(Boolean),
       label: text(display.mark) || text(display.label),
       family: familyOf(object)
     };
@@ -386,6 +537,29 @@
   }
 
   // The card: one row per field. `present` is false when the scene has no value for the field.
+  const MATERIAL_REASONS = {
+    grade_not_stated_for_stairs: "总说明未写楼梯的混凝土等级",
+    per_general_notes_detail_not_read: "按总说明详图，详图未读"
+  };
+
+  // Concrete grade and the like. The scene gives either a text or a record with the grade, the
+  // row of the material table it was read from, and a status; an unresolved one says why.
+  function materialOf(material) {
+    if (!isPlainObject(material)) return { value: text(material), note: "", unresolved: false };
+    const grades = [text(material.concrete), text(material.grade), text(material.impermeability) ? "抗渗 " + text(material.impermeability) : "", text(material.rebar)].filter(Boolean);
+    const reason = text(material.reason);
+    if (!grades.length && text(material.status) === "unresolved") {
+      return { value: "未写明", note: MATERIAL_REASONS[reason] || reason, unresolved: true };
+    }
+    if (!grades.length) {
+      const skip = { basis: true, drawing_id: true, handles: true, status: true, reason: true };
+      const rest = Object.keys(material).filter((key) => !skip[key]).map((key) => material[key]).filter((value) => value != null && typeof value !== "object").map(String);
+      return { value: rest.join(" "), note: "", unresolved: false };
+    }
+    const row = text(material.row_text);
+    return { value: grades.join(" · "), note: row ? "材料表「" + row + "」一行" : "", unresolved: text(material.status) === "unresolved" };
+  }
+
   function cardModel(object, context) {
     const options = context || {};
     const display = (object && object.display) || {};
@@ -402,19 +576,31 @@
     const assembly = findings.filter((item) => item.kind === "assembly");
     const labelOf = typeof options.labelOf === "function" ? options.labelOf : () => "";
     const mark = text(display.mark);
-    const material = isPlainObject(display.material)
-      ? Object.keys(display.material).map((key) => display.material[key]).filter((value) => value != null && !isPlainObject(value)).join(" ")
-      : text(display.material);
+    const material = materialOf(display.material);
     const height = finite(object.z_top_m) && finite(object.z_bottom_m) ? object.z_top_m - object.z_bottom_m : null;
+    const indicative = indicativeOf(object);
+    const parts = partsOf(object);
+    const params = isPlainObject(display.params) ? display.params : {};
+    const geometry = (object && object.geometry) || {};
+    const partName = [text(params.stair), STAIR_PARTS[text(params.part)] || ""].filter(Boolean).join(" · ");
+    const representation = text(isPlainObject(params.representation) ? params.representation.note : "")
+      || text(isPlainObject(geometry.stair_flight) ? geometry.stair_flight.note : "")
+      || text(isPlainObject(geometry.footing_slope) ? geometry.footing_slope.note : "");
+    const group = groupInfo(groupOf(object));
     const fields = [
+      { key: "indicative", label: "示意", value: indicative ? INDICATIVE_TAG + (indicative.label ? "：" + indicative.label : "") : "", present: Boolean(indicative), optional: true, warn: true, note: indicative ? indicative.basis : "" },
       { key: "family", label: "类别", value: familyLabel(object), present: true },
+      { key: "part", label: "部位", value: partName, present: Boolean(partName), optional: true },
+      { key: "layer_group", label: "图层", value: group.label, present: group.id !== "structure" && group.label !== familyLabel(object), optional: true },
       { key: "mark", label: "编号", value: mark, present: Boolean(mark) },
       { key: "type_id", label: "类型", value: text(display.type_id), present: Boolean(text(display.type_id)), optional: true },
       { key: "section", label: "截面", value: section.value, present: Boolean(section.value), derived: section.derived },
-      { key: "material", label: "材料", value: material, present: Boolean(material), optional: true },
+      { key: "material", label: "材料", value: material.value, present: Boolean(material.value), optional: true, warn: material.unresolved, note: material.note },
       { key: "bottom", label: "底标高", value: bottom.value, present: Boolean(bottom.value), warn: bottom.unresolved, note: bottom.note },
       { key: "top", label: "顶标高", value: top.value, present: Boolean(top.value), warn: top.unresolved, note: top.note },
-      { key: "height", label: family === "slab" || family === "raft" ? "厚度" : "高度", value: finite(height) ? (Math.round(height * 1000) / 1000) + " m" : "", present: finite(height), optional: true },
+      { key: "height", label: family === "slab" || family === "raft" || family === "post_pour_strip" ? "厚度" : "高度", value: finite(height) ? (Math.round(height * 1000) / 1000) + " m" : "", present: finite(height), optional: true },
+      { key: "parts", label: "组成", value: parts.map((part) => part.label + " " + part.count).join(" + "), present: parts.length > 0, optional: true },
+      { key: "representation", label: "表示方式", value: representation, present: Boolean(representation), optional: true },
       { key: "anchor", label: "轴网位置", value: anchor, present: Boolean(anchor) },
       { key: "storeys", label: "楼层", value: ((object && object.storey_refs) || []).map((ref) => String(ref).replace(/^storey:/, "")).join("、"), present: Boolean((object && object.storey_refs || []).length), optional: true },
       {
@@ -437,6 +623,10 @@
       family_label: familyLabel(object),
       color: familyInfo(family).color,
       lead: isLead(object),
+      indicative: indicative,
+      group: group.id,
+      group_label: group.label,
+      parts: parts,
       fields: fields,
       relations: relations,
       source: source,
@@ -468,7 +658,8 @@
     const display = (object && object.display) || {};
     return [
       object && object.scene_object_id, object && object.solid_id, display.mark, display.label,
-      display.component_id, display.type_id, familyLabel(object)
+      display.component_id, display.type_id, familyLabel(object),
+      groupInfo(groupOf(object)).label, indicativeOf(object) ? INDICATIVE_TAG : ""
     ].concat((object && object.building_object_ids) || [], (object && object.candidate_group_ids) || [])
       .map(text).filter(Boolean).join("\n").toLowerCase();
   }
@@ -482,20 +673,29 @@
   return Object.freeze({
     CARD_FIELDS,
     FAMILIES,
+    GROUPS,
+    INDICATIVE_TAG,
+    PART_ROLES,
     RELATION_LABELS,
     VERIFICATION,
     anchorOf,
     cardCompleteness,
     cardModel,
+    evidenceJump,
     familyInfo,
     familyLabel,
     familyOf,
     findingEvidence,
     findingsOf,
     formatElevation,
+    groupInfo,
+    groupOf,
     hexToRgb,
     indexFindings,
+    indicativeOf,
     isLead,
+    materialOf,
+    partsOf,
     matchesSearch,
     normalizeFinding,
     relationsOf,

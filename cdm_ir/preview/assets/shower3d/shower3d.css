@@ -252,3 +252,36 @@ button:hover { border-color: var(--accent); }
 .finding-item .link-chip { margin-top: 5px; }
 .card-group details summary { cursor: pointer; color: var(--muted); font-size: 11px; }
 .card-group pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 10px; }
+
+/* ---- viewer 2.1: layer groups, indicative members, canvas legend ---- */
+.check-row.group-head { grid-template-columns: 16px 1fr auto; margin-top: 6px; color: #c9d5e6; font-weight: 600; font-size: 11px; letter-spacing: .04em; }
+.check-row.group-head:first-child { margin-top: 0; }
+.check-row.in-group { padding-left: 14px; }
+.swatch.indicative, .card-chip.indicative::before {
+  background: repeating-linear-gradient(135deg, rgba(255,255,255,.78) 0 2px, rgba(170,190,215,.30) 2px 5px);
+  border: 1px dashed rgba(255,255,255,.85);
+}
+.legend-toggle { display: grid; grid-template-columns: 16px 16px 1fr auto; align-items: center; gap: 7px; margin-top: 12px; padding: 6px 8px; border: 1px dashed rgba(247,185,85,.5); border-radius: 6px; font-size: 12px; color: var(--warn); cursor: pointer; }
+.legend-toggle[hidden] { display: none; }
+.legend-toggle input { accent-color: var(--warn); }
+.legend-toggle .count { font: 10px/1 ui-monospace, monospace; }
+.canvas-legend { position: absolute; left: 12px; top: 34px; display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: rgba(8,13,21,.72); color: #c6d2e3; font-size: 11px; line-height: 1.2; z-index: 1; }
+.canvas-legend[hidden] { display: none; }
+.canvas-legend .legend-item { display: flex; align-items: center; gap: 7px; min-height: 0; white-space: nowrap; pointer-events: none; }
+.canvas-legend .chip { width: 11px; height: 11px; border-radius: 2px; border: 1px solid rgba(255,255,255,.3); background: var(--chip, #9aa7b8); }
+.canvas-legend .swatch { width: 14px; height: 10px; flex: none; }
+.canvas-legend button.legend-indicative { pointer-events: auto; margin-top: 4px; padding: 5px 8px; border: 1px dashed rgba(247,185,85,.6); border-radius: 6px; background: rgba(247,185,85,.08); color: var(--warn); font-size: 11px; cursor: pointer; }
+.canvas-legend button.legend-indicative:hover { background: rgba(247,185,85,.16); }
+.canvas-legend button.legend-indicative[aria-pressed="false"] { color: var(--muted); border-color: var(--line); background: transparent; }
+.canvas-legend button.legend-indicative[aria-pressed="false"] .swatch { opacity: .35; }
+.canvas-legend .count { font: 10px/1 ui-monospace, monospace; opacity: .85; }
+.canvas-legend em { font-style: normal; font-size: 10px; opacity: .8; margin-left: 2px; }
+.card-chip.indicative { color: var(--warn); border: 1px dashed rgba(247,185,85,.7); background: rgba(247,185,85,.10); font-weight: 600; }
+.card-chip.indicative::before { content: ""; width: 12px; height: 9px; border-radius: 2px; }
+.indicative-banner { margin: 10px 0 4px; padding: 10px 12px; border: 1px dashed rgba(247,185,85,.7); border-left: 4px solid var(--warn); border-radius: 6px; background: repeating-linear-gradient(135deg, rgba(247,185,85,.10) 0 6px, rgba(247,185,85,.04) 6px 12px); }
+.indicative-banner strong { display: block; color: var(--warn); font-size: 14px; letter-spacing: .06em; }
+.indicative-banner p { margin: 5px 0 0; color: var(--text); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.indicative-banner small { display: block; margin-top: 5px; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.indicative-evidence { margin-top: 7px; }
+.info-card.indicative { border-color: rgba(247,185,85,.55); }
+.tag-indicative { color: var(--warn); font-weight: 600; }

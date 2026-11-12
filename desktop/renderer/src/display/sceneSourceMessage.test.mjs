@@ -36,6 +36,34 @@ assert.deepEqual(
   },
 );
 
+// An indicative member's card (drawn for orientation, awaiting confirmation) cites the drawing
+// entities its note rests on. The viewer posts them in the same message: one drawing, the
+// cited handles, the member's own id. A material-table sheet the member was not read from is
+// opened like any other source drawing.
+assert.deepEqual(
+  classifySceneSourceMessage({
+    type: SCENE_SOURCE_TYPE,
+    scene_object_id: "cmp:beam:indicative-roof-1",
+    component_id: "cmp:beam:indicative-roof-1",
+    drawing_id: "25A49",
+    drawing_ids: ["25A49"],
+    handles: ["364B2", "364B6", "364BA", "364BE"],
+    label: "WKL16",
+    family: "beam",
+  }),
+  {
+    kind: "open",
+    payload: {
+      scene_object_id: "cmp:beam:indicative-roof-1",
+      component_id: "cmp:beam:indicative-roof-1",
+      drawing_ids: ["25A49"],
+      handles: ["364B2", "364B6", "364BA", "364BE"],
+      label: "WKL16",
+      family: "beam",
+    },
+  },
+);
+
 // Only `drawing_ids` (no asked drawing) is enough; optional fields default to null.
 assert.deepEqual(
   classifySceneSourceMessage({ type: SCENE_SOURCE_TYPE, scene_object_id: "s", drawing_ids: ["A"] }),
