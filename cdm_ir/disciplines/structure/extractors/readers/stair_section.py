@@ -1,6 +1,7 @@
 """Stair sections (楼梯剖面 / 楼梯结构布置图), by rule.
 
-``read_stair_section(view, *, frame_axes) -> StairSection``
+``read_stair_section(view, *, frame_axes, details) -> StairSection``,
+``read_flight_details(views) -> {mark: FlightDetail}``
 
 A stair section is a vertical cut: x runs along the flights, y is height. The reader proves its
 own scale and places it, then reads flights and landings.
@@ -18,10 +19,14 @@ own scale and places it, then reads flights and landings.
    vertical scale; a written ``r×n=H`` (risers, rotated) and ``t×m=L`` (treads) whose counts and
    totals agree verify it. An unverified run that verifies once its first or last drawn tread is
    taken as landing (joining another flight's or a level's height) is trimmed, with the issue
-   kept. Its mark is the nearest ``TB…`` text.
+   kept. Its mark is the ``TB…`` text written on it, else the nearest one within reach
+   (``mark_not_written_on_flight``), preferring marks whose detail has the flight's steps.
 4. Landings: stair-layer horizontal segments longer than ``MIN_LANDING_TREADS`` treads at a
    flight end; the parallel line below within ``MAX_LANDING_THICKNESS_MM`` gives the thickness.
 5. The stairs the section stands for are named in its title (``楼梯1、3结构布置图`` -> 1, 3).
+6. Flight details (``read_flight_details``): another view of the sheet with flight marks and one
+   written tread run and one riser run gives those marks' steps; a flight whose mark's detail
+   has other steps keeps its drawn steps and the issue ``mark_detail_steps_differ``.
 
 Plan width of a flight and the side it lies on are not in a section; callers take the stair's
 region from the plans and keep side and width unresolved unless written.
@@ -56,6 +61,8 @@ LEVEL_TOL_MM = 20.0
 SCALE_TOL = 0.01
 JOIN_TOL = 0.02
 TREAD_TOL = 0.02
+DETAIL_TREAD_TOL_MM = 2.0
+DETAIL_RISER_TOL_MM = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +96,26 @@ class Flight:
     verified: tuple[str, ...]
     handles: tuple[str, ...]
     issues: tuple[str, ...] = ()
+    mark_basis: str | None = None  # label_on_flight | nearest_label_matching_detail | nearest_label
+    detail: FlightDetail | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FlightDetail:
+    """A flight type's steps as written in its own detail (梯板详图): ``treads`` × ``tread_mm`` and
+    ``risers`` × ``riser_mm`` for every mark written in it."""
+
+    marks: tuple[str, ...]
+    view_key: str
+    treads: int
+    tread_mm: float
+    risers: int
+    riser_mm: float
+    handles: tuple[str, ...]
+
+    def matches(self, treads: int, tread_mm: float, risers: int, riser_mm: float) -> bool:
+        return (treads, risers) == (self.treads, self.risers) and abs(tread_mm - self.tread_mm) <= DETAIL_TREAD_TOL_MM \
+            and abs(riser_mm - self.riser_mm) <= DETAIL_RISER_TOL_MM
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,7 +162,45 @@ def stairs_in_title(title: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(found))
 
 
-def read_stair_section(view: SubView, *, frame_axes: Mapping[str, float] | None = None) -> StairSection:
+def read_flight_details(views: Sequence[SubView]) -> dict[str, FlightDetail]:
+    """Flight-type details: a view that is no stair section, with one or more flight marks, one written
+    tread run ``t×m=L`` and one written (rotated) riser run ``r×n=H``. A mark detailed twice with
+    different steps is left out."""
+
+    found: dict[str, FlightDetail] = {}
+    conflicting: set[str] = set()
+    for view in views:
+        if stairs_in_title(view_title(view)):
+            continue
+        marks, treads, risers, handles = [], {}, {}, []
+        for entity in view.texts():
+            value = str(entity.text.value or "") if entity.text is not None else ""
+            mark = FLIGHT_MARK_RE.match(value)
+            steps = RISER_TEXT_RE.match(value)
+            if mark is not None:
+                marks.append(mark.group("mark"))
+                handles.append(entity.handle)
+            elif steps is not None:
+                rotated = abs(abs(float(entity.text.rotation_deg or 0.0)) - 90.0) <= 1.0
+                key = (int(steps.group("count")), float(steps.group("each")))
+                (risers if rotated else treads).setdefault(key, entity.handle)
+        if not marks or len(treads) != 1 or len(risers) != 1:
+            continue
+        (tread_count, tread), tread_handle = next(iter(treads.items()))
+        (riser_count, riser), riser_handle = next(iter(risers.items()))
+        detail = FlightDetail(tuple(dict.fromkeys(marks)), view.key, tread_count, tread, riser_count, riser,
+                              tuple(handles) + (tread_handle, riser_handle))
+        for mark in detail.marks:
+            other = found.get(mark)
+            if other is not None and not other.matches(detail.treads, detail.tread_mm, detail.risers, detail.riser_mm):
+                conflicting.add(mark)
+            found.setdefault(mark, detail)
+    return {mark: detail for mark, detail in found.items() if mark not in conflicting}
+
+
+def read_stair_section(
+    view: SubView, *, frame_axes: Mapping[str, float] | None = None, details: Mapping[str, FlightDetail] | None = None,
+) -> StairSection:
     drawing_id = view.sheet.drawing_id
     title = view_title(view)
     stairs = stairs_in_title(title)
@@ -175,7 +240,7 @@ def read_stair_section(view: SubView, *, frame_axes: Mapping[str, float] | None 
         return round(x_frame + sign * (x - x_view) * mpu, 1)
 
     segments = _stair_segments(view)
-    flights = _flights(segments, texts, mpu, level_at, frame_x, [mark.value_m for mark in levels])
+    flights = _flights(segments, texts, mpu, level_at, frame_x, [mark.value_m for mark in levels], details)
     landings = _landings(view, segments, flights, mpu, level_at, frame_x)
     if not flights:
         issues.append("no_flights")
@@ -351,13 +416,15 @@ def _tread_runs(segments: Sequence[_Seg], mpu: float) -> list[tuple[str, list[_S
 
 def _flights(
     segments: Sequence[_Seg], texts: Sequence[Entity], mpu: float, level_at: Any, frame_x: Any, level_values: Sequence[float] = (),
+    details: Mapping[str, FlightDetail] | None = None,
 ) -> list[Flight]:
     written = [(entity, RISER_TEXT_RE.match(str(entity.text.value or ""))) for entity in texts]
     written = [(entity, match) for entity, match in written if match is not None]
     marks = [(entity, FLIGHT_MARK_RE.match(str(entity.text.value or ""))) for entity in texts]
     marks = [(entity, match.group("mark")) for entity, match in marks if match is not None]
+    details = details or {}
     runs = _tread_runs(segments, mpu)
-    found = [_flight(direction, steps, written, marks, mpu, level_at, frame_x) for direction, steps in runs]
+    found = [_flight(direction, steps, written, marks, details, mpu, level_at, frame_x) for direction, steps in runs]
     ends = [value for flight in found if "risers_written" in flight.verified for value in (flight.bottom_m, flight.top_m)]
     ends += list(level_values)
     changed = True
@@ -368,7 +435,7 @@ def _flights(
                 continue
             options = []
             for trimmed, side in ((steps[1:], "first"), (steps[:-1], "last")):
-                candidate = _flight(direction, trimmed, written, marks, mpu, level_at, frame_x)
+                candidate = _flight(direction, trimmed, written, marks, details, mpu, level_at, frame_x)
                 joined = sum(any(value is not None and abs(value - end) * 1000.0 <= LEVEL_TOL_MM for end in ends)
                              for value in (candidate.bottom_m, candidate.top_m))
                 if "risers_written" in candidate.verified and joined:
@@ -391,7 +458,7 @@ def _with_issues(flight: Flight, issues: tuple[str, ...]) -> Flight:
 
 def _flight(
     ascending: str, steps: Sequence[_Seg], written: Sequence[tuple[Entity, Any]], marks: Sequence[tuple[Entity, str]],
-    mpu: float, level_at: Any, frame_x: Any,
+    details: Mapping[str, FlightDetail], mpu: float, level_at: Any, frame_x: Any,
 ) -> Flight:
     tread = sum(piece.length for piece in steps) / len(steps)
     ys = [piece.a[1] for piece in steps]
@@ -417,16 +484,22 @@ def _flight(
             verified.append("treads_written")
             written_t = written_t or f"{entity.text.value}@{entity.handle}"
     issues = [] if "risers_written" in verified else ["risers_not_matched_to_text"]
-    mark = _nearest_mark(marks, (low_x, low_y, high_x, high_y))
+    shape = (tread_count, round(tread * mpu, 1), riser_count, round(riser_mm, 2))
+    mark, mark_basis = _flight_mark(marks, details, (low_x, low_y, high_x, high_y), shape)
+    detail = details.get(mark[1]) if mark else None
+    if mark_basis is not None and mark_basis != "label_on_flight":
+        issues.append("mark_not_written_on_flight")
+    if detail is not None and not detail.matches(*shape):
+        issues.append("mark_detail_steps_differ")
     start, end = (low_x, high_x) if ascending == "+x" else (high_x, low_x)
     frame = (frame_x(start), frame_x(end)) if frame_x(start) is not None else None
     return Flight(
         index=0, mark=mark[1] if mark else None, mark_handle=mark[0].handle if mark else None,
         layer=sorted({piece.layer for piece in steps})[0], x_range=(start, end), ascending=ascending, y_range=(low_y, high_y),
-        treads=tread_count, tread_mm=round(tread * mpu, 1), risers=riser_count, riser_mm=round(riser_mm, 2),
+        treads=tread_count, tread_mm=shape[1], risers=riser_count, riser_mm=shape[3],
         run_mm=round(run_mm, 1), rise_mm=round(rise_mm, 1), bottom_m=level_at(low_y), top_m=level_at(high_y),
         frame_range_mm=frame, written_risers=written_r, written_treads=written_t, verified=tuple(sorted(set(verified))),
-        handles=tuple(sorted({piece.handle for piece in steps})), issues=tuple(issues),
+        handles=tuple(sorted({piece.handle for piece in steps})), issues=tuple(issues), mark_basis=mark_basis, detail=detail,
     )
 
 
@@ -436,18 +509,32 @@ def _reindex(flight: Flight, index: int) -> Flight:
     return Flight(**values)
 
 
-def _nearest_mark(marks: Sequence[tuple[Entity, str]], box: tuple[float, float, float, float]) -> tuple[Entity, str] | None:
-    best = None
+def _flight_mark(
+    marks: Sequence[tuple[Entity, str]], details: Mapping[str, FlightDetail], box: tuple[float, float, float, float],
+    shape: tuple[int, float, int, float],
+) -> tuple[tuple[Entity, str] | None, str | None]:
+    """The mark written on the flight (its text inside the flight's box), else the nearest one within a
+    quarter of the box's long side, preferring marks whose detail has the flight's steps."""
+
+    def fits(mark: str) -> bool:
+        detail = details.get(mark)
+        return detail is not None and detail.matches(*shape)
+
+    middle = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+    scored = []
     for entity, mark in marks:
         cx, cy = (entity.bbox[0] + entity.bbox[2]) / 2.0, (entity.bbox[1] + entity.bbox[3]) / 2.0
-        dx = max(box[0] - cx, 0.0, cx - box[2])
-        dy = max(box[1] - cy, 0.0, cy - box[3])
-        distance = math.hypot(dx, dy)
-        if best is None or distance < best[0]:
-            best = (distance, entity, mark)
-    if best is None or best[0] > 0.25 * max(box[2] - box[0], box[3] - box[1]):
-        return None
-    return best[1], best[2]
+        gap = math.hypot(max(box[0] - cx, 0.0, cx - box[2]), max(box[1] - cy, 0.0, cy - box[3]))
+        scored.append((gap, not fits(mark), math.dist((cx, cy), middle), entity.handle, entity, mark))
+    on = [item for item in scored if item[0] <= 0.0]
+    if on:
+        best = min(on, key=lambda item: item[1:4])
+        return (best[4], best[5]), "label_on_flight"
+    near = [item for item in scored if item[0] <= 0.25 * max(box[2] - box[0], box[3] - box[1])]
+    if not near:
+        return None, None
+    best = min(near, key=lambda item: (item[1], item[0], item[3]))
+    return (best[4], best[5]), "nearest_label_matching_detail" if not best[1] else "nearest_label"
 
 
 def _overlap(a1: float, a2: float, b1: float, b2: float) -> bool:
@@ -543,6 +630,6 @@ def _segments_cross(a1: Point, b1: Point, a2: Point, b2: Point) -> bool:
 
 
 __all__ = [
-    "Flight", "Landing", "LevelMark", "STAIR_SECTION_VERSION", "StairRegion", "StairSection", "read_stair_regions",
-    "read_stair_section", "stairs_in_title", "view_title",
+    "Flight", "FlightDetail", "Landing", "LevelMark", "STAIR_SECTION_VERSION", "StairRegion", "StairSection",
+    "read_flight_details", "read_stair_regions", "read_stair_section", "stairs_in_title", "view_title",
 ]

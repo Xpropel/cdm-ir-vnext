@@ -5,7 +5,8 @@ it, level marks 0.000 / 1.500 / 3.000, two flights of 9 treads × 270 and 10 ris
 first up along +x, the second back along −x from a mid landing 100 thick), the written
 ``150x10=1500`` beside each and ``270x9=2430`` under them, marks TB1 and TB2. A slab plan with
 axes 1–2 / A–B draws the stairwell as a crossed box labelled 楼梯1, and a second label without
-diagonals.
+diagonals. Flight details (``TBn详图``) beside the section write each mark's steps: TB1 as drawn,
+TB2 with 8 treads.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from cdm_ir.disciplines.structure.extractors.readers.entities import build_sheet
 from cdm_ir.disciplines.structure.extractors.readers.scale import STATUS_PROVEN, UnitFactor
 from cdm_ir.disciplines.structure.extractors.readers.skeleton import skeleton_from_sheets
 from cdm_ir.disciplines.structure.extractors.readers.stair_section import (
+    read_flight_details,
     read_stair_regions,
     read_stair_section,
     stairs_in_title,
@@ -130,12 +132,12 @@ def level_mark(d: Draw, value: str, x: float, y: float) -> str:
     return d.text(value, x - 1.0, y + 1.3)
 
 
-def flight(d: Draw, x0: float, y0: float, sign: int) -> list[str]:
-    """Treads and risers from (x0, y0): ``TREADS`` treads, one riser more."""
+def flight(d: Draw, x0: float, y0: float, sign: int, treads: int = TREADS) -> list[str]:
+    """Treads and risers from (x0, y0): ``treads`` treads, one riser more."""
 
     handles = []
     x, y = x0, y0
-    for _ in range(TREADS):
+    for _ in range(treads):
         handles.append(d.line(x, y, x, y + RISE, "STAIR"))
         handles.append(d.line(x, y + RISE, x + sign * TREAD, y + RISE, "STAIR"))
         x, y = x + sign * TREAD, y + RISE
@@ -143,7 +145,20 @@ def flight(d: Draw, x0: float, y0: float, sign: int) -> list[str]:
     return handles
 
 
-def section(drawing_id: str = "ST001", formal_number: str = "08/09", labels: tuple[str, str] = ("1", "2")) -> tuple[Draw, dict]:
+def detail(d: Draw, mark: str, treads: int, x0: float) -> str:
+    """A flight detail titled ``<mark>详图``: the steps with ``270x<treads>`` and ``150x<risers>`` written."""
+
+    flight(d, x0, 0.0, +1, treads)
+    d.text(mark, x0 + 5.0, 5.0)
+    d.text(f"270x{treads}={270 * treads}", x0 + 5.0, -2.5)
+    d.text(f"150x{treads + 1}={150 * (treads + 1)}", x0 - 2.0, 2.0, rotation=90.0)
+    return d.title(f"{mark}详图", x0, -40.0)
+
+
+def section(
+    drawing_id: str = "ST001", formal_number: str = "08/09", labels: tuple[str, str] = ("1", "2"),
+    marks: dict[str, tuple[float, float]] | None = None, details: tuple[tuple[str, int], ...] = (),
+) -> tuple[Draw, dict]:
     d = Draw(drawing_id, formal_number)
     made: dict = {}
     for label, x in zip(labels, (0.0, 60.0)):
@@ -162,9 +177,11 @@ def section(drawing_id: str = "ST001", formal_number: str = "08/09", labels: tup
     made["risers1"] = d.text("150x10=1500", 8.0, 2.0, rotation=90.0)
     made["risers2"] = d.text("150x10=1500", 40.0, 17.0, rotation=90.0)
     made["treads"] = d.text("270x9=2430", 15.0, -3.5)
-    made["tb1"] = d.text("TB1", 20.0, 5.0)
-    made["tb2"] = d.text("TB2", 20.0, 21.0)
+    for mark, (x, y) in (marks or {"TB1": (20.0, 5.0), "TB2": (20.0, 21.0)}).items():
+        made[mark.lower()] = d.text(mark, x, y)
     made["title"] = d.title("楼梯1结构布置图", 0.0, -40.0)
+    for index, (mark, treads) in enumerate(details):
+        made[f"detail{index}"] = detail(d, mark, treads, 250.0 + 100.0 * index)
     return d, made
 
 
@@ -244,6 +261,50 @@ class SectionTests(unittest.TestCase):
         self.assertIsNone(other.flights[0].frame_range_mm)
 
 
+class DetailTests(unittest.TestCase):
+    DETAILS = (("TB1", TREADS), ("TB2", TREADS - 1))
+
+    @staticmethod
+    def read(**kwargs):
+        draw, made = section(**kwargs)
+        views = split_sheet(draw.sheet()).views
+        details = read_flight_details(views)
+        target = next(view for view in views if view_title(view) == "楼梯1结构布置图")
+        return details, read_stair_section(target, frame_axes=FRAME_X, details=details), made
+
+    def test_details_give_each_mark_its_steps(self) -> None:
+        details, _, made = self.read(details=self.DETAILS)
+        self.assertEqual(sorted(details), ["TB1", "TB2"])
+        self.assertEqual((details["TB1"].treads, details["TB1"].tread_mm, details["TB1"].risers, details["TB1"].riser_mm),
+                         (9, 270.0, 10, 150.0))
+        self.assertEqual((details["TB2"].treads, details["TB2"].risers), (8, 9))
+        self.assertNotIn(made["tb1"], details["TB1"].handles)
+
+    def test_written_mark_with_other_steps_is_an_issue(self) -> None:
+        _, read, _ = self.read(details=self.DETAILS)
+        first, second = read.flights
+        self.assertEqual((first.mark, first.mark_basis), ("TB1", "label_on_flight"))
+        self.assertNotIn("mark_detail_steps_differ", first.issues)
+        self.assertEqual((second.mark, second.mark_basis), ("TB2", "label_on_flight"))
+        self.assertIn("mark_detail_steps_differ", second.issues)
+        self.assertEqual((second.treads, second.detail.treads), (9, 8))
+
+    def test_nearby_mark_matching_its_detail_is_preferred(self) -> None:
+        marks = {"TB1": (10.0, -7.0), "TB2": (36.0, 3.0)}
+        _, plain, _ = self.read(marks=marks)
+        self.assertEqual((plain.flights[0].mark, plain.flights[0].mark_basis), ("TB2", "nearest_label"))
+        _, checked, _ = self.read(marks=marks, details=self.DETAILS)
+        first = checked.flights[0]
+        self.assertEqual((first.mark, first.mark_basis), ("TB1", "nearest_label_matching_detail"))
+        self.assertIn("mark_not_written_on_flight", first.issues)
+        self.assertNotIn("mark_detail_steps_differ", first.issues)
+
+    def test_mark_detailed_twice_differently_is_left_out(self) -> None:
+        details, read, _ = self.read(details=(("TB1", TREADS), ("TB1", TREADS - 1)))
+        self.assertNotIn("TB1", details)
+        self.assertIsNone(read.flights[0].detail)
+
+
 class RegionTests(unittest.TestCase):
     def test_crossed_box_with_its_label(self) -> None:
         draw, made = stair_plan()
@@ -291,6 +352,19 @@ class CardTests(unittest.TestCase):
 
     def test_type_cards_per_mark(self) -> None:
         self.assertEqual(sorted(card["mark"] for card in self.result.types), ["TB1", "TB2"])
+
+    def test_detail_check_on_cards(self) -> None:
+        draw, _ = section("ST003", "07/09", details=DetailTests.DETAILS)
+        sheets = [self.plan.sheet(), draw.sheet()]
+        units = {(view.drawing_id, view.key): PROVEN for sheet in sheets for view in split_sheet(sheet).views}
+        result = stair_cards.read({"sheet_port": FakePort([self.plan, draw]), "skeleton": skeleton_from_sheets(sheets, units=units)})
+        flight = next(card for card in result.instances if card.get("mark") == "TB2")
+        self.assertEqual((flight["source"]["mark_basis"], flight["source"]["detail"]["treads"]), ("label_on_flight", 8))
+        self.assertIn("mark_detail_steps_differ", flight["issues"])
+        by_mark = {card["mark"]: card for card in result.types}
+        self.assertEqual(by_mark["TB2"]["instances_differing_from_detail"], 1)
+        self.assertIn("instances_differ_from_detail", by_mark["TB2"]["issues"])
+        self.assertEqual((by_mark["TB1"]["instances_differing_from_detail"], by_mark["TB1"]["issues"]), (0, []))
 
     def test_ctx_needs_the_sheet_port(self) -> None:
         with self.assertRaises(ValueError):

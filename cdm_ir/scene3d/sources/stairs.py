@@ -8,6 +8,8 @@ landing (``part = "landing"``), all ``part_of`` the stair ``stair-assembly:<draw
 * Sections: views whose title names stairs (``楼梯1、3结构布置图``), read by
   ``readers.stair_section`` (scale proven by level marks and by the section's labelled axes; flights
   checked against the written ``r×n=H`` and ``t×m=L``). The axes give the position along the flights.
+  A flight's mark is checked against the flight details on the same sheet; the drawn steps stay,
+  a differing detail is an issue on the card and counted on the type card.
 * Plan region: every registered plan's stairwell (``楼梯N`` in a crossed box), mapped to the frame;
   the most frequent box per stair. Landings span it across; a flight's side within it and its
   width are not in the structural drawings: ``side`` and ``width_mm`` stay unresolved
@@ -29,8 +31,10 @@ from cdm_ir.disciplines.structure.extractors.readers import SheetNotFound, load_
 from cdm_ir.disciplines.structure.extractors.readers.stair_section import (
     STAIR_SECTION_VERSION,
     Flight,
+    FlightDetail,
     Landing,
     StairSection,
+    read_flight_details,
     read_stair_regions,
     read_stair_section,
     stairs_in_title,
@@ -82,12 +86,13 @@ def read(ctx: Any) -> StairCards:
             continue
         if wanted and sheet.drawing_id not in wanted and sheet.formal_number not in wanted:
             continue
-        for view in split_sheet(sheet).views:
-            if not stairs_in_title(view_title(view)):
-                continue
-            along, section = "x", read_stair_section(view, frame_axes=axes["x"])
+        views = split_sheet(sheet).views
+        sections_here = [view for view in views if stairs_in_title(view_title(view))]
+        details = read_flight_details(views) if sections_here else {}
+        for view in sections_here:
+            along, section = "x", read_stair_section(view, frame_axes=axes["x"], details=details)
             if len(section.axes) < 2:
-                along, section = "y", read_stair_section(view, frame_axes=axes["y"])
+                along, section = "y", read_stair_section(view, frame_axes=axes["y"], details=details)
             row = {"drawing_id": sheet.drawing_id, "formal_number": sheet.formal_number, "view_key": view.key,
                    "status": section.status, "mm_per_unit": section.mm_per_unit, "scale_basis": list(section.scale_basis),
                    "stairs": list(section.stairs), "along": along, "flights": len(section.flights), "landings": len(section.landings),
@@ -208,8 +213,8 @@ def _flight_card(
         "relations": {"supported_by": [], "frames_into": [], "hosted_by": [], "part_of": [assembly]},
         "source": {
             "drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
-            "mark_handle": flight.mark_handle, "annotation_text": _written(flight.written_risers),
-            "anchor_basis": "section_axes",
+            "mark_handle": flight.mark_handle, "mark_basis": flight.mark_basis, "detail": _detail(flight.detail),
+            "annotation_text": _written(flight.written_risers), "anchor_basis": "section_axes",
             "handles": {"steps": list(flight.handles), "risers_text": _handle(flight.written_risers),
                         "treads_text": _handle(flight.written_treads), "mark": flight.mark_handle,
                         "region": [item["label"] for item in (region or {}).get("sources", [])][:1]},
@@ -297,6 +302,8 @@ def _types(section: StairSection, formal_number: str) -> list[dict[str, Any]]:
     found = []
     for mark, flights in sorted(by_mark.items()):
         shapes = sorted({(flight.treads, flight.tread_mm, flight.risers, flight.riser_mm) for flight in flights})
+        differing = sum("mark_detail_steps_differ" in flight.issues for flight in flights)
+        issues = (["shape_varies_by_flight"] if len(shapes) > 1 else []) + (["instances_differ_from_detail"] if differing else [])
         found.append({
             "type_id": _type_id(section, mark),
             "family": FAMILY,
@@ -304,9 +311,11 @@ def _types(section: StairSection, formal_number: str) -> list[dict[str, Any]]:
             "mark": mark,
             "section": {"shapes": [{"treads": item[0], "tread_mm": item[1], "risers": item[2], "riser_mm": item[3]} for item in shapes],
                         "width_mm": None},
+            "detail": _detail(next((flight.detail for flight in flights if flight.detail is not None), None)),
             "material": {"status": "unresolved", "reason": "grade_not_stated_for_stairs"},
-            "issues": ["shape_varies_by_flight"] if len(shapes) > 1 else [],
+            "issues": issues,
             "instances_per_stair": len(flights),
+            "instances_differing_from_detail": differing,
             "source": {"drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
                        "handles": sorted({flight.mark_handle for flight in flights if flight.mark_handle}),
                        "tool": STAIR_SECTION_VERSION, "card_version": SOURCE_VERSION, "verification": VERIFICATION},
@@ -328,6 +337,13 @@ def _handle(written: str | None) -> str | None:
 
 def _written(written: str | None) -> str | None:
     return written.rsplit("@", 1)[0] if written else None
+
+
+def _detail(detail: FlightDetail | None) -> dict[str, Any] | None:
+    if detail is None:
+        return None
+    return {"view_key": detail.view_key, "marks": list(detail.marks), "treads": detail.treads, "tread_mm": detail.tread_mm,
+            "risers": detail.risers, "riser_mm": detail.riser_mm, "handles": list(detail.handles)}
 
 
 def _sha(raw: str) -> str:
