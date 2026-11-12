@@ -279,8 +279,17 @@ class DeepSeekFlashCatalogTests(unittest.TestCase):
     def test_v41_flash_runs_on_the_native_route(self) -> None:
         from cdm_ir.vnext.desktop_bridge.sessions import dsh_model_selection
 
-        self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-official", "deepseek-flash"))
-        self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-official", "deepseek-v4-pro"))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("DEEPSEEK_MODEL_MAP", None)
+            self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-official", "deepseek-flash"))
+            self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-official", "deepseek-v4-pro"))
+
+    def test_a_gateway_gets_sessions_under_its_own_model_id(self) -> None:
+        from cdm_ir.vnext.desktop_bridge.sessions import dsh_model_selection
+
+        with mock.patch.dict(os.environ, {"DEEPSEEK_MODEL_MAP": "deepseek-flash=gateway-flash-1017"}):
+            self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-official", "gateway-flash-1017"))
+            self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-official", "deepseek-v4-pro"))
 
     def test_registry_row_names_the_wire_model(self) -> None:
         from cdm_ir.vnext.provider_registry import catalog_providers

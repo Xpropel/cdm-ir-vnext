@@ -82,6 +82,8 @@ HTTP_TIMEOUT_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_TIMEOUT_S"
 HTTP_MAX_TOKENS_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_MAX_TOKENS"
 HTTP_THINKING_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_THINKING"
 HTTP_THINKING_CONCURRENCY_ENVIRONMENT_VARIABLE = "CDM_IR_LLM_HTTP_THINKING_CONCURRENCY"
+DEEPSEEK_BASE_URL_ENVIRONMENT_VARIABLE = "DEEPSEEK_BASE_URL"
+DEEPSEEK_MODEL_MAP_ENVIRONMENT_VARIABLE = "DEEPSEEK_MODEL_MAP"
 
 DEFAULT_BACKEND = "cursor"
 DEEPSEEK_BACKEND = "deepseek"
@@ -265,6 +267,34 @@ def resolve_http_key_ref(backend: str) -> str:
     if backend == DEEPSEEK_BACKEND:
         return DEEPSEEK_KEY_REF
     raise ValueError(f"backend {backend!r} is not an HTTP backend")
+
+
+def deepseek_wire_model(model: str) -> str:
+    """The id ``model`` is sent as. A gateway that names DeepSeek's models its own way is mapped
+    in ``DEEPSEEK_MODEL_MAP`` (``"deepseek-flash=<gateway id>,..."``); everything on this side
+    (cache keys, records, ``VISION_MODELS``) keeps the DeepSeek name."""
+
+    raw = os.environ.get(DEEPSEEK_MODEL_MAP_ENVIRONMENT_VARIABLE, "")
+    for pair in raw.split(","):
+        name, _, wire = pair.partition("=")
+        if name.strip() == model and wire.strip():
+            return wire.strip()
+    return model
+
+
+def resolve_http_transport(base_url: str, model: str) -> tuple[str, str]:
+    """Endpoint and model id a call to ``base_url`` goes out with. A call to the public
+    DeepSeek endpoint goes to ``DEEPSEEK_BASE_URL`` when it is set (the variable the agent's own
+    DeepSeek route reads) with its model id mapped by ``deepseek_wire_model``; a call to any
+    other endpoint is sent as asked."""
+
+    # Imported on use: cdm_ir.vnext imports cdm_ir.llm.
+    from cdm_ir.vnext.http_provider import DEEPSEEK_BASE_URL
+
+    if str(base_url or "").strip().rstrip("/") != DEEPSEEK_BASE_URL:
+        return base_url, model
+    gateway = os.environ.get(DEEPSEEK_BASE_URL_ENVIRONMENT_VARIABLE, "").strip().rstrip("/")
+    return gateway or base_url, deepseek_wire_model(model)
 
 
 @dataclass(frozen=True, slots=True)

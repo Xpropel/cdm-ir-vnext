@@ -349,6 +349,25 @@ function substitute(text) {
     .replaceAll('__RESTRICT_TOOLS_ENTRY__', VISIBLE)
 }
 
+/**
+ * Rename the model ids a DeepSeek gateway knows by other names, in YAML values that are exactly
+ * the id (`model: deepseek-flash`, `- id: deepseek-flash`). The bridge maps session model ids the
+ * same way (dsh_model_selection), so both must read one DEEPSEEK_MODEL_MAP.
+ * @param {string} text - YAML document text.
+ * @param {string} [map] - "deepseek-flash=<gateway id>,..."; empty leaves the text as it is.
+ * @returns {string}
+ */
+export function mapModelIds(text, map = process.env.DEEPSEEK_MODEL_MAP ?? '') {
+  let out = text
+  for (const pair of map.split(',')) {
+    const [name = '', wire = ''] = pair.split('=').map((part) => part.trim())
+    if (name === '' || wire === '') continue
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    out = out.replace(new RegExp(`(:[ \\t]*)${escaped}([ \\t]*)$`, 'gm'), (_match, before, after) => `${before}${wire}${after}`)
+  }
+  return out
+}
+
 function writeFile(path, contents) {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, contents)
@@ -359,17 +378,46 @@ function syncProfile() {
   mkdirSync(dest, { recursive: true })
   writeFile(join(dest, 'package.json'), readFileSync(join(PROFILE_SRC, 'package.json'), 'utf8'))
   writeFile(join(dest, 'pnpm-workspace.yaml'), readFileSync(join(PROFILE_SRC, 'pnpm-workspace.yaml'), 'utf8'))
-  writeFile(join(dest, 'cordis.patch.yml'), substitute(readFileSync(join(PROFILE_SRC, 'cordis.patch.yml'), 'utf8')))
+  writeFile(join(dest, 'cordis.patch.yml'), mapModelIds(substitute(readFileSync(join(PROFILE_SRC, 'cordis.patch.yml'), 'utf8'))))
   for (const presetId of ['drawing', 'drawing-axis']) {
     const presetDest = join(DSH_HOME, '.agent-presets', presetId)
     mkdirSync(presetDest, { recursive: true })
     writeFile(join(presetDest, 'preset.yml'), readFileSync(join(PROFILE_SRC, 'agent-presets', presetId, 'preset.yml'), 'utf8'))
     writeFile(
       join(presetDest, 'agent.cordis.yml'),
-      substitute(readFileSync(join(PROFILE_SRC, 'agent-presets', presetId, 'agent.cordis.yml'), 'utf8')),
+      mapModelIds(substitute(readFileSync(join(PROFILE_SRC, 'agent-presets', presetId, 'agent.cordis.yml'), 'utf8'))),
     )
   }
   return dest
+}
+
+const ENDPOINT_VARIABLES = ['DEEPSEEK_BASE_URL', 'DEEPSEEK_MODEL_MAP']
+
+/**
+ * Copy this machine's model endpoint settings (endpoints.json beside credentials.json: a DeepSeek
+ * gateway's DEEPSEEK_BASE_URL and DEEPSEEK_MODEL_MAP) into env where it does not set them already;
+ * the bridge reads the same file (cdm_ir.vnext.credentials.load_endpoint_environment).
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [path]
+ * @returns {string[]} the names set.
+ */
+export function loadEndpointEnvironment(env = process.env, path = join(process.env.CDM_IR_HOME || join(homedir(), '.cdm-ir'), 'endpoints.json')) {
+  let data
+  try {
+    data = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null
+  } catch {
+    return []
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return []
+  const applied = []
+  for (const name of ENDPOINT_VARIABLES) {
+    const value = data[name]
+    if (typeof value === 'string' && value.trim() !== '' && !(env[name] ?? '').trim()) {
+      env[name] = value.trim()
+      applied.push(name)
+    }
+  }
+  return applied
 }
 
 function credentialKey(slot, envName) {
@@ -441,6 +489,9 @@ function registrationFingerprint() {
   const hash = createHash('sha256')
   for (const file of registrationFiles()) {
     hash.update(relative(REPO_ROOT, file)).update('\0').update(readFileSync(file)).update('\0')
+  }
+  for (const name of ['DEEPSEEK_BASE_URL', 'DEEPSEEK_MODEL_MAP']) {
+    hash.update(`${name}=${process.env[name] ?? ''}`).update('\0')
   }
   return hash.digest('hex').slice(0, 16)
 }
@@ -580,6 +631,7 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
+  loadEndpointEnvironment()
   if (process.argv.includes('--stop')) {
     await stop()
     console.log('Cadh agent stopped')

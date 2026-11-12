@@ -215,17 +215,20 @@ def env_flag(name: str) -> bool:
 
 
 def dsh_model_selection(provider: str) -> tuple[str, str]:
+    from cdm_ir.llm.settings import deepseek_wire_model
+
     folded = str(provider or "").strip() or "scripted"
     if folded == "deepseek-v4-flash":
         # DeepSeek-V4.1-Flash（wire 模型 id deepseek-flash）走原生 llm-deepseek 路由：
         # 它执行 max_tokens，默认思考强度由 cordis.patch.yml 定为 max。
-        return "deepseek-official", "deepseek-flash"
+        # 经网关时模型 id 按 DEEPSEEK_MODEL_MAP 换成网关的名字（start-host 同步配置时同样换）。
+        return "deepseek-official", deepseek_wire_model("deepseek-flash")
     if folded == "deepseek-chat":
-        return "deepseek-official", "deepseek-chat"
+        return "deepseek-official", deepseek_wire_model("deepseek-chat")
     if folded == "deepseek-reasoner":
-        return "deepseek-official", "deepseek-reasoner"
+        return "deepseek-official", deepseek_wire_model("deepseek-reasoner")
     if folded == "deepseek-v4-pro":
-        return "deepseek-official", "deepseek-v4-pro"
+        return "deepseek-official", deepseek_wire_model("deepseek-v4-pro")
     if folded in {"qwen3.8-max", "qwen"}:
         return "qwen38-max", "qwen3.8-max"
     from cdm_ir.vnext.http_provider import BUILTIN_QWEN_IDS, QWEN_WIRE_MODELS

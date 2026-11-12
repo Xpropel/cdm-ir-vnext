@@ -8,6 +8,8 @@ import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   ensureSettings,
+  loadEndpointEnvironment,
+  mapModelIds,
   migrateSettingsText,
   SETTINGS_MIGRATION_ID,
   SETTINGS_MIGRATIONS_FILE,
@@ -578,4 +580,41 @@ describe('cdm-drawing profile model settings', () => {
       }
     })
   }
+})
+
+describe('a DeepSeek gateway', () => {
+  it('renames exactly the mapped model ids in YAML values', () => {
+    const text = [
+      '# 模型 id deepseek-flash 即 V4.1 Flash',
+      'models:',
+      '  - id: deepseek-flash',
+      '  - id: deepseek-flash-preview',
+      'agent-default-model:',
+      '  provider: deepseek-official',
+      '  model: deepseek-flash',
+      '',
+    ].join('\n')
+
+    const mapped = mapModelIds(text, ' deepseek-flash = gateway-flash-1017 ,broken')
+
+    assert.equal(mapped, text.replace('id: deepseek-flash\n', 'id: gateway-flash-1017\n').replace('model: deepseek-flash', 'model: gateway-flash-1017'))
+    assert.equal(mapModelIds(text, ''), text)
+  })
+
+  it('takes the machine endpoints file without overriding variables already set', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cadh-endpoints-'))
+    try {
+      const path = join(dir, 'endpoints.json')
+      writeFileSync(path, JSON.stringify({ DEEPSEEK_BASE_URL: 'https://gateway.example.test/v1', DEEPSEEK_MODEL_MAP: 'deepseek-flash=g', OTHER: 'x' }))
+      const env = { DEEPSEEK_MODEL_MAP: 'deepseek-flash=set-here' }
+
+      assert.deepEqual(loadEndpointEnvironment(env, path), ['DEEPSEEK_BASE_URL'])
+      assert.deepEqual(env, { DEEPSEEK_MODEL_MAP: 'deepseek-flash=set-here', DEEPSEEK_BASE_URL: 'https://gateway.example.test/v1' })
+      writeFileSync(path, '{broken')
+      assert.deepEqual(loadEndpointEnvironment({}, path), [])
+      assert.deepEqual(loadEndpointEnvironment({}, join(dir, 'missing.json')), [])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

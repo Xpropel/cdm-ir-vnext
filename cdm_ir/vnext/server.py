@@ -1325,8 +1325,10 @@ def is_raw_media_payload(payload: Any) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     del argv
+    from cdm_ir.vnext.credentials import load_endpoint_environment
     from cdm_ir.vnext.runtime import close_assist_jobs, enable_assist_prewarm
 
+    load_endpoint_environment()
     # Before serve(): the project prewarm BridgeApp starts may already submit assist jobs.
     enable_assist_prewarm()
     try:

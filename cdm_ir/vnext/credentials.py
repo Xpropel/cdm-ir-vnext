@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, MutableMapping
 
 from cdm_ir.harness import ModelErrorCategory, ModelGatewayError
 
@@ -29,6 +29,36 @@ def cdm_ir_home() -> Path:
 
 def credentials_path() -> Path:
     return cdm_ir_home() / "credentials.json"
+
+
+ENDPOINT_VARIABLES = ("DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL_MAP")
+
+
+def endpoints_path() -> Path:
+    return cdm_ir_home() / "endpoints.json"
+
+
+def load_endpoint_environment(environ: MutableMapping[str, str] | None = None) -> list[str]:
+    """Copy this machine's model endpoint settings (``endpoints.json``: a DeepSeek gateway's
+    ``DEEPSEEK_BASE_URL`` and ``DEEPSEEK_MODEL_MAP``) into ``environ`` where it does not set them
+    already. Process entry points call it; library code only reads the variables. Returns the
+    names it set."""
+
+    target = os.environ if environ is None else environ
+    path = endpoints_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, Mapping):
+        return []
+    applied = []
+    for name in ENDPOINT_VARIABLES:
+        value = payload.get(name)
+        if isinstance(value, str) and value.strip() and not str(target.get(name, "")).strip():
+            target[name] = value.strip()
+            applied.append(name)
+    return applied
 
 
 def fingerprint(secret: str) -> str:
@@ -350,18 +380,21 @@ def upsert_credential_slot(slot: str, api_key: str) -> dict[str, Any]:
 
 __all__ = [
     "CREDENTIALS_SCHEMA",
+    "ENDPOINT_VARIABLES",
     "DASHSCOPE_ENV",
     "DASHSCOPE_SLOT",
     "DEEPSEEK_ENV",
     "DEEPSEEK_SLOT",
     "cdm_ir_home",
     "credentials_path",
+    "endpoints_path",
     "fingerprint",
     "has_dashscope_key",
     "has_deepseek_key",
     "key_ref_present",
     "list_credential_slots",
     "load_credentials",
+    "load_endpoint_environment",
     "peek_secret",
     "peek_slot_fingerprint",
     "redact",

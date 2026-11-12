@@ -1271,10 +1271,13 @@ class DeepSeekProvider(OpenAICompatibleProvider):
                 retryable=False,
                 provider_code="deepseek-unknown-id",
             )
+        from cdm_ir.llm.settings import resolve_http_transport
+
+        endpoint, wire_model = resolve_http_transport(base_url or DEEPSEEK_BASE_URL, folded)
         return cls(
             provider_id=folded,
-            model=folded,
-            base_url=base_url or DEEPSEEK_BASE_URL,
+            model=wire_model,
+            base_url=endpoint,
             timeout_seconds=DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds),
             api_key_ref="env:DEEPSEEK_API_KEY",
             project_root=project_root,

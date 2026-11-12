@@ -61,6 +61,7 @@ from ..settings import (
     VISION_MODELS,
     resolve_http_call,
     resolve_http_thinking,
+    resolve_http_transport,
 )
 
 
@@ -406,13 +407,14 @@ def invoke_openai_http(
             f"model {model!r} cannot read images; vision models: "
             f"{', '.join(sorted(VISION_MODELS))}"
         )
-    url = f"{validate_base_url(base_url)}/chat/completions"
+    endpoint, wire_model = resolve_http_transport(base_url, model)
+    url = f"{validate_base_url(endpoint)}/chat/completions"
     if deadline.remaining() <= 0:
         raise HttpBackendError("timeout", f"{backend} request has no time budget left")
     key = _resolve_key(key_resolver, backend)
     body = json.dumps(
         {
-            "model": model,
+            "model": wire_model,
             "messages": list(messages),
             "max_tokens": call.max_tokens,
             **params,

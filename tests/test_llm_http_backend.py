@@ -121,6 +121,8 @@ _SCRUBBED_ENV = (
     "CDM_IR_LLM_CACHE_DIR",
     "DEEPSEEK_API_KEY",
     "CDM_PROVIDER_KEY_DEEPSEEK",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_MODEL_MAP",
 )
 
 
@@ -596,6 +598,54 @@ class _HttpCase(_HermeticCase):
         self.assertLess(elapsed, budget_s + self.SLACK_S)
         self.assertEqual([sock.fileno() for sock in opened], [-1] * len(opened))
         self.assertGateIsFree()
+
+
+class GatewayTest(_HttpCase):
+    """A machine that reaches DeepSeek through a gateway names it in DEEPSEEK_BASE_URL and maps
+    model ids in DEEPSEEK_MODEL_MAP; calls keep the DeepSeek name everywhere but on the wire."""
+
+    def test_public_endpoint_calls_go_to_the_gateway_under_its_model_id(self) -> None:
+        from cdm_ir.vnext.http_provider import DEEPSEEK_BASE_URL
+
+        os.environ["DEEPSEEK_BASE_URL"] = self.server.base_url + "/"
+        os.environ["DEEPSEEK_MODEL_MAP"] = "deepseek-v4-pro=gateway-pro, deepseek-flash = gateway-flash-1017"
+
+        response = self.provider(base_url=DEEPSEEK_BASE_URL).complete("返回 json：答案", output_schema=SCHEMA, sample_index=0)
+
+        request = self.server.requests[0]
+        self.assertEqual(request["path"], "/chat/completions")
+        self.assertEqual(request["body"]["model"], "gateway-flash-1017")
+        self.assertEqual(response.data, {"answer": 42})
+
+    def test_other_endpoints_and_unmapped_models_are_sent_as_asked(self) -> None:
+        os.environ["DEEPSEEK_BASE_URL"] = "https://gateway.example.test/v1"
+        os.environ["DEEPSEEK_MODEL_MAP"] = "deepseek-flash=gateway-flash-1017"
+
+        self.provider().complete("返回 json：答案", output_schema=SCHEMA, sample_index=0)
+
+        self.assertEqual(self.server.requests[0]["body"]["model"], "deepseek-flash")
+        self.assertEqual(settings_module.deepseek_wire_model("deepseek-v4-pro"), "deepseek-v4-pro")
+        os.environ.pop("DEEPSEEK_BASE_URL")
+        self.assertEqual(
+            settings_module.resolve_http_transport("https://api.deepseek.com", "deepseek-flash"),
+            ("https://api.deepseek.com", "gateway-flash-1017"),
+        )
+
+    def test_entry_points_take_the_machine_endpoints_file_without_overriding_the_environment(self) -> None:
+        from cdm_ir.vnext.credentials import endpoints_path, load_endpoint_environment
+
+        path = endpoints_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            json.dumps({"DEEPSEEK_BASE_URL": "https://gateway.example.test/v1", "DEEPSEEK_MODEL_MAP": "deepseek-flash=g", "OTHER": "x"}),
+            encoding="utf-8",
+        )
+        environ = {"DEEPSEEK_MODEL_MAP": "deepseek-flash=set-here"}
+
+        self.assertEqual(load_endpoint_environment(environ), ["DEEPSEEK_BASE_URL"])
+        self.assertEqual(environ, {"DEEPSEEK_MODEL_MAP": "deepseek-flash=set-here", "DEEPSEEK_BASE_URL": "https://gateway.example.test/v1"})
+        path.write_text("{broken", encoding="utf-8")
+        self.assertEqual(load_endpoint_environment({}), [])
 
 
 class RequestShapeTest(_HttpCase):
