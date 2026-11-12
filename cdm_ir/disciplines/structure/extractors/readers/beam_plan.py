@@ -43,7 +43,8 @@ Everything is measured in the view's drawing units and converted through the vie
 7. Section: the mark's own ``b×h``, else the one written for the same mark elsewhere on this view
    (all such must agree), else the sheet's beam table row. 原位标注: a lone ``b×h`` or level text
    parallel to a span and beside it overrides that span; so does a span level note
-   (``此跨梁底标高4.500``: an absolute top or bottom level).
+   (``此跨梁底标高4.500``: an absolute top or bottom level). Which line such a text is beside is
+   judged by the column of 原位标注 lines it is written in: the line nearest to any of them.
 
 Spans keep the edge handles they were measured from. Nothing is guessed: a span without a mark,
 section or level says why in ``reasons``.
@@ -847,9 +848,9 @@ def read_beam_plan(
         ))
 
     # ---- in-situ texts (not in a stack)
-    in_situ = [text for text in texts if id(text.entity) not in stacked
-               and (SECTION_ONLY_RE.match(text.value) or LEVEL_DIFF_RE.match(text.value)
-                    or LEVEL_NOTE_RE.match(text.value))]
+    loose = [text for text in texts if id(text.entity) not in stacked]
+    in_situ = [_block(text, loose) for text in loose
+               if SECTION_ONLY_RE.match(text.value) or LEVEL_DIFF_RE.match(text.value) or LEVEL_NOTE_RE.match(text.value)]
 
     # ---- sections by mark
     definitions: dict[str, set[tuple[int, int]]] = defaultdict(set)
@@ -1294,7 +1295,7 @@ def _end_support(line: _Line, d: _Dir, t: float, supports: Sequence[_Support], m
 def _spans(
     line: _Line, ranges: Sequence[tuple[float, float]], mark: BeamMarkText,
     section: tuple[int, int] | None, section_basis: str | None, section_handles: tuple[str, ...],
-    directions: Sequence[_Dir], supports: Sequence[_Support], in_situ: Sequence[_Text], k: float, mm: Any,
+    directions: Sequence[_Dir], supports: Sequence[_Support], in_situ: Sequence[tuple[_Text, ...]], k: float, mm: Any,
 ) -> list[BeamSpan]:
     d = directions[line.direction]
     spans = []
@@ -1313,15 +1314,15 @@ def _spans(
         level_abs: tuple[float, str, tuple[str, ...]] | None = None
         if mark.level_diff_m is not None:
             level_diff, level_basis, level_handles = mark.level_diff_m, "concentrated", (mark.level_handle or mark.handle,)
-        for text in in_situ:
+        for block in in_situ:
+            text = block[0]
             if not _parallel(text.rotation, d):
                 continue
-            c = text.centre
-            if not t0 <= d.t(c) <= t1:
+            if not t0 <= d.t(text.centre) <= t1:
                 continue
-            if abs(d.s(c) - centre) > IN_SITU_HEIGHTS * text.height:
+            if min(abs(d.s(line_text.centre) - centre) for line_text in block) > IN_SITU_HEIGHTS * text.height:
                 continue
-            if _nearer_line_exists(text, d, centre, line, supports):
+            if _nearer_line_exists(block, d, centre, line, supports):
                 continue
             only = SECTION_ONLY_RE.match(text.value)
             if only:
@@ -1356,10 +1357,12 @@ def _parallel(rotation: float, d: _Dir) -> bool:
     return _angle_gap(angle, d.angle) <= math.radians(TEXT_ANGLE_TOL_DEG)
 
 
-def _nearer_line_exists(text: _Text, d: _Dir, centre: float, line: _Line, supports: Sequence[_Support]) -> bool:
-    c = text.centre
-    own = abs(d.s(c) - centre)
-    t = d.t(c)
+def _nearer_line_exists(block: Sequence[_Text], d: _Dir, centre: float, line: _Line, supports: Sequence[_Support]) -> bool:
+    """Whether another parallel line beside the block's first text is nearer to the block (its
+    nearest line of text) than the line at ``centre``."""
+
+    own = min(abs(d.s(text.centre) - centre) for text in block)
+    t = d.t(block[0].centre)
     for support in supports:
         if support.kind != SUPPORT_BEAM or support.direction != line.direction:
             continue
@@ -1369,9 +1372,38 @@ def _nearer_line_exists(text: _Text, d: _Dir, centre: float, line: _Line, suppor
         ts = [d.t(point) for point in support.polygon]
         if not min(ts) <= t <= max(ts):
             continue
-        if abs((min(offsets) + max(offsets)) / 2.0 - d.s(c)) < own:
+        other = (min(offsets) + max(offsets)) / 2.0
+        if min(abs(d.s(text.centre) - other) for text in block) < own:
             return True
     return False
+
+
+def _block(text: _Text, texts: Sequence[_Text]) -> tuple[_Text, ...]:
+    """The column of 原位标注 lines an in-situ text is written in, itself first: texts of the same
+    rotation and height with left edges within ``STACK_ALIGN_HEIGHTS`` and a line pitch of at most
+    ``STACK_PITCH_HEIGHTS``, above and below it."""
+
+    h = text.height
+    lines = [text]
+    used = {id(text.entity)}
+    for sign in (1.0, -1.0):
+        current = text
+        for _ in range(STACK_MAX_LINES):
+            best: tuple[float, _Text] | None = None
+            for other in texts:
+                if id(other.entity) in used or not _same_rotation(other.rotation, text.rotation):
+                    continue
+                if abs(other.height - h) > 0.25 * h or abs(other.left - text.left) > STACK_ALIGN_HEIGHTS * h:
+                    continue
+                step = sign * (current.mid_v - other.mid_v)
+                if 0.5 * h <= step <= STACK_PITCH_HEIGHTS * h and (best is None or step < best[0]):
+                    best = (step, other)
+            if best is None:
+                break
+            current = best[1]
+            used.add(id(current.entity))
+            lines.append(current)
+    return tuple(lines)
 
 
 def _strip_at(

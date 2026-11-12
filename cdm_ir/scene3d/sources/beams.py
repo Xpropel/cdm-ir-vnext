@@ -180,6 +180,8 @@ def _view_types(plan: BeamPlan, registration: Any, formal_number: str) -> list[d
         issues = []
         if len(sections) > 1:
             issues.append("sections_disagree:" + ",".join(f"{b}x{h}" for b, h in sorted(sections)))
+        elif not sections:
+            issues.append("section_unresolved")
         section = next(iter(sections)) if len(sections) == 1 else None
         found.append({
             "type_id": _type_id(registration.drawing_id, registration.view_key, mark),
@@ -198,7 +200,7 @@ def _view_types(plan: BeamPlan, registration: Any, formal_number: str) -> list[d
                 "verification": VERIFICATION,
             },
             "instances": len(beams),
-            "issues": issues + ([] if section else ["section_unresolved"] if not sections else []),
+            "issues": issues,
         })
     return found
 

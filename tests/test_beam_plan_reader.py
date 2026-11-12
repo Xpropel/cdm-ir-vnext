@@ -90,12 +90,13 @@ class Draw:
 
 def beam_plan(
     title: str = "标高3.000m处梁配筋图", drawing_id: str = "BP001", formal_number: str = "05/09", *, kl2_leader: str = "straight",
-    l1_edges: tuple[float, float] = (48.5, 48.5),
+    l1_edges: tuple[float, float] = (48.5, 48.5), l1_in_situ: bool = False,
 ) -> tuple[Draw, dict]:
     """``kl2_leader``: ``straight`` onto the beam, ``junction`` ending where L1 breaks B's edge,
     ``bracket`` drawn from a bracket beside a stack far from the beam, ``bracket_branch`` the same
     with a stray piece branching off the run. ``l1_edges``: where L1's two beam edges stop (B's
-    face is at 48.5); the rest of the left edge is drawn on the axis layer."""
+    face is at 48.5); the rest of the left edge is drawn on the axis layer. ``l1_in_situ``: a
+    column of 原位标注 lines right of L1 whose last line, the section, is nearer to the beam on 2."""
 
     d = Draw(drawing_id, formal_number)
     made: dict = {}
@@ -166,6 +167,9 @@ def beam_plan(
     # L1 (vertical text right of the secondary beam)
     made["l1"] = d.text("L1(1) 200x400", 38.0, 20.0, rotation=90.0)
     made["l1_leader"] = d.line(39.0, 19.5, 30.0, 19.5, "BEAM-JZ-H")
+    if l1_in_situ:
+        for x, value in ((35.5, "2Φ18"), (40.5, "Φ8@150(2)"), (45.5, "G2Φ10"), (50.5, "200x450")):
+            made["l1_in_situ"] = d.text(value, x, 3.0, rotation=90.0)
     # a mark whose leader ends in the middle of a bay
     made["stray"] = d.text("L9(1) 200x400", 82.0, 30.0)
     made["stray_leader"] = d.line(81.5, 33.0, 81.5, 22.0, "BEAM-JZ-H")
@@ -344,6 +348,15 @@ class DrawingFormTests(unittest.TestCase):
         self.assertAlmostEqual(span.end[1], OY + 40.0)
         self.assertEqual(span.end_support.kind, "free")
         self.assertNotIn("one_edge_drawn", span.flags)
+
+    def test_in_situ_column_belongs_to_the_line_it_is_written_beside(self) -> None:
+        draw, made = beam_plan(l1_in_situ=True)
+        plan = read_beam_plan(plan_view(draw.sheet()), unit=PROVEN)
+        (l1_span,) = by_mark(plan, made["l1"]).spans
+        (kl3_span,) = by_mark(plan, made["kl3"]).spans
+        self.assertEqual((l1_span.section_mm, l1_span.section_basis), ((200, 450), "in_situ"))
+        self.assertEqual(l1_span.section_handles, (made["l1_in_situ"],))
+        self.assertEqual((kl3_span.section_mm, kl3_span.section_basis), ((250, 500), "concentrated"))
 
     def test_short_drafting_gap_to_the_face_is_closed(self) -> None:
         span = self.l1_span((47.5, 47.5))
