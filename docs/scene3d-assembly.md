@@ -113,6 +113,7 @@ def cards(ctx):
 ### 6.3a 竖向别名与独立子模型（工作包 E）
 
 - `ctx.aliases()`：`member_rows("structure.level_alias")`（只读已存提议，不调模型）→ `AliasBinding`（`unit` title_block/schedule_row、名称、值、`level_id`、`frame_id`、范围框 `box_mm`（`zone_id` 的框或 `axis_from/axis_to` 的条带，边界放宽 500 mm）、视图、`elevation_kind`、证据）。`VerticalSystem(skeleton, frame_id, aliases)`：`view_end(drawing, view_key, which, at_mm=None)` 在标高表解不出时取该视图、同名、范围内唯一值的别名；`by_name(name, at_mm)`/`name_alias` 用柱表类绑定。多值冲突或范围外 → 仍未定。
+- 别名只来自叠加层给出的有效记录：A1 的逐项指纹含骨架指纹（读取器版本在内），读取器升版后旧记录全部失效、场景里别名消失；而后台按候选 basis 判该单元“已答”，不会自动重问。须经辅助后台重问一次（提示词未变时 LLM 缓存命中，不发真实请求）。
 - `ctx.vertical_for(frame_id)`：每个坐标系一个竖向体系（`ctx.vertical` 即主框架的）。`ctx.detached()`：没有任何图把它放进主框架的、有已配准平面视图的坐标系 → 显示偏移（主框架最右轴 + 10 m，依次向上排）；`ctx.locate_ring` 对这些坐标系的视图照常换算到子模型坐标。
 
 ### 6.3b 交接 v2（工作包 E，`junctions.apply(cards, vertical, *, verticals=None, foundation_top=None, version=2)`）
@@ -126,7 +127,7 @@ def cards(ctx):
 6. 墙柱 `part_of` 所在的墙（v1）。
 7. 支承链：从筏板、独立基础、集水坑、基础梁往上推（柱经其支承，墙与墙柱经底部或所属墙，梁两端都要落在已落地构件上，板一半以上的边），推不到的记 `floating`；同类构件平面重叠 > 较小者 25% 且竖向重叠 > 50 mm 的记 `overlap_same_family`。
 
-`assemble(..., foundation_top=None, junction_version=2)`：不传时用 `foundation_top_hook(ctx)` 试取 `cdm_ir.scene3d.sources.foundations.foundation_top(ctx)`（C 包合并后生效，失败记 `foundation_top_failed`）。
+`assemble(..., foundation_top=None, junction_version=2)`：不传时用 `foundation_top_hook(ctx)` 试取 `cdm_ir.scene3d.sources.foundations.foundation_top(ctx)`（C 包合并后生效，失败记 `foundation_top_failed`）；传进去的 `ctx` 就是 `AssemblyContext`，读取器式来源要的 `sheet_port`、`skeleton`、`frame_id` 都在。
 
 ### 6.3 交接 v1（`junctions.py`）
 
