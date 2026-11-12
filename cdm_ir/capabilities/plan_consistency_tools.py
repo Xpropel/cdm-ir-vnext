@@ -27,6 +27,7 @@ from cdm_ir.capabilities.paging import INLINE_BUDGET, page_policy
 from cdm_ir.capabilities.plan_tools import _section_path_of, _section_scope
 from cdm_ir.capabilities.review_findings_tools import schema_error
 from cdm_ir.plan.consistency import (
+    KIND_GRADES,
     KIND_MAGNITUDE,
     KIND_MATERIAL,
     KIND_OVERVIEW,
@@ -81,6 +82,7 @@ _SHORT_KIND = {
     KIND_OVERVIEW: "与概况不符",
     KIND_MAGNITUDE: "数值存疑",
     KIND_MATERIAL: "材料表不符",
+    KIND_GRADES: "新旧写法",
 }
 NOT_COMPARED = (
     "只比较同一对象、同一工况、同一条件下同类限值（下限对下限）的数值；"
@@ -92,9 +94,12 @@ NOT_COMPARED = (
     "表格合计不计“其中”行，单机功率、单价等单项列不复算。"
     "单位量纲只查力矩、力、强度/应力、电流、电压、功率，压力、荷载、承载力可用多种单位，不查。"
     "材料表只认工程概况或材料章节里的表和行，只查钢筋牌号（含Ⅰ级钢筋等旧称）、焊条型号和掺用的外加剂；"
-    "方案没有材料表时不查，混凝土强度等级不查。"
+    "方案没有材料表时不查，混凝土强度等级不与材料表比对。"
     "编制依据一章和书名号内的文字不查用语、地名与材料，“周边”“已建”等描述周边环境的用语、"
     "“适用于…”等泛泛的说法和材料产地也不查。"
+    "新旧写法只查机械连接接头（Ⅰ级与A级）、钢筋牌号与同类旧称、混凝土/砂浆/水泥的强度等级与标号、"
+    "抗渗等级P与S、钢材Q235/Q345与A3/16Mn；紧挨着并列说明的（如“HRB400(原Ⅲ级钢)”“强度等级或标号”）不算混用，"
+    "焊接接头、编制依据一章和引述规范的句子不查。"
 )
 NEXT_HINTS = [
     {"tool": "plan.read", "why": "按候选的 section_path 读原文，确认是同一对象、同一工况后再下结论"},
@@ -111,7 +116,8 @@ def plan_consistency_scan_spec() -> CapabilitySpec:
         purpose=(
             "扫描一份方案的内部一致性，只给候选不下结论：同一参数（同一对象、同一工况）在不同段落或正文与表格里写了不同数值，"
             "表格合计与分项相加不符，“某工程”“XX”等占位名称，与方案自身工程概况不符的用语（用途、层数、地名），"
-            "钢筋露出或锚固长度超过直径 100 倍、物理量单位的量纲写错（如扭矩写 N/m）、正文用到的钢筋牌号、焊条、外加剂不在方案自己的材料表里；每条带原文、paragraph_id 与章节；"
+            "钢筋露出或锚固长度超过直径 100 倍、物理量单位的量纲写错（如扭矩写 N/m）、正文用到的钢筋牌号、焊条、外加剂不在方案自己的材料表里，"
+            "同一对象的等级或牌号新旧两套写法并用（如接头Ⅰ级与A级、HRB400与Ⅲ级钢筋、强度等级与标号）；每条带原文、paragraph_id 与章节；"
             f"section 只看一章，topic 只看相关候选；最多返回 {CANDIDATE_LIMIT} 条"
         ),
         input_schema=PLAN_CONSISTENCY_INPUT,

@@ -31,6 +31,7 @@ from cdm_ir.capabilities.envelope import host_rendered_bytes
 from cdm_ir.capabilities.plan_consistency_tools import CONSISTENCY_ID, make_plan_consistency_executor
 from cdm_ir.capabilities.review_findings_tools import find_quote, plan_text_rows
 from cdm_ir.plan.consistency import (
+    KIND_GRADES,
     KIND_MAGNITUDE,
     KIND_MATERIAL,
     KIND_OVERVIEW,
@@ -197,6 +198,8 @@ def signature(candidate: dict) -> tuple:
         return kind, candidate["text"]
     if kind == KIND_OVERVIEW:
         return kind, candidate["word"]
+    if kind == KIND_GRADES:
+        return kind, candidate["word"], tuple(item["value"] for item in candidate["values"])
     if kind == KIND_MATERIAL or "quantity" in candidate:
         named = candidate.get("material") or candidate["quantity"]
         return kind, named, tuple(item["value"] for item in candidate["values"])
@@ -978,13 +981,119 @@ class MaterialListTests(unittest.TestCase):
             [("h", 1, "一、钢筋加工"), ("t", [["钢筋级别", "弯弧内径"], ["HRB400", "4d"]]), ("p", "箍筋采用HPB300钢筋。")],
         ):
             with self.subTest(text=blocks[-1][-1]):
-                self.assertEqual(statements(blocks), [])
+                self.assertEqual([item["statement"] for item in scan(blocks).candidates if item["kind"] != KIND_GRADES], [])
         for blocks, signed in (
             ([*self.LISTED, ("h", 1, "二、钢筋加工"), ("p", "箍筋采用HPB300级钢筋。")], (KIND_MATERIAL, "HPB300", ("HPB300",))),
             ([*self.BASIS, ("p", "底板混凝土掺入膨胀剂。")], (KIND_MATERIAL, "膨胀剂", ("膨胀剂",))),
         ):
             with self.subTest(control=signed[1]):
                 self.assertEqual([signature(item) for item in scan(blocks).candidates], [signed])
+
+
+class GradeSystemTests(unittest.TestCase):
+    """One object graded both in a current standard's system and in the one it replaced."""
+
+    def test_one_object_graded_in_two_systems(self) -> None:
+        for blocks, values, phrase in (
+            (
+                [*FACTORY, ("h", 1, "二、钢筋连接"), ("p", "直螺纹套筒接头的性能等级应为Ⅰ级。"),
+                 ("h", 1, "三、质量验收"), ("p", "机械连接接头抽检应达到A级接头标准。")],
+                ("接头等级", ("I级", "A级")),
+                "Ⅰ、Ⅱ、Ⅲ级“I级”（二、钢筋连接，1 处），A、B、C级“A级”（三、质量验收，1 处）。"
+                "JGJ 107-2010 起接头分Ⅰ、Ⅱ、Ⅲ级，此前的 2003 版分 A、B、C 级",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、钢筋加工"), ("p", "梁纵筋采用Ⅲ级钢筋，弯折内直径为4d。"), ("p", "柱纵筋采用HRB400E钢筋。")],
+                ("钢筋牌号", ("HRB400E", "III级钢筋")),
+                "HRB400 写作牌号“HRB400E”（二、钢筋加工，1 处），旧称“III级钢筋”（二、钢筋加工，1 处）",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、混凝土"), ("p", "垫层采用200号混凝土。"), ("p", "基础混凝土强度等级为C30。")],
+                ("混凝土强度", ("混凝土强度等级", "C30", "200号混凝土")),
+                "标号“200号混凝土”（二、混凝土，1 处）",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、砌体"), ("p", "填充墙采用M7.5混合砂浆砌筑。"), ("p", "砌筑砂浆标号不低于50号。")],
+                ("砂浆强度", ("M7.5混合砂浆", "砂浆标号不低于50号")),
+                "砂浆的强度用了新旧两套写法",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、材料"), ("p", "基础混凝土选用425号普通硅酸盐水泥。"), ("p", "水泥的强度等级不应低于42.5。")],
+                ("水泥强度", ("水泥的强度等级不应低于42.5", "425号普通硅酸盐水泥")),
+                "现行 GB 175 水泥按强度等级",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、地下室"), ("p", "地下室外墙混凝土为C35P8。"), ("p", "底板混凝土抗渗标号S8。")],
+                ("抗渗等级", ("P8", "抗渗标号S8")),
+                "混凝土的抗渗等级用了新旧两套写法",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、预埋件"), ("p", "预埋件锚板采用Q235B钢板。"), ("p", "吊环采用A3钢制作。")],
+                ("钢材牌号", ("Q235B", "A3钢")),
+                "Q235 写作牌号“Q235B”",
+            ),
+        ):
+            with self.subTest(word=values[0]):
+                (candidate,) = scan(blocks).candidates
+                self.assertEqual(signature(candidate), (KIND_GRADES, *values))
+                self.assertIn(phrase, candidate["statement"])
+                self.assertTrue(candidate["statement"].endswith("可能是新旧标准混用；候选不判断哪种对。"))
+                self.assertNotIn("needs_review", candidate)
+                for value in candidate["values"]:
+                    self.assertTrue(value["places"])
+
+    def test_an_uncertain_object_or_writings_side_by_side_need_review(self) -> None:
+        for blocks, values, phrase in (
+            (
+                [*FACTORY, ("h", 1, "二、钢筋连接"), ("p", "钢筋接头等级为Ⅱ级。"), ("p", "直螺纹套筒接头应达到B级接头要求。")],
+                ("接头等级", ("II级", "B级")),
+                "“II级”所在处没写明是机械连接，是否同一对象要读原文。",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、钢筋连接"), ("p", "直螺纹接头应满足I级接头性能要求，A级接头不得用于其他部位，焊工持一级证上岗。")],
+                ("接头等级", ("I级", "A级")),
+                "“A级”所在处没写明是机械连接",
+            ),
+            (
+                [*FACTORY, ("h", 1, "二、钢筋加工"), ("p", "钢筋采用HRB400(原Ⅲ级钢)。"), ("p", "柱纵筋采用Ⅲ级钢筋。"),
+                 ("p", "梁纵筋采用HRB400钢筋。")],
+                ("钢筋牌号", ("HRB400", "III级钢筋")),
+                "方案在二、钢筋加工把两种写法并列写过（“HRB400(原III级钢)”），是否有意沿用旧称要读原文。",
+            ),
+        ):
+            with self.subTest(text=blocks[-1][-1]):
+                (candidate,) = scan(blocks).candidates
+                self.assertEqual(signature(candidate), (KIND_GRADES, *values))
+                self.assertIn(phrase, candidate["statement"])
+                self.assertTrue(candidate["needs_review"])
+                self.assertTrue(candidate["statement"].endswith("需复核。"))
+
+    def test_old_names_that_do_not_grade_or_grade_another_object(self) -> None:
+        for blocks in (
+            [*FACTORY, ("h", 1, "二、钢筋连接"), ("p", "《钢筋机械连接通用技术规程》JGJ 107-2003已废止，本工程直螺纹接头等级为Ⅰ级。"),
+             ("p", "原《混凝土强度检验评定标准》GBJ107-87中的标号已改为强度等级，基础混凝土强度等级为C30。")],
+            [*FACTORY, ("h", 1, "二、编制依据"), ("p", "钢筋机械连接通用技术规程 JGJ 107-2003（A级接头）"),
+             ("h", 1, "三、钢筋连接"), ("p", "直螺纹接头等级为Ⅰ级。")],
+            [*FACTORY, ("h", 1, "二、钢筋连接"), ("p", "直螺纹接头等级为Ⅰ级。"), ("h", 1, "三、防火"), ("p", "保温材料燃烧性能为A级，防火门为甲级。")],
+            [*FACTORY, ("h", 1, "二、钢筋加工"), ("p", "箍筋采用Ⅰ级钢筋。"), ("p", "主筋采用HRB400钢筋。")],
+            [*FACTORY, ("h", 1, "二、钢筋连接"), ("p", "直螺纹套筒接头等级为Ⅰ级。"), ("p", "电渣压力焊A级接头按批检验。")],
+            [*FACTORY, ("h", 1, "二、钢筋加工"), ("p", "钢筋采用HRB400(原Ⅲ级钢)，梁纵筋采用HRB400。"),
+             ("p", "混凝土强度等级(原标号)见下表，基础混凝土强度等级为C30。")],
+            [*FACTORY, ("h", 1, "二、钢筋连接"), ("p", "规范规定A级接头抗拉强度不小于钢筋抗拉强度标准值。"), ("p", "直螺纹接头等级为Ⅰ级。")],
+            [*FACTORY, ("h", 1, "二、钢筋加工"), ("p", "一级钢筋工持证上岗，抗震等级一级钢筋锚固长度取laE。"), ("p", "箍筋采用HPB300钢筋。")],
+            [*FACTORY, ("h", 1, "二、结构概况"), ("p", "本工程为二级钢筋混凝土框架结构。"), ("p", "柱纵筋采用HRB335钢筋。")],
+            [*FACTORY, ("h", 1, "二、安全"), ("p", "执行国务院令第393号，基础混凝土强度等级为C30。"), ("p", "预埋M10螺栓，砌筑砂浆标号见设计。")],
+        ):
+            with self.subTest(text=blocks[-2][-1]):
+                self.assertEqual(statements(blocks), [])
+
+    def test_the_tool_counts_them_as_their_own_kind(self) -> None:
+        blocks = [*FACTORY, ("h", 1, "二、钢筋加工"), ("p", "梁纵筋采用Ⅲ级钢筋。"), ("p", "柱纵筋采用HRB400E钢筋。")]
+        output = make_plan_consistency_executor(MemoryPlanInbox([inbox_document(build_docx(blocks))]))(
+            {"inbox_entry_id": ENTRY_ID, "topic": "牌号"}, None,
+        )
+        self.assertIn("（新旧写法 1）", output["summary"])
+        self.assertEqual([item["kind"] for item in output["data"]["candidates"]], [KIND_GRADES])
 
 
 class CandidateVolumeTests(unittest.TestCase):
@@ -1107,8 +1216,12 @@ class RealConcretePlanGoldTests(unittest.TestCase):
             (KIND_OVERVIEW, "每户"),
             (KIND_OVERVIEW, "校内"),
             (KIND_MAGNITUDE, "250cm"),
+            (KIND_GRADES, "混凝土强度", ("砼强度等级", "混凝土强度等级", "混凝土的强度等级", "砼标号", "混凝土标号")),
         })
-        self.assertEqual(len(result.candidates), 10)
+        self.assertEqual(len(result.candidates), 11)
+        grades = result.candidates[-1]
+        self.assertTrue(grades["needs_review"])
+        self.assertIn("把两种写法并列写过（“混凝土强度等级或标号”）", grades["statement"])
         self.assertEqual(result.coverage["overview"]["use"], "车间")
         self.assertEqual(result.coverage["overview"]["storeys"], "地上 3层 局部6层")
 
@@ -1129,8 +1242,11 @@ class RealRebarPlanGoldTests(unittest.TestCase):
             (KIND_OVERVIEW, "洛阳"),
             (KIND_MAGNITUDE, "力矩", ("拧紧扭矩(N·m)", "拧紧力矩值(N/m)")),
             (KIND_MATERIAL, "HPB300", ("I级钢筋", "HPB300")),
+            (KIND_GRADES, "钢筋牌号", ("HRB400", "III级钢筋", "三级钢", "HPB300", "I级钢筋")),
+            (KIND_GRADES, "接头等级", ("1级", "A级")),
         })
-        self.assertEqual(len(result.candidates), 6)
+        self.assertEqual(len(result.candidates), 8)
+        self.assertFalse([item for item in result.candidates if item.get("needs_review") and item["kind"] == KIND_GRADES])
         bend = next(item for item in result.candidates if item.get("parameter") == "弯折角度")
         self.assertTrue(bend["needs_review"])
         self.assertIn("“小于30”没写单位，按“°”读", bend["statement"])

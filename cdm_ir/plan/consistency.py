@@ -50,6 +50,17 @@ Every candidate carries the plan's own words and where they are; none is a verdi
   another grade than the list does. The list is a table or line in the overview
   or a 材料 section; without one nothing is judged. The 编制依据 chapter, code
   quotes and substitutions (…代换) are left alone.
+* 等级或牌号新旧写法混用: one object graded both in a current standard's system
+  and in the one it replaced (Ⅰ级 and A级 mechanical joints, HRB400 and Ⅲ级钢筋,
+  强度等级 and 标号 of concrete, mortar or cement, P8 and S8, Q235 and A3钢).
+  Bars and steels pair a grade with its own old name only (Ⅰ级钢筋 with HPB300,
+  not with HRB400). A joint named welded is not graded so and is left out; one
+  named neither way may be another joint, so the candidate says 需复核. Two
+  writings side by side (HRB400(Ⅲ级钢), 强度等级或标号) explain each other and
+  are not counted, but that the plan pairs them also makes it 需复核. The
+  编制依据 chapter, book titles and code quotes are left alone. The candidate
+  says where each writing is and which standards they come from, never which
+  one is right.
 
 A candidate always has a place in the plan. Long lists inside one candidate are
 cut (values, places per value, table rows) and the statement says how many are
@@ -75,6 +86,7 @@ from .consistency_terms import (
     ELECTRODE_PATTERN,
     GENERAL_REMARK_PATTERN,
     GRADE_OBJECT_PATTERN,
+    GRADE_SYSTEMS,
     HIGH_RISE_HEIGHT_M,
     HIGH_RISE_PATTERN,
     HIGH_RISE_STOREYS,
@@ -99,6 +111,7 @@ from .consistency_terms import (
     UNITS,
     USE_CATEGORIES,
     USE_WORDS,
+    GradeSystems,
     is_place_mention,
     place_pattern,
 )
@@ -111,7 +124,8 @@ KIND_PLACEHOLDER = "占位名称"
 KIND_OVERVIEW = "与工程概况不符的用语"
 KIND_MAGNITUDE = "数值或单位存疑"
 KIND_MATERIAL = "正文材料与材料表不符"
-KINDS = (KIND_VALUES, KIND_TOTAL, KIND_PLACEHOLDER, KIND_OVERVIEW, KIND_MAGNITUDE, KIND_MATERIAL)
+KIND_GRADES = "等级或牌号新旧写法混用"
+KINDS = (KIND_VALUES, KIND_TOTAL, KIND_PLACEHOLDER, KIND_OVERVIEW, KIND_MAGNITUDE, KIND_MATERIAL, KIND_GRADES)
 QUOTE_LIMIT = 120
 PLACES_PER_CANDIDATE = 6
 VALUES_PER_CANDIDATE = 8
@@ -248,6 +262,20 @@ _BAR_KIND_RES = tuple(
     if canonical in {"受压钢筋", "受拉钢筋", "箍筋", "拉筋", "分布筋", "插筋", "马凳", "梯子筋", "主筋"}
 )
 _MATERIAL_NOUN = {"钢筋": "牌号", "焊条": "型号", "外加剂": "品种"}
+_GRADE_FAMILIES = tuple(
+    (
+        family,
+        tuple((re.compile(words), counted) for _kind, words, counted in family.kinds),
+        tuple(
+            tuple((grade_class, re.compile(pattern)) for grade_class, pattern in patterns)
+            for patterns in (family.current_patterns, family.old_patterns)
+        ),
+    )
+    for family in GRADE_SYSTEMS
+)
+# Between two writings side by side, words saying one is the other: HRB400(Ⅲ级钢), 强度等级或标号.
+_GRADE_LINK = re.compile(r"\s*[(\[]?\s*(?:即|或|或称|原|原称|旧称|俗称|也称|又称|亦称|相当于|对应|简称)?\s*(?:为|是)?\s*")
+_GRADE_LINK_MAX = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +355,20 @@ class _MaterialUse:
     end: int
 
 
+@dataclass(frozen=True, slots=True)
+class _GradeUse:
+    family: int
+    # 0 the current standard's system, 1 the old one.
+    system: int
+    grade_class: str
+    written: str
+    # False when nothing around says which of the objects sharing the grade words it is.
+    certain: bool
+    paragraph: PlanParagraph
+    start: int
+    end: int
+
+
 @dataclass(slots=True)
 class _Overview:
     paths: frozenset[str]
@@ -370,6 +412,7 @@ def scan_plan_consistency(
         *_magnitude_candidates(plan, labels),
         *_unit_candidates(plan, labels),
         *_material_candidates(plan, labels, overview),
+        *_grade_candidates(plan, labels),
     ]
     candidates = [item for item in candidates if _all_places(item)]
     if scope is not None:
@@ -2236,6 +2279,195 @@ def _bar_use(before: str) -> str:
     return next(canonical for canonical, pattern in _BAR_KIND_RES if pattern.fullmatch(last.group(0)))
 
 
+# ---------------------------------------------------------------- grades in two systems
+
+
+def _grade_candidates(plan: ParsedPlan, labels: dict[str, str]) -> list[dict[str, Any]]:
+    """One object graded in a current standard's system and in the one it replaced (Ⅰ级 and
+    A级 joints, HRB400 and Ⅲ级钢筋, 强度等级 and 标号). Writings side by side explain each
+    other and are left out of the comparison."""
+
+    uses = _grade_uses(plan)
+    candidates: list[dict[str, Any]] = []
+    for index, (family, _kinds, _systems) in enumerate(_GRADE_FAMILIES):
+        mine = [use for use in uses if use.family == index]
+        paired = _paired(mine)
+        sides: dict[str, tuple[list[_GradeUse], list[_GradeUse]]] = {}
+        for number, use in enumerate(mine):
+            if number not in paired:
+                sides.setdefault(use.grade_class, ([], []))[use.system].append(use)
+        mixed = [(grade_class, current, old) for grade_class, (current, old) in sides.items() if current and old]
+        if not mixed:
+            continue
+        classes = {grade_class for grade_class, _current, _old in mixed}
+        side_by_side = [use for number, use in enumerate(mine) if number in paired and use.grade_class in classes]
+        candidates.append(_grade_candidate(family, mixed, side_by_side, labels))
+    return candidates
+
+
+def _grade_uses(plan: ParsedPlan) -> list[_GradeUse]:
+    """Grades the body and tables write, family by family. The 编制依据 chapter, book titles and
+    sentences quoting a code are left alone, and so is an object of a kind not graded so (a
+    welded joint)."""
+
+    basis = _basis_paths(plan)
+    trails = section_trails(plan)
+    uses: list[_GradeUse] = []
+    for paragraph in plan.paragraphs:
+        if paragraph.source not in {"body", "table"} or paragraph.section_path in basis:
+            continue
+        text = _mask_titles(paragraph.text)
+        for sentence in _sentences(text):
+            if _quotes_code(text[sentence.start:sentence.end]):
+                continue
+            for index, (_family, kinds, systems) in enumerate(_GRADE_FAMILIES):
+                for system, patterns in enumerate(systems):
+                    matches = sorted(
+                        ((match, grade_class) for grade_class, pattern in patterns
+                         for match in pattern.finditer(text, sentence.start, sentence.end)),
+                        key=lambda found: (found[0].start(), found[0].start() - found[0].end()),
+                    )
+                    end = -1
+                    for match, grade_class in matches:
+                        if match.start() < end:
+                            continue
+                        end = match.end()
+                        counted = _graded_kind(kinds, paragraph.text, text, sentence, match.start(),
+                                               trails.get(paragraph.section_path, ""))
+                        if counted is False:
+                            continue
+                        grade = "g" if "g" in match.re.groupindex else 0
+                        written = paragraph.text[match.start(grade):match.end(grade)].strip()
+                        uses.append(_GradeUse(index, system, grade_class, written, counted is True, paragraph,
+                                              match.start(), match.end()))
+    return uses
+
+
+def _graded_kind(
+    kinds: tuple[tuple[re.Pattern[str], bool], ...], raw: str, text: str, sentence: _Span, at: int, trail: str,
+) -> bool | None:
+    """Whether the object at ``at`` is of a kind graded so, read from the nearest of its clause,
+    sentence, paragraph and headings that names a kind; None when none does or two do."""
+
+    if not kinds:
+        return True
+    clause = next((span for span in _clauses(text, sentence) if span.start <= at < span.end), sentence)
+    for piece in (raw[clause.start:clause.end], raw[sentence.start:sentence.end], raw, trail):
+        named = {counted for words, counted in kinds if words.search(piece)}
+        if named:
+            return named.pop() if len(named) == 1 else None
+    return None
+
+
+def _paired(uses: list[_GradeUse]) -> set[int]:
+    """Uses written right beside the other system's name of the same class (HRB400(Ⅲ级钢))."""
+
+    paired: set[int] = set()
+    for first_number, first in enumerate(uses):
+        for number in range(first_number + 1, len(uses)):
+            other = uses[number]
+            if (
+                other.paragraph.paragraph_id != first.paragraph.paragraph_id
+                or other.system == first.system
+                or other.grade_class != first.grade_class
+            ):
+                continue
+            left, right = sorted((first, other), key=lambda use: use.start)
+            gap = left.paragraph.text[left.end:right.start]
+            if right.start < left.end or (len(gap) <= _GRADE_LINK_MAX and _GRADE_LINK.fullmatch(gap)):
+                paired.update({first_number, number})
+    return paired
+
+
+def _grade_candidate(
+    family: GradeSystems,
+    mixed: list[tuple[str, list[_GradeUse], list[_GradeUse]]],
+    side_by_side: list[_GradeUse],
+    labels: dict[str, str],
+) -> dict[str, Any]:
+    names = (family.current, family.old)
+    share = max(1, VALUES_PER_CANDIDATE // (2 * len(mixed)))
+    values: list[dict[str, Any]] = []
+    not_listed = 0
+    parts: list[str] = []
+    for grade_class, *by_system in mixed:
+        said: list[str] = []
+        for system, used in enumerate(by_system):
+            forms: dict[str, list[_GradeUse]] = {}
+            for use in used:
+                forms.setdefault(use.written, []).append(use)
+            shown = list(forms)[:share]
+            not_listed += len(forms) - len(shown)
+            for written in shown:
+                places = _grade_places(forms[written], labels)
+                value: dict[str, Any] = {
+                    "value": _clip(written, LABEL_MAX), "system": names[system], "places": places[:PLACES_PER_VALUE],
+                }
+                if len(places) > PLACES_PER_VALUE:
+                    value["more_places"] = f"另有 {len(places) - PLACES_PER_VALUE} 处未列出"
+                values.append(value)
+            places = _grade_places(used, labels)
+            quoted = "".join(f"“{_clip(written, LABEL_MAX)}”" for written in shown) + ("等" if len(forms) > len(shown) else "")
+            said.append(f"{names[system]}{quoted}（{_where(places)}，{len(places)} 处）")
+        parts.append(f"{grade_class} 写作{'，'.join(said)}" if grade_class else "，".join(said))
+    notes: list[str] = []
+    unsure = list(dict.fromkeys(
+        use.written for _grade_class, *by_system in mixed for used in by_system for use in used if not use.certain
+    ))
+    if unsure:
+        kind = next(kind for kind, _words, counted in family.kinds if counted)
+        forms_text = "".join(f"“{_clip(written, LABEL_MAX)}”" for written in unsure[:3]) + ("等" if len(unsure) > 3 else "")
+        notes.append(f"{forms_text}所在处没写明是{kind}，是否同一对象要读原文")
+    paired_places = _grade_places(side_by_side, labels)
+    if side_by_side:
+        first = side_by_side[0]
+        beside = [use for use in side_by_side if use.paragraph.paragraph_id == first.paragraph.paragraph_id]
+        start, end = min(use.start for use in beside), max(use.end for use in beside)
+        if "(" in first.paragraph.text[start:end] and first.paragraph.text[end:end + 1] == ")":
+            end += 1
+        pair = first.paragraph.text[start:end]
+        notes.append(
+            f"方案在{_where(paired_places)}把两种写法并列写过（“{_clip(pair, LABEL_MAX)}”），是否有意沿用旧称要读原文"
+        )
+    statement = (
+        f"{family.object}的{family.attribute}用了新旧两套写法：{'；'.join(parts)}。"
+        f"{family.why}，可能是新旧标准混用；候选不判断哪种对。"
+        + "".join(f"{note}。" for note in notes)
+        + ("需复核。" if notes else "")
+    )
+    candidate: dict[str, Any] = {
+        "kind": KIND_GRADES,
+        "statement": statement,
+        "object": family.object,
+        "word": family.word,
+        "values": values,
+    }
+    if not_listed:
+        candidate["values_not_listed"] = not_listed
+    if paired_places:
+        candidate["places"] = paired_places[:PLACES_PER_CANDIDATE]
+        if len(paired_places) > PLACES_PER_CANDIDATE:
+            candidate["more_places"] = f"另有 {len(paired_places) - PLACES_PER_CANDIDATE} 处未列出"
+    if notes:
+        candidate["needs_review"] = True
+    return candidate
+
+
+def _grade_places(uses: list[_GradeUse], labels: dict[str, str]) -> list[dict[str, Any]]:
+    """One place per paragraph; a merged table cell repeated on every row it spans is one place too."""
+
+    places: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for use in uses:
+        place = _place(use.paragraph, labels, _window(use.paragraph.text, use.start, use.end - use.start))
+        key = (str(place["section_path"]), str(place["quote"]))
+        if key in seen or any(item["paragraph_id"] == place["paragraph_id"] for item in places):
+            continue
+        seen.add(key)
+        places.append(place)
+    return places
+
+
 # ---------------------------------------------------------------- places
 
 
@@ -2327,6 +2559,7 @@ def _first_order(candidate: dict[str, Any], order: dict[str, int]) -> int:
 
 __all__ = [
     "KINDS",
+    "KIND_GRADES",
     "KIND_MAGNITUDE",
     "KIND_MATERIAL",
     "KIND_OVERVIEW",

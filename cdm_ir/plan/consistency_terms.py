@@ -19,6 +19,12 @@ carry such a fact.
   N/mm²); only quantities whose unit has a single dimension are listed.
 * Material lists: bar grades of GB 1499.1/1499.2 with the old class names (Ⅰ级 …),
   electrodes of GB/T 5117, admixture kinds of GB 8076.
+* Grades in two systems: mechanical joints are Ⅰ、Ⅱ、Ⅲ级 since JGJ 107-2010 and were
+  A、B、C级 in JGJ 107-2003; bars are named by grade (HPB300) in GB 1499.1/1499.2 and by
+  class (Ⅰ级钢筋) before; concrete, mortar and cement take a 强度等级 (C30, M7.5, 42.5,
+  GB 175 for cement) where they took a 标号 (300号, 75号, 425号); impermeability is P8
+  where it was S8 (抗渗标号); structural steel is Q235/Q345 (GB/T 700, GB/T 1591) where
+  it was A3/16Mn.
 * Use words: only words a plan uses for the building it builds. The dwelling
   unit 户 belongs to residential buildings (GB 50096 住宅设计规范 counts 套/户:
   每户, 分户, 户型), 校内/校园 to schools, 病房 to hospitals. People words
@@ -40,6 +46,7 @@ carry such a fact.
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 
 # (parameter, dimension, surface forms). Dimension picks the units a value may carry.
@@ -279,9 +286,14 @@ DIMENSION_NAMES: dict[tuple[int, int, int, int], str] = {
 # GB 1499.2-2018 (HRB400, HRBF400, the E of seismic bars is the same grade); plans still use
 # the old class names: Ⅰ级 is HPB300 (HPB235 before 2008), Ⅱ级 HRB335, Ⅲ级 HRB400 (RRB400
 # its quenched kind). Text runs through NFKC first, so Ⅲ arrives as III. A joint's class
-# (Ⅰ级接头, A级接头) is not a bar grade: the old names count only before 钢.
+# (Ⅰ级接头, A级接头) is not a bar grade: the old names count only before 钢. Neither is a
+# seismic grade (抗震等级一级), a worker's (一级钢筋工) or a structure's (二级钢筋混凝土框架).
 BAR_GRADE_PATTERN = r"(?<![A-Za-z])(?P<series>HPB|HRBF|HRB|RRB|CRB)\s*(?P<strength>\d{3})E?(?!\d)"
-OLD_BAR_PATTERN = r"(?<![A-Za-z0-9])(?P<old>III|II|I|三|二|一|3|2|1)\s*级\s*钢(?!丝|绞|管|板|材|结构|模)筋?"
+_OLD_BAR = (
+    r"(?<![A-Za-z0-9])(?<!抗震)(?<!抗震等级)(?<!抗震等级为)(?P<old>{0})\s*级\s*"
+    r"钢(?!丝|绞|管|板|材|结构|模|筋工|工|筋混凝土|筋砼)筋?"
+)
+OLD_BAR_PATTERN = _OLD_BAR.format("III|II|I|三|二|一|3|2|1")
 OLD_BAR_GRADES: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(("I", "一", "1"), ("HPB300", "HPB235")),
     **dict.fromkeys(("II", "二", "2"), ("HRB335", "HRBF335")),
@@ -297,6 +309,155 @@ ADMIXTURES: tuple[tuple[str, str], ...] = (
 # A row or line of a material list names its category in a short label cell (钢筋与焊条 | HRB400).
 MATERIAL_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("钢筋", r"钢筋|钢材"), ("焊条", r"焊条|焊丝|焊材"), ("外加剂", r"外加剂"),
+)
+
+
+class GradeSystems(NamedTuple):
+    """One object graded under a current standard and under the one it replaced.
+
+    A pattern is (class, regex) and writes a grade (C30, 300号) or names the system (强度等级,
+    标号); a group "g" holds the grade where the match also holds the words binding it to the
+    object (接头等级为 | Ⅰ级). Where the old names map one to one onto current grades (Ⅰ级钢筋
+    is HPB300) only names of one class are compared; elsewhere the class is "". ``kinds``
+    (kind, words, counted) tell apart objects sharing the grade words: only a mechanical joint
+    has Ⅰ/A grades, so a joint named welded is left out and one named neither way is uncertain.
+    """
+
+    object: str
+    attribute: str
+    word: str
+    current: str
+    old: str
+    why: str
+    kinds: tuple[tuple[str, str, bool], ...]
+    current_patterns: tuple[tuple[str, str], ...]
+    old_patterns: tuple[tuple[str, str], ...]
+
+
+_JOINT_KIND = r"(?:钢筋)?(?:机械连接|机械|直螺纹|锥螺纹|螺纹|套筒挤压|挤压|套筒)(?:连接|套筒)?"
+_JOINT_GRADED = (
+    r"接头(?:的)?(?:性能)?(?:等级|级别)\s*(?:均|都)?\s*(?:应|须|必须)?\s*(?:为|达到|满足|不低于|不应低于|采用|按|:)?\s*"
+)
+_JOINT_REACHES = r"接头(?:的)?(?:性能)?\s*(?:均|都)?\s*(?:应|须|必须)?\s*(?:达到|满足|符合)\s*"
+_JOINT_NEW = r"(?:III|II|I|[123一二三])"
+_SAYS = r"\s*(?:应|宜)?\s*(?:为|采用|用|不低于|不应低于|不宜低于|:)?\s*"
+_MORTAR_NEW = r"M(?:2\.5|5|7\.5|10|15|20|25|30)(?![\d.])"
+_MORTAR_OLD = r"(?:10|25|50|75|100|150|200)\s*[号#]"
+_CEMENT_NEW = r"(?:32|42|52|62)\.5R?(?!\d)"
+_CEMENT_OLD = r"(?:225|275|325|425|525|625|725)\s*[号#]"
+_CEMENT_KIND = r"(?:普通|矿渣|火山灰|粉煤灰|复合)?\s*(?:硅酸盐)?\s*"
+_SEEPAGE = r"(?:4|6|8|10|12)(?!\d)"
+# 强度等级或标号, 强度等级(原标号): both names at once, which pairs them.
+_ALSO_OLD = r"(?:的)?强度等级\s*[(\[]?\s*(?:或|即|原|原称|旧称|俗称)?\s*标号"
+
+GRADE_SYSTEMS: tuple[GradeSystems, ...] = (
+    GradeSystems(
+        "钢筋机械连接接头", "等级", "接头等级", "Ⅰ、Ⅱ、Ⅲ级", "A、B、C级",
+        "JGJ 107-2010 起接头分Ⅰ、Ⅱ、Ⅲ级，此前的 2003 版分 A、B、C 级",
+        (("机械连接", r"机械|螺纹|套筒|挤压", True), ("焊接", r"焊", False)),
+        (
+            ("", rf"(?<![A-Za-z0-9])(?P<g>{_JOINT_NEW}\s*级)\s*(?:{_JOINT_KIND})?\s*接头"),
+            ("", rf"{_JOINT_GRADED}(?P<g>{_JOINT_NEW}\s*级)(?!钢)"),
+            ("", rf"{_JOINT_REACHES}(?P<g>{_JOINT_NEW}\s*级)(?!钢)"),
+        ),
+        (
+            ("", rf"(?<![A-Za-z0-9])(?P<g>[ABC]\s*级)\s*(?:{_JOINT_KIND})?\s*接头"),
+            ("", rf"{_JOINT_GRADED}(?P<g>[ABC]\s*级)"),
+            ("", rf"{_JOINT_REACHES}(?P<g>[ABC]\s*级)"),
+        ),
+    ),
+    GradeSystems(
+        "钢筋", "牌号", "钢筋牌号", "牌号", "旧称",
+        "现行 GB 1499.1、GB 1499.2 按牌号（HPB300、HRB400 等）分，Ⅰ、Ⅱ、Ⅲ级钢筋是旧标准的叫法",
+        (),
+        (
+            ("HPB300", r"(?<![A-Za-z])HPB\s*(?:300|235)(?!\d)"),
+            ("HRB335", r"(?<![A-Za-z])HRBF?\s*335E?(?!\d)"),
+            ("HRB400", r"(?<![A-Za-z])(?:HRBF?|RRB)\s*400E?(?!\d)"),
+        ),
+        (
+            ("HPB300", _OLD_BAR.format("I|一|1")),
+            ("HRB335", _OLD_BAR.format("II|二|2")),
+            ("HRB400", _OLD_BAR.format("III|三|3")),
+        ),
+    ),
+    GradeSystems(
+        "混凝土", "强度", "混凝土强度", "强度等级", "标号",
+        "现行标准混凝土按强度等级（C30 等）分，标号（300号等）是旧标准的叫法",
+        (),
+        (
+            ("", r"(?:混凝土|砼)(?:的)?(?:设计)?强度等级"),
+            ("", r"(?<![A-Za-z0-9])C(?:15|[2-7][05]|80)(?![\d@])"),
+        ),
+        (
+            ("", rf"(?:混凝土|砼)(?:的)?(?:强度)?标号(?:{_SAYS}[1-6]\d0\s*[号#])?"),
+            ("", r"(?<![\d.])[1-6]\d0\s*[号#]\s*(?:混凝土|砼)"),
+            ("", rf"(?:混凝土|砼){_SAYS}[1-6]\d0\s*[号#]"),
+            ("", rf"(?:混凝土|砼){_ALSO_OLD}"),
+        ),
+    ),
+    GradeSystems(
+        "砂浆", "强度", "砂浆强度", "强度等级", "标号",
+        "现行标准砂浆按强度等级（M5、M7.5 等）分，标号（50号、75号等）是旧标准的叫法",
+        (),
+        (
+            ("", rf"砂浆(?:的)?(?:设计)?强度等级(?:{_SAYS}{_MORTAR_NEW})?"),
+            ("", rf"(?<![A-Za-z0-9]){_MORTAR_NEW}\s*(?:水泥|混合|砌筑|抹灰|防水|干混|预拌|专用)?\s*砂浆"),
+            ("", rf"砂浆{_SAYS}{_MORTAR_NEW}"),
+        ),
+        (
+            ("", rf"砂浆(?:的)?(?:强度)?标号(?:{_SAYS}{_MORTAR_OLD})?"),
+            ("", rf"(?<![\d.]){_MORTAR_OLD}\s*(?:水泥|混合|砌筑|抹灰)?\s*砂浆"),
+            ("", rf"砂浆{_SAYS}{_MORTAR_OLD}"),
+            ("", rf"砂浆{_ALSO_OLD}"),
+        ),
+    ),
+    GradeSystems(
+        "水泥", "强度", "水泥强度", "强度等级", "标号",
+        "现行 GB 175 水泥按强度等级（42.5 等）分，标号（425号等）是旧版的叫法",
+        (),
+        (
+            ("", rf"水泥(?:的)?强度等级(?:{_SAYS}{_CEMENT_NEW})?"),
+            ("", rf"(?<![\d.]){_CEMENT_NEW}\s*(?:级|强度等级)?\s*(?:的)?\s*{_CEMENT_KIND}水泥"),
+            ("", rf"P\s*[·.]\s*(?:O|S|P|F|C|I|II)\s*{_CEMENT_NEW}"),
+        ),
+        (
+            ("", rf"水泥(?:的)?(?:强度)?标号(?:{_SAYS}{_CEMENT_OLD})?"),
+            ("", rf"(?<![\d.]){_CEMENT_OLD}\s*{_CEMENT_KIND}水泥"),
+            ("", rf"水泥{_SAYS}{_CEMENT_OLD}"),
+            ("", rf"水泥{_ALSO_OLD}"),
+        ),
+    ),
+    GradeSystems(
+        "混凝土", "抗渗等级", "抗渗等级", "抗渗等级", "抗渗标号",
+        "现行标准抗渗等级写作 P6、P8 等，抗渗标号和 S6、S8 是旧标准的写法",
+        (),
+        (
+            ("", rf"抗渗等级(?:{_SAYS}P{_SEEPAGE})?"),
+            ("", rf"抗渗{_SAYS}P{_SEEPAGE}"),
+            ("", rf"(?<![A-Za-z0-9])P{_SEEPAGE}\s*(?:级)?\s*抗渗"),
+            ("", rf"(?<=C\d\d)\s*P{_SEEPAGE}"),
+        ),
+        (
+            ("", rf"抗渗(?:等级|标号)?{_SAYS}S{_SEEPAGE}"),
+            ("", r"抗渗标号"),
+            ("", rf"(?<![A-Za-z0-9])S{_SEEPAGE}\s*(?:级)?\s*抗渗"),
+            ("", rf"(?<=C\d\d)\s*S{_SEEPAGE}"),
+        ),
+    ),
+    GradeSystems(
+        "钢材", "牌号", "钢材牌号", "牌号", "旧牌号",
+        "现行 GB/T 700、GB/T 1591 用 Q235、Q345（Q355）等牌号，A3、16Mn 是旧标准的叫法",
+        (),
+        (
+            ("Q235", r"(?<![A-Za-z0-9])Q235(?:-?[A-D])?(?!\d)"),
+            ("Q345", r"(?<![A-Za-z0-9])Q3[45]5(?:-?[A-E])?(?!\d)"),
+        ),
+        (
+            ("Q235", r"(?<![A-Za-z0-9])A3(?:号)?钢"),
+            ("Q345", r"(?<![A-Za-z0-9])16\s*Mn(?:R|q)?(?![A-Za-z])"),
+        ),
+    ),
 )
 
 # Use categories read from the overview, and the words that belong to only one of them.
@@ -412,6 +573,8 @@ __all__ = [
     "ELECTRODE_PATTERN",
     "GENERAL_REMARK_PATTERN",
     "GRADE_OBJECT_PATTERN",
+    "GRADE_SYSTEMS",
+    "GradeSystems",
     "HIGH_RISE_HEIGHT_M",
     "HIGH_RISE_PATTERN",
     "HIGH_RISE_STOREYS",
