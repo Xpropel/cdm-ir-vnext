@@ -182,6 +182,7 @@ def write_package(
     from cdm_ir.preview.shower3d_scope import compose_scene_scope, parse_scene_scope
     from cdm_ir.preview.shower3d_web import build_shower3d_web
 
+    left_out = left_out_records(cards_payload, project_ref)
     parsed = parse_scene_scope(scope_token)
     storeys = vertical.storeys()
     order = [f"storey:{storey.storey_id}" for storey in storeys]
@@ -198,7 +199,9 @@ def write_package(
     warnings: list[str] = []
     for token in tokens:
         request = SceneRequest(project_refs=(project_ref,), scope=token)
-        bundle = build_scene(request, objects, storey_orders={project_ref: order}, storey_z_ranges={project_ref: ranges})
+        whole = parse_scene_scope(token).kind in ("project", "discipline")
+        bundle = build_scene(request, objects, storey_orders={project_ref: order}, storey_z_ranges={project_ref: ranges},
+                             inherited_omissions=left_out if whole else ())
         if not bundle.objects and token != parsed.token:
             continue
         write_scene_package(bundle, shower_root, input_stamps={project_ref: {"scene3d_input": stamp}}, generated_at=generated_at)
@@ -214,6 +217,39 @@ def write_package(
     (shower_root / "scene3d_cards.json").write_text(json.dumps(cards_payload, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
     (shower_root / "input_stamp.json").write_text(json.dumps({"input_stamp": stamp}, sort_keys=True) + "\n", encoding="utf-8")
     return {"scene_id": wanted.scene_id, "index_path": web.index_path, "objects": len(wanted.objects), "warnings": warnings}
+
+
+LEFT_OUT_TEXT = {
+    "plan_view_other_frame": "图在附属轴网，未放进主轴网",
+    "plan_view_own_frame": "视图自成轴网，未配到主轴网",
+    "plan_view_unregistered": "视图未配准",
+    "plan_view_label_conflict": "视图轴号冲突，未配准",
+    "plan_view_unknown": "找不到所在视图",
+    "plan_spans_patches": "跨断开线",
+    "plan_outside_patches": "不在已配准视图内",
+}
+
+
+def left_out_records(cards_payload: Mapping[str, Any], project_ref: str) -> list[Any]:
+    """Cards the scene could not draw, one viewer omission per family, reason and cause, so the
+    whole-building scenes say what is missing instead of looking complete."""
+
+    from cdm_ir.preview.shower3d_scene import OmissionRecord
+
+    cards = {card.get("component_id"): card for card in cards_payload.get("instances") or ()}
+    groups: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for entry in cards_payload.get("left_out") or ():
+        key = (str(entry.get("family") or ""), str(entry.get("reason") or ""), str(entry.get("detail") or ""))
+        groups.setdefault(key, []).append(cards.get(entry.get("component_id")) or {})
+    records = []
+    for (family, reason, detail), members in sorted(groups.items()):
+        formals = sorted({str((card.get("params") or {}).get("formal_number") or "") for card in members} - {""})
+        marks = sorted({str(card.get("mark") or "") for card in members} - {""})
+        shown = "、".join(marks[:6]) + ("…" if len(marks) > 6 else "")
+        cause = LEFT_OUT_TEXT.get(detail, f"标高未定：{detail}" if reason == "vertical_unresolved" else detail)
+        text = f"{FAMILY_LABELS.get(family, family)} {len(members)} 件 · {'、'.join(formals) or '—'} · {cause}" + (f" · {shown}" if shown else "")
+        records.append(OmissionRecord(reason=f"{family}:{reason}", project_ref=project_ref, detail=text))
+    return records
 
 
 def _paint_whole(manifest_path: Path, data_path: Path) -> None:

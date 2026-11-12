@@ -391,6 +391,14 @@ class SceneTest(unittest.TestCase):
             self.assertIn("discipline:structure+storey:el-3.100", scopes)
             self.assertEqual(manifest["shard_index"]["first_paint"]["project"], ["project"])
             self.assertEqual(result["objects"], len(objects))
+            shards = {item["scope"]: root / item["data_path"].replace("scene.data.js", "scene.json") for item in manifest["scenes"]}
+            project_scene = json.loads(shards["project"].read_text(encoding="utf-8"))
+            self.assertEqual(sorted(item["reason"] for item in project_scene["omissions"]),
+                             ["column:plan_unplaced", "slab:plan_unplaced", "slab:vertical_unresolved"])
+            self.assertIn("视图未配准", next(item["detail"] for item in project_scene["omissions"] if item["reason"] == "column:plan_unplaced"))
+            self.assertFalse(project_scene["complete"])
+            storey_scene = json.loads(shards["storey:el4.150"].read_text(encoding="utf-8"))
+            self.assertFalse([item for item in storey_scene["omissions"] if ":" in item["reason"]])
             self.assertTrue((root / "scene3d_cards.json").is_file())
             self.assertEqual(json.loads((root / "input_stamp.json").read_text())["input_stamp"], "s1")
             other = write_package(built["objects"], built["vertical"], "p", "storey:roof", Path(tmp) / "scene-storey-roof-html",
