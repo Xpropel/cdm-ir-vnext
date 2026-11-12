@@ -77,6 +77,9 @@ _GENERIC_OBJECTS = frozenset((
     "要求", "规定", "说明", "内容", "依据", "做法", "信息", "数据", "资料", "标注", "参数", "取值", "数值",
     "限值", "条款", "条文", "说法", "表述", "交代", "体现", "对应", "关系", "措施", "构造", "位置", "范围",
     "尺寸", "图纸", "图示", "详图", "大样", "平面", "布置", "问题", "冲突", "矛盾", "差异", "出入", "区别",
+    # A bare material or category word is on nearly every sheet; "图中未注明钢筋" restates a sheet's default
+    # clause rather than claiming the drawings have none.
+    "钢筋", "混凝土", "箍筋", "纵筋", "钢材", "构件", "材料", "结构", "配筋", "标高",
 ))
 # Layout wording is how the drawings show a thing, so 某构件平面 / 布置图 is searched as the thing too.
 # A 详图 / 大样 / 配筋图 is a drawing of its own: saying it is missing does not say the thing is.

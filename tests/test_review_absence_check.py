@@ -206,6 +206,7 @@ class AbsenceClaimTests(AbsenceCheckFixture):
             "04/09《基础平面布置图》、5/9 均无构造柱": ("构造柱", (FOUNDATION, WALLS)),
             "各图均未见过梁": ("过梁", ()),
             "图纸没有“抗渗等级”": ("抗渗等级", ()),
+            "图纸未注明钢筋牌号HPB300": ("钢筋牌号HPB300", ()),
         }
         for text, (thing, drawings) in cases.items():
             with self.subTest(text):
@@ -219,6 +220,7 @@ class AbsenceClaimTests(AbsenceCheckFixture):
             "图纸没有相关要求", "图纸无对应依据", "图纸未见HRB600", "图纸没有该牌号", "图中无法确定",
             "凡图中未注明者均按图集", "总说明写明图中未注明钢筋为一级", "注明“图中未注明的过梁按图集”",
             "方案与图纸没有冲突", "建筑图纸没有防火分区", "图纸在地下一层以下没有楼面标高", "88/99 未见构造柱",
+            "牌号按总说明采用（图中未注明钢筋）", "图纸没有混凝土", "各图未注明标高",
         ):
             with self.subTest(text):
                 self.assertEqual(absence_claims(text, self.catalog), [])
