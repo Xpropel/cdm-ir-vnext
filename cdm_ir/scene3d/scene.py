@@ -1,0 +1,232 @@
+"""Cards → 3D_Shower scene package (the existing scene schema and web viewer, unchanged).
+
+One scene object per placed instance card with a drawable vertical range; the ID of the object,
+its solid and its building object is the ``component_id`` (joins are by ID equality only).
+Geometry is in metres of the unified frame (frame mm / 1000):
+
+- ``point`` plans: ``point_profile_extrusion`` for an axis-aligned rectangle, else
+  ``polygon_extrusion`` of the drawn outline;
+- ``axis`` plans: ``wall_axis_extrusion`` (axis + ``thickness_m``);
+- ``polygon`` plans: ``slab_extrusion`` (slabs) / ``polygon_extrusion`` (others).
+
+``solid_type`` per family (``SOLID_TYPES``) picks the viewer layer; ``display`` carries the card:
+family, mark, parameters, symbolic and solved vertical ends, source drawings and handles,
+verification, relations and issues. An end drawn at its stated bound (unresolved symbol) makes
+the object ``degraded`` with ``missing_fields`` naming the end.
+
+Shards: ``project``, ``discipline:structure``, ``storey:<id>`` and their combinations, storeys
+from the vertical system (``VerticalSystem.storeys``). The whole-building scopes paint the whole
+shard first (``first_paint``), so opening the project shows the complete structure.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .cards import InstanceCard
+from .registry import Assembly
+
+EXTRACTOR_ID = "scene3d.assembly"
+DISCIPLINE = "structure"
+SOLID_TYPES = {
+    "column": "column", "wall": "wall_leaf", "wall_column": "column", "slab": "slab", "raft": "raft", "beam": "beam",
+    "wall_beam": "beam", "footing": "footing", "sump": "sump", "foundation_beam": "foundation_beam", "stair": "stair",
+    "post_pour_strip": "post_pour_strip",
+}
+FAMILY_LABELS = {
+    "column": "柱", "wall": "墙", "wall_column": "墙柱", "wall_beam": "墙梁", "beam": "梁", "slab": "板", "raft": "筏板",
+    "footing": "独立基础", "sump": "集水坑", "foundation_beam": "基础梁", "stair": "楼梯", "post_pour_strip": "后浇带",
+}
+VERIFICATION_LABELS = {"rule": "规则读取", "model_verified": "模型识别·代码已核对", "model_cross_sheet": "跨图已核对", "lead": "线索"}
+THIN_FAMILIES = ("slab", "raft")
+HANDLES_SHOWN = 12
+
+
+def scene_objects(assembly: Assembly, vertical: Any, project_ref: str, *, formal_numbers: Mapping[str, str] | None = None) -> tuple[list[Any], list[dict[str, Any]]]:
+    from cdm_ir.preview.shower3d_scene import SceneObject
+
+    objects: list[Any] = []
+    left_out: list[dict[str, Any]] = []
+    for card in assembly.instances.values():
+        if card.plan is None:
+            issue = next((item for item in card.issues if str(item.get("code", "")).startswith("plan_")), None)
+            left_out.append({"component_id": card.component_id, "family": card.family, "reason": "plan_unplaced",
+                             "detail": (issue or {}).get("code", "plan_missing")})
+            continue
+        z = card.z_range
+        if z is None:
+            left_out.append({"component_id": card.component_id, "family": card.family, "reason": "vertical_unresolved",
+                             "detail": f"{card.bottom.symbol} / {card.top.symbol}"})
+            continue
+        missing = tuple(name for name, end in (("bottom_elevation", card.bottom), ("top_elevation", card.top)) if not end.resolved)
+        status = "degraded" if missing else "evidenced"
+        storeys = vertical.storeys_of(z[0], z[1], thin=card.family in THIN_FAMILIES)
+        objects.append(SceneObject(
+            scene_object_id=card.component_id, project_ref=project_ref, discipline=DISCIPLINE, extractor_id=EXTRACTOR_ID,
+            solid_id=card.component_id, solid_type=SOLID_TYPES.get(card.family, card.family),
+            candidate_group_ids=tuple(fact for fact in card.source.facts if fact) or (card.component_id,),
+            building_object_ids=(card.component_id,), storey_refs=tuple(f"storey:{storey}" for storey in storeys),
+            geometry=geometry(card), dimensions=(), z_bottom_m=round(z[0], 4), z_top_m=round(z[1], 4),
+            geometry_status="evidenced", z_status=status, identity_status="evidenced" if card.mark else "unmarked",
+            render_mode="solid", status=status, missing_fields=missing,
+            display=display(card, assembly, formal_numbers or {}),
+        ))
+    return objects, left_out
+
+
+def geometry(card: InstanceCard) -> dict[str, Any]:
+    plan = card.plan
+    assert plan is not None
+    base = {"length_unit": "m", "frame_id": plan.frame_id, "plan_source": "frame_mm/1000"}
+    if plan.kind == "axis":
+        return {**base, "kind": "wall_axis_extrusion", "axis": {"start": _m(plan.start_mm), "end": _m(plan.end_mm)},
+                "thickness_m": round((plan.width_mm or 0.0) / 1000.0, 4)}
+    if plan.kind == "polygon":
+        kind = "slab_extrusion" if card.family == "slab" else "polygon_extrusion"
+        return {**base, "kind": kind, "points": [_m(point) for point in plan.points_mm]}
+    ring = plan.outline_mm
+    rect = _axis_rectangle(ring)
+    if rect is not None:
+        (x0, y0, x1, y1) = rect
+        return {**base, "kind": "point_profile_extrusion", "origin": _m(((x0 + x1) / 2, (y0 + y1) / 2)),
+                "profile": {"shape": "rectangle", "width_m": round((x1 - x0) / 1000.0, 4), "depth_m": round((y1 - y0) / 1000.0, 4)}}
+    return {**base, "kind": "polygon_extrusion", "points": [_m(point) for point in ring]}
+
+
+def display(card: InstanceCard, assembly: Assembly, formal_numbers: Mapping[str, str]) -> dict[str, Any]:
+    type_card = assembly.types.get(card.type_id or "")
+    family = FAMILY_LABELS.get(card.family, card.family)
+    label = " ".join(part for part in (card.mark, family) if part)
+    anchor = (card.plan.anchor or {}) if card.plan is not None else {}
+    return {
+        "label": label or card.component_id,
+        "mark": card.mark,
+        "family": card.family,
+        "family_label": family,
+        "component_id": card.component_id,
+        "type_id": card.type_id,
+        "section": dict(type_card.section) if type_card is not None else None,
+        "material": dict(type_card.material) if type_card is not None and type_card.material else None,
+        "params": card.params,
+        "anchor": anchor.get("text") or anchor.get("grid"),
+        "vertical": {"bottom": _end_text(card.bottom), "top": _end_text(card.top)},
+        "source": {
+            "drawings": [f"{formal_numbers.get(d, d)} ({d})" for d in card.source.drawing_ids],
+            "drawing_ids": list(card.source.drawing_ids),
+            "view_keys": list(card.source.view_keys),
+            "handles": list(card.source.handles[:HANDLES_SHOWN]),
+            "handles_total": len(card.source.handles),
+            "facts": list(card.source.facts),
+            "tool": card.source.tool,
+            "verification": card.source.verification,
+            "verification_label": VERIFICATION_LABELS.get(card.source.verification, card.source.verification),
+            "corroborated_by": [dict(item) for item in card.source.corroborated_by],
+        },
+        "relations": {kind: list(targets) for kind, targets in card.relations.items() if targets},
+        "issues": [f"{item.get('code')}: {item.get('detail')}" for item in card.issues],
+        "review_findings": [],
+    }
+
+
+def _end_text(end: Any) -> dict[str, Any]:
+    out = {"symbol": end.symbol, "status": end.status, "value_m": end.value_m}
+    if end.offset_mm:
+        out["offset_mm"] = end.offset_mm
+    if end.bound_m is not None:
+        out["drawn_to_m"] = end.bound_m
+        out["note"] = f"{end.symbol} 未解，按图上写明的 {end.bound_m:+.3f} 画到此处"
+    if end.basis:
+        out["basis"] = end.basis
+    return out
+
+
+def _m(point: Sequence[float] | None) -> list[float]:
+    assert point is not None
+    return [round(float(point[0]) / 1000.0, 4), round(float(point[1]) / 1000.0, 4)]
+
+
+def _axis_rectangle(ring: Sequence[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    points = list(ring)
+    if len(points) == 5 and points[0] == points[-1]:
+        points = points[:-1]
+    if len(points) != 4:
+        return None
+    xs = sorted({round(p[0], 3) for p in points})
+    ys = sorted({round(p[1], 3) for p in points})
+    if len(xs) != 2 or len(ys) != 2:
+        return None
+    return xs[0], ys[0], xs[1], ys[1]
+
+
+# ---------------------------------------------------------------------------- package
+
+
+def write_package(
+    objects: Sequence[Any],
+    vertical: Any,
+    project_ref: str,
+    scope_token: str,
+    destination: Path,
+    *,
+    stamp: str,
+    cards_payload: Mapping[str, Any],
+    generated_at: str | None = None,
+) -> dict[str, Any]:
+    """Write the scene package for ``scope_token`` under ``destination/3D_Shower``; whole-building
+    scopes get every shard. Returns ``{"scene_id", "index_path", "objects", "warnings"}``."""
+
+    from cdm_ir.preview.shower3d_scene import SceneRequest, build_scene, write_scene_package
+    from cdm_ir.preview.shower3d_scope import compose_scene_scope, parse_scene_scope
+    from cdm_ir.preview.shower3d_web import build_shower3d_web
+
+    parsed = parse_scene_scope(scope_token)
+    storeys = vertical.storeys()
+    order = [f"storey:{storey.storey_id}" for storey in storeys]
+    ranges = {f"storey:{s.storey_id}": (s.low_m, s.high_m if s.high_m is not None else s.low_m + 10.0) for s in storeys}
+    used = sorted({ref for item in objects for ref in item.storey_refs}, key=lambda ref: order.index(ref) if ref in order else len(order))
+    tokens = [parsed.token]
+    if parsed.kind in ("project", "discipline"):
+        tokens = ["project", compose_scene_scope("discipline", discipline=DISCIPLINE)]
+        tokens += [compose_scene_scope("storey", storey_ref=ref) for ref in used]
+        tokens += [compose_scene_scope("discipline_storey", discipline=DISCIPLINE, storey_ref=ref) for ref in used]
+    shower_root = destination / "3D_Shower"
+    shower_root.mkdir(parents=True, exist_ok=True)
+    wanted = None
+    warnings: list[str] = []
+    for token in tokens:
+        request = SceneRequest(project_refs=(project_ref,), scope=token)
+        bundle = build_scene(request, objects, storey_orders={project_ref: order}, storey_z_ranges={project_ref: ranges})
+        if not bundle.objects and token != parsed.token:
+            continue
+        write_scene_package(bundle, shower_root, input_stamps={project_ref: {"scene3d_input": stamp}}, generated_at=generated_at)
+        if token == parsed.token:
+            wanted = bundle
+    if wanted is None:
+        raise RuntimeError(f"scope {scope_token} produced no scene")
+    if not wanted.objects:
+        warnings.append(f"scope_empty:{scope_token}")
+    web = build_shower3d_web(shower_root, default_scene_id=wanted.scene_id, generated_at=generated_at,
+                             facet_storeys=used or None, facet_disciplines=[DISCIPLINE])
+    _paint_whole(web.manifest_path, web.manifest_data_path)
+    (shower_root / "scene3d_cards.json").write_text(json.dumps(cards_payload, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    (shower_root / "input_stamp.json").write_text(json.dumps({"input_stamp": stamp}, sort_keys=True) + "\n", encoding="utf-8")
+    return {"scene_id": wanted.scene_id, "index_path": web.index_path, "objects": len(wanted.objects), "warnings": warnings}
+
+
+def _paint_whole(manifest_path: Path, data_path: Path) -> None:
+    """Whole-building scopes paint their whole shard first instead of the lowest storey."""
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    index = manifest.get("shard_index") or {}
+    scopes = {str(item.get("scope") or "") for item in manifest.get("scenes") or ()}
+    first = index.setdefault("first_paint", {})
+    for scope in ("project", f"discipline:{DISCIPLINE}"):
+        if scope in scopes:
+            first[scope] = [scope]
+    stable = {key: manifest[key] for key in ("schema_id", "schema_version", "viewer_version", "default_scene_id", "facets", "shard_index", "scenes", "assets", "entrypoint") if key in manifest}
+    manifest["content_hash"] = hashlib.sha256(json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    data_path.write_text("window.CDM_IR_3D_MANIFEST = " + json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + ";\n", encoding="utf-8")

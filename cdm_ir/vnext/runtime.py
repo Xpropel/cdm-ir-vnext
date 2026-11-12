@@ -877,11 +877,18 @@ class ProjectRuntime:
         display_port: Any | None = None,
         intake_port: Any | None = None,
     ) -> CapabilityRegistry:
+        from cdm_ir.scene3d.service import RuntimeSceneService
+
         from .ports import build_capability_registry
         from .render2d import Shower2DRenderer
         from .render3d import CompositeViewRenderer, Shower3DRenderer
 
         compiler_ref = self._manifest_get("compiler_outputs_ref")
+        runtime_scene = RuntimeSceneService(
+            project_ref=self.project_ref,
+            outputs_root=compiler_ref,
+            overlay_factory=lambda: self.assist_services().overlay(index=None),
+        ) if compiler_ref else None
         return build_capability_registry(
             (
                 GroundIndex(self.layout.ground_index)
@@ -896,6 +903,7 @@ class ProjectRuntime:
                     self.layout,
                     view_service=self.views,
                     outputs_root=compiler_ref,
+                    runtime_scene=runtime_scene,
                 ),
             ),
             display_port=display_port,

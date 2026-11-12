@@ -98,6 +98,7 @@ class Shower3DRenderer:
         *,
         view_service: Any | None = None,
         outputs_root: str | Path | None = None,
+        runtime_scene: Any | None = None,
     ) -> None:
         self.layout = layout
         self.view_service = view_service
@@ -105,6 +106,9 @@ class Shower3DRenderer:
         # projects keep their only 3D solids source there; artifacts/ holds
         # sources only when a test (or a future pipeline) stages them.
         self.outputs_root = outputs_root
+        # cdm_ir.scene3d.service.RuntimeSceneService: scenes assembled from the
+        # runtime extractors' cards; None answers keep the compiled-solids path.
+        self.runtime_scene = runtime_scene
 
     @property
     def root(self) -> Path:
@@ -258,6 +262,18 @@ class Shower3DRenderer:
                 status="unavailable",
                 warning="object scope stays on view.render.request",
             )
+        if self.runtime_scene is not None:
+            destination = self._scene_bundle_root(parsed.token, fmt)
+            if destination is not None:
+                try:
+                    answer = self.runtime_scene.request(parsed.token, destination)
+                except Exception as error:  # noqa: BLE001 — harness must not raise to the LLM
+                    answer = _controlled(
+                        status="unavailable",
+                        warning=f"3D runtime assembly failed: {type(error).__name__}: {error}",
+                    )
+                if answer is not None:
+                    return answer
         try:
             shower = _import_shower3d()
         except ImportError as error:

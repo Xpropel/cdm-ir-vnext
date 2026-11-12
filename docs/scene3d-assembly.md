@@ -56,3 +56,43 @@ issues         解算或交接中发现的问题（缺标高、配准失败、�
 | C 基础与细部 | 独立基础、集水坑、基础梁，解出“基础顶面”；楼梯、后浇带；33/33 自有轴网 | A |
 | D 查看器 | 点选与信息卡、二维互跳、楼层/类别筛选、剖切、审查问题在 3D 上标注、材质光照、性能（实例化、合并几何） | 场景包格式 |
 | E 交接 v2 | 梁端到柱面或墙面、梁顶与板顶、板边、柱跨层连续、墙柱并入墙、柱底落基础 | A、B |
+
+## 6. 组装上下文（ctx）与来源接口（工作包 A 落地）
+
+代码在 `cdm_ir/scene3d/`。每个来源是 `cdm_ir/scene3d/sources/<family>.py`，提供 `cards(ctx) -> list[dict]`；注册表（`registry.SOURCES`：columns、slabs、walls、wall_columns、raft、beams）按序调用，把 dict 校验成内部卡片（`cards.card_from_dict`），不合约定的卡记为 `card_rejected` 问题、不画。`beams` 是梁的接入点：没有 `beams.py` 时跳过（`sources` 里记 `missing`），放进来即生效（模块内容哈希进场景输入哈希，自动重建）。
+
+### 6.1 ctx 提供什么（`context.AssemblyContext`）
+
+| 类别 | 接口 | 说明 |
+|---|---|---|
+| 运行时图纸数据 | `ctx.port`、`ctx.sheet(drawing)`、`ctx.sheet_pack(drawing)`、`ctx.formal_number(drawing)` | 编译产物的图元（只读），整图数据包（`origin` 图框左下角、`mm_per_unit` 证实比例：包内毫米 = (图纸坐标 − origin) × 比例） |
+| 逐视图配准 | `ctx.locate(drawing, view_key, x, y)`、`ctx.locate_ring(drawing, view_key, points)`、`ctx.anchor(x_mm, y_mm)`、`ctx.axis_mm(label, "x"/"y")`、`ctx.frame_id` | 经该视图在骨架里的 patch 换算到统一坐标（毫米）；一组点必须落在同一 patch。`view_key` 对不上时按点所在视图找（`basis=view_region`）。未配准、自有轴网、其它坐标系、跨断开线的点抛 `Unplaced(code)`（`view_unregistered`、`view_own_frame`/`view_other_frame`、`spans_patches`、`outside_patches`），来源把它写进卡片 `issues`、`plan` 置空，不硬套 |
+| 竖向体系 | `ctx.vertical`（`VerticalSystem`）：`view_end(drawing, view_key, "at"/"lower"/"upper")`、`by_name(name)`、`elevation(value, basis)`、`is_foundation(end)`、`floor_levels()`、`lowest_floor_m()`、`storeys()`、`storeys_of(low, high, thin=)`、`datum` | 只取骨架写进标高表的值：图名写明的数字、同名借值（R3）；解不出的端点 `unresolved`。楼层 = 主框架结构楼面/屋面标高切分，最下加一层基础层（`storey:el-3.100` 这类 ID） |
+| 提取器入口 | `ctx.columns()`、`ctx.slabs()`、`ctx.member_rows(task_id)` | 柱、板提取器的 build（与工具同一 memo 键，key 与 Ground 事实一致）；助手任务的已存行（只读已存提议，不触发模型） |
+| 共享与问题 | `ctx.shared`、`ctx.issue(code, detail, **extra)` | 来源间共享的读取结果（墙与墙柱共用一次墙读取）；不属于某张卡的问题（如“未核对墙线索 N 条不进实体”） |
+
+测试可经构造参数 `columns_entry`、`slabs_entry`、`rows_entry`、`pack_entry`、`sheet_entry` 喂合成数据。
+
+### 6.2 卡片 dict（来源返回）
+
+类型卡：`{"card": "type", "type_id", "family", "mark", "section", "material", "source"}`。
+
+实例卡：`{"card": "instance", "component_id", "family", "mark", "type_id", "plan", "vertical", "relations", "source", "issues", "params"}`。
+
+- `component_id = cards.component_id(family, 来源 key)`（`cmp:<family>:<sha256 前 20 位>`）；柱、板、筏板的来源 key 是 Ground 事实 key，墙与墙柱是 `assist:<task>:<图>:<类>:<句柄>`。
+- `plan`：`{"kind": "point", "frame_id", "point_mm", "outline_mm"}` / `{"kind": "axis", "start_mm", "end_mm", "width_mm"}` / `{"kind": "polygon", "points_mm", "holes_mm"}`，另带 `anchor`（`ctx.anchor` 给）。
+- `vertical.bottom/top`：`{"symbol", "status": "resolved"|"unresolved", "value_m", "offset_mm", "basis", "level_id", "bound_m", "evidence"}`。`resolved` 必须有 `value_m`；`unresolved` 不许有 `value_m`；`bound_m` 只给未解端点，表示图上写明、构件必定到达的标高（如“基础顶面至 7.750”柱段下端的 bound 为最低楼面 −0.050），场景画到 bound 并标 `degraded`。
+- `source.verification`：`rule | model_verified | model_cross_sheet`；`lead` 直接拒收（线索不进实体）。跨图核对过的同一构件记在 `source.corroborated_by`，不另起实体。
+- `params`：实例级的读数（实测截面、板厚依据、图上轴号偏移等），原样进信息卡。
+
+梁（工作包 B）照此返回 `family: "beam"` 的卡：`plan` 用 `axis`（梁中线 + 梁宽），`vertical` 顶用板面/梁顶标高符号、底用 `offset_mm = −梁高`；交接 v1 不处理梁，交接 v2 再加。
+
+### 6.3 交接 v1（`junctions.py`）
+
+柱端对标高表；板面在楼面标高（板自身说明另有标高的除外）；墙、墙柱底端未解且落在筏板轮廓内（50 mm 内）→ 底 = `ref:<筏板>.top`、`supported_by` 筏板；底端已解但与筏板顶差 > 20 mm → 记缝隙/穿插问题，不改；墙柱碰到的墙身记 `part_of`。只作用于已定位的卡。
+
+### 6.4 场景包与服务
+
+- 每张已定位、竖向可画的实例卡一个场景对象，`scene_object_id = solid_id = building_object_id = component_id`；几何单位米。`solid_type`：柱、墙柱 `column`，墙 `wall_leaf`，板 `slab`，筏板 `raft`（查看器“其它”层），梁 `beam`。`display` 带 family、编号、截面、材料、params、符号式与解算后的竖向、来源图号与句柄、核对状态、relations、issues、`review_findings`（待接）。
+- 分片：`project`、`discipline:structure`、`storey:*` 及组合；整楼与结构范围首屏画整楼分片（manifest `shard_index.first_paint`）。包内另有 `scene3d_cards.json`（全部卡片、交接记录、未入场景原因、竖向体系）。
+- `view.render.scene` 先问 `service.RuntimeSceneService`：输入哈希（本包代码、来源模块、提取器与骨架的图纸令牌、已存墙识别行）命中且清单有该范围 → `completed`（`cache_reuse`）；否则后台组装，等待 15 秒内完成 → `completed`，否则 `queued`（同一范围再取即得）。无编译图纸、组装为空或 `CDM_IR_SCENE3D=0` 时回到原编译期路径。不写编译期正式产物。
