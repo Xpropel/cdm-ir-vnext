@@ -45,11 +45,19 @@ THIN_FAMILIES = ("slab", "raft")
 HANDLES_SHOWN = 12
 
 
-def scene_objects(assembly: Assembly, vertical: Any, project_ref: str, *, formal_numbers: Mapping[str, str] | None = None) -> tuple[list[Any], list[dict[str, Any]]]:
+def scene_objects(
+    assembly: Assembly, vertical: Any, project_ref: str, *, formal_numbers: Mapping[str, str] | None = None,
+    frames: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """``frames``: detached frame → ``{"offset_mm": (dx, dy), "note": …}``; their objects are drawn
+    shifted by the display offset and carry the note (``display.placement``, group
+    ``group:detached:<frame>``)."""
+
     from cdm_ir.preview.shower3d_scene import SceneObject
 
     objects: list[Any] = []
     left_out: list[dict[str, Any]] = []
+    frames = frames or {}
     for card in assembly.instances.values():
         if card.plan is None:
             issue = next((item for item in card.issues if str(item.get("code", "")).startswith("plan_")), None)
@@ -58,7 +66,7 @@ def scene_objects(assembly: Assembly, vertical: Any, project_ref: str, *, formal
             continue
         z = card.z_range
         if z is None:
-            names = [end.symbol.split(":", 1)[1] for end in (card.bottom, card.top) if end.drawable_m is None]
+            names = [end.symbol.split(":", 1)[1] for end in (card.bottom, card.top) if end.drawable_m is None and not end.symbol.startswith("ref:")]
             detail = " / ".join(dict.fromkeys(names)) or f"{card.bottom.symbol.split(':', 1)[1]} 至 {card.top.symbol.split(':', 1)[1]} 区间为空"
             left_out.append({"component_id": card.component_id, "family": card.family, "reason": "vertical_unresolved",
                              "detail": detail})
@@ -66,36 +74,58 @@ def scene_objects(assembly: Assembly, vertical: Any, project_ref: str, *, formal
         missing = tuple(name for name, end in (("bottom_elevation", card.bottom), ("top_elevation", card.top)) if not end.resolved)
         status = "degraded" if missing else "evidenced"
         storeys = vertical.storeys_of(z[0], z[1], thin=card.family in THIN_FAMILIES)
+        detached = frames.get(card.plan.frame_id)
+        shown = display(card, assembly, formal_numbers or {})
+        groups = tuple(fact for fact in card.source.facts if fact) or (card.component_id,)
+        if detached is not None:
+            note = str(detached.get("note") or "")
+            offset = tuple(detached.get("offset_mm") or (0.0, 0.0))
+            shown["label"] = f"[未定位] {shown['label']}"
+            shown["placement"] = {"status": "unlocated", "frame_id": card.plan.frame_id, "note": note,
+                                  "display_offset_mm": [offset[0], offset[1]], "offset_basis": "display_only"}
+            groups = (*groups, f"group:detached:{card.plan.frame_id}")
         objects.append(SceneObject(
             scene_object_id=card.component_id, project_ref=project_ref, discipline=DISCIPLINE, extractor_id=EXTRACTOR_ID,
             solid_id=card.component_id, solid_type=SOLID_TYPES.get(card.family, card.family),
-            candidate_group_ids=tuple(fact for fact in card.source.facts if fact) or (card.component_id,),
+            candidate_group_ids=groups,
             building_object_ids=(card.component_id,), storey_refs=tuple(f"storey:{storey}" for storey in storeys),
-            geometry=geometry(card), dimensions=(), z_bottom_m=round(z[0], 4), z_top_m=round(z[1], 4),
+            geometry=geometry(card, tuple(detached.get("offset_mm") or (0.0, 0.0)) if detached else None),
+            dimensions=(), z_bottom_m=round(z[0], 4), z_top_m=round(z[1], 4),
             geometry_status="evidenced", z_status=status, identity_status="evidenced" if card.mark else "unmarked",
             render_mode="solid", status=status, missing_fields=missing,
-            display=display(card, assembly, formal_numbers or {}),
+            display=shown,
         ))
     return objects, left_out
 
 
-def geometry(card: InstanceCard) -> dict[str, Any]:
+def geometry(card: InstanceCard, display_offset_mm: Sequence[float] | None = None) -> dict[str, Any]:
+    """Frame mm / 1000; a detached frame's objects shifted by ``display_offset_mm`` (display only)."""
+
     plan = card.plan
     assert plan is not None
-    base = {"length_unit": "m", "frame_id": plan.frame_id, "plan_source": "frame_mm/1000"}
+    dx, dy = (float(display_offset_mm[0]), float(display_offset_mm[1])) if display_offset_mm else (0.0, 0.0)
+
+    def m(point: Sequence[float] | None) -> list[float]:
+        assert point is not None
+        return _m((float(point[0]) + dx, float(point[1]) + dy))
+
+    base: dict[str, Any] = {"length_unit": "m", "frame_id": plan.frame_id, "plan_source": "frame_mm/1000"}
+    if display_offset_mm:
+        base.update({"plan_source": "frame_mm/1000+display_offset", "display_offset_m": [round(dx / 1000.0, 4), round(dy / 1000.0, 4)],
+                     "placement": "unlocated"})
     if plan.kind == "axis":
-        return {**base, "kind": "wall_axis_extrusion", "axis": {"start": _m(plan.start_mm), "end": _m(plan.end_mm)},
+        return {**base, "kind": "wall_axis_extrusion", "axis": {"start": m(plan.start_mm), "end": m(plan.end_mm)},
                 "thickness_m": round((plan.width_mm or 0.0) / 1000.0, 4)}
     if plan.kind == "polygon":
         kind = "slab_extrusion" if card.family == "slab" else "polygon_extrusion"
-        return {**base, "kind": kind, "points": [_m(point) for point in plan.points_mm]}
+        return {**base, "kind": kind, "points": [m(point) for point in plan.points_mm]}
     ring = plan.outline_mm
     rect = _axis_rectangle(ring)
     if rect is not None:
         (x0, y0, x1, y1) = rect
-        return {**base, "kind": "point_profile_extrusion", "origin": _m(((x0 + x1) / 2, (y0 + y1) / 2)),
+        return {**base, "kind": "point_profile_extrusion", "origin": m(((x0 + x1) / 2, (y0 + y1) / 2)),
                 "profile": {"shape": "rectangle", "width_m": round((x1 - x0) / 1000.0, 4), "depth_m": round((y1 - y0) / 1000.0, 4)}}
-    return {**base, "kind": "polygon_extrusion", "points": [_m(point) for point in ring]}
+    return {**base, "kind": "polygon_extrusion", "points": [m(point) for point in ring]}
 
 
 def display(card: InstanceCard, assembly: Assembly, formal_numbers: Mapping[str, str]) -> dict[str, Any]:
@@ -251,6 +281,11 @@ def left_out_records(cards_payload: Mapping[str, Any], project_ref: str) -> list
         cause = LEFT_OUT_TEXT.get(detail, f"标高未定：{detail}" if reason == "vertical_unresolved" else detail)
         text = f"{FAMILY_LABELS.get(family, family)} {len(members)} 件 · {'、'.join(formals) or '—'} · {cause}" + (f" · {shown}" if shown else "")
         records.append(OmissionRecord(reason=f"{family}:{reason}", project_ref=project_ref, detail=text))
+    for frame_id, info in sorted((cards_payload.get("detached_frames") or {}).items()):
+        offset = info.get("offset_mm") or (0.0, 0.0)
+        text = (f"{'、'.join(info.get('formal_numbers') or ()) or frame_id} 自成轴网的子模型 {info.get('objects', 0)} 件 · {info.get('note') or ''}"
+                f" · 显示时整体平移 ({offset[0] / 1000.0:+.1f} m, {offset[1] / 1000.0:+.1f} m)，平移量仅供显示，不是定位")
+        records.append(OmissionRecord(reason="frame:detached", project_ref=project_ref, detail=text))
     return records
 
 

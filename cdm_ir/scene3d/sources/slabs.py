@@ -37,6 +37,8 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
         cid = component_id(FAMILY, fact.key)
         issues: list[dict[str, Any]] = []
         plan = None
+        centre = None
+        vertical = ctx.vertical
         try:
             ring, located = ctx.locate_ring(drawing, view_key, outline)
             holes = []
@@ -45,17 +47,18 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
                 holes.append(hole_ring)
             plan = {"kind": "polygon", "frame_id": located.frame_id, "points_mm": ring, "holes_mm": holes}
             centre = (sum(p[0] for p in ring) / len(ring), sum(p[1] for p in ring) / len(ring))
-            plan["anchor"] = ctx.anchor(*centre)
+            plan["anchor"] = ctx.anchor(*centre, located.frame_id)
             view_key = located.view_key
+            vertical = ctx.vertical_for(located.frame_id)
         except Unplaced as exc:
             issues.append({"code": f"plan_{exc.code}", "detail": exc.detail})
         thickness = (value.get("thickness_mm") or {}).get("value")
         top_info = value.get("top_elevation_m") or {}
         top_value = top_info.get("value")
-        view_top = ctx.vertical.view_end(drawing, view_key, "at") if view_key else None
+        view_top = vertical.view_end(drawing, view_key, "at", centre) if view_key else None
         if top_value is not None:
-            top = ctx.vertical.elevation(float(top_value), f"slab_{top_info.get('basis') or 'note'}",
-                                         [f"cad:{drawing}:{handle}" for handle in top_info.get("handles") or ()])
+            top = vertical.elevation(float(top_value), f"slab_{top_info.get('basis') or 'note'}",
+                                     [f"cad:{drawing}:{handle}" for handle in top_info.get("handles") or ()])
             if view_top is not None and view_top.resolved and abs(view_top.value_m - top.value_m) > 0.0005 and top_info.get("basis") == "sheet_note_default":
                 issues.append({"code": "slab_top_note_vs_title", "detail": f"板面默认标高 {top.value_m} 与图名标高 {view_top.value_m} 不符"})
         elif view_top is not None:

@@ -22,7 +22,6 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
     build = ctx.columns()
     out: list[dict[str, Any]] = []
     types: dict[str, dict[str, Any]] = {}
-    lowest = ctx.vertical.lowest_floor_m()
     for fact in build.instances:
         value = fact.value
         drawing = str(value.get("drawing_id") or fact.drawing_id)
@@ -36,6 +35,7 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
         cid = component_id(FAMILY, fact.key)
         issues: list[dict[str, Any]] = []
         plan = None
+        vertical = ctx.vertical
         section_key = f"D{diameter:g}" if diameter else (f"{b:g}x{h:g}" if b and h else "unknown")
         tid = type_id(FAMILY, mark, section_key) if mark else None
         if bbox and centre:
@@ -53,21 +53,25 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
                     width, height = drawn_w, drawn_h
                     issues.append({"code": "section_missing", "detail": "没有截面尺寸，按图上轮廓画"})
                 ring = [(cx - width / 2, cy - height / 2), (cx + width / 2, cy - height / 2), (cx + width / 2, cy + height / 2), (cx - width / 2, cy + height / 2)]
-                plan = {"kind": "point", "frame_id": located.frame_id, "point_mm": [cx, cy], "outline_mm": ring, "anchor": ctx.anchor(cx, cy)}
+                plan = {"kind": "point", "frame_id": located.frame_id, "point_mm": [cx, cy], "outline_mm": ring,
+                        "anchor": ctx.anchor(cx, cy, located.frame_id)}
                 view_key = located.view_key
+                vertical = ctx.vertical_for(located.frame_id)
             except Unplaced as exc:
                 issues.append({"code": f"plan_{exc.code}", "detail": exc.detail})
         else:
             issues.append({"code": "plan_outline_missing", "detail": "柱实例没有轮廓"})
-        bottom = ctx.vertical.view_end(drawing, view_key, "lower") if view_key else None
-        top = ctx.vertical.view_end(drawing, view_key, "upper") if view_key else None
+        lowest = vertical.lowest_floor_m()
+        at_mm = tuple(plan["point_mm"]) if plan else None
+        bottom = vertical.view_end(drawing, view_key, "lower", at_mm) if view_key else None
+        top = vertical.view_end(drawing, view_key, "upper", at_mm) if view_key else None
         if bottom is None or top is None:
             issues.append({"code": "vertical_no_range", "detail": "视图标题没有写明柱段的上下标高"})
             bottom = bottom or VerticalEnd(symbol_level("未注明"), END_UNRESOLVED, basis="view_title_missing")
             top = top or VerticalEnd(symbol_level("未注明"), END_UNRESOLVED, basis="view_title_missing")
         if not bottom.resolved:
             issues.append({"code": "level_unresolved", "detail": f"下端 {bottom.symbol} 标高表解不出", "end": "bottom"})
-            if ctx.vertical.is_foundation(bottom) and lowest is not None and top.resolved and top.value_m > lowest:
+            if vertical.is_foundation(bottom) and lowest is not None and top.resolved and top.value_m > lowest:
                 bottom = VerticalEnd(bottom.symbol, END_UNRESOLVED, None, basis=bottom.basis, level_id=bottom.level_id,
                                      bound_m=lowest, evidence=bottom.evidence)
         if not top.resolved:

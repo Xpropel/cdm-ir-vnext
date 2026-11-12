@@ -17,12 +17,24 @@
 
 Sources may share derived data through ``shared`` (e.g. the wall reading used by walls and wall
 columns) and report context-level problems through ``issue``.
+
+Detached frames (``detached``): a frame of its own (``annex:<drawing>``, unlabelled congruent views)
+that no drawing relates to the main frame (``located_in`` None) is assembled as a sub-model in its
+own coordinates: its views locate into that frame (``Located.frame_id``), its levels are its own
+(``vertical_for``), junctions stay inside it, and the scene shows it beside the main building at
+``display_offset`` — a display shift, never a location (design §2).
+
+Verified level aliases (``structure.level_alias`` proposals that passed their code checks) bind a
+name without a number to a level inside an axis range; the vertical system uses them only where
+they hold (``view_end(..., at_mm=)``, ``by_name(..., at_mm=)``) with basis
+``level_alias_verified`` and the proposal and drawing handles as evidence.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -32,6 +44,106 @@ from .cards import END_RESOLVED, END_UNRESOLVED, VerticalEnd, symbol_elevation, 
 LEVEL_TOL_M = 0.0005
 FOUNDATION_ROLE = "foundation"
 FLOOR_ROLES = ("floor", "roof")
+LEVEL_ALIAS_TASK = "structure.level_alias"
+ALIAS_BASIS = "level_alias_verified"
+ALIAS_ZONE_TOL_MM = 500.0  # an eccentric member on the range's boundary axis still belongs to it
+DETACHED_GAP_MM = 10000.0
+DETACHED_NOTE = "未定位：结构图未给出与主楼的相对位置"
+
+
+@dataclass(frozen=True)
+class AliasBinding:
+    """One verified binding of a level name: ``value_m`` (level ``level_id``) holds inside ``box_mm``
+    of ``frame_id`` (None: the whole frame). ``unit`` ``title_block`` holds on one view
+    (``drawing_id``, ``view_key``); ``schedule_row`` on the name wherever the box holds."""
+
+    unit: str
+    name: str
+    name_key: str
+    value_m: float
+    level_id: str | None
+    frame_id: str
+    box_mm: tuple[float, float, float, float] | None
+    scope: str
+    drawing_id: str | None
+    view_key: str | None
+    elevation_kind: str
+    assist_ref: str
+    evidence: tuple[str, ...]
+    mark_key: str | None = None
+
+    def holds_at(self, x_mm: float, y_mm: float) -> bool:
+        if self.box_mm is None:
+            return True
+        x0, y0, x1, y1 = self.box_mm
+        tol = ALIAS_ZONE_TOL_MM
+        return x0 - tol <= x_mm <= x1 + tol and y0 - tol <= y_mm <= y1 + tol
+
+    def end(self, symbol_name: str) -> VerticalEnd:
+        evidence = (f"level_alias:{self.assist_ref}", *self.evidence)
+        if self.elevation_kind and self.elevation_kind != "structural":
+            evidence += (f"elevation_kind:{self.elevation_kind}",)
+        return VerticalEnd(symbol_level(symbol_name), END_RESOLVED, round(self.value_m, 4), basis=ALIAS_BASIS,
+                           level_id=self.level_id, evidence=evidence)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"unit": self.unit, "name": self.name, "value_m": self.value_m, "level_id": self.level_id, "frame_id": self.frame_id,
+                "scope": self.scope, "box_mm": list(self.box_mm) if self.box_mm else None, "drawing_id": self.drawing_id,
+                "view_key": self.view_key, "elevation_kind": self.elevation_kind, "assist_ref": self.assist_ref,
+                "evidence": list(self.evidence), "mark_key": self.mark_key}
+
+
+def alias_bindings(rows: Iterable[Mapping[str, Any]], skeleton: Any) -> tuple[AliasBinding, ...]:
+    """Verified ``structure.level_alias`` rows (stored proposals, each already through its code
+    checks) as bindings; a row without a number, frame or a placeable range is left out."""
+
+    from cdm_ir.disciplines.structure.extractors.readers.levels import level_name_key
+
+    found: dict[tuple[Any, ...], AliasBinding] = {}
+    for row in rows:
+        value = row.get("value_m")
+        frame_id = row.get("frame_id")
+        name = str(row.get("name") or "")
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not frame_id or not name:
+            continue
+        box, scope = _binding_box(row, skeleton, str(frame_id))
+        if box is False:
+            continue
+        evidence = tuple(dict.fromkeys(str(ref) for ref in row.get("evidence_refs") or ()))
+        binding = AliasBinding(
+            unit=str(row.get("unit") or ""), name=name, name_key=level_name_key(name) or name, value_m=float(value),
+            level_id=row.get("level_id"), frame_id=str(frame_id), box_mm=box, scope=scope,
+            drawing_id=str(row.get("drawing_id") or "").upper() or None, view_key=row.get("view_key"),
+            elevation_kind=str(row.get("elevation_kind") or "structural"), assist_ref=str(row.get("assist_ref") or ""),
+            evidence=evidence, mark_key=row.get("mark_key"),
+        )
+        key = (binding.unit, binding.name_key, binding.value_m, binding.box_mm, binding.drawing_id if binding.unit == "title_block" else None,
+               binding.view_key if binding.unit == "title_block" else None)
+        if key not in found:
+            found[key] = binding
+    return tuple(found.values())
+
+
+def _binding_box(row: Mapping[str, Any], skeleton: Any, frame_id: str) -> tuple[tuple[float, float, float, float] | None, str] | tuple[bool, str]:
+    zone_id = row.get("zone_id")
+    if zone_id:
+        zone = skeleton.zone(zone_id) if hasattr(skeleton, "zone") else None
+        if zone is None:
+            return False, ""
+        return (tuple(zone.bbox_mm) if zone.kind != "frame" and zone.bbox_mm else None), str(row.get("zone") or zone_id)
+    low, high = row.get("axis_from"), row.get("axis_to")
+    if not low and not high:
+        return None, "全部"
+    frame = skeleton.frame(frame_id)
+    if frame is None or not low or not high:
+        return False, ""
+    for orientation in ("x", "y"):
+        a, b = frame.coord(str(low), orientation), frame.coord(str(high), orientation)
+        if a is not None and b is not None:
+            lo, hi = min(a, b), max(a, b)
+            box = (lo, -math.inf, hi, math.inf) if orientation == "x" else (-math.inf, lo, math.inf, hi)
+            return box, f"{low}-{high}"
+    return False, ""
 
 
 class Unplaced(Exception):
@@ -65,13 +177,15 @@ class Storey:
 
 
 class VerticalSystem:
-    """Levels and datum of one frame, as the skeleton states them."""
+    """Levels and datum of one frame, as the skeleton states them, plus the verified level aliases
+    of that frame (``aliases``)."""
 
-    def __init__(self, skeleton: Any, frame_id: str) -> None:
+    def __init__(self, skeleton: Any, frame_id: str, aliases: Iterable[AliasBinding] = ()) -> None:
         self.skeleton = skeleton
         self.frame_id = frame_id
         self.levels = tuple(level for level in skeleton.levels if level.frame_id == frame_id)
         self.datum = skeleton.datum
+        self.aliases = tuple(binding for binding in aliases if binding.frame_id == frame_id)
 
     # ------------------------------------------------------------ views
 
@@ -81,17 +195,45 @@ class VerticalSystem:
         except KeyError:
             return None
 
-    def view_end(self, drawing_id: str, view_key: str, which: str) -> VerticalEnd | None:
+    def view_end(self, drawing_id: str, view_key: str, which: str, at_mm: tuple[float, float] | None = None) -> VerticalEnd | None:
         """The ``at`` / ``lower`` / ``upper`` end of the view's title level as a card end, or None
-        when the title states no such end."""
+        when the title states no such end. A name the level table cannot solve takes a verified
+        alias of this view holding at ``at_mm`` (frame mm of the member)."""
 
         level = self.view_level(drawing_id, view_key)
         if level is None:
             return None
         for end in level.ends:
             if end.end == which:
-                return self.end_of(end, drawing_id)
+                found = self.end_of(end, drawing_id)
+                if not found.resolved and at_mm is not None:
+                    alias = self.view_alias(drawing_id, view_key, end, at_mm)
+                    if alias is not None:
+                        return alias
+                return found
         return None
+
+    def view_alias(self, drawing_id: str, view_key: str, ref: Any, at_mm: tuple[float, float]) -> VerticalEnd | None:
+        from cdm_ir.disciplines.structure.extractors.readers.levels import level_name_key
+
+        key = level_name_key(ref.name or ref.written or "") or (ref.name or ref.written)
+        hits = [binding for binding in self.aliases
+                if binding.unit == "title_block" and binding.drawing_id == str(drawing_id).upper() and binding.view_key == view_key
+                and binding.name_key == key and binding.holds_at(*at_mm)]
+        values = {round(binding.value_m, 4) for binding in hits}
+        if len(values) != 1:
+            return None
+        return hits[0].end(ref.name or ref.written)
+
+    def name_alias(self, name: str, at_mm: tuple[float, float]) -> VerticalEnd | None:
+        from cdm_ir.disciplines.structure.extractors.readers.levels import level_name_key
+
+        key = level_name_key(name) or name
+        hits = [binding for binding in self.aliases if binding.name_key == key and binding.holds_at(*at_mm)]
+        values = {round(binding.value_m, 4) for binding in hits}
+        if len(values) != 1:
+            return None
+        return hits[0].end(name)
 
     def end_of(self, ref: Any, drawing_id: str) -> VerticalEnd:
         symbol = symbol_level(ref.name) if ref.name else (
@@ -107,14 +249,19 @@ class VerticalSystem:
     def level(self, level_id: str | None) -> Any | None:
         return None if level_id is None else self.skeleton.level(level_id)
 
-    def by_name(self, name: str) -> VerticalEnd:
-        """``level:<name>`` solved by the frame's level table, exact name only (R3)."""
+    def by_name(self, name: str, at_mm: tuple[float, float] | None = None) -> VerticalEnd:
+        """``level:<name>`` solved by the frame's level table, exact name only (R3), else by a
+        verified alias of the name holding at ``at_mm``."""
 
         found = [level for level in self.skeleton.levels_named(name) if level.frame_id == self.frame_id]
         values = sorted({round(float(level.value_m), 4) for level in found if level.value_m is not None})
         if len(values) == 1:
             level = next(level for level in found if level.value_m is not None)
             return VerticalEnd(symbol_level(name), END_RESOLVED, values[0], basis="level_table_exact_name", level_id=level.level_id)
+        if not values and at_mm is not None:
+            alias = self.name_alias(name, at_mm)
+            if alias is not None:
+                return alias
         basis = "level_name_ambiguous" if values else "level_name_unresolved"
         level_id = found[0].level_id if found else None
         return VerticalEnd(symbol_level(name), END_UNRESOLVED, None, basis=basis, level_id=level_id)
@@ -206,6 +353,7 @@ class VerticalSystem:
                 for level in self.levels
             ],
             "storeys": [storey.__dict__ for storey in self.storeys()],
+            "aliases": [binding.to_dict() for binding in self.aliases],
         }
 
 
@@ -237,7 +385,6 @@ class AssemblyContext:
         self.port = port
         self.skeleton = skeleton
         self.frame_id = frame_id or main_frame(skeleton)
-        self.vertical = VerticalSystem(skeleton, self.frame_id)
         self.overlay = overlay
         self.shared: dict[str, Any] = {}
         self.issues: list[dict[str, Any]] = []
@@ -311,6 +458,46 @@ class AssemblyContext:
 
         return self._memoised(("rows", task_id), read)
 
+    # ------------------------------------------------------------ vertical systems and frames
+
+    @property
+    def vertical(self) -> VerticalSystem:
+        return self.vertical_for(self.frame_id)
+
+    def vertical_for(self, frame_id: str | None) -> VerticalSystem:
+        """The vertical system of a frame (the main one or a detached sub-model's)."""
+
+        frame = frame_id or self.frame_id
+        return self._memoised(("vertical", frame), lambda: VerticalSystem(self.skeleton, frame, self.aliases()))
+
+    def aliases(self) -> tuple[AliasBinding, ...]:
+        """Verified level-alias bindings (stored proposals; no model call)."""
+
+        def build() -> tuple[AliasBinding, ...]:
+            if self._rows_entry is None and self.overlay is None:
+                return ()
+            try:
+                rows = self.member_rows(LEVEL_ALIAS_TASK)
+            except Exception as exc:  # noqa: BLE001 - the aliases are optional evidence
+                self.issue("level_alias_rows_failed", f"{type(exc).__name__}: {exc}")
+                return ()
+            return alias_bindings(rows, self.skeleton)
+
+        return self._memoised("aliases", build)
+
+    def detached(self) -> dict[str, tuple[float, float]]:
+        """Detached frames → display offset (mm) beside the main frame."""
+
+        return self._memoised("detached", lambda: detached_frames(self.skeleton, self.frame_id))
+
+    def display_offset(self, frame_id: str | None) -> tuple[float, float]:
+        return self.detached().get(frame_id or self.frame_id, (0.0, 0.0))
+
+    def memo(self, key: Any, build: Callable[[], Any]) -> Any:
+        """A value shared by the sources of one assembly run, built once."""
+
+        return self._memoised(("source", key), build)
+
     def _memoised(self, key: Any, build: Callable[[], Any]) -> Any:
         with self._lock:
             if key in self._memo:
@@ -348,7 +535,7 @@ class AssemblyContext:
         registration, basis = self._view_for(drawing_id, view_key, points)
         if not registration.registered or registration.frame_id is None:
             raise Unplaced(f"view_{registration.status}", f"{registration.formal_number} {registration.view_key}: {registration.reason or registration.status}")
-        if registration.frame_id != self.frame_id:
+        if registration.frame_id != self.frame_id and registration.frame_id not in self.detached():
             raise Unplaced("view_other_frame", f"{registration.formal_number} {registration.view_key} sits in frame {registration.frame_id}")
         chosen = None
         for position, patch in enumerate(registration.patches):
@@ -369,9 +556,9 @@ class AssemblyContext:
         points, located = self.locate_ring(drawing_id, view_key, [(x, y)])
         return points[0], located
 
-    def anchor(self, x_mm: float, y_mm: float) -> dict[str, Any] | None:
+    def anchor(self, x_mm: float, y_mm: float, frame_id: str | None = None) -> dict[str, Any] | None:
         try:
-            ref = self.skeleton.grid_ref(self.frame_id, x_mm, y_mm)
+            ref = self.skeleton.grid_ref(frame_id or self.frame_id, x_mm, y_mm)
         except KeyError:
             return None
         if ref.x_label is None or ref.y_label is None:
@@ -389,6 +576,28 @@ class AssemblyContext:
         with self._lock:
             if entry not in self.issues:
                 self.issues.append(entry)
+
+
+def detached_frames(skeleton: Any, main_id: str) -> dict[str, tuple[float, float]]:
+    """Frames with registered plan views that no drawing places in ``main_id`` → display offset (mm):
+    to the right of the main frame's last axis with ``DETACHED_GAP_MM`` clear, stacked upward."""
+
+    main = skeleton.frame(main_id)
+    if main is None:
+        return {}
+    right = max((axis.coord_mm for axis in main.axes_x), default=0.0)
+    cursor = min((axis.coord_mm for axis in main.axes_y), default=0.0)
+    used = {registration.frame_id for registration in skeleton.registrations
+            if registration.registered and registration.frame_id and registration.is_plan}
+    out: dict[str, tuple[float, float]] = {}
+    for frame in sorted(skeleton.frames, key=lambda item: item.frame_id):
+        if frame.frame_id == main_id or frame.located_in is not None or frame.frame_id not in used:
+            continue
+        xs = [axis.coord_mm for axis in frame.axes_x] or [0.0]
+        ys = [axis.coord_mm for axis in frame.axes_y] or [0.0]
+        out[frame.frame_id] = (round(right + DETACHED_GAP_MM - min(xs), 1), round(cursor - min(ys), 1))
+        cursor += max(ys) - min(ys) + DETACHED_GAP_MM
+    return out
 
 
 def main_frame(skeleton: Any) -> str:

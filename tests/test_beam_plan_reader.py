@@ -414,7 +414,7 @@ class CardTests(unittest.TestCase):
         self.assertEqual(len(cards), sum(max(1, len(beam.spans)) for beam in read_beam_plan(self.view, unit=PROVEN).beams))
         self.assertEqual(len({card["component_id"] for card in cards}), len(cards))
         self.assertEqual({card["family"] for card in cards}, {"beam"})
-        self.assertEqual(beam_cards.cards({"sheet_port": self.port, "skeleton": self.skeleton}), list(cards))
+        self.assertEqual(list(beam_cards.read({"sheet_port": self.port, "skeleton": self.skeleton}).instances), list(cards))
 
     def test_plan_in_frame_millimetres(self) -> None:
         card = self.card(self.made["kl1"], 0)
@@ -472,13 +472,13 @@ class CardTests(unittest.TestCase):
         sheet = draw.sheet()
         skeleton = skeleton_from_sheets([sheet], units={(view.drawing_id, view.key): PROVEN for view in split_sheet(sheet).views})
         port = FakePort([draw])
-        cards = beam_cards.cards({"sheet_port": port, "skeleton": skeleton})
+        cards = beam_cards.read({"sheet_port": port, "skeleton": skeleton}).instances
         kl1 = next(card for card in cards if card["source"]["mark_handle"] == made["kl1"])
         self.assertEqual(kl1["vertical"]["status"], "unresolved")
         self.assertIn("beam_top_unresolved", kl1["issues"])
         level_id = skeleton.registration(draw.drawing_id, plan_view(sheet).key).level.ends[0].level_id
         if level_id is not None:
-            cards = beam_cards.cards({"sheet_port": port, "skeleton": skeleton, "level_value": lambda _: 9.0})
+            cards = beam_cards.read({"sheet_port": port, "skeleton": skeleton, "level_value": lambda _: 9.0}).instances
             kl1 = next(card for card in cards if card["source"]["mark_handle"] == made["kl1"])
             self.assertEqual(kl1["vertical"]["top"]["value_m"], 8.95)
 

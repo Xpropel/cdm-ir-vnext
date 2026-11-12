@@ -23,6 +23,7 @@ from cdm_ir.scene3d.cards import CardError, card_from_dict, component_id
 from cdm_ir.scene3d.context import AssemblyContext, Unplaced
 from cdm_ir.scene3d.scene import scene_objects, write_package
 from cdm_ir.scene3d.service import RuntimeSceneService
+from cdm_ir.scene3d.sources import columns as columns_source
 
 TASK = "structure.shear_wall_members"
 K = 100.0  # mm per drawing unit in every synthetic view
@@ -302,7 +303,12 @@ class SourcesAndJunctionsTest(unittest.TestCase):
         xs = sorted({p[0] for p in column.plan.outline_mm})
         self.assertEqual(xs, [5700.0, 6300.0])  # b = 600 along x as drawn
         self.assertEqual(column.component_id, component_id("column", "ground.column-instance:c1"))
-        self.assertEqual((column.bottom.status, column.bottom.bound_m, column.top.value_m), ("unresolved", -0.05, 4.15))
+        raw = next(card for card in columns_source.cards(make_ctx()) if card["card"] == "instance" and card["plan"] is not None)
+        self.assertEqual((raw["vertical"]["bottom"]["status"], raw["vertical"]["bottom"]["bound_m"]), ("unresolved", -0.05))
+        raft = self.card("raft")
+        self.assertEqual((column.bottom.status, column.bottom.value_m, column.bottom.basis, column.top.value_m),
+                         ("resolved", raft.top.value_m, "junction_on_raft_top", 4.15))
+        self.assertEqual(column.relations["supported_by"], [raft.component_id])
         unplaced = next(card for card in columns if card.plan is None)
         self.assertIn("plan_view_unregistered", [issue["code"] for issue in unplaced.issues])
 
@@ -374,8 +380,8 @@ class SceneTest(unittest.TestCase):
         column = next(item for item in objects.values() if item.display["family"] == "column")
         self.assertEqual(column.geometry["kind"], "point_profile_extrusion")
         self.assertEqual(list(column.geometry["origin"]), [6.0, 6.0])
-        self.assertEqual((column.z_bottom_m, column.z_top_m, column.status), (-0.05, 4.15, "degraded"))
-        self.assertEqual(column.missing_fields, ("bottom_elevation",))
+        self.assertEqual((column.z_bottom_m, column.z_top_m, column.status), (-2.5, 4.15, "evidenced"))
+        self.assertEqual(column.missing_fields, ())
         wall = next(item for item in objects.values() if item.display["family"] == "wall")
         self.assertEqual((wall.solid_type, wall.geometry["kind"], wall.geometry["thickness_m"]), ("wall_leaf", "wall_axis_extrusion", 0.3))
         self.assertEqual(wall.display["source"]["verification"], "model_verified")

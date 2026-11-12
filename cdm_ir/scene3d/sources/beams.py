@@ -1,9 +1,12 @@
 """Beam component cards (scene3d work package B): every span of every marked beam on the beam plans.
 
-``cards(ctx) -> list[dict]`` instance cards (``family = "beam"``, one per span), ``type_cards(ctx)``
-one per mark and view, ``read(ctx) -> BeamCards`` both plus per-view coverage.
+``cards(ctx) -> list[dict]`` the type and instance cards of ``cards.py`` (``family = "beam"``, one
+instance per span) for the registry, converted from the reading by ``sources._convert`` with the
+``AssemblyContext`` (``port``, ``skeleton``, ``frame_id``, vertical systems, detached frames).
+``read(ctx) -> BeamCards`` stays the reader-style diagnostic: instance dicts (one per span),
+``type_cards(ctx)`` one per mark and view, plus per-view coverage.
 
-``ctx`` (attribute or mapping access):
+``ctx`` of ``read`` (attribute or mapping access):
 
 * ``sheet_port`` (required): the compiler's sheet-entity port (``CompilerSheetEntityPort``).
 * ``skeleton`` (optional): the project skeleton (``skeleton_tools.project_set(port).skeleton`` when absent).
@@ -40,6 +43,8 @@ from cdm_ir.disciplines.structure.extractors.readers.beam_plan import (
 )
 from cdm_ir.disciplines.structure.extractors.readers.beam_table import read_beam_tables
 
+from ._convert import convert, is_assembly_context, reader_context
+
 SOURCE_VERSION = "scene3d.beams/1"
 FAMILY = "beam"
 MAIN_FRAME = "main"
@@ -54,7 +59,13 @@ class BeamCards:
 
 
 def cards(ctx: Any) -> list[dict[str, Any]]:
-    return list(read(ctx).instances)
+    if is_assembly_context(ctx):
+        if not any(registration.view_type in BEAM_VIEW_TYPES for registration in ctx.skeleton.registrations):
+            return []
+        built = ctx.memo("beams.read", lambda: read(reader_context(ctx)))
+    else:
+        built = read(ctx)
+    return convert(built.instances, built.types, ctx)
 
 
 def type_cards(ctx: Any) -> list[dict[str, Any]]:

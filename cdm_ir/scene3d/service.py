@@ -38,7 +38,7 @@ ENV_SWITCH = "CDM_IR_SCENE3D"
 WAIT_S = 15.0
 RENDERER_ID = "shower-3d"
 RENDERER_VERSION = "1.0.0"
-_CODE_FILES = ("cards.py", "context.py", "registry.py", "junctions.py", "scene.py", "service.py", "assemble.py")
+_CODE_FILES = ("cards.py", "context.py", "registry.py", "junctions.py", "scene.py", "service.py", "assemble.py", "sources/_convert.py")
 
 
 @dataclass
@@ -121,6 +121,7 @@ class RuntimeSceneService:
         from cdm_ir.capabilities.member_recognition import task_rows
         from cdm_ir.disciplines.structure.extractors.readers.skeleton import skeleton_cache_key
 
+        from .context import LEVEL_ALIAS_TASK
         from .sources.walls import TASK_ID
 
         parts = {
@@ -128,6 +129,7 @@ class RuntimeSceneService:
             "sources": {name: source_digest(name) for name in SOURCES},
             "port": repr(_port_state(port)), "skeleton": repr(skeleton_cache_key(port)),
             "walls": rows_digest(task_rows(overlay, TASK_ID, self.project_ref)) if overlay is not None else "",
+            "level_alias": rows_digest(task_rows(overlay, LEVEL_ALIAS_TASK, self.project_ref)) if overlay is not None else "",
             "project": self.project_ref,
         }
         return STAMP_PREFIX + digest(parts)[:32]
