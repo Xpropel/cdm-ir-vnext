@@ -2104,7 +2104,9 @@ class RealSlabDrawingTests(unittest.TestCase):
         self.assertEqual({handle for item in slab.bottom_elevation.corroboration for handle in item.handles}, {"80B5F", "6B8E5", "A8257"})
         self.assertEqual((slab.top_elevation.value, slab.top_elevation.status), (-2.5, "derived"))
         self.assertEqual((slab.concrete.value, slab.concrete.handles, slab.concrete.raw), ("C35", ("6B8DC",), "筏板混凝土等级C35"))
-        self.assertEqual({(item.value, item.handles) for item in slab.impermeability.conflicts}, {("P6", ("6B8DE",)), ("P8", ("6C5AF",))})
+        # 6C5AF (P8) sits in the elevator-pit detail drawn on 06/33: that detail's, not the raft's
+        self.assertEqual((slab.impermeability.value, slab.impermeability.status, slab.impermeability.handles), ("P6", "stated", ("6B8DE",)))
+        self.assertEqual(slab.impermeability.conflicts, ())
         first, second = slab.occurrences
         self.assertEqual((first.drawing_id, set(first.outline_handles), first.leader_handle), ("6DC25", {"80B46", "80B47", "80B48", "80B49"}, "6EE94"))
         self.assertEqual((second.drawing_id, second.matched_by, set(second.outline_handles)), ("6D8D4", "same_axis_relative_outline", {"81432", "81433", "81434", "81435"}))
@@ -2123,12 +2125,12 @@ class RealSlabDrawingTests(unittest.TestCase):
         ])
         self.assertEqual(slab.handles, ("6EE95", "80B46", "80B47", "80B48", "80B49", "6EE94", "80C08", "80B5F"))
         self.assertEqual(slab.handles, slab.handles_by_drawing["6DC25"])
-        self.assertEqual(set(slab.handles_by_drawing["6D8D4"]), {"81432", "81433", "81434", "81435", "6B8DC", "6B8E5", "A8257", "6C5AF", "6B8DE"})
+        self.assertEqual(set(slab.handles_by_drawing["6D8D4"]), {"81432", "81433", "81434", "81435", "6B8DC", "6B8E5", "A8257", "6B8DE"})
         self.assertEqual({(ref.drawing_id, ref.handle) for ref in slab.refs},
                          {(drawing, handle) for drawing, handles in slab.handles_by_drawing.items() for handle in handles})
         self.assertEqual(slab.thickness.refs, (HandleRef("6DC25", "6EE95"), HandleRef("6D8D4", "6B8DC")))
         self.assertEqual((slab.top_elevation.drawing_id, slab.top_elevation.handles), ("6DC25", ("80C08", "6EE95")))
-        self.assertEqual((slab.impermeability.drawing_id, slab.impermeability.handles), ("6D8D4", ("6B8DE", "6C5AF")))
+        self.assertEqual((slab.impermeability.drawing_id, slab.impermeability.handles), ("6D8D4", ("6B8DE",)))
         self.assertEqual([occurrence.refs[0] for occurrence in slab.occurrences], [HandleRef("6DC25", "80B46"), HandleRef("6D8D4", "81432")])
         self.assertEqual(slab.warnings, ())
 

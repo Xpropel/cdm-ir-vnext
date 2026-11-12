@@ -281,7 +281,6 @@ from __future__ import annotations
 from .entities import (
     DEFAULT_LAYER_ROLES,
     READER_VERSION,
-    REBAR_GRADES,
     REBAR_SYMBOL_CODES,
     Box,
     DimensionInfo,
@@ -361,7 +360,6 @@ __all__ = [
     "NOTE_HEADER_RE",
     "NOTE_ITEM_RE",
     "READER_VERSION",
-    "REBAR_GRADES",
     "REBAR_SYMBOL_CODES",
     "STATUS_PROVEN",
     "STATUS_UNRESOLVED",

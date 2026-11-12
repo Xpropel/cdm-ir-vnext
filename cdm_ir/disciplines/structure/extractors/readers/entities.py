@@ -4,13 +4,11 @@ Geometry stays in DWG world coordinates (drawing units), exactly as presenter-vi
 stores it, so boxes can go straight to picking and evidence. Nothing here converts
 to millimetres; see ``scale.py``.
 
-Text normalisation keeps CAD rebar-grade codes as ``%%NNN`` tokens. The same glyph
-reaches us in three spellings and all become one token: ``%%132``, the C1 control
-character ``\\x84`` (SHX fonts index glyphs by code point, so ``\\x82`` is ``%%130``),
-and the private-use characters U+E530–U+E539 (``%%130``–``%%139``). A TEXT is read
-from the DWG's own string, since presenter-view's content draws ``%%132`` and ``%%c``
-as ``φ``. Only ``rebar_grade`` / ``grade_letters`` name a grade: 130–133 are HPB300,
-HRB335, HRB400, HRB500 (A–D); 134–139 stay unnamed.
+Text normalisation keeps CAD rebar-grade codes as ``%%NNN`` tokens and never
+translates them to steel grades. The same glyph reaches us in three spellings and
+all become one token: ``%%132``, the C1 control character ``\\x84`` (SHX fonts index
+glyphs by code point, so ``\\x82`` is ``%%130``), and the private-use characters
+U+E530–U+E539 (``%%130``–``%%139``).
 """
 
 from __future__ import annotations
@@ -26,8 +24,6 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol
 
-from cdm_ir.reading.cad_escapes import GRADE_CANON, GRADE_ESCAPE_RE
-
 Box = tuple[float, float, float, float]
 Point = tuple[float, float]
 
@@ -35,30 +31,6 @@ READER_VERSION = "readers/3"
 """Version of everything the readers return. Any change to reader output (sheets, views, notes, unit factors,
 levels, marks) must bump it: it keys the sheet cache and goes into the revision hash of every fact built on it."""
 REBAR_SYMBOL_CODES = frozenset(range(130, 140))
-REBAR_GRADES = MappingProxyType({130: "HPB300", 131: "HRB335", 132: "HRB400", 133: "HRB500"})
-"""Steel grade of a rebar glyph code (22G101 letters A B C D). 134–139 are rebar glyphs of no fixed grade."""
-
-
-def rebar_grade(code: int | None) -> str | None:
-    """The steel grade of glyph ``code``; None for 134–139 and anything else (never guessed)."""
-
-    return REBAR_GRADES.get(code) if code is not None else None
-
-
-def grade_fields(code: int | None) -> dict[str, Any]:
-    """``grade`` and ``grade_status``: ``named`` (130–133), ``unknown`` (another glyph code, kept as
-    written), None when the text has no glyph code (a literal ``φ``)."""
-
-    if code is None:
-        return {"grade": None, "grade_status": None}
-    grade = REBAR_GRADES.get(code)
-    return {"grade": grade, "grade_status": "named" if grade else "unknown"}
-
-
-def grade_letters(value: str) -> str:
-    """``%%13218@100`` → ``C18@100``: grade codes 130–133 as their letters; ``%%139`` and others stay verbatim."""
-
-    return GRADE_ESCAPE_RE.sub(lambda match: GRADE_CANON[match.group(1)], str(value or ""))
 SHEET_CACHE_LIMIT = 8
 
 # --------------------------------------------------------------------------- handles
@@ -121,7 +93,6 @@ _MTEXT_PARAM_CODES = frozenset("ACcFfHQTWp")
 _MTEXT_TOGGLES = frozenset("LlOoKk")
 _MTEXT_CODEPAGES = {"1": "cp932", "2": "cp950", "3": "cp949", "5": "gbk"}
 _PERCENT_RE = re.compile(r"%%(\d{3}|[cCdDpP%uUoO])")
-_GLYPH_CODE_RE = re.compile(r"%%(?:\d{3}|[cC])")
 _SCRIPT_CODES = frozenset({140, 141, 142, 143})
 _DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"), "-")
 _TILDES = dict.fromkeys(map(ord, "\u301c\u223c\u02dc\uff5e"), "~")
@@ -714,10 +685,6 @@ def _text_info(row: Mapping[str, Any], dxf: str) -> TextInfo | None:
     label = _label(row) or {}
     markup = str(label.get("text") or "") if dxf == "MTEXT" else ""
     source = markup if markup and markup != raw else raw
-    written = str(label.get("text") or "").strip() if dxf != "MTEXT" else ""
-    if written and written != raw and _GLYPH_CODE_RE.search(written):
-        # presenter-view's content draws glyph codes (``%%132`` → ``φ``): the DWG's own text keeps the grade
-        raw = source = written
     norm = normalize_text(source, mtext=dxf == "MTEXT")
     if not norm.value.strip():
         return None
@@ -1256,11 +1223,7 @@ __all__ = [
     "LAYER_ROLES_DEFAULT_AFTER_ERROR",
     "LAYER_ROLES_DIALECT",
     "READER_VERSION",
-    "REBAR_GRADES",
     "REBAR_SYMBOL_CODES",
-    "grade_fields",
-    "grade_letters",
-    "rebar_grade",
     "Box",
     "DimensionInfo",
     "Entity",

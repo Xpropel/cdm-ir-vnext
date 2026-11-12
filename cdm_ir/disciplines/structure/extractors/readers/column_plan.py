@@ -78,7 +78,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .entities import Box, Entity, GridIndex, Point, box_center, box_gap, box_union, grade_fields, pad_box
+from .entities import Box, Entity, GridIndex, Point, box_center, box_gap, box_union, pad_box
 from .levels import LevelEnd, LevelRange, level_name_key
 from .marks import parse_mark
 from .scale import UnitFactor, project_unit_factor, unit_factor
@@ -728,11 +728,9 @@ class RebarSpec:
         return {
             "state": self.state, "raw": self.raw, "value": self.value, "handle": self.handle,
             "count": self.count, "grade_token": self.grade_token, "grade_code": self.grade_code,
-            **grade_fields(self.grade_code),
             "diameter_mm": self.diameter_mm,
             "parts": [
-                {"count": p.count, "grade_token": p.grade_token, "grade_code": p.grade_code, **grade_fields(p.grade_code),
-                 "diameter_mm": p.diameter_mm}
+                {"count": p.count, "grade_token": p.grade_token, "grade_code": p.grade_code, "diameter_mm": p.diameter_mm}
                 for p in self.parts
             ],
             "position": self.position, "candidates": list(self.candidates), "issues": list(self.issues),
@@ -767,8 +765,7 @@ class StirrupSpec:
     def as_dict(self) -> dict[str, Any]:
         return {
             "state": self.state, "raw": self.raw, "value": self.value, "handle": self.handle,
-            "grade_token": self.grade_token, "grade_code": self.grade_code, **grade_fields(self.grade_code),
-            "diameter_mm": self.diameter_mm,
+            "grade_token": self.grade_token, "grade_code": self.grade_code, "diameter_mm": self.diameter_mm,
             "spacing_dense_mm": self.spacing_dense_mm, "spacing_mm": self.spacing_mm, "legs": self.legs,
             "candidates": list(self.candidates), "issues": list(self.issues),
         }

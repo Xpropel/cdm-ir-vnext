@@ -1869,6 +1869,11 @@ class GoldSamples:
             GAP_REFERENCE_EXPLICIT: {STATUS_RESOLVED, STATUS_NOT_IN_SET, STATUS_UNRESOLVED},
         }
         for gap in self.resolved:
+            if gap.kind == GAP_VALUE_CROSS_CHECK and gap.resolution.status == STATUS_CONFLICT:
+                # BPB01 states P6 on 06/33 while 04/33 sets the project's design grade P8
+                found = gap_dict(gap)
+                self.assertEqual((found["field"], found["subject"]["label"]), ("durability.impermeability_grade", "BPB01"), found)
+                continue
             if gap.kind in allowed:
                 self.assertIn(gap.resolution.status, allowed[gap.kind], gap_dict(gap))
         main = [gap for gap in self.resolved if gap.kind == GAP_NAME_UNRESOLVED and gap.need.name == "主屋面"]

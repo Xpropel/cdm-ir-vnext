@@ -44,7 +44,7 @@ from cdm_ir.disciplines.structure.extractors.readers import (
     unit_factor,
 )
 from cdm_ir.disciplines.structure.extractors.readers import subviews as subviews_module
-from cdm_ir.disciplines.structure.extractors.readers.entities import SHEET_CACHE_LIMIT, grade_fields, grade_letters, rebar_grade
+from cdm_ir.disciplines.structure.extractors.readers.entities import SHEET_CACHE_LIMIT
 from cdm_ir.disciplines.structure.extractors.readers.subviews import AXIS_LABEL_RE
 
 
@@ -310,35 +310,6 @@ class TextNormalisationTests(unittest.TestCase):
         norm = normalize_text("8%%13925")
         self.assertEqual(norm.value, "8%%13925")
         self.assertNotIn("HRB", norm.value)
-
-    def test_text_keeps_the_grade_code_its_drawn_content_lost(self) -> None:
-        rows = Rows()
-        drawn = {}
-        for name, source, content in (
-            ("grade", "%%13218@100", "φ18@100"),
-            ("byte", "\x8325@150", "\x8325@150"),
-            ("unnamed", "4%%13922", "4%%13922"),
-            ("diameter", "%%C8@200", "φ8@200"),
-            ("plain", "φ10@200", "φ10@200"),
-        ):
-            drawn[name] = rows.text(source, 100, 100 + 10 * len(drawn), 3)
-            rows.rows[-1]["text"]["content"] = content
-        sheet = synthetic_sheet(rows.rows, "GRADE1")
-        read = {name: sheet.entity(handle).text for name, handle in drawn.items()}
-        self.assertEqual((read["grade"].raw, read["grade"].value, [symbol.code for symbol in read["grade"].symbols]), ("%%13218@100", "%%13218@100", [132]))
-        self.assertEqual((read["byte"].value, [symbol.code for symbol in read["byte"].symbols]), ("%%13125@150", [131]))
-        self.assertEqual(read["unnamed"].value, "4%%13922")
-        self.assertEqual((read["diameter"].value, [symbol.code for symbol in read["diameter"].symbols]), ("Φ8@200", [None]))
-        self.assertEqual((read["plain"].raw, read["plain"].value), ("φ10@200", "φ10@200"))
-
-    def test_grade_names_only_for_the_four_drawn_grades(self) -> None:
-        self.assertEqual([rebar_grade(code) for code in (130, 131, 132, 133)], ["HPB300", "HRB335", "HRB400", "HRB500"])
-        self.assertEqual([rebar_grade(code) for code in (134, 139, None)], [None, None, None])
-        self.assertEqual(grade_fields(133), {"grade": "HRB500", "grade_status": "named"})
-        self.assertEqual(grade_fields(139), {"grade": None, "grade_status": "unknown"})
-        self.assertEqual(grade_fields(None), {"grade": None, "grade_status": None})
-        self.assertEqual(grade_letters("%%13218@100"), "C18@100")
-        self.assertEqual(grade_letters("2%%1304+4%%13922"), "2A4+4%%13922")
 
     def test_other_percent_codes(self) -> None:
         self.assertEqual(normalize_text("%%c10@100").value, "Φ10@100")
