@@ -382,6 +382,28 @@ class FindingsPendingTests(unittest.TestCase):
         )
         self.assertEqual(self.run_tool({"sections": ["第五章"]})["error"]["code"], "invalid_args")
 
+    def test_what_the_sections_leave_out_is_told_in_one_sentence(self) -> None:
+        def told(parameters: dict, data: bytes | None = None) -> list[str]:
+            return [line for line in self.run_tool(parameters, data=data)["warnings"] if line.startswith("另有")]
+
+        topics = ["concrete_cover", "seismic_values", "rebar_connection", "plan_internal"]
+        sections = told({"topics": topics, "sections": ["3"]}, chapters_docx())
+        self.assertEqual(sections, [
+            "另有 3 条待记项因所限章节未列出（写在方案第 1、2.1 节、不在所限章节内的 3 条），不限章节再调一次可看全部。",
+        ])  # the connection item left to a reader is not counted
+        both = told({"topics": ["plan_internal"], "sections": ["3"]}, chapters_docx())
+        self.assertEqual(both, [
+            "另有 2 条待记项因所限章节未列出（写在方案第 1、2.1 节、不在所限章节内的 2 条），不限章节再调一次可看全部。",
+        ])  # the topics not asked for are not counted
+        self.assertEqual(told({"topics": ["concrete_cover"], "sections": ["2.1"]}, chapters_docx()), [])
+        self.assertEqual(told({}), [])
+        self.assertEqual(told({"topics": list(GROUPS)}), [])
+        self.record(finding(1, "梁柱保护层厚度与图纸不符", "图纸要求梁、柱保护层25mm，方案写20mm。", evidence=[cited("H1")]))
+        self.assertEqual(told({"topics": ["plan_internal"]}), [])
+        for line in sections + both:
+            for name in ("topics", "sections", "pending", "offset", "plan_internal", "concrete_cover", "same_place"):
+                self.assertNotIn(name, line)
+
     def test_a_wording_candidate_is_also_at_the_overview_line_it_contradicts(self) -> None:
         data = chapters_docx()
         line = find_quote(plan_text_rows(parse_inbox_document_cached(inbox_document(data))), USE_LINE)
@@ -469,21 +491,27 @@ def member(parameter: str, mark: str) -> _Item:
                 marks=(mark,))
 
 
-def recorded_by(title: str, reason: str = "", *, label: str = "", paragraph: str = "p1", evidence=(),
+def recorded_by(title: str, reason: str = "", *, label: str = "", suggestion: str = "", paragraph: str = "p1", evidence=(),
                 category: str = "missing_in_plan") -> _Finding:
-    return _finding({"title": title, "label": label, "reason": reason, "category": category,
+    return _finding({"title": title, "label": label, "reason": reason, "suggestion": suggestion, "category": category,
                      "plan_anchor": {"paragraph_id": paragraph}, "evidence": list(evidence)}, {})
 
 
 class MatchingRuleTests(unittest.TestCase):
-    """The rule field by field: the same object (member, part, plan paragraph) and the same requirement
-    (attribute in the title or label, value in the wording); a handle or fact only helps to place it."""
+    """The rule field by field: the same object (the members and parts a requirement's scope names, written as
+    the finding's object; a member's mark or fact; a plan paragraph for the plan's own wording) and the same
+    requirement (attribute in the title or label, value in the wording); a handle or fact only helps to place it."""
 
     def test_the_object_is_a_member_or_part_of_the_scope_not_a_condition(self) -> None:
-        self.assertEqual(_objects("地下室外墙；迎水（土）面"), ("地下室外墙",))
-        self.assertEqual(_objects("连梁；纵向钢筋；锚入墙内"), ("连梁",))
-        self.assertEqual(_objects("迎水（土）面；钢筋网片"), ("钢筋网片",))  # bars when no member or part is named
+        self.assertEqual(_objects("地下室外墙；迎水（土）面"), (("地下室外墙",),))
+        self.assertEqual(_objects("连梁；纵向钢筋；锚入墙内"), (("连梁",),))
+        self.assertEqual(_objects("迎水（土）面；钢筋网片"), (("钢筋网片",),))  # bars when no member or part is named
         self.assertEqual(_objects("机械连接接头；直径>22mm"), ())
+        self.assertEqual(_objects("顶板、梁；水池"), (("顶板", "梁"), ("水池",)))
+        self.assertEqual(_objects("梁、柱；地下室"), (("梁", "柱"),))  # a region only when nothing else is named
+        self.assertEqual(_objects("柱、剪力墙；地上；基础顶面至标高7.750"), (("柱", "剪力墙"),))
+        self.assertEqual(_objects("后浇带、地下"), (("后浇带",),))
+        self.assertEqual(_objects("地下室；迎水（土）面"), (("地下室",),))
         wall = requirement("保护层厚度", "50mm", "地下室外墙；迎水（土）面")
         raft = recorded_by("筏板迎水面保护层50mm未写", paragraph="p2")
         self.assertFalse(_recorded(wall, [raft]))
@@ -491,14 +519,16 @@ class MatchingRuleTests(unittest.TestCase):
         self.assertTrue(_recorded(wall, [raft, recorded_by("地下室外墙迎水面保护层50mm未写", paragraph="p2")]))
         self.assertTrue(_recorded(requirement("保护层厚度", "≥50mm", "迎水（土）面"), [raft]))  # its own object
 
-    def test_a_plan_paragraph_is_the_object_where_the_plan_writes_the_item(self) -> None:
+    def test_the_paragraph_where_the_plan_writes_a_requirement_does_not_name_its_member(self) -> None:
         written = recorded_by("外墙保护层50mm与图纸不符", paragraph="p1")
-        self.assertTrue(_recorded(requirement("保护层厚度", "50mm", "地下室外墙", own=frozenset({"p1"})), [written]))
-        self.assertFalse(_recorded(requirement("保护层厚度", "50mm", "地下室外墙"), [written]))  # an anchor it only borrows
+        listed = requirement("保护层厚度", "50mm", "地下室外墙", own=frozenset({"p1"}))
+        self.assertFalse(_recorded(listed, [written]))
+        self.assertEqual(listed.same_place, [written.title])
+        self.assertTrue(_recorded(listed, [recorded_by("地下室外墙保护层写成40mm，与图纸50mm不符", paragraph="p4")]))
 
     def test_naming_the_attribute_without_the_value_or_the_object_is_only_shown(self) -> None:
         def opening() -> _Item:
-            return requirement("洞口补强钢筋", "2Φ14", "墙；洞口两侧", cites=frozenset({"h:01/20:H7"}))
+            return requirement("洞口补强钢筋", "2Φ14", "墙", cites=frozenset({"h:01/20:H7"}))
 
         general, other = recorded_by("未写洞口补强配筋", paragraph="p7"), recorded_by("梁上开洞位置未写", "图纸要求4Φ18", paragraph="p7")
         named = recorded_by("洞口补强配筋未按图纸写", "图纸要求洞口两侧2Φ14", paragraph="p7")
@@ -506,7 +536,9 @@ class MatchingRuleTests(unittest.TestCase):
         self.assertFalse(_recorded(listed, [general, other, named]))
         self.assertEqual(listed.same_place, ["洞口补强配筋未按图纸写", "未写洞口补强配筋"])
         cited_too = recorded_by("洞口补强配筋未按图纸写", "图纸要求洞口两侧2Φ14", paragraph="p7", evidence=[cited("H7")])
-        self.assertTrue(_recorded(opening(), [cited_too]))
+        listed = opening()
+        self.assertFalse(_recorded(listed, [named, cited_too]))  # the handle places it, the wall is not written
+        self.assertEqual(listed.same_place, ["洞口补强配筋未按图纸写"])
         self.assertTrue(_recorded(opening(), [recorded_by("墙洞补强配筋未按图纸写", "图纸要求洞口两侧2Φ14", paragraph="p7")]))
 
     def test_a_title_names_the_attribute_by_name_usual_word_topic_or_a_long_value_word(self) -> None:
@@ -549,15 +581,75 @@ class MatchingRuleTests(unittest.TestCase):
         self.assertTrue(_recorded(pit, [written]))
 
     def test_a_cited_handle_or_fact_only_helps_to_place_it(self) -> None:
-        listed = requirement("保护层厚度", "50mm", "地下室外墙", cites=frozenset({"h:01/20:H2", "f:ground.x:1"}))
-        self.assertTrue(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[cited("h2")])]))
-        fact = cited("", "02/20", "ground.x:1@3")
-        self.assertTrue(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[fact])]))
-        spread = {**cited("H2"), "auto_added": True}
-        self.assertFalse(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[spread])]))
-        self.assertFalse(_recorded(listed, [recorded_by("保护层50mm未写", paragraph="", evidence=[cited("H2", "02/20")])]))
+        def wall() -> _Item:
+            return requirement("保护层厚度", "50mm", "地下室外墙", cites=frozenset({"h:01/20:H2", "f:ground.x:1"}))
+
+        unplaced = recorded_by("保护层50mm未写", paragraph="")
+        for evidence in ([cited("h2")], [cited("", "02/20", "ground.x:1@3")]):
+            listed = wall()
+            placed = recorded_by("外墙保护层50mm未写", "方案未写。", paragraph="", evidence=evidence)
+            self.assertFalse(_recorded(listed, [unplaced, placed]), evidence)
+            self.assertEqual(listed.same_place, [placed.title, unplaced.title], evidence)  # pointing at it comes first
+        for evidence in ([{**cited("H2"), "auto_added": True}], [cited("H2", "02/20")]):
+            listed = wall()
+            self.assertFalse(_recorded(listed, [unplaced, recorded_by("保护层50mm未写", "方案未写。", paragraph="", evidence=evidence)]))
+            self.assertEqual(listed.same_place, ["保护层50mm未写"], evidence)
         pouring = recorded_by("混凝土浇筑顺序未写", "外墙保护层50mm见图。", paragraph="", evidence=[cited("H2")])
-        self.assertFalse(_recorded(listed, [pouring]))
+        self.assertFalse(_recorded(wall(), [pouring]))
+        self.assertTrue(_recorded(wall(), [recorded_by("地下室外墙保护层50mm未写", paragraph="")]))
+
+    def test_members_the_reason_cites_from_the_drawings_are_not_the_problems_object(self) -> None:
+        roof = requirement("抗渗等级", "P6", "顶板、梁；水池", cites=frozenset({"h:03/20:K1"}))
+        raft = recorded_by(
+            "水池底板与土接触面抗渗等级方案未写",
+            "03/20 说明写顶板、梁抗渗P6，底板与土接触面P6。方案只写了“地下室P8”，未对水池底板写明抗渗等级。",
+            evidence=[cited("K1", "03/20")],
+        )
+        self.assertFalse(_recorded(roof, [raft]))  # same drawing, handle and value, another member
+        self.assertEqual(roof.same_place, [raft.title])
+        self.assertFalse(_recorded(roof, [recorded_by("水池顶板抗渗P6方案未写")]))  # one of two parallel members
+        self.assertTrue(_recorded(roof, [recorded_by("水池顶板抗渗P6方案未写", evidence=[cited("K1", "03/20")])]))  # citing it
+        self.assertTrue(_recorded(roof, [recorded_by("水池顶板与梁抗渗P6方案未写")]))
+        drawn = "图纸要求水池顶板、梁P6，电梯井P6。方案只写了垫层一行。"
+        self.assertTrue(_recorded(roof, [recorded_by("抗渗等级方案全文未写", drawn)]))  # naming no member: all it lists
+        self.assertFalse(_recorded(roof, [recorded_by("筏板抗渗等级方案未写", drawn)]))
+        self.assertTrue(_recorded(roof, [recorded_by("筏板抗渗等级方案未写", drawn, suggestion="补写筏板与水池顶板、梁的P6。")]))
+
+        beams = requirement("保护层厚度", "25mm", "梁、柱；地下室")
+        floor = recorded_by(
+            "底板顶面保护层方案未写",
+            "02/20 要求底板顶面25mm，网片按梁、柱边外延300；地下室底板非迎水面20mm。方案只写了垫块，没有底板保护层数值。",
+        )
+        self.assertFalse(_recorded(beams, [floor]))
+        self.assertTrue(_recorded(beams, [recorded_by("地下室梁、柱保护层25mm未写")]))
+        self.assertTrue(_recorded(beams, [recorded_by("保护层厚度未写", "图纸要求25mm。方案没写梁、柱的保护层厚度。")]))
+
+        shaft = requirement("抗渗等级", "P6", "电梯井")
+        undecided = recorded_by("筏板抗渗等级未定", "02/20 写筏板P8，01/20 写电梯井P6。方案正文没写筏板抗渗等级，需设计确认。")
+        self.assertFalse(_recorded(shaft, [undecided]))
+        quoted = recorded_by("底板抗渗等级未写", "01/20 要求电梯井P6。方案只写“电梯井、集水坑底板按图施工”，没写底板抗渗等级。")
+        self.assertFalse(_recorded(shaft, [quoted]))  # the plan's own words, quoted
+        self.assertTrue(_recorded(shaft, [undecided, recorded_by("电梯井抗渗等级P6方案未写")]))
+
+    def test_a_list_of_members_is_written_whole_but_for_one_of_three(self) -> None:
+        sides = requirement("抗渗等级", "P6", "基础、外墙、柱；水池；迎水（土）面")
+        self.assertTrue(_recorded(sides, [recorded_by("水池基础与外墙迎土面抗渗P6未写")]))
+        self.assertFalse(_recorded(sides, [recorded_by("水池基础迎土面抗渗P6未写")]))
+        self.assertFalse(_recorded(sides, [recorded_by("基础与外墙迎土面抗渗P6未写")]))  # the part is not written
+        by_class = requirement("保护层厚度", "I 20mm，IIa 25mm，IIb 35mm", "梁、柱、条形构件；环境类别I/IIa/IIb")
+        values = "方案未写：一类20mm、二a 25mm、二b 35mm。"
+        self.assertTrue(_recorded(by_class, [recorded_by("梁柱保护层未按环境类别写", values)]))
+        self.assertTrue(_recorded(by_class, [recorded_by("条形构件保护层未按环境类别写", values)]))
+        self.assertFalse(_recorded(by_class, [recorded_by("梁保护层未按环境类别写", values)]))
+
+    def test_a_title_naming_only_a_region_is_about_all_its_wording_lists(self) -> None:
+        pool = requirement("保护层厚度", "50mm", "底板、外墙；水池；迎水（土）面")
+        drawn = "图纸要求水池底板与外墙迎水面50mm。方案没有数值。"
+        self.assertTrue(_recorded(pool, [recorded_by("地下室与迎水面保护层数值方案未写", drawn)]))
+        self.assertFalse(_recorded(pool, [recorded_by("电梯井保护层数值方案未写", drawn)]))  # a part of its own
+        bars = requirement("保护层厚度", "≥钢筋公称直径", "纵向钢筋")
+        self.assertTrue(_recorded(bars, [recorded_by("保护层数值方案未写", "图纸要求受力筋保护层不小于钢筋公称直径。")]))
+        self.assertFalse(_recorded(bars, [recorded_by("保护层数值方案未写", "图纸要求箍筋保护层不小于钢筋公称直径。")]))
 
     def test_lengths_are_compared_in_millimetres(self) -> None:
         for facet, drawn, written in (("净高", "≥2100mm", "支架净高图纸要求2.1m"), ("底标高", "-3.100m", "底标高写成-3100mm"),
