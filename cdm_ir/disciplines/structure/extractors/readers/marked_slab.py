@@ -19,7 +19,9 @@
    (``筏板`` / ``基础`` for rafts, or the mark itself) corroborate thickness, bottom
    elevation, concrete grade and impermeability grade; free texts such as
    ``混凝土:C35;抗渗等级:P8`` count only on a sheet whose title names the slab
-   (``basis = detail_text``). Equal values are ``corroboration``; different values are all
+   (``basis = detail_text``). A text or note of a view that draws something else (a detail
+   or section whose title does not name the slab, an untitled one) is that view's object's,
+   never the slab's. Equal values are ``corroboration``; different values are all
    kept under ``conflicts`` (status ``conflict``) — the drawing is not overruled.
 5. Axis extent: the labelled axes inside the outline and how far it overhangs the outer
    ones, in mm when the unit factor is proven.
@@ -43,7 +45,7 @@ Elevations in metres, lengths in millimetres; mm values only with a proven unit 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from types import MappingProxyType
@@ -490,18 +492,33 @@ def _clause_piece(text: str, start: int, end: int) -> str:
     return text[a:b].strip()
 
 
-def _detail_statements(sheet: Sheet, views: Sequence[SubView], kind: str, mark: str) -> list[tuple[str, Statement]]:
-    """Free texts like ``混凝土:C35;抗渗等级:P8`` on a sheet whose title names the slab."""
+def _foreign_view(view: SubView, own_keys: Collection[str], kind: str, mark: str) -> bool:
+    """A view that draws something other than the slab: not the view its outline is on, not a notes
+    view, and without a title naming the slab (``电梯基坑大样``, an untitled detail)."""
+
+    if view.key in own_keys or view.kind == "notes":
+        return False
+    return view.title is None or not _subject_ok(view.title.text, kind, mark)
+
+
+def _detail_statements(
+    sheet: Sheet, views: Sequence[SubView], kind: str, mark: str, own_keys: Collection[str],
+) -> list[tuple[str, Statement]]:
+    """Free texts like ``混凝土:C35;抗渗等级:P8`` on a sheet whose title names the slab, outside the
+    views that draw something else: a detail's text belongs to the detail's own object."""
 
     if not _subject_ok(sheet.title or "", kind, mark):
         return []
     noted: set[str] = set()
+    foreign: set[int] = set()
     for view in views:
         noted |= _note_handles(view)
+        if _foreign_view(view, own_keys, kind, mark):
+            foreign |= view.members
     found: list[tuple[str, Statement]] = []
     for entity in sheet.texts():
         handle = owner_handle(entity)
-        if handle in noted:
+        if handle in noted or entity.index in foreign:
             continue
         value = entity.text.value.replace("\n", "")
         for pattern, quantity in ((CONCRETE_RE, "concrete_grade"), (IMPERMEABILITY_RE, "impermeability_grade")):
@@ -663,7 +680,7 @@ def _marked_slab(
                     occurrences.append(replace(found, refs=_occurrence_refs(found)))
             if any(item.drawing_id == other.drawing_id for item in occurrences):
                 occurrence_sheets.append((other, views))
-    statements = _statements(sheet, view, mark_entity, region, occurrence_sheets, kind, mark_key)
+    statements = _statements(sheet, view, mark_entity, region, occurrence_sheets, occurrences, kind, mark_key)
     thickness_primary = None
     if match.group("h"):
         thickness_primary = Statement(
@@ -745,6 +762,7 @@ def _statements(
     mark: Entity,
     region: _Region | None,
     occurrence_sheets: Sequence[tuple[Sheet, Sequence[SubView]]],
+    occurrences: Sequence[SlabOccurrence],
     kind: str,
     mark_key: str,
 ) -> dict[str, list[Statement]]:
@@ -770,18 +788,24 @@ def _statements(
             quantity = "bottom_elevation_m" if match.group("kind") == "板底" else "top_elevation_m"
             add(quantity, Statement(drawing_id=sheet.drawing_id, handles=(handle,), raw=value, value=float(match.group("num")),
                                     basis="adjacent_text", agrees=False, source_raw=entity.text.raw))
+    own_keys: dict[str, set[str]] = {sheet.drawing_id: {view.key}}
+    for occurrence in occurrences:
+        own_keys.setdefault(occurrence.drawing_id, set()).add(occurrence.view_key)
     note_sheets = list(dict.fromkeys([sheet, *(item for item, _ in occurrence_sheets)]))
     for note_sheet in note_sheets:
         seen: set[tuple[str, ...]] = set()
+        own = own_keys.get(note_sheet.drawing_id, set())
         for note_view in split_subviews(note_sheet):
+            foreign = _foreign_view(note_view, own, kind, mark_key)
             for clause in note_clauses(note_view):
-                if clause.handles in seen:
+                if clause.handles in seen or (foreign and clause.note_scope == "view"):
                     continue
                 seen.add(clause.handles)
                 for quantity, statement in _clause_statements(clause, note_sheet.drawing_id, kind, mark_key):
                     add(quantity, statement)
     for occurrence_sheet, views in occurrence_sheets:
-        for quantity, statement in _detail_statements(occurrence_sheet, list(split_subviews(occurrence_sheet)), kind, mark_key):
+        own = own_keys.get(occurrence_sheet.drawing_id, set())
+        for quantity, statement in _detail_statements(occurrence_sheet, list(split_subviews(occurrence_sheet)), kind, mark_key, own):
             add(quantity, statement)
     return found
 

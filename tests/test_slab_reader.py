@@ -1738,6 +1738,32 @@ class MarkedSlabTests(unittest.TestCase):
         self.assertEqual({(item.drawing_id, item.value) for item in slab.rebar_texts}, {("FND02", "φ18@100"), ("FND02", "φ20@100")})
         self.assertEqual({item.value for item in slab.rebar_labels}, {"板顶筋", "板底通长筋"})
 
+    def test_a_detail_of_something_else_keeps_its_own_text(self) -> None:
+        """A free grade text in a detail whose title names something else (a sump) is that
+        detail's; in a detail whose title names the raft it still speaks for the raft."""
+
+        def detail(title: str):
+            def draw(rows: Rows, xs, ys) -> dict:
+                rows.rect(700.0, 500.0, 780.0, 560.0)
+                rows.text(title, 710.0, 480.0, 8.0)
+                rows.polyline([(708.0, 476.0), (770.0, 476.0)], "图名底线")
+                return {"detail_text": rows.text("混凝土C35,抗渗等级P8", 705.0, 530.0, 3.0, "SM")}
+
+            return draw
+
+        notes = ("1.筏板混凝土等级C35,厚度为600mm", "2.基础,外墙(外围柱)等与土壤接触处混凝土抗渗等级P6")
+        for name, title, foreign in (("SUMPDTL", "集水坑大样", True), ("RAFTDTL", "筏板变截面大样", False)):
+            with self.subTest(title=title):
+                sheet, made = raft_sheet(name, "基础平面布置图", notes=notes, extra=detail(title))
+                self.assertIn(title, {view.title.text for view in split_subviews(sheet) if view.title})
+                (slab,) = read_marked_slabs(sheet, units=units_for(sheet))
+                if foreign:
+                    self.assertEqual((slab.impermeability.status, slab.impermeability.handles), ("stated", (made["notes"][2],)))
+                    self.assertNotIn(made["detail_text"], slab.handles)
+                else:
+                    self.assertEqual(slab.impermeability.status, "conflict")
+                    self.assertIn(made["detail_text"], slab.handles)
+
     def test_sheets_without_marks(self) -> None:
         self.assertEqual(read_marked_slabs(self.rebar_plan, related=(self.plan,), units=self.units), ())
         sheet, _, _ = slab_view(drawing_id="NOMARK")

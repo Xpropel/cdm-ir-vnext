@@ -9,6 +9,7 @@ metadata; it never hides a valid drawing candidate from model review.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -62,7 +63,7 @@ def make_structure_specialist_ground_executor(intake_port: Any):
                 rejected["not_an_object"] += 1
                 continue
             candidate = dict(raw)
-            visibility_reasons = _model_visibility_reasons(candidate)
+            visibility_reasons = _model_visibility_reasons(candidate) or _not_project_fact_reasons(candidate)
             if visibility_reasons:
                 rejected.update(visibility_reasons)
                 continue
@@ -286,6 +287,73 @@ def _model_visibility_reasons(candidate: Mapping[str, Any]) -> tuple[str, ...]:
     if candidate.get("record_kind") == "claim":
         reasons.append("scheme_claim_not_publishable_as_drawing")
     return tuple(dict.fromkeys(reasons))
+
+
+def _not_project_fact_reasons(candidate: Mapping[str, Any]) -> tuple[str, ...]:
+    """A foundation value the drawing does not state about this project: one inside a cited
+    standard or atlas title (``22G101-3…(独立基础,条形基础…)``, ``<<…规范>>``), or a level read
+    from a drawing title (``基础顶面至标高7.750m柱平面定位图``)."""
+
+    prop = str(candidate.get("property") or "")
+    if not prop.startswith("foundation_"):
+        return ()
+    source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    clause = str(locator.get("clause_text") or "")
+    raw_text = str(candidate.get("raw_text") or "")
+    value = candidate.get("value") if isinstance(candidate.get("value"), Mapping) else {}
+    matched = str(locator.get("matched_text") or value.get("raw") or "").strip()
+    text = clause if matched and matched in clause else raw_text
+    if matched and _only_cited(text, matched):
+        return ("cited_standard_not_project_fact",)
+    if prop in _LEVEL_PROPERTIES and _title_segment(raw_text, clause or matched):
+        return ("drawing_title_not_project_fact",)
+    return ()
+
+
+_LEVEL_PROPERTIES = frozenset({"foundation_elevation", "foundation_height"})
+_BOOK_TITLE_RE = re.compile(r"《[^《》]*》|<<(?:(?!>>).)*>>")
+_CITED_HEAD_RE = re.compile(r"(?:详图|图集|规范|规程|标准|规则|规定|\d{2}[A-Z]{1,3}\d{3}(?:-\d+)?)\s*$")
+_OPENING = {"(": ")", "（": "）"}
+_SENTENCE_MARK_RE = re.compile(r"[，,。;；:：]")
+_TITLE_TAIL_RE = re.compile(r"(?:图|表\s*[0-9A-Za-z一二三四五六七八九十]*|大样|详图|构造|示意)\s*$")
+_TITLE_MAX_CHARS = 40
+
+
+def _cited_spans(text: str) -> list[tuple[int, int]]:
+    """Book titles, and the bracket that follows a standard's or atlas's name."""
+
+    spans = [match.span() for match in _BOOK_TITLE_RE.finditer(text)]
+    for index, char in enumerate(text):
+        close = _OPENING.get(char)
+        if close is None or not _CITED_HEAD_RE.search(text[:index]):
+            continue
+        end = text.find(close, index + 1)
+        spans.append((index, len(text) if end < 0 else end + 1))
+    return spans
+
+
+def _only_cited(text: str, matched: str) -> bool:
+    places = [match.start() for match in re.finditer(re.escape(matched), text)]
+    spans = _cited_spans(text)
+    return bool(places) and all(
+        any(start <= place and place + len(matched) <= end for start, end in spans) for place in places
+    )
+
+
+def _title_segment(raw_text: str, located: str) -> bool:
+    """The piece of ``raw_text`` holding ``located`` reads as a drawing title: short, no sentence
+    punctuation, ending like ``…平面定位图`` / ``…大样``."""
+
+    for segment in raw_text.split("|"):
+        segment = segment.strip()
+        if located and located in segment:
+            return (
+                len(segment) <= _TITLE_MAX_CHARS
+                and not _SENTENCE_MARK_RE.search(segment)
+                and bool(_TITLE_TAIL_RE.search(segment))
+            )
+    return False
 
 
 def _candidate_stable_key(project_ref: str, candidate: Mapping[str, Any]) -> str:
