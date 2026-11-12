@@ -864,15 +864,15 @@ def _drawing_page(
         nothing = _KIND_NAMES[kind] if kind else "基础构件、柱下基础顶面、楼梯或后浇带"
         return wrap_empty(
             CAPABILITY_ID,
-            f"{label} 是基础平面，但没有读出基础构件。" if unread else f"{label} 上没有可读的{nothing}。",
+            f"{label} 是基础平面，但没有读出基础构件。" if unread else f"{label} 上没读出{nothing}。",
             {**data, "items": []}, warnings=unread, next_hints=None if kind or mark else _where_hints(ctx, scope, kind, mark),
             recovery_hint="基础在基础平面图，柱下基础顶面在柱底为基础顶面的柱平面图，楼梯在楼梯详图，后浇带在板/梁平面图：从 ui.catalog.sheets 挑图再调。",
         )
     what = _KIND_NAMES[kind] if kind else "、".join(_KIND_NAMES[each] for each in available)
-    parts = "，".join(f"{_KIND_NAMES[key]} {value}" for key, value in counts.items()) or "没有"
+    parts = "，".join(f"{_KIND_NAMES[key]} {value}" for key, value in counts.items()) or "没读出"
     summary = f"{label} {what}{('（' + mark + '）') if mark else ''}：{parts}"
     if kind and kind not in available:
-        notes.append(f"kind_not_on_drawing：{label} 上没有{_KIND_NAMES[kind]}（这张图能读：{'、'.join(data['kinds']) or '无'}）。")
+        notes.append(f"kind_not_on_drawing：{label} 上没读出{_KIND_NAMES[kind]}（这张图能读：{'、'.join(data['kinds']) or '无'}）；详图与说明里的文字用 ground.search_text 查。")
     return rt.paged(CAPABILITY_ID, summary, data, items, page=page, limit=limit, requested=requested, args=args,
                     warnings=notes)
 

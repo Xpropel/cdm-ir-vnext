@@ -220,9 +220,10 @@ def span_item(card: Mapping[str, Any], skeleton: Any) -> dict[str, Any]:
     if source.get("annotation_text"):
         item["annotation"] = str(source["annotation_text"]).split(" | ", 1)[0][:60]
     drawing = (source.get("drawing_ids") or [None])[0]
-    item["evidence"] = rt.evidence(
+    found = rt.evidence(
         drawing, cited.get("mark"), cited.get("span_section"), cited.get("section"), cited.get("edges"), cited.get("level"),
     )
+    item["evidence"] = [found] if found else None
     if plan.get("status") == "located":
         item["component_id"] = rt.scene_id("beam", card.get("component_id"))
     return rt.drop_empty(item)

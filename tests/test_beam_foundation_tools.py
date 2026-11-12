@@ -148,7 +148,7 @@ class BeamToolTests(unittest.TestCase):
         self.assertEqual(item["grid"], {"from": "main:6000/0", "to": "main:12000/0"})
         self.assertEqual(item["supports"], "柱—梁")
         self.assertEqual(item["annotation"], "KL1(3) 300x600")
-        self.assertEqual(item["evidence"], {"drawing_id": "D1", "handles": ["M1", "E1", "E2"]})
+        self.assertEqual(item["evidence"], [{"drawing_id": "D1", "handles": ["M1", "E1", "E2"]}])
         self.assertEqual(item["component_id"], component_id("beam", "beam:abc"))
 
     def test_an_unplaced_span_says_why_and_has_no_3d_id(self) -> None:
