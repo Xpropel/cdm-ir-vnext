@@ -8,11 +8,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from cdm_ir.capabilities import skeleton_tools as st
 from cdm_ir.capabilities.catalog import APPROVED_GROUND_WRITERS, CONSTITUTION_CAPABILITY_IDS
 from cdm_ir.capabilities.envelope import host_rendered_bytes
 from cdm_ir.capabilities.paging import INLINE_BUDGET
+from cdm_ir.disciplines.structure.extractors.readers import skeleton as sk
 from cdm_ir.disciplines.structure.extractors.readers.entities import clear_sheet_cache
 from cdm_ir.review.evidence_boxes import EvidenceResolver, drawing_catalog, resolve_drawing_id
 from cdm_ir.vnext.desktop_bridge.capabilities_dump import catalog_dump_rows
@@ -95,6 +97,66 @@ class OfflineTests(unittest.TestCase):
             self.assertEqual(run({"section": "levels"}, None)["error"]["code"], "precondition_missing")
 
 
+def zone(zone_id: str, bbox: tuple[float, float, float, float] | None, kind: str = "axis_rectangle") -> sk.Zone:
+    return sk.Zone(zone_id, sk.MAIN_FRAME, kind, None, None, bbox, (), ())
+
+
+def level(value: float, role: str, *zone_ids: str) -> sk.Level:
+    return sk.Level(f"lv:{value}", sk.MAIN_FRAME, (), value, None, sk.NATURE_STRUCTURAL, role, None, zone_ids, (),
+                    sk.LEVEL_STATED, zone_status=sk.ZONE_SEVERAL)
+
+
+class LocalStepsTests(unittest.TestCase):
+    """Part-grid levels: a level placed on a zone holds on every zone within it."""
+
+    WHOLE = zone("whole", (0, 0, 90000, 50000), kind="frame")
+    LEFT = zone("left", (0, 0, 9000, 50000))
+    RIGHT = zone("right", (81000, 0, 90000, 50000))
+    RIGHT_SOUTH = zone("right-south", (81000, 0, 90000, 8000))
+    RIGHT_NORTH = zone("right-north", (81000, 42000, 90000, 50000))
+    ROOF = level(22.5, sk.ROLE_ROOF, "whole")
+
+    def rows(self, zones: list[sk.Zone], levels: list[sk.Level]) -> dict[str, list[str]]:
+        words = SimpleNamespace(
+            skeleton=SimpleNamespace(zones=[self.WHOLE, *zones], levels=[self.ROOF, *levels]),
+            zones={item.zone_id: item.zone_id for item in [self.WHOLE, *zones]},
+            label=lambda item: st._Words.label(None, item),
+        )
+        chain = st._Chain(sk.MAIN_FRAME, "whole", (), (self.ROOF,))
+        return {row["where"]: row["heights"] for row in st._locals(words, chain)}
+
+    def test_a_zone_within_another_adds_no_steps_of_its_own(self) -> None:
+        zones = [self.LEFT, self.RIGHT, self.RIGHT_SOUTH, self.RIGHT_NORTH]
+        levels = [
+            level(26.2, sk.ROLE_ROOF, "left", "right"),
+            level(28.25, sk.ROLE_FLOOR, "right"),
+            level(31.6, sk.ROLE_ROOF, "right", "right-south", "right-north"),
+        ]
+        self.assertEqual(self.rows(zones, levels), {
+            "left": ["22.500→26.200：3.700"],
+            "right": ["22.500→26.200：3.700", "26.200→28.250：2.050", "28.250→31.600：3.350"],
+        })
+
+    def test_a_zone_within_another_steps_through_the_levels_of_both(self) -> None:
+        zones = [self.RIGHT, self.RIGHT_SOUTH, self.RIGHT_NORTH]
+        levels = [
+            level(26.2, sk.ROLE_ROOF, "right"),
+            level(31.6, sk.ROLE_ROOF, "right-south"),
+        ]
+        self.assertEqual(self.rows(zones, levels), {
+            "right": ["22.500→26.200：3.700"],
+            "right-south": ["22.500→26.200：3.700", "26.200→31.600：5.400"],
+        })
+
+    def test_an_unplaced_zone_lends_its_levels_to_no_other(self) -> None:
+        loose = zone("loose", None)
+        levels = [level(26.2, sk.ROLE_ROOF, "right"), level(40.0, sk.ROLE_ROOF, "loose")]
+        self.assertEqual(self.rows([self.RIGHT, loose], levels), {
+            "right": ["22.500→26.200：3.700"],
+            "loose": ["22.500→40.000：17.500"],
+        })
+
+
 @unittest.skipUnless((REAL_OUTPUTS / "presenter-view").is_dir(), "outputs/official-structure is not present")
 class OfficialSetTests(unittest.TestCase):
     @classmethod
@@ -121,7 +183,9 @@ class OfficialSetTests(unittest.TestCase):
         self.assertEqual(main["floors"], ["-0.050", "4.150", "7.750", "11.500", "15.250", "18.850"])
         self.assertIn("不是图纸写的层高", main["basis"])
         local = {row["where"]: row["levels"] for row in main["local"]}
+        self.assertEqual(sorted(local), ["1-2/A-G 局部", "9-10/A-G 局部"])
         self.assertEqual(local["9-10/A-G 局部"], ["26.200 楼电梯屋面（屋面）", "28.250（楼面）", "31.600 楼电梯屋面（屋面）"])
+        self.assertFalse(any("22.500→31.600" in line for line in data["digest"]))
         undetermined = {row["what"]: row["note"] for row in data["undetermined"]}
         self.assertIn("没有写哪些标高计为一层", undetermined["层数计数口径"])
         self.assertIn("层高只能由相邻标高之差推出", undetermined["层高"])

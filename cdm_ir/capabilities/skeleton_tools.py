@@ -515,20 +515,44 @@ def _steps(levels: Sequence[sk.Level]) -> list[str]:
     ]
 
 
+def _inside(inner: sk.Zone, outer: sk.Zone) -> bool:
+    """``inner`` lies within ``outer``; a zone lies within itself, an unplaced zone within no other."""
+
+    if inner.zone_id == outer.zone_id:
+        return True
+    if inner.bbox_mm is None or outer.bbox_mm is None:
+        return False
+    x0, y0, x1, y1 = inner.bbox_mm
+    return outer.contains(x0, y0) and outer.contains(x1, y1)
+
+
 def _locals(words: _Words, chain: _Chain) -> list[dict[str, Any]]:
-    """Floors and roofs that apply only to part of the grid, stepped from the whole-grid level below them."""
+    """Floors and roofs that apply only to part of the grid, stepped from the whole-grid level below them.
+
+    A level placed on a zone applies on every zone within it, so a zone's steps take those levels
+    too; a zone within a larger one gets no row of its own unless it adds a level."""
 
     skeleton = words.skeleton
+    zones = [zone for zone in skeleton.zones if zone.frame_id == chain.frame_id and zone.zone_id != chain.zone_id]
+    partial = [
+        level for level in skeleton.levels
+        if level.frame_id == chain.frame_id and _solid(level) and level.role in (sk.ROLE_FLOOR, sk.ROLE_ROOF)
+        and chain.zone_id not in level.zone_ids
+    ]
+    applying: dict[str, list[sk.Level]] = {}
+    for zone in zones:
+        around = {other.zone_id for other in zones if _inside(zone, other)}
+        applying[zone.zone_id] = sorted((level for level in partial if around.intersection(level.zone_ids)), key=_value)
     rows = []
-    for zone in skeleton.zones:
-        if zone.frame_id != chain.frame_id or zone.zone_id == chain.zone_id:
-            continue
-        own = sorted((
-            level for level in skeleton.levels
-            if level.frame_id == chain.frame_id and _solid(level) and level.role in (sk.ROLE_FLOOR, sk.ROLE_ROOF)
-            and zone.zone_id in level.zone_ids and chain.zone_id not in level.zone_ids
-        ), key=_value)
+    for zone in zones:
+        own = applying[zone.zone_id]
         if not own:
+            continue
+        if any(
+            other.zone_id != zone.zone_id and _inside(zone, other) and not _inside(other, zone)
+            and applying[other.zone_id] == own
+            for other in zones
+        ):
             continue
         below = [level for level in (*chain.floors, *chain.roofs) if _value(level) < _value(own[0]) - sk.LEVEL_TOL_M]
         base = max(below, key=_value) if below else None
