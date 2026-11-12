@@ -1719,11 +1719,12 @@ class RealColumnTests(unittest.TestCase):
                          [("5A9F0", "KZ-36", "LZ-36")])
 
     def test_gc5(self) -> None:
+        # stirrups are written %%132 (HRB400); presenter-view's content draws them as φ
         expected = [
-            ("4DDBC", "4DDBE", "基础顶面 - (-0.050)", "5AE17", "700x700", "16%%13925", "φ10@100"),
-            ("4DE05", "4DE07", "(-0.050) - 7.750", "58AEB", "700x700", "16%%13922", "φ10@100/200"),
-            ("4DE46", "4DE48", "7.750 - 22.450", "5AE19", "700x700", "16%%13920", "φ10@100"),
-            ("4DE87", "4DE89", "22.450-楼梯屋面", "58AED", "500x500", "12%%13918", "φ10@100/200"),
+            ("4DDBC", "4DDBE", "基础顶面 - (-0.050)", "5AE17", "700x700", "16%%13925", "%%13210@100"),
+            ("4DE05", "4DE07", "(-0.050) - 7.750", "58AEB", "700x700", "16%%13922", "%%13210@100/200"),
+            ("4DE46", "4DE48", "7.750 - 22.450", "5AE19", "700x700", "16%%13920", "%%13210@100"),
+            ("4DE87", "4DE89", "22.450-楼梯屋面", "58AED", "500x500", "12%%13918", "%%13210@100/200"),
         ]
         rows = sorted((row for row in self.rows if row.mark_key == "KZ1"), key=lambda row: row.detail.bbox[1])
         got = [
@@ -1731,6 +1732,7 @@ class RealColumnTests(unittest.TestCase):
             for r in rows
         ]
         self.assertEqual(got, expected)
+        self.assertEqual({(row.stirrup.grade_code, row.longitudinal.grade_code) for row in rows}, {(132, 139)})
         self.assertEqual(self.row("4DDBC").section.handle, "4DDC2")
         self.assertEqual(self.row("4DDBC").longitudinal.handle, "4DDC6")
         self.assertEqual(self.row("4DDBC").stirrup.handle, "4DDCA")

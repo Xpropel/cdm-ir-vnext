@@ -44,7 +44,8 @@ from cdm_ir.disciplines.structure.extractors.readers import (
     unit_factor,
 )
 from cdm_ir.disciplines.structure.extractors.readers import subviews as subviews_module
-from cdm_ir.disciplines.structure.extractors.readers.entities import SHEET_CACHE_LIMIT
+from cdm_ir.disciplines.structure.extractors.readers.column_plan import parse_bars, parse_stirrup
+from cdm_ir.disciplines.structure.extractors.readers.entities import SHEET_CACHE_LIMIT, grade_fields, grade_letters, rebar_grade
 from cdm_ir.disciplines.structure.extractors.readers.subviews import AXIS_LABEL_RE
 
 
@@ -310,6 +311,40 @@ class TextNormalisationTests(unittest.TestCase):
         norm = normalize_text("8%%13925")
         self.assertEqual(norm.value, "8%%13925")
         self.assertNotIn("HRB", norm.value)
+
+    def test_a_spec_is_read_from_the_written_grade_code_its_drawn_content_lost(self) -> None:
+        rows = Rows()
+        drawn = {}
+        for name, written, content in (
+            ("grade", "%%13218@100", "φ18@100"),
+            ("byte", "\x8325@150", "\x8325@150"),
+            ("unnamed", "4%%13922", "4%%13922"),
+            ("diameter", "%%C8@200", "φ8@200"),
+            ("plain", "φ10@200", "φ10@200"),
+        ):
+            drawn[name] = rows.text(written, 100, 100 + 10 * len(drawn), 3)
+            rows.rows[-1]["text"]["content"] = content
+        sheet = synthetic_sheet(rows.rows, "GRADE1")
+        read = {name: sheet.entity(handle).text for name, handle in drawn.items()}
+        self.assertEqual((read["grade"].raw, read["grade"].value, read["grade"].written), ("φ18@100", "φ18@100", "%%13218@100"))
+        self.assertEqual(read["grade"].spec, ("%%13218@100", "%%13218@100"))
+        self.assertEqual(read["byte"].spec, ("\x8325@150", "%%13125@150"))
+        self.assertEqual(read["unnamed"].spec, ("4%%13922", "4%%13922"))
+        self.assertEqual([read[name].written for name in ("byte", "unnamed", "diameter", "plain")], [None] * 4)
+        self.assertEqual(read["diameter"].spec, ("φ8@200", "φ8@200"))
+        stirrup = parse_stirrup(*read["grade"].spec, drawn["grade"])
+        self.assertEqual((stirrup.grade_code, stirrup.as_dict()["grade"], stirrup.as_dict()["grade_status"]), (132, "HRB400", "named"))
+        bars = parse_bars(*read["unnamed"].spec, drawn["unnamed"])
+        self.assertEqual((bars.grade_code, bars.as_dict()["grade"], bars.as_dict()["grade_status"]), (139, None, "unknown"))
+
+    def test_grade_names_only_for_the_four_drawn_grades(self) -> None:
+        self.assertEqual([rebar_grade(code) for code in (130, 131, 132, 133)], ["HPB300", "HRB335", "HRB400", "HRB500"])
+        self.assertEqual([rebar_grade(code) for code in (134, 139, None)], [None, None, None])
+        self.assertEqual(grade_fields(133), {"grade": "HRB500", "grade_status": "named"})
+        self.assertEqual(grade_fields(139), {"grade": None, "grade_status": "unknown"})
+        self.assertEqual(grade_fields(None), {"grade": None, "grade_status": None})
+        self.assertEqual(grade_letters("%%13218@100"), "C18@100")
+        self.assertEqual(grade_letters("2%%1304+4%%13922"), "2A4+4%%13922")
 
     def test_other_percent_codes(self) -> None:
         self.assertEqual(normalize_text("%%c10@100").value, "Φ10@100")

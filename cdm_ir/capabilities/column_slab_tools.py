@@ -54,7 +54,7 @@ from cdm_ir.disciplines.structure.extractors.readers.column_schedule import (
     schedule_counts,
 )
 from cdm_ir.disciplines.structure.extractors.readers.cross_sheet_rules import resolve_gaps
-from cdm_ir.disciplines.structure.extractors.readers.entities import layer_role_source
+from cdm_ir.disciplines.structure.extractors.readers.entities import grade_fields, grade_letters, layer_role_source
 from cdm_ir.disciplines.structure.extractors.readers.evidence_index import build_project_evidence
 from cdm_ir.disciplines.structure.extractors.readers.gaps import (
     GAP_VALUE_CONFLICT,
@@ -2400,9 +2400,16 @@ def _panel_quantity(value: Any) -> dict[str, Any]:
     }
 
 
+def _rebar_spec_text(raw: str) -> dict[str, Any]:
+    """A rebar text as written (glyph codes kept), its grade letters (``C18@100``) and its grade."""
+
+    code = next((int(found) for found in re.findall(r"%%(13\d)", raw or "")), None)
+    return {"raw": raw, "text": grade_letters(raw), **grade_fields(code)}
+
+
 def _rebar_item(item: Any) -> dict[str, Any]:
     return {
-        "raw": item.raw,
+        **_rebar_spec_text(item.raw),
         "text_handle": item.text_handle,
         "bar_handle": item.bar_handle,
         "direction": item.direction,
@@ -2586,7 +2593,9 @@ def _slab_instance_value(slab: Any, survey: _Survey) -> dict[str, Any]:
         "occurrences": [_occurrence(item, survey) for item in slab.occurrences],
         "size_mm": _pair(slab.size_mm),
         "grid": _extent(slab.grid),
-        "rebar_texts": [{"drawing_id": item.drawing_id, "handle": item.handle, "raw": item.raw} for item in slab.rebar_texts],
+        "rebar_texts": [
+            {"drawing_id": item.drawing_id, "handle": item.handle, **_rebar_spec_text(item.value)} for item in slab.rebar_texts
+        ],
         "rebar_labels": [{"drawing_id": item.drawing_id, "handle": item.handle, "raw": item.raw} for item in slab.rebar_labels],
         "conflicts": [
             {"quantity": name, "values": [_statement(item) for item in getattr(slab, attribute).conflicts]}

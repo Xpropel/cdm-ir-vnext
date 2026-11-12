@@ -477,7 +477,7 @@ def bind_rebar(view: SubView, faces: SlabFaces | None = None, *, unit: UnitFacto
         family = TEXT_ROLES.get(entity.role or "")
         if family is None:
             continue
-        value = entity.text.value.replace("\n", "").strip()
+        value = entity.text.spec[1].replace("\n", "").strip()
         category = _category(entity, value)
         center = entity.text.center
         legend = (range_box is not None and not point_in_box(center, range_box)) or any(

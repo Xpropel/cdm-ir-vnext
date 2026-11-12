@@ -3163,12 +3163,14 @@ class RealProjectTests(unittest.TestCase):
                 value["section"], value["longitudinal"]["raw"], value["stirrup"]["raw"],
             ))
         self.assertEqual(got, [
-            ("4DDBC", "4DDBE", "基础顶面 - (-0.050)", "5AE17", "700x700", "16%%13925", "φ10@100"),
-            ("4DE05", "4DE07", "(-0.050) - 7.750", "58AEB", "700x700", "16%%13922", "φ10@100/200"),
-            ("4DE46", "4DE48", "7.750 - 22.450", "5AE19", "700x700", "16%%13920", "φ10@100"),
-            ("4DE87", "4DE89", "22.450-楼梯屋面", "58AED", "500x500", "12%%13918", "φ10@100/200"),
+            ("4DDBC", "4DDBE", "基础顶面 - (-0.050)", "5AE17", "700x700", "16%%13925", "%%13210@100"),
+            ("4DE05", "4DE07", "(-0.050) - 7.750", "58AEB", "700x700", "16%%13922", "%%13210@100/200"),
+            ("4DE46", "4DE48", "7.750 - 22.450", "5AE19", "700x700", "16%%13920", "%%13210@100"),
+            ("4DE87", "4DE89", "22.450-楼梯屋面", "58AED", "500x500", "12%%13918", "%%13210@100/200"),
         ])
         first = self.value(cards[0]["fact_ref"])
+        self.assertEqual((first["stirrup"]["grade"], first["stirrup"]["grade_status"]), ("HRB400", "named"))
+        self.assertEqual((first["longitudinal"]["grade"], first["longitudinal"]["grade_status"]), (None, "unknown"))
         self.assertEqual((first["longitudinal"]["handle"], first["stirrup"]["handle"]), ("4DDC6", "4DDCA"))
         self.assertIn("4DDC2", first["handles"])
 

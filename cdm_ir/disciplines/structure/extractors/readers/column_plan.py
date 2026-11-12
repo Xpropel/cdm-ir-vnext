@@ -78,7 +78,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .entities import Box, Entity, GridIndex, Point, box_center, box_gap, box_union, pad_box
+from .entities import Box, Entity, GridIndex, Point, box_center, box_gap, box_union, grade_fields, pad_box
 from .levels import LevelEnd, LevelRange, level_name_key
 from .marks import parse_mark
 from .scale import UnitFactor, project_unit_factor, unit_factor
@@ -728,9 +728,11 @@ class RebarSpec:
         return {
             "state": self.state, "raw": self.raw, "value": self.value, "handle": self.handle,
             "count": self.count, "grade_token": self.grade_token, "grade_code": self.grade_code,
+            **grade_fields(self.grade_code),
             "diameter_mm": self.diameter_mm,
             "parts": [
-                {"count": p.count, "grade_token": p.grade_token, "grade_code": p.grade_code, "diameter_mm": p.diameter_mm}
+                {"count": p.count, "grade_token": p.grade_token, "grade_code": p.grade_code, **grade_fields(p.grade_code),
+                 "diameter_mm": p.diameter_mm}
                 for p in self.parts
             ],
             "position": self.position, "candidates": list(self.candidates), "issues": list(self.issues),
@@ -765,7 +767,8 @@ class StirrupSpec:
     def as_dict(self) -> dict[str, Any]:
         return {
             "state": self.state, "raw": self.raw, "value": self.value, "handle": self.handle,
-            "grade_token": self.grade_token, "grade_code": self.grade_code, "diameter_mm": self.diameter_mm,
+            "grade_token": self.grade_token, "grade_code": self.grade_code, **grade_fields(self.grade_code),
+            "diameter_mm": self.diameter_mm,
             "spacing_dense_mm": self.spacing_dense_mm, "spacing_mm": self.spacing_mm, "legs": self.legs,
             "candidates": list(self.candidates), "issues": list(self.issues),
         }
@@ -1545,7 +1548,7 @@ def _labels(view: SubView) -> tuple[list[MarkLabel], list[str]]:
         block = box_union([info.box, *(item.text.box for _, item in stack)]) or info.box
         parsed: dict[str, Any] = {}
         for kind, item in stack:
-            raw, value, handle = item.text.raw, item.text.value, item.handle
+            (raw, value), handle = item.text.spec, item.handle
             if kind == "section":
                 parsed["section"] = parse_section(raw, value, handle)
             elif kind == "longitudinal":
@@ -2035,7 +2038,7 @@ def _side_bars(view: SubView, outline: Outline, height: float) -> tuple[RebarSpe
             continue
         cx, cy = box_center(box)
         beside = cy >= outline.bbox[1] and cy <= outline.bbox[3]
-        found.append(parse_bars(entity.text.raw, entity.text.value, entity.handle,
+        found.append(parse_bars(*entity.text.spec, entity.handle,
                                 position="h_side" if beside else "b_side"))
     return tuple(sorted(found, key=lambda bar: _hex(bar.handle or "0")))
 

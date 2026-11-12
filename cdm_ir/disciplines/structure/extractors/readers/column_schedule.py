@@ -75,7 +75,7 @@ from .column_plan import (
     relate_ends,
     top_level_texts,
 )
-from .entities import Box, Entity, GridIndex
+from .entities import Box, Entity, GridIndex, grade_fields
 from .levels import LevelEnd, LevelRange, level_name_key, parse_level_range
 from .marks import parse_mark
 from .scale import UnitFactor, detail_unit_factor
@@ -152,9 +152,11 @@ class DetailCheck:
 def _bars_dict(spec: RebarSpec) -> dict[str, Any]:
     return {
         "raw": spec.raw, "count": spec.count, "bar_code": spec.grade_code, "grade_token": spec.grade_token,
+        **grade_fields(spec.grade_code),
         "diameter_mm": spec.diameter_mm, "handle": spec.handle, "state": spec.state,
         "parts": [
-            {"count": p.count, "bar_code": p.grade_code, "grade_token": p.grade_token, "diameter_mm": p.diameter_mm}
+            {"count": p.count, "bar_code": p.grade_code, "grade_token": p.grade_token, **grade_fields(p.grade_code),
+             "diameter_mm": p.diameter_mm}
             for p in spec.parts
         ],
         "issues": list(spec.issues),
@@ -268,6 +270,7 @@ class ScheduleRow:
                 "raw": self.stirrup.raw, "diameter_mm": self.stirrup.diameter_mm,
                 "spacing_dense_mm": self.stirrup.spacing_dense_mm, "spacing_mm": self.stirrup.spacing_mm,
                 "bar_code": self.stirrup.grade_code, "grade_token": self.stirrup.grade_token,
+                **grade_fields(self.stirrup.grade_code),
                 "legs": self.stirrup.legs, "handle": self.stirrup.handle, "state": self.stirrup.state,
                 "issues": list(self.stirrup.issues),
             },
@@ -472,13 +475,13 @@ def _section_spec(entity: Entity | None, candidates: tuple[str, ...]) -> Section
 
 def _bars_spec(entity: Entity | None, candidates: tuple[str, ...]) -> RebarSpec:
     if entity is not None:
-        return parse_bars(entity.text.raw, entity.text.value, entity.handle)
+        return parse_bars(*entity.text.spec, entity.handle)
     return RebarSpec(state="ambiguous" if candidates else "missing", candidates=candidates)
 
 
 def _stirrup_spec(entity: Entity | None, candidates: tuple[str, ...]) -> StirrupSpec:
     if entity is not None:
-        return parse_stirrup(entity.text.raw, entity.text.value, entity.handle)
+        return parse_stirrup(*entity.text.spec, entity.handle)
     return StirrupSpec(state="ambiguous" if candidates else "missing", candidates=candidates)
 
 
@@ -491,7 +494,7 @@ def _side_bars(cell_texts: Sequence[Entity], detail: Outline | None) -> tuple[Re
         if detail is not None:
             cy = entity.text.center[1]
             position = "h_side" if detail.bbox[1] <= cy <= detail.bbox[3] else "b_side"
-        bars.append(parse_bars(entity.text.raw, entity.text.value, entity.handle, position=position))
+        bars.append(parse_bars(*entity.text.spec, entity.handle, position=position))
     return tuple(sorted(bars, key=lambda bar: (bar.position or "", bar.handle or "")))
 
 

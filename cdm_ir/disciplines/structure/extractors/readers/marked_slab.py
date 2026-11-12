@@ -824,7 +824,7 @@ def _rebar_texts(
         for entity in sheet.texts():
             if not point_in_box(entity.text.center, occurrence.bbox) or not point_in_polygon(entity.text.center, occurrence.outline):
                 continue
-            value = entity.text.value.replace("\n", "").replace(" ", "")
+            value = entity.text.spec[1].replace("\n", "").replace(" ", "")
             record = RawText(drawing_id=sheet.drawing_id, handle=owner_handle(entity), raw=entity.text.raw, value=value,
                              layer=entity.layer, role=entity.role, bbox=entity.bbox)
             if REBAR_SPEC_RE.match(value):
