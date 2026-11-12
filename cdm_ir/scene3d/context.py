@@ -88,7 +88,8 @@ class AliasBinding:
 
     def to_dict(self) -> dict[str, Any]:
         return {"unit": self.unit, "name": self.name, "value_m": self.value_m, "level_id": self.level_id, "frame_id": self.frame_id,
-                "scope": self.scope, "box_mm": list(self.box_mm) if self.box_mm else None, "drawing_id": self.drawing_id,
+                "scope": self.scope, "box_mm": [side if math.isfinite(side) else None for side in self.box_mm] if self.box_mm else None,
+                "drawing_id": self.drawing_id,
                 "view_key": self.view_key, "elevation_kind": self.elevation_kind, "assist_ref": self.assist_ref,
                 "evidence": list(self.evidence), "mark_key": self.mark_key}
 

@@ -4,6 +4,8 @@ sub-models (a frame no drawing places in the main one) drawn beside the building
 
 from __future__ import annotations
 
+import json
+import math
 import sys
 import types
 import unittest
@@ -19,6 +21,7 @@ from cdm_ir.scene3d.context import (
     DETACHED_GAP_MM,
     DETACHED_NOTE,
     LEVEL_ALIAS_TASK,
+    AliasBinding,
     AssemblyContext,
     VerticalSystem,
     alias_bindings,
@@ -324,6 +327,12 @@ class AliasTest(unittest.TestCase):
         self.assertEqual(inside.evidence[:2], ("level_alias:assist:alias@1", "cad:D6:T9"))
         self.assertFalse(vertical.view_end("D6", "primary", "at", (9000.0, 3000.0)).resolved)
         self.assertFalse(vertical.view_end("D6", "primary", "at").resolved)
+
+    def test_axis_range_box_is_written_with_open_sides_as_null(self) -> None:
+        binding = AliasBinding("schedule_row", "楼梯屋面", "楼梯屋面", 26.2, "lv:main:26.200", "main", (0.0, -math.inf, 8320.0, math.inf),
+                               "1-2", "S1", "primary", "architectural", "assist:alias@3", ("cad:S1:R1",))
+        self.assertTrue(binding.holds_at(4000.0, 90000.0))
+        self.assertEqual(json.loads(json.dumps(binding.to_dict(), allow_nan=False))["box_mm"], [0.0, None, 8320.0, None])
 
     def test_conflicting_bindings_leave_the_end_open(self) -> None:
         skeleton = synthetic_skeleton()
