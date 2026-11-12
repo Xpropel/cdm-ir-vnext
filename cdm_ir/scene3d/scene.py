@@ -6,7 +6,9 @@ Geometry is in metres of the unified frame (frame mm / 1000):
 
 - ``point`` plans: ``point_profile_extrusion`` for an axis-aligned rectangle, else
   ``polygon_extrusion`` of the drawn outline;
-- ``axis`` plans: ``wall_axis_extrusion`` (axis + ``thickness_m``);
+- ``axis`` plans: ``wall_axis_extrusion`` (axis + ``thickness_m``); a stair flight (a sloped slab)
+  is drawn as steps, ``opening_assembly`` with one part per tread (``_flight_steps``), keeping the
+  axis and ``thickness_m`` and adding ``stair_flight`` (the two end levels and points);
 - ``polygon`` plans: ``slab_extrusion`` (slabs) / ``polygon_extrusion`` (others).
 
 ``solid_type`` per family (``SOLID_TYPES``) picks the viewer layer; ``display`` carries the card:
@@ -114,6 +116,9 @@ def geometry(card: InstanceCard, display_offset_mm: Sequence[float] | None = Non
         base.update({"plan_source": "frame_mm/1000+display_offset", "display_offset_m": [round(dx / 1000.0, 4), round(dy / 1000.0, 4)],
                      "placement": "unlocated"})
     if plan.kind == "axis":
+        steps = _flight_steps(card, m)
+        if steps is not None:
+            return {**base, **steps}
         return {**base, "kind": "wall_axis_extrusion", "axis": {"start": m(plan.start_mm), "end": m(plan.end_mm)},
                 "thickness_m": round((plan.width_mm or 0.0) / 1000.0, 4)}
     if plan.kind == "polygon":
@@ -126,6 +131,37 @@ def geometry(card: InstanceCard, display_offset_mm: Sequence[float] | None = Non
         return {**base, "kind": "point_profile_extrusion", "origin": m(((x0 + x1) / 2, (y0 + y1) / 2)),
                 "profile": {"shape": "rectangle", "width_m": round((x1 - x0) / 1000.0, 4), "depth_m": round((y1 - y0) / 1000.0, 4)}}
     return {**base, "kind": "polygon_extrusion", "points": [m(point) for point in ring]}
+
+
+def _flight_steps(card: InstanceCard, m: Any) -> dict[str, Any] | None:
+    """A stair flight (a sloped slab: axis from its low end to its high end, the card's bottom and
+    top are the two end levels) as one block per tread: tread ``k`` (from 0) spans ``[k, k + 1] /
+    treads`` of the axis, the flight's width across, and reaches from ``k - 1`` risers (not below the
+    low level) to ``k + 1`` risers above the low level — a stepped band along the slope, one riser
+    deep under each tread (the waist is not drawn). These are the scene's ``opening_assembly``
+    parts, each with its own height range."""
+
+    plan, z = card.plan, card.z_range
+    section = card.params.get("section_mm") if isinstance(card.params.get("section_mm"), Mapping) else {}
+    treads = section.get("treads")
+    if card.family != "stair" or str(card.params.get("part") or "") != "flight" or z is None \
+            or not isinstance(treads, int) or treads < 1 or not plan.width_mm:
+        return None
+    risers = section.get("risers") if isinstance(section.get("risers"), int) and section["risers"] >= treads else treads + 1
+    (x0, y0), (x1, y1) = plan.start_mm, plan.end_mm
+    rise = (z[1] - z[0]) / risers
+    width = round(float(plan.width_mm) / 1000.0, 4)
+    parts = []
+    for k in range(treads):
+        a = (x0 + (x1 - x0) * k / treads, y0 + (y1 - y0) * k / treads)
+        b = (x0 + (x1 - x0) * (k + 1) / treads, y0 + (y1 - y0) * (k + 1) / treads)
+        parts.append({"role": "stair_step", "length_unit": "m", "axis": {"start": m(a), "end": m(b)}, "depth_m": width,
+                      "z_bottom_m": round(z[0] + max(0, k - 1) * rise, 4), "z_top_m": round(z[0] + (k + 1) * rise, 4)})
+    return {"kind": "opening_assembly", "axis": {"start": m(plan.start_mm), "end": m(plan.end_mm)}, "thickness_m": width,
+            "representations": parts,
+            "stair_flight": {"approximation": "steps", "treads": treads, "risers": risers, "rise_m": round(rise, 4),
+                             "low_end": m(plan.start_mm), "high_end": m(plan.end_mm), "low_m": round(z[0], 4), "high_m": round(z[1], 4),
+                             "note": "斜板按踏步分段近似：每级一块，踏面在该级标高，块底低两级踢面（梯板腰厚图上未写，不画）"}}
 
 
 def display(card: InstanceCard, assembly: Assembly, formal_numbers: Mapping[str, str]) -> dict[str, Any]:

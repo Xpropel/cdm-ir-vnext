@@ -20,11 +20,13 @@ Junction rules v2 (work package E), on the cards of one frame at a time (a detac
 never joins the main building):
 
 5. Column bottoms: a column stands on the column below it (same place — the centre of one inside
-   the other's footprint — and the lower top equal to this bottom within ``ELEVATION_TOL_M``), else
-   on a raft (footprint inside the raft; an unresolved ``基础顶面`` bottom takes the raft top as for
-   walls), else on the foundation top under it (``foundation_top``, work package C), else on a wall
-   or beam whose top equals the bottom. ``supported_by`` names the support; otherwise the record
-   says why (``foundation_pending`` when the foundation top is C's to give).
+   the other's footprint — and the lower top equal to this bottom within ``ELEVATION_TOL_M``); an
+   unresolved ``基础顶面`` bottom takes the top of the foundation member it stands on
+   (``foundation_top``: the highest of the footings, foundation beams and rafts under its centre,
+   so a column on a foundation beam inside a raft stands on the beam), else the top of the raft its
+   footprint lies in; a resolved bottom stands on a raft whose top it equals, else on a footing,
+   foundation beam, wall or beam whose top equals it. ``supported_by`` names the support; otherwise
+   the record says why (``foundation_pending`` when no foundation top is known under it).
 6. Column continuity and tops: the column above a column (same place, bottom = this top) takes it
    as ``supported_by`` (a section change is noted); a gap or overlap between the two is reported.
    Every column top must carry a beam or slab whose top is within ``JUNCTION_TOL_MM`` of it.
@@ -40,10 +42,29 @@ never joins the main building):
 9. Slab edges: every edge of a slab (``>= 300 mm``) needs a beam or wall under it (edge midpoint
    within half the member width plus the tolerance of its axis, member top = slab top within the
    tolerance); ``supported_by`` names them, unsupported edges are reported.
-10. Support chain: from rafts, footings, sumps and foundation beams upward — a column through its
-    support, a wall or wall column through its base or wall, a beam when every supported end is
-    carried, a slab when half its checked edges are — the rest is ``floating``. Same-family pieces
-    overlapping by more than a quarter of the smaller footprint and in height are reported.
+10. Support chain: from rafts and footings upward — a sump through the raft it is part of, a
+    foundation beam through the raft hosting it (or a carried end), a column through its support,
+    a wall or wall column through its base or wall, a beam when every supported end is carried, a
+    slab when half its checked edges are, a stair flight through a carried landing or floor at
+    either end, a landing through a carried flight landing on it or a floor beside it, a post-pour
+    strip through its slabs — the rest is ``floating``. Same-family pieces overlapping by more than a
+    quarter of the smaller footprint and in height are reported (a post-pour strip is no slab, a
+    stair flight no landing).
+
+Junction rules for the foundation and detail members (work package F1):
+
+11. A sump is ``part_of`` the raft it lies in (the one its reader names, else the one containing
+    its footprint): inside the raft's outline within the tolerance, its rim at the raft top. A
+    foundation beam is ``hosted_by`` the raft it lies in: inside the outline, its bottom within the
+    raft's thickness. Off the raft or off those levels is reported.
+12. Stair flights: each end of a flight (the low end at its bottom level, the high end at its top
+    level; the end edge across the flight's drawn width) must land on a landing or a floor (slab or
+    raft) whose top equals that level within ``ELEVATION_TOL_M`` and whose outline the edge
+    reaches within ``JUNCTION_TOL_MM``; ``supported_by`` names them, a mismatch is reported with the
+    nearest candidate's level and plan gap. A landing beside a slab or beam at its own top (within
+    the tolerance) is ``supported_by`` it.
+13. A post-pour strip is ``part_of`` the slabs of its floor it lies in (top equal within
+    ``ELEVATION_TOL_M``, outlines overlapping); a strip in no slab is reported.
 """
 
 from __future__ import annotations
@@ -64,8 +85,11 @@ NEAREST_MM = 2000.0
 OVERLAP_SHARE = 0.25
 CELL_MM = 4000.0
 BEARING = ("column", "wall_column", "wall", "beam", "foundation_beam")
-ROOTS = ("raft", "footing", "sump", "foundation_beam")
+ROOTS = ("raft", "footing")
+STAIR_FLOORS = ("slab", "raft")
 FoundationTop = Callable[[float, float], "Mapping[str, Any] | None"]
+_FOUNDATION_LABELS = {"footing": "独立基础", "foundation_beam": "基础梁", "raft": "筏板"}
+_POSITION_LABELS = {"point_on_slope": "的坡面上（不在顶台内）", "point_on_edge_tolerance": "的边缘容差内"}
 
 Point = tuple[float, float]
 
@@ -126,6 +150,9 @@ def _frame_rules(cards: list[InstanceCard], vertical: Any, foundation_top: Found
     if version < 2:
         return records
     records.extend(_column_bottoms(cards, rafts, vertical, foundation_top))
+    records.extend(_in_raft(cards, rafts))
+    records.extend(_stairs(cards))
+    records.extend(_strips(cards))
     items = [_item(card) for card in cards]
     index = _Index(item for item in items if item.z is not None)
     by_id = {item.card.component_id: item for item in items}
@@ -266,9 +293,9 @@ def _column_bottoms(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard]
 
     out: list[dict[str, Any]] = []
     columns = [card for card in cards if card.family == "column"]
-    bearers = [card for card in cards if card.family in ("wall", "wall_column", "beam", "column", "foundation_beam")]
+    bearers = [card for card in cards if card.family in ("wall", "wall_column", "beam", "column", "foundation_beam", "footing")]
     reader = {str(card.params.get("reader_id")): card.component_id for card in cards if card.params.get("reader_id")}
-    known = {card.component_id for card in cards}
+    known = {card.component_id: card for card in cards}
     for column in columns:
         ring = column.plan.footprint()
         bottom = column.bottom
@@ -280,8 +307,29 @@ def _column_bottoms(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard]
                 column.relate("supported_by", lower.component_id)
                 out.append(_record("column_continuity", column, lower.component_id, True, _section_change(lower, column)))
                 continue
-        raft = next((item for item in rafts if _inside(ring, item.plan.footprint(), JUNCTION_TOL_MM)), None)
         foundation = not bottom.resolved and vertical.is_foundation(bottom)
+        found = foundation_top(*column.plan.point_mm) if foundation and foundation_top is not None and column.plan.point_mm else None
+        value = (found or {}).get("value_m")
+        if found and found.get("status") == "resolved" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            raw = str(found.get("component_id") or "")
+            target = raw if raw in known else reader.get(raw)
+            family = known[target].family if target else str(found.get("family") or "foundation")
+            if column.top.resolved and column.top.value_m <= float(value) + LEVEL_TOL_M:
+                column.add_issue("top_below_foundation_top", f"顶 {column.top.value_m} 不高于基础顶面 {float(value):+.3f}")
+                out.append(_record("column_bottom_on_support", column, target, False, "顶不高于基础顶面", support=family))
+                continue
+            symbol = symbol_ref(target, "top") if target else symbol_elevation(float(value))
+            basis = "junction_on_foundation_top" + (f":{found['basis']}" if found.get("basis") else "")
+            column.bottom = VerticalEnd(symbol, END_RESOLVED, round(float(value), 4), basis=basis, level_id=bottom.level_id,
+                                        evidence=(f"was:{bottom.symbol}", *(str(item) for item in found.get("evidence") or ())))
+            if target:
+                column.relate("supported_by", target)
+            label = _FOUNDATION_LABELS.get(family, family)
+            for note in found.get("issues") or ():
+                column.add_issue("foundation_top_position", f"柱心在{label}{_POSITION_LABELS.get(str(note), str(note))}")
+            out.append(_record("column_bottom_on_support", column, target, True, f"柱底 = {label}顶 {float(value):+.3f}", support=family))
+            continue
+        raft = next((item for item in rafts if _inside(ring, item.plan.footprint(), JUNCTION_TOL_MM)), None)
         if raft is not None and (foundation or (bottom.resolved and abs(bottom.value_m - raft.top.value_m) <= ELEVATION_TOL_M)):
             raft_top = raft.top.value_m
             if foundation:
@@ -295,21 +343,8 @@ def _column_bottoms(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard]
             out.append(_record("column_bottom_on_support", column, raft.component_id, True, f"柱底 = 筏板顶 {raft_top}", support="raft"))
             continue
         if foundation:
-            found = foundation_top(*column.plan.point_mm) if foundation_top is not None and column.plan.point_mm else None
-            value = (found or {}).get("value_m")
-            if found and found.get("status") == "resolved" and isinstance(value, (int, float)) and not isinstance(value, bool):
-                raw = str(found.get("component_id") or "")
-                target = raw if raw in known else reader.get(raw)
-                symbol = symbol_ref(target, "top") if target else symbol_elevation(float(value))
-                basis = "junction_on_foundation_top" + (f":{found['basis']}" if found.get("basis") else "")
-                column.bottom = VerticalEnd(symbol, END_RESOLVED, round(float(value), 4), basis=basis, level_id=bottom.level_id,
-                                            evidence=(f"was:{bottom.symbol}", *(str(item) for item in found.get("evidence") or ())))
-                if target:
-                    column.relate("supported_by", target)
-                out.append(_record("column_bottom_on_support", column, target, True, f"柱底 = 基础顶面 {float(value):+.3f}", support="foundation"))
-                continue
-            column.add_issue("foundation_top_pending", f"柱底 {bottom.symbol} 待基础顶面（独立基础，C 包）给出")
-            out.append(_record("column_bottom_on_support", column, None, False, "基础顶面待 C 包", support="foundation_pending"))
+            column.add_issue("foundation_top_pending", f"柱底 {bottom.symbol} 下没有读到基础（独立基础、基础梁、筏板）")
+            out.append(_record("column_bottom_on_support", column, None, False, "柱下没有读到基础", support="foundation_pending"))
             continue
         if not bottom.resolved:
             out.append(_record("column_bottom_on_support", column, None, False, f"柱底 {bottom.symbol} 未解"))
@@ -357,6 +392,133 @@ def _section_change(lower: InstanceCard, upper: InstanceCard) -> str:
     if abs(a[0] - b[0]) <= 10 and abs(a[1] - b[1]) <= 10:
         return "上下柱对接"
     return f"上下柱对接，截面 {a[0]}×{a[1]} → {b[0]}×{b[1]}"
+
+
+# ---------------------------------------------------------------------------- foundation and detail members
+
+
+def _in_raft(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard]) -> list[dict[str, Any]]:
+    """Rule 11: sumps ``part_of`` and foundation beams ``hosted_by`` the raft they lie in."""
+
+    out = []
+    for card in cards:
+        if card.family not in ("sump", "foundation_beam"):
+            continue
+        relation, rule = ("part_of", "sump_in_raft") if card.family == "sump" else ("hosted_by", "foundation_beam_in_raft")
+        ring = card.plan.footprint()
+        named = set(card.relations.get(relation, ()))
+        raft = next((item for item in rafts if item.component_id in named), None) \
+            or next((item for item in rafts if _inside(ring, item.plan.footprint(), JUNCTION_TOL_MM)), None)
+        if raft is None:
+            card.add_issue(f"{card.family}_off_raft", "不在任何筏板内")
+            out.append(_record(rule, card, None, False, "不在任何筏板内"))
+            continue
+        card.relate(relation, raft.component_id)
+        problems = []
+        if not _inside(ring, raft.plan.footprint(), JUNCTION_TOL_MM):
+            problems.append("平面出了筏板外轮廓")
+        raft_z, z = raft.z_range, card.z_range
+        if card.family == "sump" and card.top.resolved and abs(card.top.value_m - raft.top.value_m) > ELEVATION_TOL_M:
+            problems.append(f"坑口 {card.top.value_m:+.3f} ≠ 筏板顶 {raft.top.value_m:+.3f}")
+        if card.family == "foundation_beam" and z is not None and raft_z is not None \
+                and not raft_z[0] - ELEVATION_TOL_M <= z[0] <= raft_z[1] + ELEVATION_TOL_M:
+            problems.append(f"梁底 {z[0]:+.3f} 不在筏板厚度 {raft_z[0]:+.3f}~{raft_z[1]:+.3f} 内")
+        for problem in problems:
+            card.add_issue(f"{card.family}_vs_raft", problem)
+        out.append(_record(rule, card, raft.component_id, not problems, "；".join(problems) or f"在筏板 {raft.mark or ''} 内".strip()))
+    return out
+
+
+def _part(card: InstanceCard) -> str:
+    return str(card.params.get("part") or "")
+
+
+def _stairs(cards: Sequence[InstanceCard]) -> list[dict[str, Any]]:
+    """Rule 12: flight ends on landings or floors; landings beside a floor."""
+
+    out = []
+    landings = [card for card in cards if card.family == "stair" and _part(card) == "landing" and card.top.resolved]
+    floors = [card for card in cards if card.family in STAIR_FLOORS and card.top.resolved]
+    carriers = [card for card in cards if card.family in ("slab", "beam") and card.top.resolved]
+    for landing in landings:
+        ring = landing.plan.footprint()
+        for host in carriers:
+            if abs(host.top.value_m - landing.top.value_m) <= ELEVATION_TOL_M and _near_box(ring, host.plan.footprint(), JUNCTION_TOL_MM) \
+                    and _touch(ring, host.plan.footprint(), JUNCTION_TOL_MM):
+                landing.relate("supported_by", host.component_id)
+    for flight in cards:
+        if flight.family != "stair" or _part(flight) != "flight" or flight.plan.kind != "axis":
+            continue
+        if not (flight.bottom.resolved and flight.top.resolved):
+            flight.add_issue("stair_flight_levels_unresolved", "梯段两端标高未解")
+            out.append(_record("stair_flight_end", flight, None, False, "梯段两端标高未解"))
+            continue
+        for which, edge, level in (("low", _end_edge(flight, "start"), flight.bottom.value_m), ("high", _end_edge(flight, "end"), flight.top.value_m)):
+            near = [card for card in (*landings, *floors) if card is not flight and _near_box(edge, card.plan.footprint(), NEAREST_MM)]
+            hosts = [card for card in near if abs(card.top.value_m - level) <= ELEVATION_TOL_M and _touch(edge, card.plan.footprint(), JUNCTION_TOL_MM)]
+            word = "低端" if which == "low" else "高端"
+            if hosts:
+                hosts.sort(key=lambda card: (card.family != "stair", card.component_id))
+                for host in hosts:
+                    flight.relate("supported_by", host.component_id)
+                landing = "平台" if hosts[0].family == "stair" else "楼面"
+                out.append(_record("stair_flight_end", flight, hosts[0].component_id, True, f"{word} {level:+.3f} 落在{landing}上", end=which,
+                                   support=hosts[0].family))
+                continue
+            gaps = sorted(((_ring_gap(edge, card.plan.footprint()), abs(card.top.value_m - level), card) for card in near), key=lambda item: (item[0], item[1]))
+            if gaps:
+                gap, dz, card = gaps[0]
+                detail = f"{word} {level:+.3f} 没有同标高的平台或楼面；最近 {card.family} 顶 {card.top.value_m:+.3f}，平面距 {gap:.0f} mm，高差 {dz * 1000:.0f} mm"
+                target = card.component_id
+            else:
+                detail, target = f"{word} {level:+.3f} 在 {NEAREST_MM / 1000:.0f} m 内没有平台或楼面", None
+            flight.add_issue("stair_flight_end_unsupported", detail, end=which)
+            out.append(_record("stair_flight_end", flight, target, False, detail, end=which, support=""))
+    return out
+
+
+def _end_edge(card: InstanceCard, which: str) -> list[Point]:
+    start, end = card.plan.start_mm, card.plan.end_mm
+    length = math.dist(start, end) or 1.0
+    nx, ny = -(end[1] - start[1]) / length, (end[0] - start[0]) / length
+    half = float(card.plan.width_mm or 0.0) / 2.0
+    x, y = start if which == "start" else end
+    return [(x + nx * half, y + ny * half), (x - nx * half, y - ny * half)]
+
+
+def _strips(cards: Sequence[InstanceCard]) -> list[dict[str, Any]]:
+    """Rule 13: a post-pour strip is part of the slabs of its floor it lies in."""
+
+    out = []
+    slabs = [card for card in cards if card.family == "slab" and card.top.resolved]
+    for strip in cards:
+        if strip.family != "post_pour_strip":
+            continue
+        if not strip.top.resolved:
+            strip.add_issue("strip_top_unresolved", "后浇带板面标高未解")
+            out.append(_record("strip_in_slab", strip, None, False, "板面标高未解"))
+            continue
+        ring = strip.plan.footprint()
+        hosts = [slab for slab in slabs if abs(slab.top.value_m - strip.top.value_m) <= ELEVATION_TOL_M
+                 and _near_box(ring, slab.plan.footprint(), 0.0) and _overlap_area(ring, slab.plan.footprint()) > 0.0]
+        for slab in hosts:
+            strip.relate("part_of", slab.component_id)
+        if not hosts:
+            strip.add_issue("strip_no_slab", f"{strip.top.value_m:+.3f} 楼面没有与后浇带重叠的板")
+        out.append(_record("strip_in_slab", strip, hosts[0].component_id if hosts else None, bool(hosts),
+                           f"并入同板面 {len(hosts)} 块板" if hosts else "所在楼面没有与之重叠的板"))
+    return out
+
+
+def _near_box(a: Sequence[Point], b: Sequence[Point], pad: float) -> bool:
+    return (min(p[0] for p in a) - pad <= max(p[0] for p in b) and min(p[0] for p in b) <= max(p[0] for p in a) + pad
+            and min(p[1] for p in a) - pad <= max(p[1] for p in b) and min(p[1] for p in b) <= max(p[1] for p in a) + pad)
+
+
+def _ring_gap(a: Sequence[Point], b: Sequence[Point]) -> float:
+    if _touch(a, b, 0.0):
+        return 0.0
+    return min(min(_distance_to_ring(point, b) for point in a), min(_distance_to_ring(point, a) for point in b) if len(a) > 1 else math.inf)
 
 
 # ---------------------------------------------------------------------------- v2: column tops
@@ -525,12 +687,21 @@ def _support_chain(items: Sequence[_Item], by_id: Mapping[str, _Item], ends: Seq
     for (cid, _which, hosts), _record_ in ends:
         if hosts is not None:
             beam_ends[cid].append(hosts)
+    landed: dict[str, set[str]] = defaultdict(set)
+    for item in drawn:
+        if item.family == "stair" and _part(item.card) == "flight":
+            for cid in item.card.relations.get("supported_by", ()):
+                landed[cid].add(item.cid)
     for item in drawn:
         if item.cid in grounded:
             continue
         relations = item.card.relations
         if item.family in ("column", "wall", "wall_column", "stair"):
-            needs[item.cid] = ("any", [set(relations.get("supported_by", ())) | set(relations.get("part_of", ()))])
+            needs[item.cid] = ("any", [set(relations.get("supported_by", ())) | set(relations.get("part_of", ())) | landed.get(item.cid, set())])
+        elif item.family in ("sump", "post_pour_strip"):
+            needs[item.cid] = ("any", [set(relations.get("part_of", ()))])
+        elif item.family == "foundation_beam":
+            needs[item.cid] = ("any", [set(relations.get("hosted_by", ())) | set(relations.get("supported_by", ()))])
         elif item.family in ("beam", "wall_beam"):
             needs[item.cid] = ("all", beam_ends.get(item.cid, []))
     for (cid, groups), _record_ in edges:
@@ -561,7 +732,7 @@ def _overlaps(items: Sequence[_Item], index: _Index) -> list[dict[str, Any]]:
         if item.z is None:
             continue
         for other in index.near(item.box, 0.0):
-            if other is item or other.family != item.family or other.z is None:
+            if other is item or other.family != item.family or _part(other.card) != _part(item.card) or other.z is None:
                 continue
             key = tuple(sorted((item.cid, other.cid)))
             if key in seen:

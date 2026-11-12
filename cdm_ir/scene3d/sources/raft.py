@@ -90,6 +90,27 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
     return out
 
 
+def reference_ids(ctx: Any) -> dict[str, str]:
+    """Raft references of the reader-style foundation sources → the raft cards' component ids.
+    The reference is ``foundations.raft_component_id(<drawing>, <mark>)`` for the raft's own drawing
+    and every drawing it occurs on; a reference two rafts would share is left out."""
+
+    from .foundations import raft_component_id
+
+    def build() -> dict[str, str]:
+        found: dict[str, set[str]] = {}
+        for fact in ctx.slabs().instances:
+            value = fact.value
+            if value.get("slab_kind") != "raft" or not value.get("mark"):
+                continue
+            drawings = {str(value.get("drawing_id") or "")} | {str(item.get("drawing_id") or "") for item in value.get("occurrences") or ()}
+            for drawing in drawings - {""}:
+                found.setdefault(raft_component_id(drawing, str(value["mark"])), set()).add(component_id(FAMILY, fact.key))
+        return {reference: next(iter(ids)) for reference, ids in found.items() if len(ids) == 1}
+
+    return ctx.memo("raft.reference_ids", build) if hasattr(ctx, "memo") else build()
+
+
 def _ring_gap(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> float:
     """Largest distance from a vertex of one ring to the nearest vertex of the other."""
 

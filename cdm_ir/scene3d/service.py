@@ -38,7 +38,8 @@ ENV_SWITCH = "CDM_IR_SCENE3D"
 WAIT_S = 15.0
 RENDERER_ID = "shower-3d"
 RENDERER_VERSION = "1.0.0"
-_CODE_FILES = ("cards.py", "context.py", "registry.py", "junctions.py", "scene.py", "service.py", "assemble.py", "sources/_convert.py")
+_CODE_FILES = ("cards.py", "context.py", "registry.py", "junctions.py", "scene.py", "service.py", "assemble.py", "sources/_convert.py",
+               "sources/foundations.py")
 
 
 @dataclass

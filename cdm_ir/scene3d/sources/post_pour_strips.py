@@ -45,7 +45,18 @@ class StripCards:
 
 
 def cards(ctx: Any) -> list[dict[str, Any]]:
-    return list(read(ctx).instances)
+    """With the ``AssemblyContext``: type and instance cards of ``cards.py`` (``_convert.convert``; the
+    ``floor:<level_id>`` it names stays in ``params.reader_relations``, the junction rules make the
+    strip ``part_of`` the slabs of that floor it lies in); otherwise the reader-style dicts."""
+
+    from ._convert import convert, is_assembly_context, reader_context
+
+    if not is_assembly_context(ctx):
+        return list(read(ctx).instances)
+    if ctx.port is None:
+        return []
+    built = ctx.memo("post_pour_strips.read", lambda: read(reader_context(ctx)))
+    return convert(built.instances, built.types, ctx, external=foundations.raft_references(ctx))
 
 
 def type_cards(ctx: Any) -> list[dict[str, Any]]:

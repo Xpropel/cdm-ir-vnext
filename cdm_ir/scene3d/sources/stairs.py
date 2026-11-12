@@ -47,6 +47,11 @@ SOURCE_VERSION = "scene3d.stairs/1"
 FAMILY = "stair"
 VERIFICATION = "rule"
 SECTION_STATUSES = frozenset({"proven"})
+FLIGHT_REPRESENTATION = {
+    "shape": "sloped_slab", "plan": "axis_low_end_to_high_end", "levels": "bottom_at_low_end_top_at_high_end",
+    "scene": "steps", "note": "梯段是斜板：平面取低端→高端的中线与画出的楼梯间宽，竖向取两端标高；场景按踏步分段成台阶状实体近似"
+                              "（每级一块：该级踏步×画宽，高一级踢面），梯板厚图上未写",
+}
 
 
 @dataclass(frozen=True)
@@ -58,7 +63,18 @@ class StairCards:
 
 
 def cards(ctx: Any) -> list[dict[str, Any]]:
-    return list(read(ctx).instances)
+    """With the ``AssemblyContext``: type and instance cards of ``cards.py`` (``_convert.convert``; a
+    flight becomes an ``axis`` plan from its low end to its high end, as wide as the stairwell it is
+    drawn across, with its two end levels; a landing a ``polygon``); otherwise the reader-style dicts."""
+
+    from ._convert import convert, is_assembly_context, reader_context
+
+    if not is_assembly_context(ctx):
+        return list(read(ctx).instances)
+    if ctx.port is None:
+        return []
+    built = ctx.memo("stairs.read", lambda: read(reader_context(ctx)))
+    return convert(built.instances, built.types, ctx)
 
 
 def type_cards(ctx: Any) -> list[dict[str, Any]]:
@@ -205,11 +221,11 @@ def _flight_card(
         "plan": block,
         "vertical": {
             "status": "resolved" if flight.bottom_m is not None and flight.top_m is not None else "unresolved",
-            "bottom": {"symbolic": _elevation(flight.bottom_m), "value_m": flight.bottom_m, "basis": "section_level_scale"},
-            "top": {"symbolic": _elevation(flight.top_m), "value_m": flight.top_m, "basis": "section_level_scale"},
+            "bottom": _level_end(flight.bottom_m), "top": _level_end(flight.top_m),
         },
         "section_mm": {"treads": flight.treads, "tread": flight.tread_mm, "risers": flight.risers, "riser": flight.riser_mm,
                        "run": flight.run_mm, "rise": flight.rise_mm, "width": None},
+        "representation": FLIGHT_REPRESENTATION,
         "relations": {"supported_by": [], "frames_into": [], "hosted_by": [], "part_of": [assembly]},
         "source": {
             "drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
@@ -268,11 +284,12 @@ def _landing_card(
                       "outline_mm": _rect(along, low, high, across), "outline_basis": "landing_x_clipped_to_stair_region"})
     thickness = landing.thickness_mm
     top = landing.level_m
+    bottom_m = round(top - thickness / 1000.0, 4) if top is not None and thickness else None
     vertical = {"status": "resolved" if top is not None and thickness is not None else "partial" if top is not None else "unresolved",
-                "top": {"symbolic": _elevation(top), "value_m": top, "basis": "section_level_scale"},
-                "bottom": {"symbolic": "top-t", "offset_mm": -thickness if thickness else None,
-                           "value_m": round(top - thickness / 1000.0, 4) if top is not None and thickness else None,
-                           "basis": "drawn_slab_thickness" if thickness else None},
+                "top": _level_end(top),
+                "bottom": {"symbolic": "top-t", "offset_mm": -thickness if thickness else None, "value_m": bottom_m,
+                           "status": "resolved" if bottom_m is not None else "unresolved",
+                           "basis": "drawn_slab_thickness" if thickness else "landing_thickness_not_drawn"},
                 "thickness_mm": thickness}
     return {
         "component_id": "stair:" + _sha(f"{section.drawing_id}|{section.view_key}|{number}|landing|{landing.level_m}|{landing.x_range[0]:.2f}"),
@@ -329,6 +346,11 @@ def _type_id(section: StairSection, mark: str) -> str:
 
 def _elevation(value: float | None) -> str | None:
     return None if value is None else f"elevation:{value:+.3f}"
+
+
+def _level_end(value: float | None) -> dict[str, Any]:
+    return {"symbolic": _elevation(value), "value_m": value, "status": "resolved" if value is not None else "unresolved",
+            "basis": "section_level_scale"}
 
 
 def _handle(written: str | None) -> str | None:

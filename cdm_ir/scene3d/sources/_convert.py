@@ -9,7 +9,9 @@ them into type and instance cards that pass ``card_from_dict``:
 * ids: ``component_id(family, <reader id>)`` and ``type_id(family, mark, <reader type id>)``; the
   reader ids stay in ``params.reader_id`` / ``params.reader_type_id`` (``reader_ids`` maps them);
 * plan: a located ``centerline`` → ``axis`` (width: section ``b``, else the drawn width with
-  ``section_missing``), ``polygon`` → ``polygon``, ``point`` → ``point``. A plan that is not located
+  ``section_missing``), ``polygon`` → ``polygon``, ``point`` → ``point``; a stair ``flight`` → ``axis``
+  from its low end to its high end, as wide as its ``across_range_mm`` (the sloped slab: the two end
+  levels are the card's bottom and top), a ``landing`` → ``polygon``. A plan that is not located
   is None with a ``plan_<code>`` issue (codes as ``context.Unplaced``) and is not drawn; a view in a
   detached frame (``ctx.detached()``) is located again through ``ctx.locate_ring`` into that frame;
 * vertical: ``level:+4.150`` / ``abs:+4.150`` / ``elevation:+4.150`` → ``elevation:4.150``, a name
@@ -36,6 +38,8 @@ from ..cards import END_RESOLVED, END_UNRESOLVED, FAMILIES, RELATIONS, VERIFICAT
 from ..context import Unplaced
 
 _CARD_KEYS = {"component_id", "family", "mark", "type_id", "plan", "vertical", "relations", "source", "issues"}
+_PLAN_READER_KEYS = ("drawing_units", "length_mm", "ends", "drawn_width_mm", "reason", "along", "ascending", "along_range_mm",
+                     "across_range_mm", "outline_basis", "width_status", "side", "run_mm")
 _NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _DEFINED_FROM = {"top": "bottom", "bottom": "top"}
 
@@ -149,7 +153,7 @@ def _instance_card(
 
 def _plan(raw: Mapping[str, Any], ctx: Any, drawing: str | None, view_key: str | None, issues: list[dict[str, Any]], params: dict[str, Any]) -> dict[str, Any] | None:
     block = raw.get("plan") or {}
-    params["plan_reader"] = {key: block[key] for key in ("drawing_units", "length_mm", "ends", "drawn_width_mm", "reason") if key in block}
+    params["plan_reader"] = {key: block[key] for key in _PLAN_READER_KEYS if key in block}
     status, reason = block.get("status"), str(block.get("reason") or block.get("status") or "unresolved")
     kind = block.get("kind")
     located: dict[str, Any] | None = None
@@ -201,6 +205,23 @@ def _plan(raw: Mapping[str, Any], ctx: Any, drawing: str | None, view_key: str |
             return None
         return {"kind": "point", "frame_id": frame, "point_mm": [float(point[0]), float(point[1])],
                 "outline_mm": [[float(x), float(y)] for x, y in outline], "anchor": _anchor(ctx, tuple(point), frame)}
+    if kind == "flight":
+        start, end, across = located.get("start_mm"), located.get("end_mm"), located.get("across_range_mm")
+        width = abs(float(across[1]) - float(across[0])) if across and len(across) == 2 else None
+        if not start or not end or not width or math.dist(start, end) < 1.0:
+            issues.append({"code": "plan_flight_incomplete", "detail": "梯段缺两端或画宽"})
+            return None
+        mid = ((start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0)
+        return {"kind": "axis", "frame_id": frame, "start_mm": [float(start[0]), float(start[1])],
+                "end_mm": [float(end[0]), float(end[1])], "width_mm": width, "anchor": _anchor(ctx, mid, frame)}
+    if kind == "landing":
+        ring = located.get("outline_mm")
+        if not ring or len(ring) < 3:
+            issues.append({"code": "plan_outline_missing", "detail": "没有平面轮廓"})
+            return None
+        ring = [[float(x), float(y)] for x, y in ring]
+        centre = (sum(p[0] for p in ring) / len(ring), sum(p[1] for p in ring) / len(ring))
+        return {"kind": "polygon", "frame_id": frame, "points_mm": ring, "anchor": _anchor(ctx, centre, frame)}
     issues.append({"code": "plan_kind_unknown", "detail": str(kind)})
     return None
 

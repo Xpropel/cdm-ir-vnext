@@ -194,7 +194,7 @@ class ColumnTest(unittest.TestCase):
         self.assertTrue(hooked.bottom.basis.startswith("junction_on_foundation_top"))
         self.assertIn("cad:F1:H1", hooked.bottom.evidence)
         self.assertEqual(hooked.relations["supported_by"], [footing.component_id])
-        self.assertEqual(sorted(asked), [(20000.0, 0.0), (30000.0, 0.0)])
+        self.assertEqual(sorted(asked), [(0.0, 0.0), (20000.0, 0.0), (30000.0, 0.0)])
         chain = {record["component_id"]: record["status"] for record in by_rule(records, "support_chain")}
         self.assertEqual((chain[inside.component_id], chain[hooked.component_id], chain[outside.component_id]), ("ok", "ok", "issue"))
 

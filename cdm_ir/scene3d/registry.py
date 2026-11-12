@@ -24,7 +24,7 @@ from .cards import CARD_VERSION, CardError, InstanceCard, TypeCard, card_digest,
 
 logger = logging.getLogger(__name__)
 
-SOURCES = ("columns", "slabs", "walls", "wall_columns", "raft", "beams")
+SOURCES = ("columns", "slabs", "walls", "wall_columns", "raft", "beams", "footings", "sumps", "foundation_beams", "stairs", "post_pour_strips")
 OPTIONAL_SOURCES = ("beams",)
 SOURCE_PACKAGE = "cdm_ir.scene3d.sources"
 

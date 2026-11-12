@@ -6,6 +6,10 @@ one per footing, pit and beam span), ``type_cards(ctx)`` one per footing mark, b
 size, ``read(ctx) -> FoundationCards`` both plus per-view coverage and the rafts read, and
 ``foundation_top(ctx) -> FoundationTop``, a resolver ``(x_mm, y_mm) -> dict`` in the unified frame.
 
+In the assembly (``AssemblyContext``) the family modules return ``family_cards``: the plans read once
+per run, converted by ``_convert.convert`` with the raft references mapped to the raft cards
+(``raft.reference_ids``); ``foundation_top`` then answers with those raft ids too.
+
 ``ctx`` (attribute or mapping access), as for ``beams.cards``:
 
 * ``sheet_port`` (required): the project's sheet entity port.
@@ -36,7 +40,7 @@ import hashlib
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from cdm_ir.disciplines.structure.extractors.readers import SheetNotFound, load_sheet, project_unit_factor, split_sheet
@@ -139,6 +143,36 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
 
 def type_cards(ctx: Any) -> list[dict[str, Any]]:
     return list(read(ctx).types)
+
+
+def family_cards(ctx: Any, family: str) -> list[dict[str, Any]]:
+    """The cards of one family. With the ``AssemblyContext``: type and instance cards of ``cards.py``
+    (``_convert.convert``; the plans are read once per assembly run, raft references become the raft
+    cards' ids); with a reader ctx: the reader-style instance dicts."""
+
+    from ._convert import convert, is_assembly_context
+
+    if not is_assembly_context(ctx):
+        return [card for card in read(ctx).instances if card["family"] == family]
+    built = assembly_read(ctx)
+    return convert([card for card in built.instances if card["family"] == family],
+                   [card for card in built.types if card["family"] == family], ctx, external=raft_references(ctx))
+
+
+def assembly_read(ctx: Any) -> FoundationCards:
+    from ._convert import reader_context
+
+    if ctx.port is None or not any(registration.view_type in FOUNDATION_VIEW_TYPES for registration in ctx.skeleton.registrations):
+        return FoundationCards((), (), (), ())
+    return ctx.memo("foundations.read", lambda: read(reader_context(ctx)))
+
+
+def raft_references(ctx: Any) -> dict[str, str]:
+    """``raft_component_id`` references → the raft cards' component ids (``sources.raft``)."""
+
+    from .raft import reference_ids
+
+    return reference_ids(ctx)
 
 
 def read(ctx: Any) -> FoundationCards:
@@ -633,8 +667,10 @@ class _Support:
 class FoundationTop:
     """``top(x_mm, y_mm)``: the top of the foundation under a point of the unified frame."""
 
-    def __init__(self, supports: Sequence[_Support], frame_id: str, unresolved: Sequence[Mapping[str, Any]] = ()) -> None:
-        self.supports = tuple(supports)
+    def __init__(self, supports: Sequence[_Support], frame_id: str, unresolved: Sequence[Mapping[str, Any]] = (),
+                 external: Mapping[str, str] | None = None) -> None:
+        self.supports = tuple(replace(support, component_id=(external or {}).get(support.component_id, support.component_id))
+                              for support in supports)
         self.frame_id = frame_id
         self.unresolved = tuple(unresolved)
 
@@ -679,12 +715,15 @@ class FoundationTop:
 def foundation_top(ctx: Any) -> FoundationTop:
     """The resolver of “基础顶面” over the foundation plans of ``ctx`` (see module docstring)."""
 
-    built = read(ctx)
+    from ._convert import is_assembly_context
+
     frame_id = _get(ctx, "frame_id") or MAIN_FRAME
-    return foundation_top_from(built, frame_id)
+    if is_assembly_context(ctx):
+        return foundation_top_from(assembly_read(ctx), frame_id, external=raft_references(ctx))
+    return foundation_top_from(read(ctx), frame_id)
 
 
-def foundation_top_from(built: FoundationCards, frame_id: str = MAIN_FRAME) -> FoundationTop:
+def foundation_top_from(built: FoundationCards, frame_id: str = MAIN_FRAME, external: Mapping[str, str] | None = None) -> FoundationTop:
     supports: list[_Support] = []
     unresolved = []
     for card in built.instances:
@@ -711,7 +750,7 @@ def foundation_top_from(built: FoundationCards, frame_id: str = MAIN_FRAME) -> F
         for outline in raft.outlines_mm:
             supports.append(_Support(raft.component_id, "raft", raft.mark, float(raft.top_m), outline, outline,
                                      "raft_top:" + str(raft.basis["top"]["basis"]), tuple(raft.basis["top"]["handles"])))
-    return FoundationTop(supports, frame_id, unresolved)
+    return FoundationTop(supports, frame_id, unresolved, external)
 
 
 def _band(plan: Mapping[str, Any], card: Mapping[str, Any]) -> tuple[tuple[float, float], ...]:
@@ -825,6 +864,6 @@ def _r(value: float | None) -> float | None:
 
 
 __all__ = [
-    "FoundationCards", "FoundationTop", "Placement", "RaftFact", "SOURCE_VERSION", "cards", "foundation_top", "foundation_top_from",
-    "placement", "raft_component_id", "read", "read_materials", "type_cards",
+    "FoundationCards", "FoundationTop", "Placement", "RaftFact", "SOURCE_VERSION", "assembly_read", "cards", "family_cards",
+    "foundation_top", "foundation_top_from", "placement", "raft_component_id", "raft_references", "read", "read_materials", "type_cards",
 ]
