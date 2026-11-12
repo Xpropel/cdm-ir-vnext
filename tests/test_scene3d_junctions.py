@@ -4,12 +4,15 @@ sub-models (a frame no drawing places in the main one) drawn beside the building
 
 from __future__ import annotations
 
+import sys
+import types
 import unittest
 from typing import Any
+from unittest import mock
 
 from cdm_ir.disciplines.structure.extractors.readers import skeleton as sk
 from cdm_ir.scene3d import junctions
-from cdm_ir.scene3d.assemble import assemble
+from cdm_ir.scene3d.assemble import FOUNDATION_TOP_SOURCE, assemble, foundation_top_hook
 from cdm_ir.scene3d.cards import card_from_dict, component_id, symbol_ref
 from cdm_ir.scene3d.context import (
     ALIAS_BASIS,
@@ -191,6 +194,28 @@ class ColumnTest(unittest.TestCase):
         self.assertEqual(sorted(asked), [(20000.0, 0.0), (30000.0, 0.0)])
         chain = {record["component_id"]: record["status"] for record in by_rule(records, "support_chain")}
         self.assertEqual((chain[inside.component_id], chain[hooked.component_id], chain[outside.component_id]), ("ok", "ok", "issue"))
+
+    def test_hook_hands_the_foundation_source_the_assembly_context(self) -> None:
+        port = object()
+        seen: list[tuple[Any, ...]] = []
+
+        def foundation_top(ctx: Any) -> junctions.FoundationTop:
+            seen.append((ctx.sheet_port, ctx.frame_id, ctx.skeleton))
+            return lambda x, y: None
+
+        def broken(ctx: Any) -> junctions.FoundationTop:
+            raise RuntimeError("no foundation plan")
+
+        module = types.ModuleType(FOUNDATION_TOP_SOURCE)
+        ctx = make_ctx(port=port)
+        with mock.patch.dict(sys.modules, {FOUNDATION_TOP_SOURCE: module}):
+            self.assertIsNone(foundation_top_hook(ctx))
+            module.foundation_top = foundation_top
+            self.assertIsNotNone(foundation_top_hook(ctx))
+            module.foundation_top = broken
+            self.assertIsNone(foundation_top_hook(ctx))
+        self.assertEqual(seen, [(port, "main", ctx.skeleton)])
+        self.assertIn("foundation_top_failed", [issue["code"] for issue in ctx.issues])
 
     def test_wall_column_is_part_of_its_wall(self) -> None:
         body = wall("w", (0, 0), (6000, 0), -2.5, -0.05)

@@ -401,6 +401,11 @@ class AssemblyContext:
 
     # ------------------------------------------------------------ drawing data
 
+    @property
+    def sheet_port(self) -> Any:
+        """``port`` under the name the reader-style sources (beams, foundations) look up."""
+        return self.port
+
     def formal_number(self, drawing_id: str) -> str:
         views = self._views.get(str(drawing_id).upper()) or ()
         return views[0].formal_number if views else str(drawing_id)
