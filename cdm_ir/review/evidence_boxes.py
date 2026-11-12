@@ -94,6 +94,11 @@ UNRESOLVED_REASON_LABELS: Mapping[str, str] = MappingProxyType({
     REF_OVER_LIST_CAP: "超出该列表的解析个数上限，未解析",
 })
 
+# A value the column / slab extractors took from other drawings for a member
+# (docs/cross-sheet-completion-design.md §5.3). It is drawn only where its
+# statements are (occurrences[]), never on the member's own drawing.
+CROSS_SHEET_VALUE_KIND = "cross_sheet_value"
+CROSS_SHEET_VALUE_LABEL = "跨图取值"
 # Drawing-side facts with sheet coordinates (declared boxes, occurrences, a
 # source handle). The two extra candidate names are accepted while extractors
 # converge on structure_extraction_candidate (see
@@ -107,13 +112,15 @@ DRAWING_FACT_KINDS = frozenset({
     "slab_field",
     "slab_panel",
     "slab_instance",
+    CROSS_SHEET_VALUE_KIND,
 })
 # Component facts of the column / slab extractors. One that its extractor places on several
-# drawings through occurrences[] (a numbered slab on its plan and its reinforcement drawing)
-# is boxed by review.findings.record on each of them once it is cited on one; a fact written
-# per drawing (each plan's column instance) has no other drawing. Drawing notes, schedule
-# rows and handle facts are never spread.
-CROSS_DRAWING_FACT_KINDS = frozenset({"column_instance", "slab_instance", "slab_panel"})
+# drawings through occurrences[] (a numbered slab on its plan and its reinforcement drawing;
+# a cross-sheet value on every drawing whose statement it lists) is boxed by
+# review.findings.record on each of them once it is cited on one; a fact written per drawing
+# (each plan's column instance) has no other drawing. Drawing notes, schedule rows and handle
+# facts are never spread.
+CROSS_DRAWING_FACT_KINDS = frozenset({"column_instance", "slab_instance", "slab_panel", CROSS_SHEET_VALUE_KIND})
 # ground_fact hits of ui.selection.resolve: placed only through the CAD handles
 # they name on their own drawing, never through the bbox they carry (axis
 # envelopes span the sheet). axis_grid is a whole-grid summary and is not boxed.
@@ -155,6 +162,7 @@ _KIND_LABELS: Mapping[str, str] = MappingProxyType({
     "slab_field": "板说明",
     "slab_panel": "板区格",
     "slab_instance": "板",
+    CROSS_SHEET_VALUE_KIND: CROSS_SHEET_VALUE_LABEL,
     "cad_geometry_profile": "构件",
     "axis_source": "轴线",
     "axis_member": "轴线",
@@ -172,6 +180,7 @@ _MARK_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "axis_member": ("label",),
     "annotation_group": ("value",),
     "pingfa_mark": ("mark", "source_text"),
+    CROSS_SHEET_VALUE_KIND: ("label",),
 })
 # Chinese names of the candidate properties seen in drawing notes; a fact
 # without a mark is labelled by its property.
@@ -1336,6 +1345,14 @@ def _fact_box(ref: str, record: Mapping[str, Any]) -> FactBox:
             fact_ref=ref, drawing_id=drawing, drawing_title="", handle="", box=None,
             handles=_named_handles(candidate, drawing), kind=kind, label=label, refusal=refusal,
         )
+    if kind == CROSS_SHEET_VALUE_KIND:
+        # The scope drawing is the member's; source names it too. One box there would mark
+        # one member of a group the value applies to, so only the statements are drawn.
+        occurrences = _fact_occurrences(candidate.get("occurrences"))
+        return FactBox(
+            fact_ref=ref, drawing_id=occurrences[0].drawing_id if occurrences else drawing, drawing_title="",
+            handle="", box=None, occurrences=occurrences, kind=kind, label=label, refusal=refusal,
+        )
     return FactBox(
         fact_ref=ref,
         drawing_id=drawing,
@@ -1737,6 +1754,8 @@ __all__ = [
     "Box",
     "CLUSTER_GAP_RATIO",
     "CROSS_DRAWING_FACT_KINDS",
+    "CROSS_SHEET_VALUE_KIND",
+    "CROSS_SHEET_VALUE_LABEL",
     "Component",
     "DRAWING_FACT_KINDS",
     "DRAWING_SIDE_WRITERS",

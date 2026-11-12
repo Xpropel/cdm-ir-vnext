@@ -53,11 +53,25 @@ from cdm_ir.disciplines.structure.extractors.readers.column_schedule import (
     read_column_schedule,
     schedule_counts,
 )
+from cdm_ir.disciplines.structure.extractors.readers.cross_sheet_rules import resolve_gaps
 from cdm_ir.disciplines.structure.extractors.readers.entities import layer_role_source
+from cdm_ir.disciplines.structure.extractors.readers.evidence_index import build_project_evidence
+from cdm_ir.disciplines.structure.extractors.readers.gaps import (
+    GAP_VALUE_CONFLICT,
+    STATUS_CANDIDATES,
+    STATUS_CONFLICT,
+    STATUS_NOT_IN_SET,
+    STATUS_NOT_STATED,
+    STATUS_RESOLVED,
+    STATUS_UNRESOLVED,
+    column_gaps,
+    cross_sheet_value_dict,
+    slab_gaps,
+)
 from cdm_ir.disciplines.structure.extractors.readers.slab_rebar import read_slab_sheet
 from cdm_ir.harness.admission import EMITTED_REF_LIMIT
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
-from cdm_ir.review.evidence_boxes import drawing_catalog
+from cdm_ir.review.evidence_boxes import CROSS_SHEET_VALUE_KIND, drawing_catalog
 
 from .envelope import (
     EXTRACT_DATA_PROPERTIES,
@@ -84,8 +98,8 @@ SLAB_FIELD_KIND = "slab_field"
 SLAB_PANEL_KIND = "slab_panel"
 SLAB_INSTANCE_KIND = "slab_instance"
 SLAB_COVERAGE_KIND = "slab_extraction_coverage"
-COLUMN_FACT_KINDS = (COLUMN_INSTANCE_KIND, SCHEDULE_ROW_KIND, COLUMN_COVERAGE_KIND)
-SLAB_FACT_KINDS = (SLAB_FIELD_KIND, SLAB_PANEL_KIND, SLAB_INSTANCE_KIND, SLAB_COVERAGE_KIND)
+COLUMN_FACT_KINDS = (COLUMN_INSTANCE_KIND, SCHEDULE_ROW_KIND, COLUMN_COVERAGE_KIND, CROSS_SHEET_VALUE_KIND)
+SLAB_FACT_KINDS = (SLAB_FIELD_KIND, SLAB_PANEL_KIND, SLAB_INSTANCE_KIND, SLAB_COVERAGE_KIND, CROSS_SHEET_VALUE_KIND)
 
 COLUMN_RESULT_KINDS = ("instances", "types", "schedule_rows")
 SLAB_RESULT_KINDS = ("fields", "panels", "instances")
@@ -105,6 +119,9 @@ SOURCE_TEXT_MAX = 40
 CARD_HANDLES_MAX = 8
 UNDETERMINED_LISTED = 20
 OVERLAPPING_REFS_LISTED = 3
+GAPS_LISTED = 20
+GAP_CANDIDATES_LISTED = 2
+CROSS_TEXT_MAX = 80
 # GroundFact requires a source revision; member facts carry this constant so that only a
 # change of their own value gives a new revision (the sheet revision is on coverage facts).
 MEMBER_SOURCE_REVISION = "sheet-revision-on-coverage-fact"
@@ -155,6 +172,86 @@ _KIND_NOUNS = {
     "slab_panel": "个区格",
     "slab_instance": "块标注板",
     "slab_extraction_coverage": "条板覆盖记录",
+    CROSS_SHEET_VALUE_KIND: "条跨图取值",
+}
+# Cross-sheet completion (docs/cross-sheet-completion-design.md §5.3, §5.4): what the cards and
+# data.gaps call a gap's attribute, status, reasons and subject.
+_CROSS_PROPERTY_LABELS = {
+    "material.concrete.grade": "混凝土强度等级",
+    "durability.impermeability_grade": "抗渗等级",
+    "cushion.concrete.grade": "垫层混凝土强度等级",
+    "cushion.thickness_mm": "垫层厚度",
+    "thickness_mm": "板厚",
+    "top_elevation_m": "板面标高",
+    "elevation_range.lower": "标高段下端",
+    "elevation_range.upper": "标高段上端",
+    "section": "截面",
+    "reinforcement": "配筋",
+    "mark": "编号",
+    "grid": "轴号",
+    "unit_factor": "绘图比例",
+    "reference": "引用的图",
+}
+_GAP_STATUS_TEXT = {
+    STATUS_CANDIDATES: "有可能相关的说法，适用范围未核实，未采用",
+    STATUS_NOT_STATED: "按已登记的规则查过本套图，没有写明",
+    STATUS_NOT_IN_SET: "要看的图不在本套结构图内",
+    STATUS_UNRESOLVED: "规则未能判断，不等于图纸没有",
+}
+_GAP_REASON_TEXT = {
+    "scope_member_mismatch": "构件不符",
+    "scope_level_mismatch": "标高范围不符",
+    "scope_axis_mismatch": "轴线范围不符",
+    "scope_part_mismatch": "部位不符",
+    "kind_mismatch": "取值性质不符（建筑标高、区间等）",
+    "qualifier_not_accepted": "带限定词",
+    "value_ambiguous_in_evidence": "原文取值不明确",
+    "conflicts_with_deterministic": "与本图读到的值不同",
+    "restricted_elsewhere": "限定用于别处",
+    "undecidable": "适用范围无法核实",
+    "reader_value_differs": "与本图读到的值不同",
+    "statements_disagree": "各处说法不一",
+    "restricted_value_also_stated_for_subject": "限定说法与本构件的说法并存",
+    "name_has_several_numbers": "同一名称在各图写的数值不同",
+    "no_identical_name_with_number": "只有名称相近的标高",
+    "same_suffix_other_name": "名称相近的另一个标高",
+    "same_number_structural_level_elsewhere": "别处同数值的结构标高",
+    "room_label_on_other_sheet": "别的图上有这个房间名，范围未核实",
+    "only_restricted_elsewhere": "只有限定用于别处的说法",
+    "no_statement_in_set": "没有找到写明的说法",
+    "name_never_written_with_number": "没有图写出这个名称对应的标高数值",
+    "named_document_not_in_set": "引用的文件不在本套图内",
+    "room_not_labelled_in_set": "本套结构图没有标出这个房间",
+    "no_cross_sheet_lookup": "这是本图文字的归属或解析问题，别的图补不了",
+    "lookup_not_in_first_batch": "这类缺口暂不跨图查找",
+    "no_registered_rule": "没有可用的跨图规则",
+    "conflict_without_two_values": "本图写法不一，但读不出两个取值",
+    "no_level_name": "没有可查的标高名称",
+    "index_without_skeleton": "缺少项目标高表，无法查",
+    "range_value_kept": "取值写成区间，保持原样",
+    "not_a_room_scope": "不是房间范围，无法跨图定位",
+    "index_without_room_labels": "本套图没有可查的房间名",
+}
+_SUBJECT_NOUNS = {
+    "column_instance": ("柱", "根"),
+    "column_schedule_row": ("柱表行", "行"),
+    "marked_slab": ("编号板", "块"),
+    "slab_panel": ("板区格", "个"),
+    "slab_field": ("板说明", "条"),
+    "slab_plan_view": ("板平面", "个"),
+    "column_plan_view": ("柱平面", "个"),
+    "statement": ("说明", "条"),
+}
+_NEED_TARGETS = {"column_schedule": "柱表中对应的行"}
+# The ``text`` of a value names its attribute shorter; the full label is on its property.
+_CROSS_SHORT_LABELS = {"material.concrete.grade": "混凝土", "cushion.concrete.grade": "垫层混凝土"}
+_ROLE_TEXT = {"source": "取值来源", "conflicting": "不同说法", "overridden_default": "被覆盖的默认值", "related": "相关说法"}
+_APPLICABILITY_TEXT = {"applies": "适用", "restricted_elsewhere": "限定用于别处", "unknown": "适用范围未核实"}
+_CROSS_FLAG_TEXT = {
+    "corroborated": "多张图写法一致",
+    "thin_segment": "分段里有一段不足 0.5 m，请核对分段",
+    "related_value_differs": "另有相关说法取值不同，未采用",
+    "label_value_differs": "另有标注取值不同，未采用",
 }
 _RETIRED_KEYS = frozenset({"publication_status", "retired", "retired_reason"})
 _RETIRED_VALUE = {"publication_status": "withdrawn", "retired": True, "retired_reason": RETIRED_REASON}
@@ -261,6 +358,8 @@ COLUMN_SLAB_DATA_PROPERTIES: dict[str, Any] = {
     "missing_refs": _OBJECT_LIST,
     "unexpanded_refs": {"type": "array", "items": {"type": "string"}},
     "elevation_undetermined": {"type": "object"},
+    "gaps": _OBJECT_LIST,
+    "cross_sheet_values": _OBJECT_LIST,
     "write": {"type": "object"},
 }
 COLUMN_SLAB_OUTPUT_SCHEMA = envelope_output_schema(COLUMN_SLAB_DATA_PROPERTIES)
@@ -1150,6 +1249,110 @@ class _Survey:
         return self.view_ids.get(drawing_id, {}).get(view_key, view_key)
 
 
+@dataclass
+class _CrossSheet:
+    """The cross-sheet completion of one reading (docs/cross-sheet-completion-design.md §5.3).
+
+    ``gaps``: the readers' gaps of this tool's members with the code's resolution, those a
+    reader settles itself (``existing.*`` rules: schedule rows bound by mark, a borrowed unit)
+    left out; ``facts``: one ``cross_sheet_value`` per gap resolved to a value or in conflict;
+    ``items``: member fact key → indices into ``gaps``; ``fact_of``: gap index → its fact key.
+    ``paused``: why nothing was completed (``unreadable``: a sheet that cannot be read may hold
+    a statement any value would rest on; ``failed:<error>``); the values written before then
+    stay as they are, neither refreshed nor retracted.
+    """
+
+    gaps: tuple[Any, ...] = ()
+    facts: tuple[_Fact, ...] = ()
+    items: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    fact_of: dict[int, str] = field(default_factory=dict)
+    paused: str = ""
+
+
+def _cross_sheet(
+    port: Any, survey: _Survey, project_ref: str, gaps: Callable[[], Iterable[Any]], members: Callable[[Any], list[str]],
+) -> _CrossSheet:
+    """Resolve the gaps against the project's evidence index; ``members`` maps a gap to the fact
+    keys of the members it covers (a gap covering none is left out)."""
+
+    if survey.unreadable:
+        return _CrossSheet(paused="unreadable")
+    try:
+        resolved = resolve_gaps(gaps(), build_project_evidence(port))
+    except Exception as error:  # noqa: BLE001 - the members are read and written without it
+        return _CrossSheet(paused=f"failed:{type(error).__name__}")
+    kept: list[Any] = []
+    facts: list[_Fact] = []
+    items: dict[str, list[int]] = {}
+    fact_of: dict[int, str] = {}
+    keys: set[str] = set()
+    for gap in resolved:
+        resolution = gap.resolution
+        if resolution is None or str(resolution.rule or "").startswith("existing."):
+            continue
+        targets = list(dict.fromkeys(members(gap)))
+        if not targets:
+            continue
+        index = len(kept)
+        kept.append(gap)
+        for key in targets:
+            items.setdefault(key, []).append(index)
+        if resolution.value is not None and resolution.status in (STATUS_RESOLVED, STATUS_CONFLICT):
+            fact = _cross_fact(gap, survey, project_ref, keys)
+            facts.append(fact)
+            fact_of[index] = fact.key
+    return _CrossSheet(tuple(kept), tuple(facts), {key: tuple(found) for key, found in items.items()}, fact_of)
+
+
+def _cross_fact(gap: Any, survey: _Survey, project_ref: str, keys: set[str]) -> _Fact:
+    """A gap's ``cross_sheet_value`` fact, keyed by its subject (the gap's aggregation key and need)
+    and property, so the column and slab tools never write the same key."""
+
+    subject = gap.subject
+    single = subject.refs[0].key if subject.kind in ("marked_slab", "statement") and subject.refs else ""
+    parts = (subject.kind, subject.drawing_id, survey.view_id(subject.drawing_id, subject.view_key) or "", single,
+             gap.need.signature(), gap.field)
+    key = stable_id("ground.cross-sheet-value", project_ref, *parts)
+    if key in keys:
+        key = stable_id("ground.cross-sheet-value", project_ref, *parts, gap.kind)
+    keys.add(key)
+    return _Fact(CROSS_SHEET_VALUE_KIND, key, subject.drawing_id, _cross_value(gap, survey), frame=None)
+
+
+def _cross_value(gap: Any, survey: _Survey) -> dict[str, Any]:
+    """The design 5.3 value: the resolution's record, the subject, a label for boxes, and one
+    occurrence per drawing of the statements that state the value (all statements when none do)."""
+
+    value = cross_sheet_value_dict(gap.resolution.value)
+    subject = gap.subject
+    cited = [item for item in value["statements"] if item["role"] in ("source", "conflicting")] or value["statements"]
+    occurrences: dict[str, dict[str, Any]] = {}
+    for item in cited:
+        place = occurrences.setdefault(item["drawing_id"], {
+            "drawing_id": item["drawing_id"], "formal_number": item["formal_number"], "handles": [],
+        })
+        place["handles"] = list(dict.fromkeys([*place["handles"], *item["handles"]]))
+    first = cited[0] if cited else {}
+    members = [] if subject.kind == "slab_panel" else list(dict.fromkeys(ref.label for ref in subject.refs if ref.label))
+    label = _CROSS_PROPERTY_LABELS.get(value["property"], value["property"])
+    shown = value["value"] if value["status"] == "resolved" else "多处说法不一"
+    value.update({
+        "label": f"{label} {shown or '分段取值'}",
+        "gap_kind": gap.kind,
+        "subject": {
+            "kind": subject.kind, "drawing_id": subject.drawing_id, "formal_number": subject.formal_number,
+            "view_key": survey.view_id(subject.drawing_id, subject.view_key), "label": subject.label,
+            "count": subject.count, "members": members[:UNDETERMINED_LISTED],
+        },
+        "source": {
+            "drawing_number": first.get("drawing_id"), "formal_number": first.get("formal_number"),
+            "drawing_title": survey.title(first["drawing_id"]) if first else "",
+        },
+        "occurrences": list(occurrences.values()),
+    })
+    return value
+
+
 def _catalogue(port: Any) -> dict[str, dict[str, str]]:
     """Drawing id → ``{number, title}`` of every drawing the compiler's document catalogue lists
     (``drawing_catalog`` of the port's outputs root: ``documents/sheet_contexts.jsonl`` and the
@@ -1556,6 +1759,7 @@ class _ColumnBuild:
     revisions: dict[str, str] = field(default_factory=dict)
     run_keys: dict[str, str] = field(default_factory=dict)
     view_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    cross: _CrossSheet = field(default_factory=_CrossSheet)
     by_key: dict[str, _Fact] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -1718,11 +1922,15 @@ def _build_columns(port: Any, project_ref: str) -> _ColumnBuild:
     repeated = {item for item in parts if parts.count(item) > 1}
     row_keys: dict[int, str] = {}
     row_facts: list[_Fact] = []
+    # A gap's subject ref (kind, drawing, the reader's view key, its key) → member fact keys.
+    members: dict[tuple[str, str, str, str], list[str]] = {}
     for row, key_parts in zip(table_rows, parts):
         extra = (row.detail_handle or row.mark_handle or "",) if key_parts in repeated else ()
         key = stable_id("ground.schedule-row", project_ref, *key_parts, *extra)
         row_keys[id(row)] = key
         row_facts.append(_Fact(SCHEDULE_ROW_KIND, key, row.drawing_id, _row_value(row, survey)))
+        anchor = row.detail_handle or row.mark_handle or ""
+        members.setdefault(("column_schedule_row", row.drawing_id or "", row.view_key or "", anchor), []).append(key)
 
     instance_facts: list[_Fact] = []
     run_keys: dict[str, str] = {}
@@ -1736,6 +1944,7 @@ def _build_columns(port: Any, project_ref: str) -> _ColumnBuild:
                 survey.view_id(item.drawing_id, item.view_key),
             )
         seen.add(key)
+        members.setdefault(("column_instance", item.drawing_id or "", item.view_key or "", item.anchor), []).append(key)
         value = _instance_value(item, binding, row_keys, survey)
         if id(item) in run_of:
             run_keys[key] = run_of[id(item)]
@@ -1766,9 +1975,21 @@ def _build_columns(port: Any, project_ref: str) -> _ColumnBuild:
     types = _column_types(table_rows, in_place, crossed.bindings, row_keys, instance_facts, instances)
     conflicts = _alias_conflicts(crossed, table_rows, row_keys, survey)
     order = {drawing: index for index, drawing in enumerate(survey.ids)}
+    cross = _cross_sheet(
+        port, survey, project_ref,
+        lambda: column_gaps(
+            [reading for drawing in column_ids for reading in plans[drawing]],
+            [reading for drawing in column_ids for reading in schedules[drawing]],
+            crossed,
+        ),
+        lambda gap: [
+            key for ref in gap.subject.refs
+            for key in members.get((ref.kind, ref.drawing_id or "", ref.view_key or "", ref.key), ())
+        ],
+    )
     return _ColumnBuild(
         project_ref=project_ref,
-        facts=[*row_facts, *instance_facts, *coverage.values()],
+        facts=[*row_facts, *instance_facts, *coverage.values(), *cross.facts],
         instances=instance_facts,
         rows=row_facts,
         coverage=coverage,
@@ -1784,13 +2005,15 @@ def _build_columns(port: Any, project_ref: str) -> _ColumnBuild:
         revisions=dict(survey.revisions),
         run_keys=run_keys,
         view_types=_view_types(survey),
+        cross=cross,
     )
 
 
 def _fact_drawings(kind: str, value: Any, drawing: str) -> set[str]:
     """The drawings a fact was read from: its own, the unit's peer view, and those its value cites
     (schedule rows linked, excluded or in alias conflict; marked-slab occurrences and the
-    sheets that corroborate or contradict its values; a coverage fact's ``depends_on``)."""
+    sheets that corroborate or contradict its values; a coverage fact's ``depends_on``; a
+    cross-sheet value's subject and statements)."""
 
     found = {drawing} if drawing else set()
     if not isinstance(value, Mapping):
@@ -1815,6 +2038,8 @@ def _fact_drawings(kind: str, value: Any, drawing: str) -> set[str]:
         found |= {str(item) for item in value.get("handles_by_drawing") or {}}
     elif kind in (COLUMN_COVERAGE_KIND, SLAB_COVERAGE_KIND):
         found |= {str(item) for item in value.get("depends_on") or ()}
+    elif kind == CROSS_SHEET_VALUE_KIND:
+        found |= drawings(value.get("statements")) | drawings(value.get("occurrences")) | drawings([value.get("subject")])
     return found
 
 
@@ -2397,6 +2622,7 @@ class _SlabBuild:
     revisions: dict[str, str] = field(default_factory=dict)
     warnings: dict[str, tuple[str, ...]] = field(default_factory=dict)
     view_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    cross: _CrossSheet = field(default_factory=_CrossSheet)
     by_key: dict[str, _Fact] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -2438,10 +2664,14 @@ def _build_slabs(port: Any, project_ref: str) -> _SlabBuild:
     field_facts: list[_Fact] = []
     panel_facts: list[_Fact] = []
     warnings: dict[str, list[str]] = {}
+    # Gap subject refs (drawing, the reader's view key[, panel key]) → field / panel fact keys.
+    field_of: dict[tuple[str, str], str] = {}
+    panels_of: dict[tuple[str, str, str], list[str]] = {}
     for drawing in slab_ids:
         for reading in readings[drawing].views:
             view_key = survey.view_id(drawing, reading.field.view_key)
             field_key = stable_id("ground.slab-field", project_ref, drawing, view_key)
+            field_of[(drawing, reading.field.view_key or "")] = field_key
             field_facts.append(_Fact(
                 SLAB_FIELD_KIND, field_key, drawing, _field_value(reading, survey),
                 peers=_unreadable_peers(reading.faces.unit),
@@ -2462,6 +2692,7 @@ def _build_slabs(port: Any, project_ref: str) -> _SlabBuild:
                     SLAB_PANEL_KIND, stable_id("ground.slab-panel", project_ref, *parts), drawing,
                     _panel_value(panel, reading, survey, rebar.get(panel.index)), input_keys=(field_key,),
                 ))
+                panels_of.setdefault((drawing, reading.field.view_key or "", panel.key), []).append(panel_facts[-1].key)
 
     instance_facts: list[_Fact] = []
     by_mark: dict[str, _Fact] = {}
@@ -2510,9 +2741,24 @@ def _build_slabs(port: Any, project_ref: str) -> _SlabBuild:
             peers=tuple(sorted(sheet_peers.get(drawing, ()))),
         )
     order = {drawing: index for index, drawing in enumerate(survey.ids)}
+
+    def slab_members(gap: Any) -> list[str]:
+        """A marked slab's gap → its instance; a view's (field, panels, notes, unit) → its panels and field."""
+
+        subject = gap.subject
+        if subject.kind == "marked_slab":
+            return [by_mark[ref.key].key for ref in subject.refs if ref.key in by_mark]
+        panels = [
+            key for ref in subject.refs if ref.kind == "slab_panel"
+            for key in panels_of.get((ref.drawing_id, ref.view_key or "", ref.key), ())
+        ]
+        field_key = field_of.get((subject.drawing_id, subject.view_key or ""))
+        return [*panels, *([field_key] if field_key else [])]
+
+    cross = _cross_sheet(port, survey, project_ref, lambda: slab_gaps(readings[drawing] for drawing in slab_ids), slab_members)
     return _SlabBuild(
         project_ref=project_ref,
-        facts=[*field_facts, *panel_facts, *instance_facts, *coverage.values()],
+        facts=[*field_facts, *panel_facts, *instance_facts, *coverage.values(), *cross.facts],
         fields=field_facts,
         panels=panel_facts,
         instances=instance_facts,
@@ -2526,6 +2772,7 @@ def _build_slabs(port: Any, project_ref: str) -> _SlabBuild:
         revisions=dict(survey.revisions),
         warnings={drawing: tuple(dict.fromkeys(texts)) for drawing, texts in warnings.items()},
         view_types=_view_types(survey),
+        cross=cross,
     )
 
 
@@ -2673,7 +2920,8 @@ class _Written:
     ``sources``: unreadable sheets any column instance or marked slab may have been read from,
     with the basis (``_possible_sources``); ``peers``: unreadable sheets a fact of the reading
     names as a possible unit-factor peer. ``retracted_from``: drawing → its formal number and
-    how many facts on it were retracted.
+    how many facts on it were retracted. ``cross_paused``: why no cross-sheet value was written
+    or retracted (``_CrossSheet.paused``, or ``unreadable`` when a sheet is lost).
     """
 
     refs: dict[str, str]
@@ -2689,6 +2937,7 @@ class _Written:
     sources: dict[str, str] = field(default_factory=dict)
     peers: frozenset[str] = frozenset()
     retracted_from: dict[str, tuple[str, int]] = field(default_factory=dict)
+    cross_paused: str = ""
 
     def block(self) -> dict[str, int]:
         found = {"written": self.written, "reused": self.reused, "retracted": self.retracted}
@@ -2865,6 +3114,12 @@ def _panel_field(record: Any, project_ref: str) -> str | None:
     return stable_id("ground.slab-field", project_ref, _drawing_of(record.scope), view) if view else None
 
 
+def _cross_subject_drawing(record: Any) -> str | None:
+    value = record.value if isinstance(record.value, Mapping) else {}
+    subject = value.get("subject")
+    return str(subject.get("drawing_id") or "") or None if isinstance(subject, Mapping) else None
+
+
 def _write(
     writer: Any, context: Any, capability_id: str, build: Any, kinds: Sequence[str],
     lost: Mapping[str, Mapping[str, str]] | None = None,
@@ -2886,6 +3141,10 @@ def _write(
     include an unreadable one, and the panels of a view whose unit factor this reading could
     not prove: the reader then divides no panels, which says nothing about whether they
     exist (``stale_reason`` ``unit_unresolved``).
+
+    A cross-sheet value may rest on any sheet of the set: while one is unreadable (or the
+    completion did not run) none is written and none is retracted (``cross_paused``). One for
+    a sheet whose panels are kept for an unproven unit factor stays with them.
     """
 
     lost = {str(key): dict(value) for key, value in (lost or {}).items()}
@@ -2894,6 +3153,7 @@ def _write(
     columns = isinstance(build, _ColumnBuild)
     member_kind = COLUMN_INSTANCE_KIND if columns else SLAB_INSTANCE_KIND
     coverage_kind = COLUMN_COVERAGE_KIND if columns else SLAB_COVERAGE_KIND
+    cross_paused = build.cross.paused or ("unreadable" if blocked else "")
     with _WRITE_LOCK:
         sources = _possible_sources(writer, capability_id, build, blocked, {**build.drawings, **lost}) if blocked else {}
         batch = writer.fact_batch(context=context)
@@ -2904,6 +3164,13 @@ def _write(
         unwritten: list[_Fact] = []
         written = reused = 0
         for fact in build.facts:
+            if fact.kind == CROSS_SHEET_VALUE_KIND:
+                if not cross_paused:
+                    ref, was_reused = batch.add(**_fact_payload(fact, build.project_ref, refs))
+                    refs[fact.key] = ref
+                    reused += int(was_reused)
+                    written += int(not was_reused)
+                continue
             current = writer.latest_fact(fact.key)
             live = current if current is not None and current.producer == capability_id and not _withdrawn(current) else None
             found = _fact_drawings(fact.kind, fact.value, fact.drawing_id) | set(fact.peers)
@@ -2937,11 +3204,14 @@ def _write(
             fact.key for fact in build.fields
             if fact.value.get("panel_status") != "panels" and "unit_unresolved" in (fact.value.get("panel_reasons") or ())
         }
+        unproven_on = set() if columns else {fact.drawing_id for fact in build.fields if fact.key in unproven}
         kept: list[_Fact] = []
         gone: list[Any] = []
         retired: set[str] = set()
         for record in _own_facts(writer, capability_id, build.project_ref, kinds):
             if record.stable_key in build.by_key:
+                continue
+            if record.fact_kind == CROSS_SHEET_VALUE_KIND and (cross_paused or _cross_subject_drawing(record) in unproven_on):
                 continue
             if _withdrawn(record):
                 retired.add(record.stable_key)
@@ -2985,7 +3255,7 @@ def _write(
         refs, written, reused, len(gone), frozenset(retired),
         held=held, kept=kept, unwritten=unwritten, unreadable=unreadable, lost=lost, sources=sources,
         peers=frozenset(sheet for fact in build.facts for sheet in fact.peers) & blocked,
-        retracted_from=retracted_from,
+        retracted_from=retracted_from, cross_paused=cross_paused,
     )
 
 
@@ -3187,6 +3457,8 @@ class _Run:
     hints: list[dict[str, Any]] = field(default_factory=list)
     cited: list[str] = field(default_factory=list)
     lookup: Callable[[str], Mapping[str, Any] | None] | None = None
+    cross_values: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cross_gaps: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def ref(self, key: str | None) -> str | None:
         found = self.written.refs.get(key) if key else None
@@ -3463,11 +3735,17 @@ def _finish(
 
 
 def _card(run: _Run, card_of: Callable[[_Fact, str], dict[str, Any]], fact: _Fact, ref: str | None = None) -> dict[str, Any]:
-    """A fact's card; one answered from Ground because a sheet it depends on is unreadable says so."""
+    """A fact's card, marked with the cross-sheet readings of its member for the page's listing;
+    one answered from Ground because a sheet it depends on is unreadable says so (and has none:
+    completion pauses)."""
 
     ref = ref or run.ref(fact.key) or ""
     if not fact.stale:
-        return card_of(fact, ref)
+        card = card_of(fact, ref)
+        readings = _cross_entries(run, (fact.key,))
+        if readings:
+            card[_CROSS_MARK] = readings
+        return card
     try:
         card = card_of(fact, ref)
     except (KeyError, TypeError, AttributeError, IndexError):
@@ -3709,6 +3987,9 @@ def _expand_refs(run: _Run, card_of: Callable[[_Fact, str], dict[str, Any]], nam
     data: dict[str, Any] = {"result_kind": "fact_refs", "missing_refs": missing}
     if unexpanded:
         data["unexpanded_refs"] = unexpanded
+    values, _ = _cross_listing(run, cards, 1)
+    if values:
+        data["cross_sheet_values"] = values
     if any(card["fact_kind"] == SLAB_PANEL_KIND for card in cards):
         data["card_defaults"] = dict(PANEL_CARD_DEFAULTS)
     data["drawings"] = _drawings_block(run, [run.build.by_key[_ref_key(card["fact_ref"])].drawing_id for card in cards])
@@ -3722,6 +4003,393 @@ def _expand_refs(run: _Run, card_of: Callable[[_Fact, str], dict[str, Any]], nam
         reason="fact_refs_not_found" if not cards else None,
         recovery="这些 fact_ref 都不是本工具的当前事实；不带 fact_refs 重新查询可拿到当前的 fact_ref。" if not cards else None,
     )
+
+
+# --------------------------------------------------------------------------- cross-sheet values
+
+# Readings a card's member has, until the page lists them (``_cross_listing`` removes it).
+_CROSS_MARK = "_cross_readings"
+
+
+def _clip(text: Any, limit: int = CROSS_TEXT_MAX) -> str:
+    raw = " ".join(str(text or "").split())
+    return raw if len(raw) <= limit else raw[: limit - 1] + "…"
+
+
+def _end_text(end: Any) -> str | None:
+    """A level end as written: its text, else its name, else its number."""
+
+    if not isinstance(end, Mapping):
+        return None
+    if end.get("raw"):
+        return str(end["raw"])
+    if end.get("name"):
+        return str(end["name"])
+    return f"{float(end['value_m']):.3f}" if end.get("value_m") is not None else None
+
+
+def _segment_entry(segment: Mapping[str, Any]) -> dict[str, Any]:
+    level = segment.get("level") or {}
+    return _slim({"from": _end_text(level.get("lower")), "to": _end_text(level.get("upper")), "value": segment.get("value")})
+
+
+def _cross_notes(number: Callable[[Any], str], value: Mapping[str, Any]) -> list[str]:
+    """What has to be said along with a value: its flags in words and the clauses the resolution
+    copies along (以…为准 next to the source, 总说明未区分单体)."""
+
+    notes = [_CROSS_FLAG_TEXT[flag] for flag in value.get("flags") or () if flag in _CROSS_FLAG_TEXT]
+    for note in value.get("notes") or ():
+        if not isinstance(note, Mapping) or not note.get("text"):
+            continue
+        text = _clip(note["text"])
+        if note.get("kind") == "precedence":
+            text = f"另注（{note.get('formal_number') or number(note.get('drawing_id'))}）：{text}"
+        notes.append(text)
+    return list(dict.fromkeys(notes))
+
+
+def _cross_stated(value: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The statements a value was read from, or those that disagree in a conflict."""
+
+    statements = [item for item in value.get("statements") or () if isinstance(item, Mapping)]
+    roles = ("source",) if value.get("status") == "resolved" else ("source", "conflicting")
+    return [item for item in statements if item.get("role") in roles] or statements
+
+
+def _cross_text(number: Callable[[Any], str], value: Mapping[str, Any]) -> str:
+    """A cross-sheet value in a card's words, with the drawings it was read from:
+    ``混凝土 C40（01/33）``; a conflict names every drawing that disagrees and no value."""
+
+    prop = str(value.get("property") or "")
+    label = _CROSS_SHORT_LABELS.get(prop) or _CROSS_PROPERTY_LABELS.get(prop, prop)
+    numbers = list(dict.fromkeys(
+        str(item.get("formal_number") or number(item.get("drawing_id"))) for item in _cross_stated(value)
+    ))
+    if value.get("status") != "resolved":
+        where = "、".join(numbers[:3]) + (f" 等 {len(numbers)} 张图" if len(numbers) > 3 else "")
+        return f"{label} 多处说法不一，待确认（{where}）"
+    where = (numbers[0] if numbers else "") + (f" 等 {len(numbers)} 张图" if len(numbers) > 1 else "")
+    if value.get("value") is not None:
+        return f"{label} {value['value']}（{where}）"
+    pieces = "，".join(
+        f"{piece.get('from') or '…'}–{piece.get('to') or '…'} {piece.get('value')}"
+        for piece in map(_segment_entry, value.get("segments") or ())
+    )
+    return f"{label} 分段 {pieces}（{where}）"
+
+
+def _cross_detail(number: Callable[[Any], str], value: Mapping[str, Any]) -> dict[str, Any]:
+    """What a cross-sheet value rests on (design 5.4): the text and handles it was read from and
+    the rule, a segmented value piece by piece, every statement of a conflict with its role."""
+
+    head: dict[str, Any] = {"property": value.get("property"), "status": value.get("status")}
+    if value.get("status") == "resolved":
+        stated = _cross_stated(value)
+        first = stated[0] if stated else {}
+        drawing = first.get("drawing_id")
+        head["value"] = value.get("value")
+        rest: dict[str, Any] = {
+            "segments": None if value.get("value") is not None else [_segment_entry(item) for item in value.get("segments") or ()],
+            "raw": _clip(first.get("text")),
+            "source_drawing_id": drawing,
+            "source_formal_number": first.get("formal_number") or number(drawing),
+            "handles": _handles(*(item.get("handles") for item in stated if item.get("drawing_id") == drawing))[:CARD_HANDLES_MAX],
+            "also_on": list(dict.fromkeys(
+                str(item.get("formal_number") or number(item.get("drawing_id"))) for item in stated
+                if item.get("drawing_id") != drawing
+            )),
+        }
+    else:
+        head["value"] = None
+        # The same words on one drawing (a mark written at eight columns) are one statement
+        # with all its handles.
+        said: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for item in value.get("statements") or ():
+            if not isinstance(item, Mapping):
+                continue
+            entry = {
+                "drawing": item.get("formal_number") or number(item.get("drawing_id")),
+                "value": item.get("value"),
+                "text": _clip(item.get("text")),
+                "role": _ROLE_TEXT.get(str(item.get("role")), item.get("role")),
+                "applies": _APPLICABILITY_TEXT.get(str(item.get("applicability")), item.get("applicability")),
+            }
+            listed = said.setdefault(tuple(entry.values()), {**entry, "handles": []})
+            listed["handles"] = _handles(listed["handles"], item.get("handles"))
+        rest = {
+            "statements": [
+                _slim({**entry, "handles": entry["handles"][:CARD_HANDLES_MAX]}) for entry in said.values()
+            ],
+        }
+    rest.update({"provenance": "cross_sheet", "basis": value.get("rule"), "notes": _cross_notes(number, value)})
+    return {**head, **_slim(rest)}
+
+
+def _cross_hidden(value: Mapping[str, Any]) -> bool:
+    """A disagreement the sheets' readers found themselves (``R2.local_conflict``: a plan mark
+    against its schedule detail, two values of one slab): the page has it in ``conflicts``."""
+
+    return value.get("rule") == "R2.local_conflict"
+
+
+def cross_value_entry(value: Mapping[str, Any], number: Callable[[Any], str] = str) -> dict[str, Any] | None:
+    """A stored ``cross_sheet_value`` as these tools list it (``text``, what it rests on, the
+    rule), for another tool showing one; ``None`` for a disagreement the readers found
+    themselves, which the tools report as a conflict of the member. ``number`` gives a
+    drawing's formal number where a statement has none."""
+
+    if _cross_hidden(value):
+        return None
+    return {"text": _cross_text(number, value), **_cross_detail(number, value)}
+
+
+def cross_value_subject(value: Mapping[str, Any], number: Callable[[Any], str] = str) -> str:
+    """The member(s) a stored ``cross_sheet_value`` is for, in words: ``08/33 柱 KZ-1、KZ-2 等（共 12 根）``."""
+
+    subject = value.get("subject") or {}
+    formal = subject.get("formal_number") or number(subject.get("drawing_id")) or str(subject.get("drawing_id") or "")
+    return _subject_text(
+        str(subject.get("kind") or ""), formal, str(subject.get("label") or ""), list(subject.get("members") or ()),
+        int(subject.get("count") or 0),
+    )
+
+
+def _gap_hidden(gap: Any) -> bool:
+    """A gap on a disagreement the sheet's reader found (two values of one attribute) with no
+    candidate from another sheet: the page has it in ``conflicts``."""
+
+    return gap.kind == GAP_VALUE_CONFLICT and all(
+        item.drawing_id == gap.subject.drawing_id for item in gap.resolution.candidates
+    )
+
+
+def _cross_shown(run: _Run, index: int) -> bool:
+    cross = run.build.cross
+    fact_key = cross.fact_of.get(index)
+    if fact_key is None:
+        gap = cross.gaps[index]
+        return gap.resolution.status not in (STATUS_RESOLVED, STATUS_CONFLICT) and not _gap_hidden(gap)
+    fact = run.build.by_key.get(fact_key)
+    return fact is not None and bool(run.written.refs.get(fact_key)) and not _cross_hidden(fact.value)
+
+
+def _cross_entries(run: _Run, keys: Iterable[str]) -> list[str]:
+    """The readings of these members' (one card's) cross-sheet values and unresolved gaps, each
+    registered once for the page's listings; a value with the facts read from it there (a band
+    of schedule rows, forty slabs under one note), a gap rendered without its subject."""
+
+    cross = run.build.cross
+    found: list[str] = []
+    for index in dict.fromkeys(index for key in keys for index in cross.items.get(key, ())):
+        if not _cross_shown(run, index):
+            continue
+        fact_key = cross.fact_of.get(index)
+        if fact_key is None:
+            entry = _gap_entry(run, cross.gaps[index])
+            reading = "gap:" + canonical_hash(entry)
+            run.cross_gaps.setdefault(reading, entry)
+        else:
+            fact = run.build.by_key[fact_key]
+            detail = {"text": _cross_text(run.number, fact.value), **_cross_detail(run.number, fact.value)}
+            reading = canonical_hash(detail)
+            if reading not in run.cross_values:
+                run.cross_values[reading] = {"detail": detail, "ref": run.ref(fact_key), "keys": set()}
+            run.cross_values[reading]["keys"].add(fact_key)
+        if reading not in found:
+            found.append(reading)
+    return found
+
+
+def _numbers_text(numbers: Sequence[int]) -> str:
+    """``第 3–7、9 条``."""
+
+    runs: list[list[int]] = []
+    for number in sorted(set(numbers)):
+        if runs and number == runs[-1][1] + 1:
+            runs[-1][1] = number
+        else:
+            runs.append([number, number])
+    return "第 " + "、".join(f"{low}–{high}" if high > low else str(low) for low, high in runs) + " 条"
+
+
+def _cross_listing(
+    run: _Run, cards: Sequence[dict[str, Any]], first: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The page's ``cross_sheet_values`` and ``gaps``: each reading once, ``applies_to`` naming
+    the cards it is for in the summary's numbering (the first card is number ``first``). A value
+    the members share (one note for forty marked slabs) gives the ref of its first fact and
+    ``fact_count``: every one points at the same statements.
+
+    Not a copy on every card: the fullest real column page (40 instances with geometry, at
+    one elevation) has 2.7 KB of the inline budget left; one line on each card takes 3.6 KB."""
+
+    numbers: dict[str, list[int]] = {}
+    for position, card in enumerate(cards):
+        for reading in card.pop(_CROSS_MARK, ()):
+            numbers.setdefault(reading, []).append(first + position)
+    values: list[dict[str, Any]] = []
+    gaps: list[dict[str, Any]] = []
+    for reading, found in numbers.items():
+        if reading in run.cross_values:
+            listed = run.cross_values[reading]
+            count = len(listed["keys"])
+            values.append({
+                **listed["detail"], "value_ref": listed["ref"], **({"fact_count": count} if count > 1 else {}),
+                "applies_to": _numbers_text(found),
+            })
+        elif reading in run.cross_gaps:
+            gaps.append({**run.cross_gaps[reading], "applies_to": _numbers_text(found)})
+    return values, gaps
+
+
+def _subject_text(kind: str, formal: str, label: str, members: Sequence[str], count: int) -> str:
+    """A gap subject in words: ``08/33 柱 KZ-1、KZ-2（共 12 根）``, ``19/33 〈图名〉 的 85 个板区格``."""
+
+    noun, unit = _SUBJECT_NOUNS.get(kind, ("构件", "处"))
+    if kind in ("column_instance", "column_schedule_row", "marked_slab") and members:
+        shown = list(members[:3])
+        text = f"{formal} {noun} {'、'.join(shown)}{'等' if len(members) > len(shown) else ''}"
+        return text + (f"（共 {count} {unit}）" if count > len(shown) else "")
+    if kind == "slab_panel":
+        return f"{formal} {label} 的 {count} 个板区格"
+    if kind == "statement":
+        return f"{formal} 说明「{_clip(label, 30)}」"
+    return f"{formal} {label} {noun}".strip()
+
+
+def _cross_card(run: _Run, fact: _Fact, ref: str) -> dict[str, Any]:
+    """A cross-sheet value expanded by ``fact_refs``: the member it is for, then its entry."""
+
+    subject = fact.value.get("subject") or {}
+    return {
+        "fact_ref": ref,
+        "drawing": subject.get("formal_number") or run.number(fact.drawing_id),
+        "subject": cross_value_subject(fact.value, run.number),
+        "text": _cross_text(run.number, fact.value),
+        **_cross_detail(run.number, fact.value),
+    }
+
+
+def _gap_reason(code: str | None) -> str | None:
+    text = str(code or "")
+    if text.startswith("target_"):
+        return "引用的图无法确定"
+    if text.startswith("pointer_target_list:"):
+        return "引用的是本套结构图之外的文件"
+    return _GAP_REASON_TEXT.get(text)
+
+
+def _need_text(gap: Any) -> str | None:
+    """What exactly the subject lacks, as written: its level, a level name, a scope, a target."""
+
+    need = gap.need
+    parts: list[str] = []
+    texts = [item.raw for item in (need.level.items if need.level is not None else ()) if item.raw]
+    if texts:
+        parts.append("标高 " + "、".join(texts[:3]) + ("等" if len(texts) > 3 else ""))
+    if need.name:
+        parts.append(f"标高名称「{need.name}」")
+    if need.scope_texts:
+        parts.append("范围 " + "、".join(need.scope_texts[:3]))
+    if need.value:
+        parts.append(f"写作「{_clip(need.value, 30)}」")
+    if need.target:
+        parts.append(_NEED_TARGETS.get(need.target) or f"引用「{_clip(need.target, 30)}」")
+    return "；".join(parts) or None
+
+
+def _gap_entry(run: _Run, gap: Any) -> dict[str, Any]:
+    """An unresolved gap in ``data.gaps`` (its cards in ``applies_to``): which attribute, what
+    the rules found, in words; candidates and outside targets with drawing, text and handles
+    (no internal ids)."""
+
+    resolution = gap.resolution
+    candidates = resolution.candidates
+    reason = None if resolution.reason == "no_statement_in_set" else _gap_reason(resolution.reason)
+    return _slim({
+        "attribute": _CROSS_PROPERTY_LABELS.get(gap.field, gap.field),
+        "need": _need_text(gap),
+        "status": resolution.status,
+        "status_text": _GAP_STATUS_TEXT.get(resolution.status),
+        "reason": reason,
+        "candidates": [
+            _slim({
+                "drawing": item.formal_number or run.number(item.drawing_id),
+                "value": item.value,
+                "text": _clip(item.text),
+                "why": why if (why := _gap_reason(item.reason)) != reason else None,
+                "handles": list(item.handles[:CARD_HANDLES_MAX]),
+            })
+            for item in candidates[:GAP_CANDIDATES_LISTED]
+        ],
+        "candidates_total": len(candidates) if len(candidates) > GAP_CANDIDATES_LISTED else None,
+        "external": [
+            _slim({
+                "target": item.target,
+                "drawing": item.formal_number or run.number(item.drawing_id),
+                "text": _clip(item.text),
+                "handles": list(item.handles[:CARD_HANDLES_MAX]),
+            })
+            for item in resolution.external[:GAP_CANDIDATES_LISTED]
+        ],
+    })
+
+
+def _cross_page(run: _Run, keys: Iterable[str], data: dict[str, Any], cards: Sequence[dict[str, Any]], first: int) -> str:
+    """The cross-sheet part of a page: ``data.cross_sheet_values`` (the values of its cards'
+    members), ``data.gaps`` (their unresolved gaps), ``data.counts.gaps`` (gaps by status) and
+    the warnings; returns the summary's addition. ``first`` is the number of the first card."""
+
+    values, gaps = _cross_listing(run, cards, first)
+    if run.written.cross_paused:
+        run.warn(
+            "cross_sheet_paused：有图读取失败，跨图取值可能依赖它上面的说法，本次没有做跨图补全；"
+            "已写入的跨图取值保持不变、本页不列出，这些图恢复后再查。"
+            if run.written.cross_paused == "unreadable" else
+            "cross_sheet_paused：跨图补全本次没有完成（内部错误），已写入的跨图取值保持不变、本页不列出；构件本身的读取不受影响。"
+        )
+        return ""
+    cross = run.build.cross
+    indices = [
+        index for index in dict.fromkeys(index for key in keys for index in cross.items.get(key, ()))
+        if _cross_shown(run, index)
+    ]
+    if not indices:
+        return ""
+    statuses: dict[str, int] = {}
+    for index in indices:
+        status = cross.gaps[index].resolution.status
+        statuses[status] = statuses.get(status, 0) + 1
+    if isinstance(data.get("counts"), dict):
+        data["counts"]["gaps"] = statuses
+    unresolved = sum(1 for index in indices if index not in cross.fact_of)
+    if gaps:
+        data["gaps"] = gaps[:GAPS_LISTED]
+    if len(gaps) > GAPS_LISTED:
+        run.warn(f"gaps_more：本页条目的未解缺口有 {len(gaps)} 种，data.gaps 只列出前 {GAPS_LISTED} 种（各状态数目见 data.counts.gaps）。")
+    if values:
+        data["cross_sheet_values"] = values
+
+    def labels(status: str) -> str:
+        return "、".join(dict.fromkeys(
+            _CROSS_PROPERTY_LABELS.get(entry["property"], entry["property"]) for entry in values if entry["status"] == status
+        ))
+
+    resolved = sum(1 for entry in values if entry["status"] == "resolved")
+    conflicts = sum(1 for entry in values if entry["status"] == "conflict")
+    if resolved:
+        run.warn(f"contains_cross_sheet_items：data.cross_sheet_values 的{labels('resolved')}是按规则从其他图取的，不是本图写的；回答时写明来源图号。")
+    if conflicts:
+        run.warn(
+            f"contains_conflicts：data.cross_sheet_values 有 {conflicts} 条是多张图说法不一（{labels('conflict')}），"
+            "每一句说法、所在图号和句柄都已列出；照实全部报告，不要选边、不要合并，也不要说成图纸没写。"
+        )
+    parts = [
+        *([f"跨图取值 {resolved} 条"] if resolved else []),
+        *([f"多图说法冲突 {conflicts} 处"] if conflicts else []),
+        *([f"未解缺口 {unresolved} 处（见 data.gaps）"] if unresolved else []),
+    ]
+    return "、".join(parts)
 
 
 # --------------------------------------------------------------------------- column cards
@@ -3888,6 +4556,7 @@ def _type_card(run: _Run, entry: Mapping[str, Any], levels: _LevelAssist | None 
         "instances": sum(1 for key in entry["instance_keys"] if key in run.written.refs),
         "schedule_rows": [ref for ref in (run.ref(key) for key in entry["row_keys"]) if ref],
         "states": sorted({row["state"] for row in entry["rows"]} - {"parsed"}),
+        _CROSS_MARK: _cross_entries(run, [*entry["row_keys"], *entry["instance_keys"]]),
     })
 
 
@@ -4228,10 +4897,14 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
             return _column_card(run, fact, ref, levels)
         if fact.kind == SCHEDULE_ROW_KIND:
             return _row_card(run, fact, ref, row_instances, levels)
+        if fact.kind == CROSS_SHEET_VALUE_KIND:
+            return _cross_card(run, fact, ref)
         return _coverage_card(run, fact, ref)
 
     if args.fact_refs:
-        return _expand_refs(run, card_of, ("ground.column-instance", "ground.schedule-row", "ground.column-extraction-coverage"))
+        return _expand_refs(run, card_of, (
+            "ground.column-instance", "ground.schedule-row", "ground.column-extraction-coverage", "ground.cross-sheet-value",
+        ))
 
     drawing, kind = run.drawing, args.result_kind
     scope = _scope_text(run, "全部柱图")
@@ -4396,6 +5069,10 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
         extra = f"柱表一致 {agreement.count('agree')}、别名冲突 {agreement.count('mark_alias_conflict')}；"
     if found.undetermined:
         extra += f"另有 {len(found.undetermined)} 条无法按标高判断（见 data.elevation_undetermined）；"
+    keys = [key for item, _ in chunk for key in ((*item["row_keys"], *item["instance_keys"]) if kind == "types" else (item.key,))]
+    cross = _cross_page(run, keys, data, cards, shown_from)
+    if cross:
+        extra += f"{cross}；"
     summary = (
         f"{noun} {total} {unit}（{scope}），本页第 {shown_from}–{shown_from + len(cards) - 1} 条；{extra}"
         f"Ground 新写 {run.written.written}、复用 {run.written.reused}。"
@@ -4906,11 +5583,14 @@ def _respond_slabs(run: _Run, overlay: AssistOverlayReader | None) -> dict[str, 
             return _panel_card(run, fact, ref)
         if fact.kind == SLAB_INSTANCE_KIND:
             return _slab_card(run, fact, ref)
+        if fact.kind == CROSS_SHEET_VALUE_KIND:
+            return _cross_card(run, fact, ref)
         return _coverage_card(run, fact, ref)
 
     if args.fact_refs:
         return _expand_refs(run, card_of, (
             "ground.slab-field", "ground.slab-panel", "ground.slab-instance", "ground.slab-extraction-coverage",
+            "ground.cross-sheet-value",
         ))
     drawing, kind = run.drawing, args.result_kind
     scope = _scope_text(run, "全部板图")
@@ -5050,6 +5730,9 @@ def _respond_slabs(run: _Run, overlay: AssistOverlayReader | None) -> dict[str, 
         extra = f"区格 板 {panels['slab']}、洞 {panels['void']}、未定 {panels['unresolved']}；"
     if found.undetermined:
         extra += f"另有 {len(found.undetermined)} 条无法按标高判断（见 data.elevation_undetermined）；"
+    cross = _cross_page(run, [fact.key for fact, _ in chunk], data, cards, shown_from)
+    if cross:
+        extra += f"{cross}；"
     summary = (
         f"{noun} {total} {unit}（{scope}），本页第 {shown_from}–{shown_from + len(cards) - 1} 条；{extra}"
         f"Ground 新写 {run.written.written}、复用 {run.written.reused}。"
@@ -5419,6 +6102,8 @@ __all__ = [
     "SLAB_RESULT_KINDS",
     "clear_column_slab_memo",
     "column_extractor_spec",
+    "cross_value_entry",
+    "cross_value_subject",
     "make_column_extractor_executor",
     "make_slab_extractor_executor",
     "slab_extractor_spec",

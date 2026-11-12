@@ -29,6 +29,7 @@ from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
 from cdm_ir.review.evidence_boxes import (
     CROSS_DRAWING_FACT_KINDS,
+    CROSS_SHEET_VALUE_LABEL,
     MAX_BOXES_PER_EVIDENCE,
     MAX_REF_CHARS,
     REF_OVER_LIST_CAP,
@@ -1144,7 +1145,8 @@ class _Listing:
 
 
 def _spread_note(records: Sequence[Mapping[str, Any]], catalog: Mapping[str, DrawingInfo]) -> str:
-    """``另在 03/12 框出同一构件（筏板 FB1，自动补框）。`` for this call's ``auto_added`` evidence."""
+    """``另在 03/12 框出同一构件（筏板 FB1，自动补框）。`` for this call's ``auto_added`` evidence;
+    for cross-sheet values alone, the other drawings that state the value."""
 
     drawings: dict[str, None] = {}
     labels: dict[str, None] = {}
@@ -1162,7 +1164,8 @@ def _spread_note(records: Sequence[Mapping[str, Any]], catalog: Mapping[str, Dra
     where = "、".join(shown) + (f" 等 {len(drawings)} 张图" if len(drawings) > len(shown) else "")
     names = list(labels)[:SPREAD_LABELS_SHOWN]
     what = "、".join(names) + ("等" if len(labels) > len(names) else "")
-    return f"另在 {where} 框出同一构件（{what + '，' if what else ''}自动补框）。"
+    cross = bool(labels) and all(label.startswith(CROSS_SHEET_VALUE_LABEL) for label in labels)
+    return f"另在 {where} 框出{'同一取值的其他说法' if cross else '同一构件'}（{what + '，' if what else ''}自动补框）。"
 
 
 def _box_cap_warning(capped: Sequence[tuple[int, int, int]]) -> str:

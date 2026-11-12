@@ -1354,6 +1354,75 @@ class PlanReadAndEvidenceFixTests(ReviewFixture):
         self.assertEqual(numbers(self.outputs), {"6D8D4": "06/33", "7A1B2": "07/33"})
         self.assertEqual(numbers(None), {"6D8D4": "", "7A1B2": "07/33"})
 
+    def test_drawing_evidence_lists_cross_sheet_values_by_property_and_drawing(self) -> None:
+        from cdm_ir.capabilities.review_tools import review_executors
+
+        def cross(i: int, subject: dict, prop: str, value, statements, *, rule: str | None = None) -> dict:
+            record_id = f"ground.cross-sheet-value:{i:032d}@1"
+            said = [
+                {"drawing_id": drawing, "formal_number": formal, "text": text, "handles": [handle], "value": stated,
+                 "applicability": "applies", "role": "source" if value is not None else "conflicting"}
+                for drawing, formal, handle, text, stated in statements
+            ]
+            return {
+                "record_id": record_id, "stable_key": record_id.rsplit("@", 1)[0], "revision": 1,
+                "record_type": "GroundFact", "origin": "deterministic", "producer": "extract.column_extractor",
+                "fact_kind": "cross_sheet_value", "scope": {"project_ref": PROJECT_REF, "drawing_ref": subject["drawing_id"]},
+                "value": {
+                    "property": prop, "status": "resolved" if value is not None else "conflict", "value": value,
+                    "segments": [], "statements": said, "provenance": "cross_sheet", "subject": subject,
+                    "rule": rule or ("R1.concrete_grade_by_level" if value is not None else "R2.same_attribute"),
+                },
+            }
+
+        def columns(drawing: str, formal: str, members: list[str], count: int) -> dict:
+            return {"kind": "column_instance", "drawing_id": drawing, "formal_number": formal, "members": members, "count": count}
+
+        grade = [("84944", "01/33", "93FA3", "框架柱混凝土强度等级C40", "C40")]
+        slab = {"kind": "marked_slab", "drawing_id": "6D8D4", "formal_number": "06/33", "members": ["BPB01"], "count": 1}
+        withdrawn = cross(5, columns("57C41", "08/33", ["KZ-9"], 1), "material.concrete.grade", "C35", grade)
+        withdrawn["value"] = {"publication_status": "withdrawn", "retired": True}
+        index = FakeGroundIndex([row for row in ground_records() if row["fact_kind"] == "plan_doc"] + [
+            cross(1, columns("57C41", "08/33", ["KZ-1", "KZ-2"], 12), "material.concrete.grade", "C40", grade),
+            cross(2, columns("5A0B1", "09/33", ["KZ-3"], 4), "material.concrete.grade", "C40", grade),
+            cross(3, slab, "durability.impermeability_grade", None, [
+                ("84944", "01/33", "93FA4", "基础底板抗渗等级P6", "P6"), ("6D8D4", "06/33", "6B8DE", "底板抗渗等级P8", "P8"),
+            ]),
+            cross(4, slab, "mark", None, [("6D8D4", "06/33", "A8257", "BPB01", "BPB01")], rule="R2.local_conflict"),
+            withdrawn,
+        ])
+        evidence = review_executors(index, compiler_outputs_dir=self.outputs)["review.drawing_evidence_for_plan"]
+
+        def cross_cards(**filters) -> tuple[dict, list[dict]]:
+            result = evidence({"inbox_entry_id": ENTRY_ID, "filters": filters}, tool_context(index))
+            return result, [card for card in result["data"]["drawing_evidence"] if card.get("kind") == "cross_sheet_value"]
+
+        result, (card,) = cross_cards(properties=["material.concrete.grade"])
+        self.assertEqual(
+            (card["value"], card["status"], card["source_formal_number"], card["provenance"], card["text"]),
+            ("C40", "resolved", "01/33", "cross_sheet", "混凝土 C40（01/33）"),
+        )
+        self.assertEqual(card["subjects"], ["08/33 柱 KZ-1、KZ-2（共 12 根）", "09/33 柱 KZ-3（共 4 根）"])
+        self.assertEqual(card["decision_eligibility_reasons"], ["cross_sheet_value"])
+        self.assertEqual((card["fact_ref"], card["fact_count"]), (f"ground.cross-sheet-value:{1:032d}@1", 2))
+        self.assertIn(card["fact_ref"], result["refs"]["facts"])
+        self.assertEqual(
+            (result["data"]["source_counts"]["cross_sheet_values_total"], result["data"]["source_counts"]["cross_sheet_values_filtered"]),
+            (2, 1),
+        )
+        self.assertIn("跨图取值 1 条", result["summary"])
+        self.assertTrue(any(note.startswith("contains_cross_sheet_items：kind 为 cross_sheet_value") for note in result["warnings"]))
+
+        _, (conflict,) = cross_cards(properties=["durability.impermeability_grade"])
+        self.assertEqual((conflict["status"], conflict["value"]), ("conflict", None))
+        self.assertEqual([(item["drawing"], item["value"]) for item in conflict["statements"]], [("01/33", "P6"), ("06/33", "P8")])
+        self.assertEqual(conflict["subjects"], ["06/33 编号板 BPB01"])
+        # A drawing's page is what that drawing says: values taken from it or for its members are not listed.
+        for drawing in ("01/33", "06/33"):
+            self.assertEqual(cross_cards(drawing_numbers=[drawing])[1], [], drawing)
+        self.assertEqual([item["value"] for item in cross_cards(object_classes=["column"])[1]], ["C40"])
+        self.assertEqual(cross_cards(review_routes=["deterministic_match"])[1], [])
+
 
 class UiStateTests(unittest.TestCase):
     @staticmethod

@@ -454,6 +454,7 @@ const EXTRACT_LINES: Readonly<Record<string, (data: Record<string, unknown>) => 
       if (ref.startsWith("ground.slab-field:")) return slabFieldItemLines(item);
       if (ref.startsWith("ground.slab-panel:")) return slabPanelItemLines(item, defaults);
       if (ref.startsWith("ground.slab-instance:")) return markedSlabItemLines(item);
+      if (ref.startsWith(CROSS_VALUE_REF)) return crossValueLines(item);
       return [];
     });
   },
@@ -461,10 +462,52 @@ const EXTRACT_LINES: Readonly<Record<string, (data: Record<string, unknown>) => 
     const ref = String(item.fact_ref ?? "");
     if (ref.startsWith("ground.column-instance:")) return columnItemLines(item);
     if (ref.startsWith("ground.schedule-row:")) return [scheduleItemLine(item, "柱表"), ...assistedLevelLines(item)];
+    if (ref.startsWith(CROSS_VALUE_REF)) return crossValueLines(item);
     if (!ref && data.result_kind === "types") return [scheduleItemLine(item, "柱"), ...assistedLevelLines(item)];
     return [];
   }),
 };
+
+const CROSS_VALUE_REF = "ground.cross-sheet-value:";
+const CROSS_VALUE_LABEL = "跨图取值";
+/** Unsettled attributes named on the gaps line; the rest are counted. */
+const GAPS_SHOWN = 3;
+
+/**
+ * A value an extractor took from other drawings (an entry of data.cross_sheet_values, a fact_refs card, a
+ * drawing-evidence card): its text names the drawings it was read from; a conflict gives no value and lists
+ * every statement with its drawing.
+ */
+function crossValueLines(entry: Record<string, unknown>): string[] {
+  const conflict = entry.status === "conflict";
+  const subjects = textList(entry.subjects);
+  const total = Number(entry.subjects_total ?? subjects.length);
+  const head = joined(
+    CROSS_VALUE_LABEL,
+    entry.subject,
+    String(entry.text ?? ""),
+    !conflict && present(entry.also_on) && `另见 ${textList(entry.also_on).join("、")}`,
+    present(entry.applies_to) && `适用本页${String(entry.applies_to)}`,
+    subjects.length > 0 && `用于 ${subjects[0]}${total > 1 ? ` 等 ${total} 组构件` : ""}`,
+  );
+  const statements = conflict ? asObjectList(entry, ["statements"]).map((item) => detailLine(joined(
+    `${String(item.drawing ?? "")} ${String(item.value ?? "")}`.trim(),
+    present(item.text) && `「${String(item.text)}」`,
+    item.role,
+    item.applies,
+  ))) : [];
+  return [head, ...statements, ...textList(entry.notes).map(detailLine)];
+}
+
+/** The page's cross-sheet values, then its unsettled attributes in the backend's words (never "the drawings lack it"). */
+function crossSheetLines(data: Record<string, unknown>): string[] {
+  const lines = asObjectList(data, ["cross_sheet_values"]).flatMap(crossValueLines);
+  const gaps = asObjectList(data, ["gaps"]);
+  if (!gaps.length) return lines;
+  const counted = Object.values(asRecord(asRecord(data.counts).gaps)).reduce((sum: number, count) => sum + (Number(count) || 0), 0);
+  const named = gaps.slice(0, GAPS_SHOWN).map((gap) => `${String(gap.attribute ?? "")}（${String(gap.status_text ?? gap.status ?? "")}）`);
+  return [...lines, `未定属性 ${counted || gaps.length} 处：${named.join("；")}${gaps.length > GAPS_SHOWN ? " 等" : ""}`];
+}
 
 /** An extractor whose assist job still runs shows what is stored; the next call shows the rest, so no countdown. */
 const EXTRACT_ASSIST_RUNNING = "模型辅助判读进行中";
@@ -531,7 +574,7 @@ const DETAIL_CHECK_LABELS: Readonly<Record<string, string>> = {
  */
 export function formatExtractLines(capabilityId: string, data: Record<string, unknown> | null | undefined): string[] {
   if (!data || !Object.hasOwn(EXTRACT_LINES, capabilityId)) return [];
-  const lines = EXTRACT_LINES[capabilityId](data);
+  const lines = [...EXTRACT_LINES[capabilityId](data), ...crossSheetLines(data)];
   const hint = String(data.recovery_hint ?? "").trim();
   return lines.length || !hint ? lines : [hint];
 }
@@ -1004,6 +1047,7 @@ export function formatPlanHitLines(
   }
   if (capabilityId === "review.drawing_evidence_for_plan") {
     return asObjectList(data, ["drawing_evidence", "items"]).map((fact) => {
+      if (fact.kind === "cross_sheet_value") return crossValueLines(fact).join("\n");
       const property = labelOf(PROPERTY_LABELS, fact.property);
       const value = formatPlanValue(fact.value);
       const raw = String(fact.raw_text || "").trim();

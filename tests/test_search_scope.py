@@ -337,6 +337,36 @@ class SearchExecutorTests(GroundFixture):
             self.assertIn(phrase, hint)
 
 
+# The slab extractor's values for thirty slabs, read off a note and filed under 06/33.
+CROSS_COPIES = {
+    f"cross_value_{i}": ("cross_sheet_value", D06, {
+        "property": "material.concrete.grade", "status": "resolved", "value": "C35", "label": "混凝土强度等级 C35",
+        "statements": [{"drawing_id": D01, "text": "C35 C35 混凝土", "value": "C35"}],
+    })
+    for i in range(30)
+}
+
+
+class SearchSkipsCrossSheetValuesTests(GroundFixture):
+    facts = {**FACTS, **CROSS_COPIES}
+
+    def test_a_search_finds_the_drawing_text_not_the_values_copied_from_a_note(self) -> None:
+        execute = make_search_text_executor(self.index)
+        context = SimpleNamespace(
+            scope=SESSION_SCOPE, read_scope=RecordScope(project_ref=PROJECT, drawing_ref=canonical_drawing_ref(D06)),
+            index=None, allowed_fact_refs=(),
+        )
+        first = self.found(self.index.search("C35", project_ref=PROJECT, drawing=D06, substring=True, limit=3))
+        self.assertTrue(any(name.startswith("cross_value_") for name in first), first)
+        for limit in (1, 2, 20):
+            with self.subTest(limit=limit):
+                output = execute({"text": "C35", "limit": limit}, context)
+                names = {self.names[card["fact_ref"]] for card in output["data"]["facts"]}
+                self.assertLessEqual(names, {"candidate_06_bare", "column_06_prefixed"})
+                self.assertEqual(len(names), min(limit, 2))
+                self.assertEqual(output["status"], "truncated" if limit < 2 else "ok")
+
+
 class AxisSourceTests(unittest.TestCase):
     def test_named_refs_are_kept_to_the_project_not_to_the_drawing(self) -> None:
         records = {

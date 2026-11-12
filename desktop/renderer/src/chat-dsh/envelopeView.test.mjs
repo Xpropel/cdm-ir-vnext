@@ -1056,6 +1056,59 @@ assert.deepEqual(formatExtractLines("extract.column_extractor", { result_kind: "
   mark: "KZ-1", source: "table", elevation: "7.750 - 22.450", section_mm: "700x700",
   longitudinal: "16%%13920", stirrup: "%%13210@100", drawings: ["12/33"], instances: 2,
 }] }), ["柱 KZ-1 · 标高 7.750 - 22.450 · 截面 700×700 · 纵筋 16Φ20 · 箍筋 Φ10@100 · 柱表在 12/33"]);
+// Values taken from other drawings name where they were read; a conflict gives no value and lists every
+// statement; unsettled attributes keep the backend's words.
+assert.deepEqual(formatExtractLines("extract.slab_extractor", {
+  result_kind: "instances",
+  items: [{ fact_ref: "ground.slab-instance:81@1", mark: "BPB01", slab_kind: "raft", drawing: "05/33", thickness_mm: 600.0 }],
+  counts: { gaps: { candidates_found: 1, unresolved: 2 } },
+  cross_sheet_values: [
+    {
+      text: "垫层混凝土 C15（01/33）", property: "cushion.concrete.grade", status: "resolved", value: "C15",
+      source_formal_number: "01/33", also_on: ["04/33"], provenance: "cross_sheet", value_ref: "ground.cross-sheet-value:1@1",
+      applies_to: "第 1 条",
+    },
+    {
+      text: "抗渗等级 多处说法不一，待确认（01/33、06/33）", property: "durability.impermeability_grade", status: "conflict", value: null,
+      statements: [
+        { drawing: "01/33", value: "P8", text: "±0.0以下P8仅用于电梯基坑处", role: "不同说法", applies: "限定用于别处", handles: ["9415B"] },
+        { drawing: "06/33", value: "P6", text: "基础,外墙等与土壤接触处混凝土抗渗等级P6", role: "不同说法", applies: "适用", handles: ["6B8DE"] },
+      ],
+      provenance: "cross_sheet", basis: "R2.same_attribute", notes: ["总说明未区分单体"], value_ref: "ground.cross-sheet-value:2@1",
+      applies_to: "第 1 条",
+    },
+  ],
+  gaps: [
+    { attribute: "板面标高", need: "标高名称「基础顶面」", status: "candidates_found", status_text: "有可能相关的说法，适用范围未核实，未采用" },
+    { attribute: "配筋", need: "柱表中对应的行", status: "unresolved", status_text: "规则未能判断，不等于图纸没有" },
+  ],
+}), [
+  "筏板 BPB01 · 05/33 · 板厚 600",
+  "跨图取值 · 垫层混凝土 C15（01/33） · 另见 04/33 · 适用本页第 1 条",
+  "跨图取值 · 抗渗等级 多处说法不一，待确认（01/33、06/33） · 适用本页第 1 条",
+  "  01/33 P8 · 「±0.0以下P8仅用于电梯基坑处」 · 不同说法 · 限定用于别处",
+  "  06/33 P6 · 「基础,外墙等与土壤接触处混凝土抗渗等级P6」 · 不同说法 · 适用",
+  "  总说明未区分单体",
+  "未定属性 3 处：板面标高（有可能相关的说法，适用范围未核实，未采用）；配筋（规则未能判断，不等于图纸没有）",
+]);
+assert.deepEqual(formatExtractLines("extract.column_extractor", { items: [{
+  fact_ref: "ground.cross-sheet-value:bf@1", drawing: "08/33", subject: "08/33 柱 KZ-1", text: "混凝土 C40（01/33）",
+  property: "material.concrete.grade", status: "resolved", value: "C40", source_formal_number: "01/33", provenance: "cross_sheet",
+}] }), ["跨图取值 · 08/33 柱 KZ-1 · 混凝土 C40（01/33）"]);
+assert.deepEqual(formatEnvelopeOut(wireEnvelope("review_drawing_evidence_for_plan", { drawing_evidence: [{
+  kind: "cross_sheet_value", text: "混凝土 C40（01/33）", property: "material.concrete.grade", status: "resolved", value: "C40",
+  raw: "柱、剪力墙C40", source_formal_number: "01/33", provenance: "cross_sheet", subjects_total: 12, fact_count: 12,
+  subjects: ["08/33 柱 KZ-1、KZ-2、KZ-3等（共 66 根）", "11/33 柱表行 KZ-33 (-0.050) - 7.750"], fact_ref: "ground.cross-sheet-value:0f@1",
+}, {
+  kind: "cross_sheet_value", text: "抗渗等级 多处说法不一，待确认（01/33、06/33）", status: "conflict", value: null,
+  statements: [{ drawing: "01/33", value: "P8", text: "抗渗等级P8" }, { drawing: "06/33", value: "P6", text: "抗渗等级P6" }],
+  subjects: ["05/33 编号板 BPB01"], fact_ref: "ground.cross-sheet-value:7b@1",
+}] })).split("\n"), [
+  "跨图取值 · 混凝土 C40（01/33） · 用于 08/33 柱 KZ-1、KZ-2、KZ-3等（共 66 根） 等 12 组构件",
+  "跨图取值 · 抗渗等级 多处说法不一，待确认（01/33、06/33） · 用于 05/33 编号板 BPB01",
+  "  01/33 P8 · 「抗渗等级P8」",
+  "  06/33 P6 · 「抗渗等级P6」",
+]);
 // A value the model proposed for a named level never shows without the caveat; an architectural elevation says so.
 const ASSISTED_STAIR_ROOF = {
   name: "楼梯屋面", end: "upper", value_m: 31.6, elevation_kind: "architectural",

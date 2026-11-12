@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from cdm_ir.capabilities.column_slab_tools import cross_value_entry, cross_value_subject
 from cdm_ir.capabilities.envelope import (
     SUMMARY_MAX,
     empty_counts,
@@ -38,8 +39,10 @@ from cdm_ir.disciplines.structure.extractors.contracts import (
     validate_candidate,
 )
 from cdm_ir.disciplines.structure.extractors.general_rules import GENERAL_NOTE_PROPERTY
+from cdm_ir.kernel.contracts import canonical_hash
 from cdm_ir.plan.claims import _operator_modality, _scope_from_text, _subject_from_text
 from cdm_ir.review.evidence_boxes import (
+    CROSS_SHEET_VALUE_KIND,
     DrawingInfo,
     drawing_catalog,
     formal_number_key,
@@ -113,6 +116,14 @@ PLAN_COVERAGE_FACT_KINDS = (
     "plan_claim_coverage",
 )
 PLAN_CLAIM_FACT_KINDS = ("plan_structure_claim",)
+# Values the column / slab extractors took from other drawings for their members: one card a
+# reading, naming at most this many member groups it is for. Rule-taken, they always go to the
+# model, with this as the reason.
+CROSS_SUBJECTS_LISTED = 5
+CROSS_SHEET_REASON = "cross_sheet_value"
+_CROSS_OBJECT_CLASSES = {
+    "column_instance": "column", "column_schedule_row": "column", "marked_slab": "slab", "slab_panel": "slab",
+}
 
 _PLAN_PARAM_PROPERTY = {
     "member_mark": "identity.mark",
@@ -238,6 +249,10 @@ def make_drawing_evidence_executor(
                 row for row in _latest_many(index, DRAWING_CANDIDATE_FACT_KINDS, scope)
                 if _publication_is_active(row)
             ]
+            cross_rows = [
+                row for row in _latest_facts(index, CROSS_SHEET_VALUE_KIND, scope)
+                if _publication_is_active(row)
+            ]
         except IncompletePlanIndexError as error:
             return wrap_error(
                 DRAWING_EVIDENCE_CAPABILITY_ID,
@@ -289,6 +304,16 @@ def make_drawing_evidence_executor(
                 notes.append(candidate)
             elif not properties or candidate.get("property") in properties:
                 filtered.append(candidate)
+        cross_values = _cross_values(cross_rows, catalog)
+        for entry in cross_values:
+            # A drawing's page is what that drawing says: the statement a value was taken from is
+            # already one of its candidates there, and the member's drawing does not say it.
+            if drawings or (object_classes and entry["subject"]["object_class"] not in object_classes):
+                continue
+            if review_routes and entry["review_metadata"]["review_route"] not in review_routes:
+                continue
+            if not properties or entry["property"] in properties:
+                filtered.append(entry)
         # Unnamed notes: with filters.properties those of the group's topics come along, with
         # only filters.drawing_numbers all of those drawings'; with neither none do.
         topics = _note_topics(properties)
@@ -321,7 +346,14 @@ def make_drawing_evidence_executor(
             requested_limit, MAX_EVIDENCE_CARDS, field="filters.limit",
             more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
         ))
-        cards = [_drawing_card(item, catalog) for item in page_rows]
+        cards = [item["card"] if "card" in item else _drawing_card(item, catalog) for item in page_rows]
+        cross_here = sum("card" in item for item in page_rows)
+        if cross_here:
+            warnings.append(
+                "contains_cross_sheet_items：kind 为 cross_sheet_value 的卡片是柱、板提取器按规则从其他图取的值，"
+                "不是构件所在图写的，来源图号和原文见卡片；status 为 conflict 的卡片列出了每一句说法，"
+                "照实全部报告，不要选边；记问题时 fact_refs 写卡片的 fact_ref，drawing_id 写一张来源图。"
+            )
         refs = empty_refs()
         refs["facts"] = [
             str(item.get("ground_fact_ref") or "")
@@ -339,6 +371,8 @@ def make_drawing_evidence_executor(
                 ),
                 "general_notes_related": len(related),
                 "general_notes_withheld": withheld_general_notes,
+                "cross_sheet_values_total": len(cross_values),
+                "cross_sheet_values_filtered": sum("card" in item for item in sequence),
             },
             "page": {
                 "offset": offset,
@@ -355,7 +389,9 @@ def make_drawing_evidence_executor(
                 "on_this_page": related_here,
                 "on_later_pages": related_later,
             }
-        notes_here = f"（含相关通则 {related_here} 条）" if related_here else ""
+        notes_here = "".join(
+            f"（含{label} {count} 条）" for label, count in (("相关通则", related_here), ("跨图取值", cross_here)) if count
+        )
         summary = (
             f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(sequence)} 条，"
             f"本轮返回 {len(cards)} 条{notes_here}；未读取或结构化方案参数。"
@@ -1012,6 +1048,57 @@ def _drawing_candidate(record: Mapping[str, Any]) -> dict[str, Any]:
         candidate["source_property"] = original
         candidate["property"] = canonical
     return candidate
+
+
+def _cross_values(
+    rows: Sequence[Mapping[str, Any]], catalog: Mapping[str, DrawingInfo] | None,
+) -> list[dict[str, Any]]:
+    """Active cross-sheet values as evidence entries, filtered and ordered with the candidates.
+
+    One entry a reading: a note that gives every column of a level its grade is one card naming
+    the member groups, with the ref of its first fact (each points at the same statements);
+    ``card`` is what the page shows.
+    """
+
+    def number(drawing: Any) -> str:
+        return _catalog_number(catalog, drawing) or str(drawing or "")
+
+    readings: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        value = _value(row)
+        entry = cross_value_entry(value, number)
+        if entry is None:
+            continue
+        reading = canonical_hash(entry)
+        subject = value.get("subject") if isinstance(value.get("subject"), Mapping) else {}
+        found = readings.setdefault(reading, {
+            "property": canonical_property(str(value.get("property") or "")),
+            "subject": {"object_class": _CROSS_OBJECT_CLASSES.get(str(subject.get("kind") or ""), "")},
+            "review_metadata": {"review_route": "model_review_required", "decision_eligibility_reasons": [CROSS_SHEET_REASON]},
+            "entry": entry,
+            "subjects": set(),
+            "refs": [],
+        })
+        found["refs"].append(str(row.get("record_id") or ""))
+        found["subjects"].add(cross_value_subject(value, number))
+    entries: list[dict[str, Any]] = []
+    for reading, found in readings.items():
+        subjects, refs = sorted(found["subjects"]), [ref for ref in found["refs"] if ref]
+        card = {
+            "kind": CROSS_SHEET_VALUE_KIND, **found["entry"], "decision_eligibility_reasons": [CROSS_SHEET_REASON],
+            "subjects": subjects[:CROSS_SUBJECTS_LISTED],
+        }
+        if len(subjects) > CROSS_SUBJECTS_LISTED:
+            card["subjects_total"] = len(subjects)
+        card["fact_ref"] = refs[0] if refs else None
+        if len(refs) > 1:
+            card["fact_count"] = len(refs)
+        entries.append({
+            "candidate_id": f"cross:{subjects[0] if subjects else ''}:{reading}",
+            "property": found["property"], "subject": found["subject"], "review_metadata": found["review_metadata"],
+            "ground_fact_ref": card["fact_ref"], "card": card,
+        })
+    return entries
 
 
 def _drawing_coverage(record: Mapping[str, Any]) -> dict[str, Any]:

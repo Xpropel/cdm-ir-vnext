@@ -1247,6 +1247,12 @@ class RealProjectPageSizeTests(unittest.TestCase):
         self.assertEqual(len(cards), self.evidence_pages()[0]["counts"]["total"])
         eligible, ineligible = set(), set()
         for card in cards:
+            if card.get("kind") == "cross_sheet_value":
+                # Taken by rule from other drawings: always the model's, with that as the reason.
+                with self.subTest(card["fact_ref"]):
+                    self.assertEqual(card["decision_eligibility_reasons"], ["cross_sheet_value"])
+                ineligible.add(card["fact_ref"])
+                continue
             value = (index.get(card["fact_ref"]) or {}).get("value") or {}
             reasons = list(value.get("decision_eligibility_reasons") or ())
             with self.subTest(card["fact_ref"]):

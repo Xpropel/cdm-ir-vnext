@@ -18,7 +18,13 @@ from cdm_ir.capabilities.envelope import (
 from cdm_ir.capabilities.paging import limit_warnings
 from cdm_ir.ground.index.sqlite_index import drawing_key, fact_drawing_key
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
-from cdm_ir.review.evidence_boxes import DrawingInfo, drawing_catalog, formal_number_label, resolve_drawing_id
+from cdm_ir.review.evidence_boxes import (
+    CROSS_SHEET_VALUE_KIND,
+    DrawingInfo,
+    drawing_catalog,
+    formal_number_label,
+    resolve_drawing_id,
+)
 from cdm_ir.spatial.axis_geometry import bbox, classify_axis_label
 from cdm_ir.spatial.grids import grid_axis_id, grid_system_id
 
@@ -29,6 +35,10 @@ LABEL_MATCH_TOL_MM = 1.0
 SEARCH_TEXT_MAX_ITEMS = 20
 # ``drawing_id`` value that searches the whole project instead of one drawing.
 SEARCH_ALL_DRAWINGS = "all"
+# A cross-sheet value repeats the words of the note it was read from, filed under the member's
+# drawing, one per member group: a text search finds the note itself, never these copies.
+SEARCH_SKIPPED_KINDS = frozenset({CROSS_SHEET_VALUE_KIND})
+SEARCH_FETCH_MAX = 1000
 AXIS_SOURCE_QUERY_LIMIT = 500
 _AXIS_FAMILY_TOKENS = frozenset({"axis", "grid", "tch"})
 _LABEL_KEYS = ("label", "text", "raw_text", "mark", "name", "title", "value")
@@ -142,13 +152,19 @@ def make_search_text_executor(
                     recovery_hint=f"drawing_id 传正式图号（如 03/12）或图纸 id；查全项目传 {SEARCH_ALL_DRAWINGS}。",
                 )
             drawing = drawing or token
-        rows = index.search(
-            text,
-            project_ref=scope.project_ref if scope else None,
-            drawing=drawing,
-            substring=True,
-            limit=limit + 1,
-        )
+        fetch = limit + 1
+        while True:
+            found = index.search(
+                text,
+                project_ref=scope.project_ref if scope else None,
+                drawing=drawing,
+                substring=True,
+                limit=fetch,
+            )
+            rows = [row for row in found if row.get("fact_kind") not in SEARCH_SKIPPED_KINDS]
+            if len(rows) > limit or len(found) < fetch or fetch >= SEARCH_FETCH_MAX:
+                break
+            fetch = min(fetch * 4, SEARCH_FETCH_MAX)
         truncated = len(rows) > limit
         rows = rows[:limit]
         records = _index_get_many(index, [str(row["record_id"]) for row in rows])

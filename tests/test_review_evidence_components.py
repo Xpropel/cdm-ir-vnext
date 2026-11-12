@@ -810,6 +810,101 @@ class CrossDrawingSpreadTests(ComponentFixture):
         self.assertFalse(any("未解析" in note for note in result["warnings"]), result["warnings"])
 
 
+FACT_C40 = fact_ref("cross-sheet-value", "1")
+FACT_P_CONFLICT = fact_ref("cross-sheet-value", "2")
+NOTE_ON_6DC25 = [43600.0, 149300.0, 43660.0, 149303.0]
+NOTE_ON_6D8D4 = [44600.0, 149100.0, 44700.0, 149104.0]
+
+
+def cross_sheet_value(
+    record_id: str, producer: str, subject: dict, prop: str, label: str, value,
+    statements: list[tuple[str, str, str, str]],
+) -> dict:
+    """``cross_sheet_value`` (docs/cross-sheet-completion-design.md §5.3): a value the column /
+    slab extractor took from other drawings, placed where its statements are."""
+
+    status = "resolved" if value is not None else "conflict"
+    said = [
+        {"drawing_id": drawing, "formal_number": SHEETS[drawing][0].zfill(5), "text": text, "handles": [handle],
+         "value": stated, "applicability": "applies", "role": "source" if value is not None else "conflicting"}
+        for drawing, handle, text, stated in statements
+    ]
+    occurrences: dict[str, dict] = {}
+    for item in said:
+        occurrences.setdefault(item["drawing_id"], {
+            "drawing_id": item["drawing_id"], "formal_number": item["formal_number"], "handles": [],
+        })["handles"].extend(item["handles"])
+    record = ground_fact(record_id, "cross_sheet_value", subject["drawing_id"], {
+        "property": prop, "status": status, "value": value, "segments": [], "statements": said,
+        "rule": "R1.concrete_grade_by_level" if value is not None else "R2.same_attribute",
+        "provenance": "cross_sheet", "occurrences": list(occurrences.values()), "label": label, "subject": subject,
+    })
+    record["producer"] = producer
+    return record
+
+
+class CrossSheetValueBoxTests(ComponentFixture):
+    """A ``cross_sheet_value`` is boxed where it was read, never on the member it is for."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.index.records[FACT_C40] = cross_sheet_value(
+            FACT_C40, "extract.column_extractor",
+            {"kind": "column_instance", "drawing_id": "57C41", "formal_number": "08/33", "members": ["KZ-1"], "count": 1},
+            "material.concrete.grade", "混凝土强度等级 C40", "C40",
+            [("6D8D4", "6B8DC", "2.柱混凝土强度等级为C40", "C40")],
+        )
+        self.index.records[FACT_P_CONFLICT] = cross_sheet_value(
+            FACT_P_CONFLICT, "extract.slab_extractor",
+            {"kind": "marked_slab", "drawing_id": "6DC25", "formal_number": "05/33", "members": ["BPB01"], "count": 1},
+            "durability.impermeability_grade", "抗渗等级 多处说法不一", None,
+            [("6DC25", "80C08", "抗渗等级P6", "P6"), ("6D8D4", "6B8DC", "抗渗等级P8", "P8")],
+        )
+
+    def test_a_value_is_boxed_on_its_statement_and_not_on_the_member_drawing(self) -> None:
+        on_note = self.resolve("6D8D4", fact_refs=[FACT_C40])
+        self.assertEqual((on_note.fact_refs, [rounded(box) for box in on_note.boxes]), ((FACT_C40,), [NOTE_ON_6D8D4]))
+        on_member = self.resolve("57C41", fact_refs=[FACT_C40])
+        self.assertEqual((on_member.fact_refs, on_member.boxes), ((), ()))
+        self.assertEqual(reasons(on_member), [(FACT_C40, "fact_not_on_drawing")])
+
+    def test_recording_a_value_boxes_the_drawing_it_was_read_from(self) -> None:
+        result = self.record_ok(finding(
+            [{"drawing_id": "06/33", "fact_refs": [FACT_C40]}],
+            title="KZ-1 混凝土强度等级与图纸核对", plan_anchor={"quote": "框架柱KZ-1截面700×700"},
+        ))
+        recorded = result["data"]["recorded"][0]
+        self.assertEqual((recorded["drawing_ids"], recorded["unresolved_refs"]), (["6D8D4"], []))
+        self.assertNotIn("also_boxed_on", recorded)
+        (cited,) = self.stored_evidence(result)
+        self.assertEqual(cited["boxes"], [NOTE_ON_6D8D4])
+        self.assertEqual(cited["components"], [{"ref": FACT_C40, "label": "跨图取值 混凝土强度等级 C40"}])
+
+    def test_citing_only_the_member_drawing_rejects_the_finding_with_the_drawings_to_use(self) -> None:
+        result = self.record_findings(finding(
+            [{"drawing_id": "08/33", "fact_refs": [FACT_C40]}],
+            title="KZ-1 混凝土强度等级与图纸核对", plan_anchor={"quote": "框架柱KZ-1截面700×700"},
+        ))
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["data"]["rejected"][0]["unresolved_refs"], [{
+            "drawing_id": "57C41", "ref": FACT_C40, "reason": "fact_not_on_drawing", "drawings": ["6D8D4"],
+        }])
+
+    def test_a_conflict_cited_on_one_drawing_is_boxed_on_every_drawing_that_says_it(self) -> None:
+        result = self.record_ok(finding([{"drawing_id": "05/33", "fact_refs": [FACT_P_CONFLICT]}], title="BPB01 抗渗等级多处说法不一"))
+        recorded = result["data"]["recorded"][0]
+        self.assertEqual((recorded["drawing_ids"], recorded["also_boxed_on"]), (["6DC25", "6D8D4"], ["6D8D4"]))
+        cited, added = self.stored_evidence(result)
+        self.assertEqual((cited["drawing_id"], cited["boxes"]), ("6DC25", [NOTE_ON_6DC25]))
+        self.assertEqual((added["drawing_id"], added["boxes"], added["auto_added"]), ("6D8D4", [NOTE_ON_6D8D4], True))
+        self.assertEqual(added["components"], [{"ref": FACT_P_CONFLICT, "label": "跨图取值 抗渗等级 多处说法不一"}])
+        self.assertIn("另在 06/33 框出同一取值的其他说法（跨图取值 抗渗等级 多处说法不一，自动补框）。", result["summary"])
+
+    def test_a_withdrawn_value_is_not_boxed(self) -> None:
+        self.index.records[FACT_C40]["value"]["publication_status"] = "withdrawn"
+        self.assertEqual(reasons(self.resolve("6D8D4", fact_refs=[FACT_C40])), [(FACT_C40, "fact_withdrawn")])
+
+
 class LegacyRegressionTests(ComponentFixture):
     CASES = (
         ("6D8D4", [], [LEGACY_HANDLE, LEGACY_BBOX, LEGACY_OUTSIDE, LEGACY_OTHER, LEGACY_EDGE,

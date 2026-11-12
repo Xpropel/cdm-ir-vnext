@@ -68,6 +68,7 @@ from cdm_ir.capabilities.sheet_entities import CompilerSheetEntityPort, NullShee
 from cdm_ir.disciplines.structure.extractors.readers import clear_sheet_cache
 from cdm_ir.ground.store import GroundStore
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
+from cdm_ir.review.evidence_boxes import CROSS_SHEET_VALUE_KIND
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -308,12 +309,12 @@ def raft(title: str, *, dx: float = 0.0, mark: bool = True, notes=()) -> tuple[R
     return rows, made
 
 
-def notes_sheet() -> tuple[Rows, dict]:
+def notes_sheet(lines: tuple[str, ...] = ()) -> tuple[Rows, dict]:
     rows = Rows(0x9000)
     rows.frame()
     rows.text("设计说明", 200, 600, 8)
     rows.text("本工程结构安全等级为二级", 200, 580, 4.5, "SM")
-    return rows, {}
+    return rows, {"lines": [rows.text(line, 200, 580 - 8 * position, 4.5, "SM") for position, line in enumerate(lines, start=1)]}
 
 
 class FakeSheetPort:
@@ -740,8 +741,10 @@ class SpecTests(unittest.TestCase):
                 self.assertEqual(spec.output_schema, COLUMN_SLAB_OUTPUT_SCHEMA)
                 self.assertEqual(spec.result_size_policy.max_items, PAGE_LIMIT_MAX)
                 self.assertTrue(kinds)
-        self.assertEqual(set(COLUMN_FACT_KINDS), {COLUMN_INSTANCE_KIND, SCHEDULE_ROW_KIND, COLUMN_COVERAGE_KIND})
-        self.assertEqual(set(SLAB_FACT_KINDS), {SLAB_FIELD_KIND, SLAB_PANEL_KIND, SLAB_INSTANCE_KIND, SLAB_COVERAGE_KIND})
+        self.assertEqual(set(COLUMN_FACT_KINDS), {COLUMN_INSTANCE_KIND, SCHEDULE_ROW_KIND, COLUMN_COVERAGE_KIND, CROSS_SHEET_VALUE_KIND})
+        self.assertEqual(
+            set(SLAB_FACT_KINDS), {SLAB_FIELD_KIND, SLAB_PANEL_KIND, SLAB_INSTANCE_KIND, SLAB_COVERAGE_KIND, CROSS_SHEET_VALUE_KIND},
+        )
 
     def test_executor_attributes(self) -> None:
         for executor, capability_id in (
@@ -761,9 +764,9 @@ class ColumnWriteTests(SyntheticCase):
     def test_first_call_writes_every_fact_under_a_stable_key(self) -> None:
         envelope = self.h.columns()
         self.assertEqual(envelope["status"], "ok", envelope)
-        self.assertEqual(envelope["data"]["write"], {"written": 18, "reused": 0, "retracted": 0})
+        self.assertEqual(envelope["data"]["write"], {"written": 20, "reused": 0, "retracted": 0})
         kinds = Counter(record["fact_kind"] for record in self.h.records())
-        self.assertEqual(kinds, Counter({COLUMN_INSTANCE_KIND: 10, SCHEDULE_ROW_KIND: 5, COLUMN_COVERAGE_KIND: 3}))
+        self.assertEqual(kinds, Counter({COLUMN_INSTANCE_KIND: 10, SCHEDULE_ROW_KIND: 5, COLUMN_COVERAGE_KIND: 3, CROSS_SHEET_VALUE_KIND: 2}))
         latest = self.h.latest()
         plan = self.made["plan"]
         for handle in (plan["c1"], plan["c2"], plan["c3"], plan["c4"], plan["c5"]):
@@ -791,7 +794,7 @@ class ColumnWriteTests(SyntheticCase):
         self.h.columns()
         before = self.h.lines()
         again = self.h.columns()
-        self.assertEqual(again["data"]["write"], {"written": 0, "reused": 18, "retracted": 0})
+        self.assertEqual(again["data"]["write"], {"written": 0, "reused": 20, "retracted": 0})
         self.assertEqual(self.h.lines(), before)
         clear_column_slab_memo()
         clear_sheet_cache()
@@ -819,7 +822,7 @@ class ColumnWriteTests(SyntheticCase):
         self.assertNotEqual(before["source_revision_hash"], latest[coverage["CP1"]]["source_revision_hash"])
         self.port.replace("CP2", list(self.port.sheets["CP2"][0]))
         second = self.h.columns()
-        self.assertEqual(second["data"]["write"], {"written": 1, "reused": 17, "retracted": 0})
+        self.assertEqual(second["data"]["write"], {"written": 1, "reused": 19, "retracted": 0})
         latest = self.h.latest()
         self.assertEqual(latest[bare_key]["revision"], 1)
         moved = latest[coverage["CP2"]]
@@ -1427,9 +1430,11 @@ class SlabWriteTests(SyntheticCase):
     def test_first_call_writes_every_fact_under_a_stable_key(self) -> None:
         envelope = self.h.slabs()
         self.assertEqual(envelope["status"], "ok", envelope)
-        self.assertEqual(envelope["data"]["write"], {"written": 8, "reused": 0, "retracted": 0})
+        self.assertEqual(envelope["data"]["write"], {"written": 10, "reused": 0, "retracted": 0})
         kinds = Counter(record["fact_kind"] for record in self.h.records())
-        self.assertEqual(kinds, Counter({SLAB_FIELD_KIND: 1, SLAB_PANEL_KIND: 3, SLAB_INSTANCE_KIND: 1, SLAB_COVERAGE_KIND: 3}))
+        self.assertEqual(kinds, Counter({
+            SLAB_FIELD_KIND: 1, SLAB_PANEL_KIND: 3, SLAB_INSTANCE_KIND: 1, SLAB_COVERAGE_KIND: 3, CROSS_SHEET_VALUE_KIND: 2,
+        }))
         latest = self.h.latest()
         self.assertIn(self.FIELD(), latest)
         self.assertIn(self.BPB01(), latest)
@@ -1446,7 +1451,7 @@ class SlabWriteTests(SyntheticCase):
         self.h.slabs()
         before = self.h.lines()
         again = self.h.slabs(result_kind="instances")
-        self.assertEqual(again["data"]["write"], {"written": 0, "reused": 8, "retracted": 0})
+        self.assertEqual(again["data"]["write"], {"written": 0, "reused": 10, "retracted": 0})
         self.assertEqual(self.h.lines(), before)
 
     def test_a_marked_slab_that_disappears_is_retracted(self) -> None:
@@ -1454,10 +1459,12 @@ class SlabWriteTests(SyntheticCase):
         raft_one = self.made["raft_one"]
         self.port.replace("FD1", self.made["raft_one_rows"].without(raft_one["mark"], raft_one["leader"], raft_one["bottom"]))
         envelope = self.h.slabs(result_kind="instances")
-        self.assertEqual(envelope["data"]["write"]["retracted"], 1)
+        self.assertEqual(envelope["data"]["write"]["retracted"], 3)
         self.assertEqual((envelope["status"], envelope["data"]["reason"]), ("empty", "no_marked_slab_on_sheet"))
         gone = self.h.latest()[self.BPB01()]
         self.assertEqual((gone["revision"], gone["value"]["publication_status"]), (2, "withdrawn"))
+        values = self.h.of_kind(CROSS_SHEET_VALUE_KIND)
+        self.assertEqual([(record["revision"], record["value"]["publication_status"]) for record in values], [(2, "withdrawn")] * 2)
         self.assertEqual(self.h.latest()[self.FIELD()]["revision"], 1)
         before = self.h.lines()
         self.assertEqual(self.h.slabs()["data"]["write"]["retracted"], 0)
@@ -1616,7 +1623,7 @@ class SlabWriteTests(SyntheticCase):
         self.h.slabs()
         self.port.generations["SP1"] += 1
         envelope = self.h.slabs()
-        self.assertEqual(envelope["data"]["write"], {"written": 1, "reused": 7, "retracted": 0})
+        self.assertEqual(envelope["data"]["write"], {"written": 1, "reused": 9, "retracted": 0})
         revised = [record["fact_kind"] for record in self.h.latest().values() if record["revision"] > 1]
         self.assertEqual(revised, [SLAB_COVERAGE_KIND])
 
@@ -1968,7 +1975,7 @@ class CatalogueTests(unittest.TestCase):
         self.addCleanup(clean.close)
         clean.columns()
         self.assertEqual(ground_digest(self.h.latest().values()), ground_digest(clean.latest().values()))
-        self.assertEqual(len(self.h.records()), 18)
+        self.assertEqual(len(self.h.records()), 20)
 
     def test_a_scale_peer_folder_away_on_an_empty_ground_holds_back_the_view_that_borrows_from_it(self) -> None:
         rows, _ = slab_plan()
@@ -2613,7 +2620,7 @@ class RuntimeTests(SyntheticCase):
                 self.assertIn(output["status"], ("ok", "error"))
                 self.assertFalse([text for text in output["warnings"] if text.startswith("result_over_budget")])
         self.assertEqual(Counter(record["producer"] for record in self.h.records()),
-                         Counter({COLUMN_EXTRACTOR_ID: 18, SLAB_EXTRACTOR_ID: 8}))
+                         Counter({COLUMN_EXTRACTOR_ID: 20, SLAB_EXTRACTOR_ID: 10}))
 
     def test_runtime_denies_forbidden_parameters(self) -> None:
         from cdm_ir.capabilities.runtime import ToolRuntimeDenied
@@ -2669,20 +2676,41 @@ class DensePageTests(unittest.TestCase):
         self.addCleanup(self.h.close)
 
     def test_a_full_page_of_marked_slabs_fits(self) -> None:
+        paused = tools._CrossSheet(paused="failed:off")
+        with mock.patch.object(tools, "_cross_sheet", lambda *args, **kwargs: paused):
+            for geometry in (False, True):
+                with self.subTest(include_geometry=geometry):
+                    envelope = self.h.slabs(result_kind="instances", limit=40, include_geometry=geometry)
+                    self.assertEqual((envelope["counts"]["total"], envelope["counts"]["returned"]), (40, 40))
+                    self.assertLessEqual(host_rendered_bytes(envelope), INLINE_BUDGET)
+                    self.assertFalse(warned(envelope, "result_size_fit"))
+                    self.assertEqual(len(envelope["data"]["conflicts"]), tools.CONFLICTS_PER_PAGE)
+                    (summary,) = warned(envelope, "value_conflict：")
+                    self.assertIn("板号 BPB01 的板厚", summary)
+                    self.assertRegex(summary, r"等 \d+ 处")
+                    self.assertTrue(warned(envelope, "conflicts_more：本页条目共有"))
+                    self.assertLessEqual(len(envelope["warnings"]), 6)
+                    for card in items(envelope):
+                        self.assertTrue([line for line in card["evidence"] if line.startswith("板厚 冲突：") and "600" in line])
+
+    def test_with_their_cross_sheet_values_a_full_page_shrinks_once_and_keeps_every_statement(self) -> None:
+        """The notes' concrete grade and the two drawings' impermeability grades of all forty are
+        listed once each; the page leaves out cards, not statements."""
+
         for geometry in (False, True):
             with self.subTest(include_geometry=geometry):
                 envelope = self.h.slabs(result_kind="instances", limit=40, include_geometry=geometry)
-                self.assertEqual((envelope["counts"]["total"], envelope["counts"]["returned"]), (40, 40))
                 self.assertLessEqual(host_rendered_bytes(envelope), INLINE_BUDGET)
-                self.assertFalse(warned(envelope, "result_size_fit"))
-                self.assertEqual(len(envelope["data"]["conflicts"]), tools.CONFLICTS_PER_PAGE)
-                (summary,) = warned(envelope, "value_conflict：")
-                self.assertIn("板号 BPB01 的板厚", summary)
-                self.assertRegex(summary, r"等 \d+ 处")
-                self.assertTrue(warned(envelope, "conflicts_more：本页条目共有"))
-                self.assertLessEqual(len(envelope["warnings"]), 6)
-                for card in items(envelope):
-                    self.assertTrue([line for line in card["evidence"] if line.startswith("板厚 冲突：") and "600" in line])
+                self.assertEqual((envelope["counts"]["total"], envelope["counts"]["returned"]), (40, 30))
+                self.assertTrue(warned(envelope, "result_size_fit：limit 40 的这一页"))
+                conflict, value = envelope["data"]["cross_sheet_values"]
+                self.assertEqual((conflict["status"], conflict["value"], conflict["applies_to"], conflict["fact_count"]),
+                                 ("conflict", None, "第 1–30 条", 30))
+                self.assertEqual([(said["drawing"], said["value"]) for said in conflict["statements"]], [("01/02", "P6"), ("02/02", "P8")])
+                self.assertEqual((value["value"], value["source_formal_number"], value["applies_to"]), ("C35", "01/02", "第 1–30 条"))
+                gaps = envelope["data"]["gaps"]
+                self.assertEqual({gap["applies_to"] for gap in gaps}, {"第 1–30 条"})
+                self.assertEqual(sorted(gap["attribute"] for gap in gaps), ["垫层厚度", "垫层混凝土强度等级", "板面标高"])
 
     def test_conflicts_of_other_items_are_pointed_to(self) -> None:
         envelope = self.h.slabs()
@@ -2691,6 +2719,186 @@ class DensePageTests(unittest.TestCase):
         self.assertRegex(text, r"另有 (\d+) 处")
         self.assertGreaterEqual(int(text.split("另有 ")[1].split(" 处")[0]), 40)
         self.assertIn("板号 BPB01 的板厚", text)
+
+
+# --------------------------------------------------------------------------- cross-sheet values
+
+
+COLUMN_GRADE_NOTE = "2.柱混凝土强度等级为C40"
+
+
+class CrossSheetTests(SyntheticCase):
+    """Cross-sheet completion on the synthetic project, 07/07's notes giving the columns' grade."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.note = self.notes(COLUMN_GRADE_NOTE)
+
+    def notes(self, *lines: str) -> str | None:
+        rows, made = notes_sheet(lines)
+        self.port.replace("NT1", rows.rows)
+        return (made["lines"] or [None])[0]
+
+    def values(self, prop: str | None = None) -> list[dict]:
+        return [record for record in self.h.of_kind(CROSS_SHEET_VALUE_KIND) if prop in (None, record["value"].get("property"))]
+
+    def handle(self, drawing_id: str, fragment: str) -> str:
+        return next(row["handle"] for row in self.port.sheets[drawing_id][0] if fragment in str(row.get("text") or ""))
+
+    def test_a_value_from_the_notes_is_written_and_listed_once_with_its_source(self) -> None:
+        envelope = self.h.columns()
+        grades = self.values("material.concrete.grade")
+        self.assertEqual(len(grades), 8)
+        for record in grades:
+            value = record["value"]
+            self.assertEqual((value["status"], value["value"], value["rule"]), ("resolved", "C40", "R1.concrete_grade_by_level"))
+            self.assertEqual(value["occurrences"], [{"drawing_id": "NT1", "formal_number": "07/07", "handles": [self.note]}])
+        (entry,) = envelope["data"]["cross_sheet_values"]
+        self.assertEqual(
+            (entry["text"], entry["value"], entry["source_drawing_id"], entry["source_formal_number"], entry["handles"]),
+            ("混凝土 C40（07/07）", "C40", "NT1", "07/07", [self.note]),
+        )
+        self.assertEqual((entry["provenance"], entry["basis"], entry["applies_to"], entry["fact_count"]),
+                         ("cross_sheet", "R1.concrete_grade_by_level", "第 1–10 条", 4))
+        self.assertEqual(self.h.fact(entry["value_ref"])["value"]["value"], "C40")
+        self.assertIn(entry["value_ref"], envelope["refs"]["facts"])
+        self.assertEqual(sum(ref.startswith("ground.cross-sheet-value:") for ref in envelope["refs"]["facts"]), 1)
+        self.assertTrue(warned(envelope, "contains_cross_sheet_items：data.cross_sheet_values 的混凝土强度等级是按规则从其他图取的"))
+        self.assertIn("跨图取值 1 条", envelope["summary"])
+        self.assertFalse([card for card in items(envelope) if any(key.startswith("_") or "cross" in key for key in card)])
+        rows = self.h.columns(result_kind="schedule_rows")
+        (entry,) = rows["data"]["cross_sheet_values"]
+        self.assertEqual((entry["value"], entry["applies_to"]), ("C40", "第 1–5 条"))
+
+    def test_the_members_facts_are_the_same_bytes_with_completion_or_without(self) -> None:
+        self.h.columns()
+        self.h.slabs()
+        other = Harness(self.port)
+        self.addCleanup(other.close)
+        clear_column_slab_memo()
+        paused = tools._CrossSheet(paused="failed:off")
+        with mock.patch.object(tools, "_cross_sheet", lambda *args, **kwargs: paused):
+            columns = other.columns()
+            other.slabs()
+        self.assertTrue(warned(columns, "cross_sheet_paused：跨图补全本次没有完成"))
+        self.assertNotIn("cross_sheet_values", columns["data"])
+
+        def members(harness: Harness) -> list[str]:
+            return sorted(line for line in harness.lines() if json.loads(line)["fact_kind"] != CROSS_SHEET_VALUE_KIND)
+
+        self.assertEqual(members(other), members(self.h))
+        self.assertEqual((len(other.of_kind(CROSS_SHEET_VALUE_KIND)), len(self.values())), (0, 12))
+
+    def test_a_second_call_writes_nothing_and_a_changed_note_revises_only_its_values(self) -> None:
+        self.h.columns()
+        before = self.h.lines()
+        self.assertEqual(self.h.columns()["data"]["write"], {"written": 0, "reused": 28, "retracted": 0})
+        self.assertEqual(self.h.lines(), before)
+        self.notes("2.柱混凝土强度等级为C35")
+        changed = self.h.columns()
+        self.assertEqual(changed["data"]["write"], {"written": 8, "reused": 20, "retracted": 0})
+        self.assertEqual({(record["revision"], record["value"]["value"]) for record in self.values("material.concrete.grade")}, {(2, "C35")})
+        self.assertEqual({record["fact_kind"] for record in self.h.latest().values() if record["revision"] > 1}, {CROSS_SHEET_VALUE_KIND})
+        self.assertEqual(changed["data"]["cross_sheet_values"][0]["text"], "混凝土 C35（07/07）")
+        again = self.h.lines()
+        self.assertEqual(self.h.columns()["data"]["write"]["written"], 0)
+        self.assertEqual(self.h.lines(), again)
+
+    def test_a_removed_note_withdraws_its_values(self) -> None:
+        self.h.columns()
+        self.notes()
+        envelope = self.h.columns()
+        self.assertEqual(envelope["data"]["write"], {"written": 0, "reused": 20, "retracted": 8})
+        withdrawn = [record for record in self.values() if record["value"].get("publication_status") == "withdrawn"]
+        self.assertEqual({record["revision"] for record in withdrawn}, {2})
+        self.assertEqual(len(withdrawn), 8)
+        self.assertNotIn("cross_sheet_values", envelope["data"])
+        grade = [gap for gap in envelope["data"]["gaps"] if gap["attribute"] == "混凝土强度等级"]
+        self.assertTrue(grade)
+        self.assertEqual({(gap["status"], gap["status_text"]) for gap in grade}, {("not_stated", "按已登记的规则查过本套图，没有写明")})
+        self.assertEqual(self.h.columns()["data"]["write"], {"written": 0, "reused": 20, "retracted": 0})
+
+    def test_a_conflict_lists_every_statement_and_gives_no_value(self) -> None:
+        envelope = self.h.slabs(result_kind="instances")
+        conflict, value = envelope["data"]["cross_sheet_values"]
+        self.assertEqual((conflict["property"], conflict["status"], conflict["value"]), ("durability.impermeability_grade", "conflict", None))
+        self.assertEqual(
+            [(said["drawing"], said["value"], said["text"], said["handles"]) for said in conflict["statements"]],
+            [("05/07", "P6", "基础,外墙(外围柱)等与土壤接触处混凝土抗渗等级P6", [self.handle("FD1", "抗渗等级P6")]),
+             ("06/07", "P8", "筏板抗渗等级P8", [self.handle("FD2", "抗渗等级P8")])],
+        )
+        self.assertNotIn("source_formal_number", conflict)
+        stored = self.h.fact(conflict["value_ref"])["value"]
+        self.assertEqual((stored["status"], stored["value"], stored["segments"]), ("conflict", None, []))
+        self.assertEqual({item["formal_number"] for item in stored["occurrences"]}, {"05/07", "06/07"})
+        self.assertEqual((value["status"], value["value"], value["source_formal_number"]), ("resolved", "C35", "05/07"))
+        (warning,) = warned(envelope, "contains_conflicts：")
+        self.assertIn("（抗渗等级）", warning)
+        self.assertIn("不要选边", warning)
+        self.assertIn("多图说法冲突 1 处", envelope["summary"])
+
+    def test_only_a_resolved_gap_gives_a_value(self) -> None:
+        columns = self.h.columns()
+        slabs = self.h.slabs()
+        records = self.values()
+        self.assertEqual(Counter(record["value"]["status"] for record in records), Counter({"resolved": 9, "conflict": 3}))
+        for record in records:
+            value = record["value"]
+            with self.subTest(prop=value["property"], status=value["status"]):
+                if value["status"] == "conflict":
+                    self.assertEqual((value["value"], value["segments"]), (None, []))
+                else:
+                    self.assertTrue(value["value"] or value["segments"])
+        for envelope in (columns, slabs):
+            for gap in envelope["data"]["gaps"]:
+                self.assertNotIn("value", gap)
+                self.assertNotIn(gap["status"], ("resolved_by_rule", "conflict"))
+
+    def test_an_unreadable_sheet_pauses_completion(self) -> None:
+        self.h.columns()
+        before = {record["stable_key"]: record["revision"] for record in self.values()}
+        self.notes()
+        self.port.corrupt_sheet("NT1")
+        envelope = self.h.columns()
+        self.assertTrue(warned(envelope, "cross_sheet_paused：有图读取失败"))
+        self.assertEqual(envelope["data"]["write"]["retracted"], 0)
+        self.assertNotIn("cross_sheet_values", envelope["data"])
+        self.assertEqual({record["stable_key"]: record["revision"] for record in self.values()}, before)
+
+    def test_a_mark_conflict_the_readers_found_stays_in_the_page_conflicts(self) -> None:
+        envelope = self.h.columns()
+        marks = self.values("mark")
+        self.assertEqual({(record["value"]["status"], record["value"]["rule"]) for record in marks}, {("conflict", "R2.local_conflict")})
+        self.assertEqual([entry["property"] for entry in envelope["data"]["cross_sheet_values"]], ["material.concrete.grade"])
+        self.assertTrue(warned(envelope, "mark_alias_conflict：平面柱号 LZ-9"))
+        self.assertFalse(warned(envelope, "contains_conflicts"))
+
+    def test_unresolved_gaps_are_listed_once_in_words(self) -> None:
+        envelope = self.h.columns()
+        gaps = envelope["data"]["gaps"]
+        text = json.dumps(gaps, ensure_ascii=False)
+        for token in ("ground.", "gap:", "st:", "R1.", "R2.", "R3.", "R4.", "_id", "column_schedule"):
+            self.assertNotIn(token, text)
+        for gap in gaps:
+            self.assertRegex(gap["applies_to"], r"^第 [\d–、]+ 条$")
+            self.assertTrue(gap["status_text"])
+            self.assertNotIn("subject", gap)
+        self.assertEqual(
+            [(gap["attribute"], gap["need"], gap["status"], gap["applies_to"]) for gap in gaps],
+            [("标高段下端", "标高名称「基础顶面」", "not_stated", "第 1–5 条"),
+             ("配筋", "柱表中对应的行", "unresolved", "第 6–10 条"),
+             ("截面", "柱表中对应的行", "unresolved", "第 6–10 条")],
+        )
+        self.assertIn("未解缺口", envelope["summary"])
+
+    def test_a_value_ref_expands_to_its_member_and_statements(self) -> None:
+        listed = self.h.slabs(result_kind="instances")["data"]["cross_sheet_values"]
+        expanded = self.h.slabs(fact_refs=[entry["value_ref"] for entry in listed])
+        cards = items(expanded)
+        self.assertEqual([card["fact_ref"] for card in cards], [entry["value_ref"] for entry in listed])
+        self.assertEqual([card["text"] for card in cards], [entry["text"] for entry in listed])
+        self.assertEqual({card["subject"] for card in cards}, {"05/07 编号板 BPB01"})
+        self.assertEqual(cards[0]["statements"], listed[0]["statements"])
 
 
 # --------------------------------------------------------------------------- real drawings
@@ -2753,13 +2961,15 @@ class RealProjectTests(unittest.TestCase):
         panels = kinds.pop(SLAB_PANEL_KIND)
         self.assertEqual(kinds, Counter({
             COLUMN_INSTANCE_KIND: 262, SCHEDULE_ROW_KIND: 211, COLUMN_COVERAGE_KIND: 8,
-            SLAB_FIELD_KIND: 11, SLAB_INSTANCE_KIND: 1, SLAB_COVERAGE_KIND: 12,
+            SLAB_FIELD_KIND: 11, SLAB_INSTANCE_KIND: 1, SLAB_COVERAGE_KIND: 12, CROSS_SHEET_VALUE_KIND: 80,
         }))
+        cross = Counter(record["producer"] for record in self.latest.values() if record["fact_kind"] == CROSS_SHEET_VALUE_KIND)
+        self.assertEqual(cross, Counter({COLUMN_EXTRACTOR_ID: 65, SLAB_EXTRACTOR_ID: 15}))
         fields = [record["value"] for record in self.latest.values() if record["fact_kind"] == SLAB_FIELD_KIND]
         self.assertEqual(panels, sum((value["panel_counts"] or {}).get("total", 0) for value in fields))
         self.assertGreaterEqual(panels, 1041)
-        self.assertEqual(self.columns_first["data"]["write"], {"written": 481, "reused": 0, "retracted": 0})
-        self.assertEqual(self.slabs_first["data"]["write"], {"written": 24 + panels, "reused": 0, "retracted": 0})
+        self.assertEqual(self.columns_first["data"]["write"], {"written": 481 + 65, "reused": 0, "retracted": 0})
+        self.assertEqual(self.slabs_first["data"]["write"], {"written": 24 + panels + 15, "reused": 0, "retracted": 0})
 
     def test_second_calls_add_nothing(self) -> None:
         before = len(self.h.lines())
@@ -2767,7 +2977,7 @@ class RealProjectTests(unittest.TestCase):
         columns = self.h.columns(drawing_id="08/33")
         slabs = self.h.slabs(drawing_id="19/33", result_kind="panels")
         seconds = time.perf_counter() - start
-        self.assertEqual(columns["data"]["write"], {"written": 0, "reused": 481, "retracted": 0})
+        self.assertEqual(columns["data"]["write"], {"written": 0, "reused": 481 + 65, "retracted": 0})
         self.assertEqual(slabs["data"]["write"], {"written": 0, "reused": self.slabs_first["data"]["write"]["written"], "retracted": 0})
         self.assertEqual(len(self.h.lines()), before)
         self.assertLess(self.column_seconds, 30.0)
