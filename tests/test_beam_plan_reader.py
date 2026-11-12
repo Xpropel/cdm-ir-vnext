@@ -88,7 +88,15 @@ class Draw:
         return build_sheet(self.drawing_id, self.rows, index=self.index(), formal_number=self.formal_number, title="测试梁图")
 
 
-def beam_plan(title: str = "标高3.000m处梁配筋图", drawing_id: str = "BP001", formal_number: str = "05/09") -> tuple[Draw, dict]:
+def beam_plan(
+    title: str = "标高3.000m处梁配筋图", drawing_id: str = "BP001", formal_number: str = "05/09", *, kl2_leader: str = "straight",
+    l1_edges: tuple[float, float] = (48.5, 48.5),
+) -> tuple[Draw, dict]:
+    """``kl2_leader``: ``straight`` onto the beam, ``junction`` ending where L1 breaks B's edge,
+    ``bracket`` drawn from a bracket beside a stack far from the beam, ``bracket_branch`` the same
+    with a stray piece branching off the run. ``l1_edges``: where L1's two beam edges stop (B's
+    face is at 48.5); the rest of the left edge is drawn on the axis layer."""
+
     d = Draw(drawing_id, formal_number)
     made: dict = {}
     for label, x in XS.items():
@@ -121,7 +129,9 @@ def beam_plan(title: str = "标高3.000m处梁配筋图", drawing_id: str = "BP0
         d.line(x - half, 2.5, x - half, 47.5, "BEAM")
         d.line(x + half, 2.5, x + half, 47.5, "BEAM")
     # secondary beam at x = 30 (200 wide) between the frame beams' faces
-    made["l1_edges"] = [d.line(29.0, 1.5, 29.0, 48.5, "BEAM"), d.line(31.0, 1.5, 31.0, 48.5, "BEAM")]
+    made["l1_edges"] = [d.line(29.0, 1.5, 29.0, l1_edges[0], "BEAM"), d.line(31.0, 1.5, 31.0, l1_edges[1], "BEAM")]
+    if l1_edges[0] < 48.5:
+        d.line(29.0, l1_edges[0], 29.0, 48.5, "AXIS")
 
     # KL1 on A: stack with a level difference, leader down to the beam
     made["kl1"] = d.text("KL1(2) 300x600", 36.0, 12.0)
@@ -129,9 +139,19 @@ def beam_plan(title: str = "标高3.000m处梁配筋图", drawing_id: str = "BP0
     made["kl1_level"] = d.text("(-0.050)", 36.0, 4.0)
     made["kl1_leader"] = d.line(35.5, 15.0, 35.5, 0.0, "BEAM-JZ-H")
     # KL2 on B: in-situ section over span 2, bottom level note under span 1
-    made["kl2"] = d.text("KL2(2) 300x600", 36.0, 58.0)
-    d.text("Φ8@100(2)", 36.0, 54.0)
-    made["kl2_leader"] = d.line(35.5, 61.0, 35.5, 50.0, "BEAM-JZ-H")
+    kl2_x, kl2_y = {"straight": (36.0, 58.0), "junction": (32.0, 58.0)}.get(kl2_leader, (36.0, 75.0))
+    made["kl2"] = d.text("KL2(2) 300x600", kl2_x, kl2_y)
+    d.text("Φ8@100(2)", kl2_x, kl2_y - 4.0)
+    if kl2_leader == "straight":
+        made["kl2_leader"] = d.line(35.5, 61.0, 35.5, 50.0, "BEAM-JZ-H")
+    elif kl2_leader == "junction":
+        made["kl2_leader"] = d.line(30.0, 61.0, 30.0, 50.0, "BEAM-JZ-H")
+    else:
+        made["kl2_leader"] = d.line(35.0, 78.0, 35.0, 72.0, "BEAM-JZ-H")
+        d.line(35.0, 72.0, 20.0, 72.0, "BEAM-JZ-H")
+        d.line(20.0, 72.0, 20.0, 50.0, "BEAM-JZ-H")
+        if kl2_leader == "bracket_branch":
+            d.line(20.0, 72.0, 10.0, 72.0, "BEAM-JZ-H")
     made["kl2_insitu"] = d.text("300x700", 90.0, 54.0, centred=True)
     made["kl2_note"] = d.text("此跨梁底标高3.500", 8.0, 42.0)
     # KL3 on 2 (vertical text right of the beam; leader across to it)
@@ -299,6 +319,50 @@ class ReaderTests(unittest.TestCase):
         other = read_beam_plan(plan_view(d.sheet()), unit=PROVEN)
         key = lambda beam: beam["key"]  # noqa: E731
         self.assertEqual(sorted(other.to_dict()["beams"], key=key), sorted(self.plan.to_dict()["beams"], key=key))
+
+
+class DrawingFormTests(unittest.TestCase):
+    @staticmethod
+    def kl2(kl2_leader: str):
+        draw, made = beam_plan(kl2_leader=kl2_leader)
+        return by_mark(read_beam_plan(plan_view(draw.sheet()), unit=PROVEN), made["kl2"]), made
+
+    @staticmethod
+    def l1_span(l1_edges: tuple[float, float]):
+        draw, made = beam_plan(l1_edges=l1_edges)
+        (span,) = by_mark(read_beam_plan(plan_view(draw.sheet()), unit=PROVEN), made["l1"]).spans
+        return span
+
+    def test_line_runs_on_along_its_one_drawn_edge_to_the_face(self) -> None:
+        span = self.l1_span((40.0, 48.5))
+        self.assertAlmostEqual(span.end[1], OY + 48.5)
+        self.assertEqual(span.end_support.kind, "beam")
+        self.assertIn("one_edge_drawn", span.flags)
+
+    def test_edge_stopping_short_of_any_face_does_not_run_on(self) -> None:
+        span = self.l1_span((40.0, 45.0))
+        self.assertAlmostEqual(span.end[1], OY + 40.0)
+        self.assertEqual(span.end_support.kind, "free")
+        self.assertNotIn("one_edge_drawn", span.flags)
+
+    def test_leader_ending_where_a_framing_beam_breaks_the_edge(self) -> None:
+        kl2, made = self.kl2("junction")
+        self.assertEqual(kl2.status, "resolved")
+        self.assertEqual((kl2.mark_text.anchor_basis, kl2.mark_text.leader_handle), ("leader", made["kl2_leader"]))
+        self.assertEqual([round(span.length_mm) for span in kl2.spans], [5500, 5500])
+        self.assertAlmostEqual(kl2.spans[0].start[1], OY + 50.0)
+
+    def test_leader_run_from_a_bracket(self) -> None:
+        kl2, made = self.kl2("bracket")
+        self.assertEqual(kl2.status, "resolved")
+        self.assertEqual((kl2.mark_text.anchor_basis, kl2.mark_text.leader_handle), ("leader", made["kl2_leader"]))
+        self.assertAlmostEqual(kl2.mark_text.anchor[0], OX + 20.0)
+        self.assertEqual([round(span.length_mm) for span in kl2.spans], [5500, 5500])
+
+    def test_branching_bracket_run_is_not_followed(self) -> None:
+        kl2, _ = self.kl2("bracket_branch")
+        self.assertEqual(kl2.status, "unplaced")
+        self.assertEqual(kl2.reasons, ("no_leader_or_adjacent_beam",))
 
 
 class CardTests(unittest.TestCase):

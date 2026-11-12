@@ -15,7 +15,10 @@ Everything is measured in the view's drawing units and converted through the vie
 3. Lines: strips on one centre line (within half the wider strip) join across a gap no longer than
    ``BRIDGE_MAX_MM`` when one of their edges runs on through it (a member frames in from one
    side) or when columns, wall strips (wall line work paired like beams) or a crossing beam cover
-   it. A line ends where nothing bridges.
+   it. A line ends where nothing bridges. A line ending on nothing while one edge of its end strip
+   runs on alone (the other edge left off or drawn on another layer) to the face of the first
+   member across it is extended along that edge to the face, at most ``BRIDGE_MAX_MM`` (span flag
+   ``one_edge_drawn``).
 4. Supports along a line: column outlines (roles ``column`` / ``column_hatch``) and wall strips
    (strong) and crossing beam strips (weak) that the centre line passes through; a member that
    only touches the line's side frames into it and is no support. The ends rest on what their
@@ -25,8 +28,11 @@ Everything is measured in the view's drawing units and converted through the vie
    ``STACK_ALIGN_HEIGHTS``, line pitch at most ``STACK_PITCH_HEIGHTS``). A level line ``(-0.050)``
    in the stack is the beam's top level difference in metres. The beam is where the stack's
    leader ends: a straight piece running across the text direction along the stack's left edge;
-   its far end must lie on a strip parallel to the text. Without a leader the nearest parallel
-   strip beside the stack (``NEAR_TEXT_HEIGHTS``) takes it.
+   its far end must lie on a strip parallel to the text, or in a break of such a line's edges
+   where a member frames in (not in a column, wall or crossing strip). Without a leader the
+   nearest parallel strip beside the stack (``NEAR_TEXT_HEIGHTS``) takes it; failing that, a
+   leader drawn from a bracket (a piece along the stack's left edge, wholly beside the stack) is
+   followed through the pieces joined to it end to end to its far end.
 6. Spans: a line's pieces between strong supports, then also at crossing beams deeper than the
    line's own (by ``h``, frame beams over secondary ones), then at every crossing beam; the
    first reading whose span count equals the mark's (``(2A)``: two spans and one cantilever) is
@@ -114,7 +120,8 @@ SUPPORT_FREE = "free"
 class BeamMarkText:
     """One 集中标注 (or a bare mark with a leader). ``span_count`` excludes cantilevers;
     ``pieces`` = spans plus cantilever ends (``A`` one, ``B`` two). ``anchor``: where the leader
-    ends (drawing units), ``anchor_basis`` ``leader`` | ``beside`` | None."""
+    ends (drawing units), ``anchor_basis`` ``leader`` | ``beside`` | ``leader_off_beam`` (a leader
+    whose end is on no beam; ``anchor`` None) | None."""
 
     handle: str
     text: str
@@ -269,6 +276,7 @@ class _Strip:
     t0: float
     t1: float
     handles: set[str] = field(default_factory=set)
+    one_edge: list[tuple[float, float]] = field(default_factory=list)
 
     @property
     def centre(self) -> float:
@@ -570,6 +578,73 @@ def _leader(stack: Sequence[_Text], pieces: Sequence[tuple[Point, Point, str]]) 
     return best[1], best[2]
 
 
+def _bracket_leader(
+    stack: Sequence[_Text], pieces: Sequence[tuple[Point, Point, str]], taken: set[str],
+) -> tuple[Point, str] | None:
+    """A leader drawn from a bracket: a piece along the stack's left edge lying wholly beside the
+    stack, from whose end the leader runs on through pieces joined end to end without branching;
+    its far end. Pieces of leaders other marks already have are not used."""
+
+    head = stack[0]
+    h = head.height
+    top = head.mid_v + LEADER_CLEAR_HEIGHTS * h
+    bottom = min(text.mid_v for text in stack) - LEADER_CLEAR_HEIGHTS * h
+    usable = [piece for piece in pieces if piece[2] not in taken]
+    best: tuple[float, Point, str] | None = None
+    for a, b, handle in usable:
+        along_a = a[0] * head.u[0] + a[1] * head.u[1]
+        along_b = b[0] * head.u[0] + b[1] * head.u[1]
+        if abs(along_a - along_b) > 0.05 * h:
+            continue
+        along = (along_a + along_b) / 2.0
+        if not head.left - LEADER_REACH_HEIGHTS * h <= along <= head.left + LEADER_REACH_HEIGHTS * h:
+            continue
+        va = a[0] * head.v[0] + a[1] * head.v[1]
+        vb = b[0] * head.v[0] + b[1] * head.v[1]
+        if not (bottom <= va <= top and bottom <= vb <= top):
+            continue
+        far = _chain_end((a, b), usable, 0.05 * h)
+        if far is None:
+            continue
+        far_u = far[0] * head.u[0] + far[1] * head.u[1]
+        far_v = far[0] * head.v[0] + far[1] * head.v[1]
+        if bottom <= far_v <= top and abs(far_u - along) <= LEADER_REACH_HEIGHTS * h:
+            continue
+        score = abs(along - head.left)
+        if best is None or score < best[0]:
+            best = (score, far, handle)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _chain_end(root: tuple[Point, Point], pieces: Sequence[tuple[Point, Point, str]], eps: float) -> Point | None:
+    """The far end of the run of pieces joined end to end from ``root``; None if no run or two
+    go on from it, the run branches, or it is longer than a leader is drawn."""
+
+    def same(p: Point, q: Point) -> bool:
+        return abs(p[0] - q[0]) <= eps and abs(p[1] - q[1]) <= eps
+
+    ends: list[Point] = []
+    for start, end in ((root[0], root[1]), (root[1], root[0])):
+        current, previous, steps = end, start, 0
+        while True:
+            onward: list[Point] = []
+            for a, b, _ in pieces:
+                if (same(a, current) or same(b, current)) and not (same(a, previous) or same(b, previous)):
+                    point = b if same(a, current) else a
+                    if not any(same(point, other) for other in onward):
+                        onward.append(point)
+            if not onward:
+                break
+            if len(onward) > 1 or steps >= STACK_MAX_LINES:
+                return None
+            previous, current, steps = current, onward[0], steps + 1
+        if steps:
+            ends.append(current)
+    return ends[0] if len(ends) == 1 else None
+
+
 def _parse_mark(head: _Text, stack: Sequence[_Text]) -> dict[str, Any] | None:
     match = MARK_LINE_RE.match(head.value)
     if match is None:
@@ -716,37 +791,51 @@ def read_beam_plan(
     lines = _join_lines(strips, directions, supports, edges_index, mm)
     strip_line = {strip.sid: line.lid for line in lines for strip in line.strips}
     # a member framing in breaks the edge on its side: the joined line still carries the end there
-    end_supports = list(supports)
+    gaps: list[_Support] = []
     for line in lines:
         d = directions[line.direction]
         for a, b in zip(line.strips, line.strips[1:]):
             if b.t0 > a.t1:
-                end_supports.append(_Support(
+                gaps.append(_Support(
                     SUPPORT_BEAM, _rect(d, a.t1, b.t0, min(a.s_lo, b.s_lo), max(a.s_hi, b.s_hi)),
                     tuple(sorted(set(a.handles) | set(b.handles))), strip=a.sid, direction=line.direction,
                 ))
+    extended = _run_on(lines, edges_index, supports + gaps, directions, mm)
+    if extended:
+        supports = [support for support in supports if support.strip not in extended]
+        for strip in strips:
+            if strip.sid in extended:
+                d = directions[strip.direction]
+                supports.append(_Support(SUPPORT_BEAM, _rect(d, strip.t0, strip.t1, strip.s_lo, strip.s_hi),
+                                         tuple(sorted(strip.handles)), strip=strip.sid, direction=strip.direction))
+    end_supports = list(supports) + gaps
+    solid = [support for support in supports if support.kind != SUPPORT_BEAM]
+
+    def anchor_strip(point: Point, rotation: float) -> _Strip | None:
+        return _anchor_strip(point, rotation, strips, gaps, solid, directions, mm(ANCHOR_TOL_MM))
 
     # ---- anchor marks
-    by_id = {strip.sid: strip for strip in strips}
+    leaders = {id(head.entity): _leader(stack, leader_pieces) for head, stack, _ in marks_found}
+    taken = {found[1] for found in leaders.values() if found is not None}
     mark_texts: list[BeamMarkText] = []
     for head, stack, parsed in marks_found:
         anchor = None
         basis = None
         leader_handle = None
-        leader = _leader(stack, leader_pieces)
-        strip = None
+        leader = leaders[id(head.entity)]
+        beside = None
+        if leader is None:
+            beside = _strip_beside(head, stack, strips, directions)
+            if beside is None:
+                leader = _bracket_leader(stack, leader_pieces, taken)
         if leader is not None:
-            strip = _strip_at(leader[0], head, strips, directions, mm(ANCHOR_TOL_MM))
             leader_handle = leader[1]
-            if strip is not None:
+            if anchor_strip(leader[0], head.rotation) is not None:
                 anchor, basis = leader[0], "leader"
             else:
                 basis = "leader_off_beam"
-        else:
-            found = _strip_beside(head, stack, strips, directions)
-            if found is not None:
-                strip, anchor = found
-                basis = "beside"
+        elif beside is not None:
+            anchor, basis = beside[1], "beside"
         mark_texts.append(BeamMarkText(
             handle=head.handle, text=" | ".join(line.value for line in stack), mark=parsed["mark"],
             family=parsed["family"], span_count=parsed["span_count"], cantilever=parsed["cantilever"],
@@ -782,7 +871,7 @@ def read_beam_plan(
         if mark.anchor is None:
             unplaced.append(mark)
             continue
-        strip = _strip_at(mark.anchor, None, strips, directions, mm(ANCHOR_TOL_MM), rotation=mark.rotation_deg)
+        strip = anchor_strip(mark.anchor, mark.rotation_deg)
         if strip is None:
             unplaced.append(mark)
             continue
@@ -878,6 +967,65 @@ def _section_for(
 
 
 # --------------------------------------------------------------------------- lines and spans
+
+
+def _run_on(
+    lines: Sequence[_Line], edges_index: Mapping[tuple[int, float], Sequence[_Edge]], members: Sequence[_Support],
+    directions: Sequence[_Dir], mm: Any,
+) -> set[int]:
+    """Lines that end on nothing while one edge of their end strip runs on alone (the other edge
+    left off or drawn on another layer) and stops at the face of the first member across the line,
+    at most ``BRIDGE_MAX_MM`` on, through no other strip on the line's centre: the end strip is
+    extended along that edge to the face, the stretch kept in ``one_edge``. Returns the ids of the
+    strips extended."""
+
+    tol = mm(SUPPORT_TOL_MM)
+    reach = mm(END_TOL_MM + SUPPORT_TOL_MM)
+    extended: set[int] = set()
+    for line in lines:
+        for forward in (True, False):
+            strip = line.strips[-1] if forward else line.strips[0]
+            d = directions[strip.direction]
+            faces = []
+            collinear = []
+            for member in members:
+                if member.strip == strip.sid:
+                    continue
+                if member.kind == SUPPORT_BEAM and member.direction == strip.direction:
+                    offsets = [d.s(corner) for corner in member.polygon]
+                    if min(offsets) - tol <= strip.centre <= max(offsets) + tol:
+                        along = [d.t(corner) for corner in member.polygon]
+                        collinear.append((min(along), max(along)))
+                    continue
+                interval = _line_interval(d, strip.centre, member.polygon, 0.0)
+                if interval is not None:
+                    faces.append(interval)
+            end = strip.t1 if forward else strip.t0
+            if any(low - reach <= end <= high + reach for low, high in faces):
+                continue
+            stops = []
+            for offset in (strip.s_lo, strip.s_hi):
+                for edge in edges_index.get((strip.direction, offset), ()):
+                    if edge.t0 - mm(OFFSET_TOL_MM) <= end <= edge.t1 + mm(OFFSET_TOL_MM):
+                        stop = edge.t1 if forward else edge.t0
+                        if abs(stop - end) > mm(MIN_STRIP_MM):
+                            stops.append((stop, edge.handle))
+            if len(stops) != 1 or abs(stops[0][0] - end) > mm(BRIDGE_MAX_MM):
+                continue
+            stop, handle = stops[0]
+            ahead = [low if forward else high for low, high in faces if (low > end if forward else high < end)]
+            if not ahead or abs((min(ahead) if forward else max(ahead)) - stop) > tol:
+                continue
+            if any(low < max(end, stop) and high > min(end, stop) for low, high in collinear):
+                continue
+            strip.one_edge.append((end, stop) if forward else (stop, end))
+            strip.handles.add(handle)
+            if forward:
+                strip.t1 = stop
+            else:
+                strip.t0 = stop
+            extended.add(strip.sid)
+    return extended
 
 
 def _join_lines(
@@ -1152,6 +1300,8 @@ def _spans(
         flags: list[str] = []
         if pieces and max(abs(strip.width - main.width) for strip in pieces) > mm(OFFSET_TOL_MM):
             flags.append("width_varies_in_span")
+        if any(low < t1 and high > t0 for strip in pieces for low, high in strip.one_edge):
+            flags.append("one_edge_drawn")
         span_section, span_basis, span_handles = section, section_basis, section_handles
         level_diff, level_basis, level_handles = 0.0, "none_written", ()
         level_abs: tuple[float, str, tuple[str, ...]] | None = None
@@ -1240,6 +1390,50 @@ def _strip_at(
     if best[0]:
         return None
     return best[4]
+
+
+def _anchor_strip(
+    point: Point, rotation: float, strips: Sequence[_Strip], gaps: Sequence[_Support], solid: Sequence[_Support],
+    directions: Sequence[_Dir], tol: float,
+) -> _Strip | None:
+    """The strip a leader end lies on. Where a member framing in from one side breaks the line's
+    edge there is no pair of edges: an end in that break belongs to the line (its strip before the
+    break), unless the end is in a column, a wall or a crossing beam's strip."""
+
+    strip = _strip_at(point, None, strips, directions, tol, rotation=rotation)
+    if strip is not None:
+        return strip
+    for other in strips:
+        d = directions[other.direction]
+        if other.s_lo <= d.s(point) <= other.s_hi and other.t0 <= d.t(point) <= other.t1:
+            return None
+    if any(_contains(support.polygon, point) for support in solid):
+        return None
+    best: tuple[float, int] | None = None
+    for gap in gaps:
+        d = directions[gap.direction]
+        if not _parallel(rotation, d):
+            continue
+        offsets = [d.s(corner) for corner in gap.polygon]
+        along = [d.t(corner) for corner in gap.polygon]
+        s, t = d.s(point), d.t(point)
+        if not (min(offsets) - tol <= s <= max(offsets) + tol and min(along) <= t <= max(along)):
+            continue
+        distance = abs(s - (min(offsets) + max(offsets)) / 2.0)
+        if best is None or distance < best[0]:
+            best = (distance, gap.strip)
+    if best is None:
+        return None
+    return next(strip for strip in strips if strip.sid == best[1])
+
+
+def _contains(polygon: Sequence[Point], point: Point) -> bool:
+    x, y = point
+    inside = False
+    for (x0, y0), (x1, y1) in zip(polygon, [*polygon[1:], polygon[0]]):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside
 
 
 def _strip_beside(head: _Text, stack: Sequence[_Text], strips: Sequence[_Strip], directions: Sequence[_Dir]) -> tuple[_Strip, Point] | None:
