@@ -158,6 +158,8 @@ _ISSUES = {
     "flight_side_unresolved": "梯段在楼梯间哪一侧未定",
     "landing_thickness_not_drawn": "平台板厚图上未画",
     "mark_not_written_on_flight": "梯段上没写编号，按同剖面梯段编号与详图踏步数推定",
+    "first_drawn_tread_on_landing_dropped": "首级画线落在平台上，按注写踏步数不计入",
+    "last_drawn_tread_on_landing_dropped": "末级画线落在平台上，按注写踏步数不计入",
     "stair_region_not_found": "平面上没找到楼梯间范围，位置不全",
     "flight_outside_stair_region": "梯段落在楼梯间范围外",
     "axes_not_in_frame": "剖面轴号不在统一轴网里",
@@ -885,6 +887,8 @@ def _where_hints(ctx: _Ctx, scope: DrawingScope, kind: str | None, mark: str | N
         if drawing in scope.ids:
             continue
         for each in drawing_kinds(ctx, drawing):
+            if each == "column_base" and not read_column_bases(ctx, drawing)[0]:
+                continue
             if kind is None or each == kind:
                 where.setdefault(each, []).append(drawing)
     drawings = list(dict.fromkeys(drawing for found in where.values() for drawing in found))[:DRAWING_IDS_MAX]

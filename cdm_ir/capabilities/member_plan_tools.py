@@ -1506,7 +1506,7 @@ def make_member_against_plan_executor(
         plan = _plan_text(parsed, image_reads)
         return _respond(
             entry_id, members, plan, missing, notes, _drawing_numbers(catalog, members, candidates),
-            hints=[*more_hints, *_foundation_hint(members)],
+            hints=more_hints, last_hints=_foundation_hint(members),
         )
 
     execute_member_against_plan.capability_id = MEMBER_AGAINST_PLAN_ID  # type: ignore[attr-defined]
@@ -1590,8 +1590,10 @@ def _drawing_numbers(
 
 def _respond(
     entry_id: str, members: Sequence[_Member], plan: _PlanText, missing: Sequence[Mapping[str, str]], notes: list[str],
-    numbers: Mapping[str, str], *, hints: Sequence[Mapping[str, Any]] = (),
+    numbers: Mapping[str, str], *, hints: Sequence[Mapping[str, Any]] = (), last_hints: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
+    """``last_hints`` come after the standing hints and are the first dropped when hints are capped."""
+
     judged = [_judge(member, plan, numbers) for member in members]
 
     def build(count: int, sayings_max: int) -> dict[str, Any]:
@@ -1631,7 +1633,7 @@ def _respond(
         return wrap(
             MEMBER_AGAINST_PLAN_ID, _summary(cards, tally), data,
             counts=empty_counts(total=len(members), returned=count, truncated=count < len(members)),
-            refs=refs, warnings=warnings, next_hints=[*hints, *NEXT_HINTS],
+            refs=refs, warnings=warnings, next_hints=[*hints, *NEXT_HINTS, *last_hints],
         )
 
     count, sayings_max = len(members), SAYINGS_MAX

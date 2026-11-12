@@ -410,6 +410,12 @@ class MemberAgainstPlanTests(unittest.TestCase):
         self.assertEqual(retired["error"]["code"], "not_found")
         self.assertIn("撤回", retired["error"]["details"]["missing_refs"][0]["reason"])
 
+    def test_a_foundation_slab_points_to_the_foundation_tool_after_the_standing_hints(self) -> None:
+        tools = [hint["tool"] for hint in self.run_tool({"fact_refs": [SLAB_REF]})["next_hints"]]
+        self.assertEqual(tools, ["review.findings.record", "plan.read", "extract.foundation_extractor"])
+        column = [hint["tool"] for hint in self.run_tool({"fact_refs": [COLUMN_REF]})["next_hints"]]
+        self.assertNotIn("extract.foundation_extractor", column)
+
     def test_input_checks(self) -> None:
         for parameters in ({}, {"fact_refs": [SLAB_REF], "mark": "FB1"}, {"fact_refs": [SLAB_REF], "drawing_id": "03/12"},
                            {"fact_refs": [SLAB_REF], "verdict": "x"}, {"fact_refs": []}):

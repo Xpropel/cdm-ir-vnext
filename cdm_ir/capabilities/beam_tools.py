@@ -90,7 +90,7 @@ _SECTION_FROM = {
     "in_situ": "原位标注",
 }
 _END = {"column": "柱", "wall": "墙", "beam": "梁", "free": "悬挑端"}
-_STATUS = {"resolved": "已读全", "partial": "部分读出", "unplaced": "未落位"}
+_STATUS = {"resolved": "跨数齐全", "partial": "跨未读全", "unplaced": "未落位"}
 _ISSUES = {
     "view_not_registered": "视图未对齐到统一轴网，给不出位置",
     "view_not_in_unified_frame": "视图在独立坐标系（附图），未与主轴网对齐",
@@ -111,6 +111,7 @@ _ISSUES = {
     "anchor_not_on_paired_beam_lines": "注写定位点不在梁双线上",
     "no_beam_line_work": "图上没有梁线",
     "one_edge_drawn": "只画了一条边线",
+    "end_gap_closed": "梁线端头离支座留有小缺口，按接到支座读",
     "beyond_marked_spans": "超出注写跨数",
     "view_axis_labels_differ_from_frame": "本图轴号与统一轴网写法不同（已按位置对齐）",
     "unit_unresolved": "比例未解，未读",
@@ -253,6 +254,8 @@ def _level_reason(reason: str) -> str:
         return "本图图名的标高不是单一值"
     if reason.startswith("view_level_"):
         return "本图图名标高没有数值"
+    if reason == "no_span":
+        return "没找到这道梁的跨"
     return reason or "未说明"
 
 
@@ -390,7 +393,8 @@ def _drawing_page(
     unread = [row for row in views if row.get("status") != "read"]
     for row in unread:
         status = str(row.get("status") or "")
-        warnings.append(f"view_unread：{label} 的「{row.get('view_key')}」{_VIEW_STATUS.get(status, status)}"
+        title = (row.get("level") or {}).get("written") or row.get("view_key")
+        warnings.append(f"view_unread：{label} 的「{title}」{_VIEW_STATUS.get(status, status)}"
                         f"{'（' + str(row.get('reason')) + '）' if row.get('reason') else ''}。")
     if not views:
         warnings.append(f"view_unread：{label} 没有读到梁平面视图。")
@@ -398,7 +402,7 @@ def _drawing_page(
     level = (data.get("level") or {}).get("written")
     summary = (
         f"{label}{('（' + level + '）') if level else ''} {what}：{marks} 个注写、{data['counts'].get('spans', 0)} 跨"
-        f"（落位 {located}，已读全 {statuses.get('resolved', 0)}、部分 {statuses.get('partial', 0)}、未落位 {statuses.get('unplaced', 0)}）"
+        f"（落位 {located}，跨数齐全 {statuses.get('resolved', 0)}、跨未读全 {statuses.get('partial', 0)}、未落位 {statuses.get('unplaced', 0)}）"
     )
     items = [span_item(card, skeleton) for card in cards]
     return rt.paged(CAPABILITY_ID, summary, data, items, page=page, limit=limit, requested=requested, args=args,
