@@ -474,18 +474,23 @@ const recorded = wireEnvelope("review_findings_record", {
       unresolved_count: 3,
     },
   ],
-  rejected: [{ index: 3, reason: "quote_not_found" }, { index: 4, reason: "duplicate_in_call" }],
+  rejected: [
+    { index: 3, reason: "quote_not_found" },
+    { index: 4, reason: "duplicate_in_call" },
+    { pending_key: "PK35VQ", reason: "pending_key_unknown" },
+  ],
   withdrawn: [],
   open_count: 5,
 });
 assert.ok(recorded);
 const recordOut = formatEnvelopeOut(recorded).split("\n");
-assert.equal(resolveCardSummary(recorded, "fallback"), "记录 3 条 · 拒绝 2 条 · 严重 1 · 高 1 · 低 1 · 未关闭共 5 条");
+assert.equal(resolveCardSummary(recorded, "fallback"), "记录 3 条 · 拒绝 3 条 · 严重 1 · 高 1 · 低 1 · 未关闭共 5 条");
 assert.ok(recordOut.includes("[高] 方案未写明 BPB01 筏板厚度 600mm · 06/33"));
 assert.ok(recordOut.includes("[严重] 后浇带位置与图纸不符 · 06/33、7A1 · 1 个引用未定位"), "a sheet without a number keeps its id");
 assert.ok(recordOut.includes("[低] 柱表与平面柱编号核对 · 57C41 · 3 个引用未定位"));
 assert.ok(recordOut.includes("第 4 条未记录：方案原文未找到"));
 assert.ok(recordOut.includes("第 5 条未记录：与本次调用中的另一条重复"));
+assert.ok(recordOut.includes("待记项 PK35VQ 未记录：清单里没有这个编号"));
 assert.deepEqual(new Map(sheetNumbersFromEnvelope(recorded)), new Map([["6D8D4", "06/33"]]));
 
 const listed = wireEnvelope("review_findings_list", {

@@ -62,6 +62,7 @@ and topics, and that asking without them lists all. Read only, no model.
 from __future__ import annotations
 
 import re
+import hashlib
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -166,6 +167,22 @@ _CLAUSES = re.compile(r"[^。；;！？!?\n]+")
 _ON_PLAN = re.compile(r"方案|正文|\d+(?:\.\d+)*\s*节(?!点)")  # a reason's clause about the plan, not the drawings
 _QUOTED = re.compile(r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"]*\"")
 HIDDEN_PLACES_MAX = 4
+KEY_SIZE = 5  # characters after a pending item's "P"
+_KEY_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # no I, L, O or U to misread
+LISTS_MAX = 64  # (project, session, plan) lists review.findings.record records from by key
+ACCEPT_SOURCE = f"{PENDING_ID}:"  # + key: the source_finding_id of a finding recorded by key
+_TITLE_MAX, _LABEL_MAX, _REASON_MAX, _SUGGESTION_MAX = 60, 16, 400, 200  # review.findings.record's limits
+# Where a plan that leaves a topic's requirement out would write it, after the facet's own words.
+_TOPIC_PLACES: dict[str, tuple[str, ...]] = {
+    "concrete_cover": ("保护层", "垫块"),
+    "concrete_grade": ("强度等级", "抗渗"),
+    "rebar_grade": ("牌号", "钢筋种类"),
+    "rebar_connection": ("钢筋连接", "接头"),
+    "lap_anchorage": ("搭接", "锚固"),
+    "opening_reinforcement": ("洞口", "预留洞"),
+    "seismic_values": ("抗震",),
+    "bar_supports": ("马凳", "支架"),
+}
 _TITLE_WORDS: dict[str, tuple[str, ...]] = {  # what a finding's title calls a facet or parameter besides its name
     "保护层厚度": ("保护层",),
     "连接方式": ("连接",),
@@ -422,6 +439,7 @@ class _Finding:
     marks: str  # the same with separators and leading zeros of marks dropped
     paragraph: str
     cites: frozenset[str]
+    source: str = ""  # its source_finding_id: ACCEPT_SOURCE + key when recorded by a pending item's key
 
 
 def _subject(record: Mapping[str, Any]) -> str:
@@ -458,6 +476,7 @@ def _finding(record: Mapping[str, Any], catalog: Mapping[str, Any]) -> _Finding:
         marks=_mark_key(text),
         paragraph=str(anchor.get("paragraph_id") or ""),
         cites=_cites(record.get("evidence") or (), catalog),
+        source=str(record.get("source_finding_id") or ""),
     )
 
 
@@ -487,6 +506,8 @@ class _Item:
     chapters: frozenset[str] = frozenset()  # plan sections it is judged against: the overview, for its wording
     order: tuple[Any, ...] = ()
     same_place: list[str] = field(default_factory=list)
+    key: str = ""  # stable for the plan: review.findings.record records a pending item by it (see _keyed)
+    wording: Mapping[str, Any] = field(default_factory=dict)  # what its source says, for the finding a key records
 
 
 def _points(finding: _Finding, item: _Item) -> bool:
@@ -536,6 +557,8 @@ def _states(finding: _Finding, item: _Item) -> bool:
 
 
 def _records(finding: _Finding, item: _Item) -> bool:
+    if item.key and finding.source == ACCEPT_SOURCE + item.key:
+        return True
     return _about(finding, item) and _states(finding, item)
 
 
@@ -580,6 +603,48 @@ def _card_anchor(rows: Sequence[Any], card: Mapping[str, Any]) -> dict[str, Any]
 
 def _own(cards: Iterable[Mapping[str, Any]]) -> frozenset[str]:
     return frozenset(str(card["paragraph_id"]) for card in cards if card.get("paragraph_id"))
+
+
+_ANCHOR_SHORTEST = 12  # a quote cut around a word takes in the next clause until this long
+
+
+def _clause_anchor(rows: Sequence[Any], row: Any, word: str = "") -> dict[str, Any] | None:
+    """The clause of a plan row holding ``word`` (its first sentence without one) as an anchor."""
+
+    text = str(row[1])
+    if not word:
+        return _anchor(rows, next((part for part in re.split(r"(?<=[。；;])", text) if part.strip()), ""),
+                       row[0].paragraph_id, row[2])
+    parts = re.split(r"(?<=[。；;，,])", text)
+    start = next((place for place, part in enumerate(parts) if word in part), 0)
+    quote, end = parts[start], start + 1
+    while len(quote.strip()) < _ANCHOR_SHORTEST and end < len(parts):
+        quote, end = quote + parts[end], end + 1
+    return _anchor(rows, quote.strip().rstrip("，,"), row[0].paragraph_id, row[2])
+
+
+def _section_anchor(rows: Sequence[Any], path: str) -> dict[str, Any] | None:
+    """The first sentence of plan section ``path`` after its heading: where what the plan writes in an image of
+    the section (a table pasted as a picture) is anchored."""
+
+    heading = re.compile(rf"^\s*{re.escape(path)}(?![.\d])")
+    for row in rows:
+        if row[0].section_path == path and not heading.match(str(row[1])):
+            return _clause_anchor(rows, row)
+    return None
+
+
+def _word_anchor(rows: Sequence[Any], words: Iterable[str]) -> tuple[str, dict[str, Any]] | None:
+    """The clause of the plan's body writing one of ``words``, tried in turn, and the word: in the paragraph
+    writing the word most often, the first of those."""
+
+    for word in dict.fromkeys(word for word in words if word):
+        writing = [row for row in rows if row[0].section_path and word in str(row[1])]
+        for row in sorted(writing, key=lambda row: -str(row[1]).count(word)):
+            anchor = _clause_anchor(rows, row, word)
+            if anchor is not None:
+                return word, anchor
+    return None
 
 
 def _in_sections(item: _Item, wanted: Sequence[str], section_of: Mapping[str, str]) -> bool:
@@ -635,8 +700,11 @@ def _requirement_items(found: Mapping[str, Mapping[str, Any]], rows: Sequence[An
     items: list[_Item] = []
     for position, (topic, listed) in enumerate(found.items()):
         nearest: dict[str, dict[str, Any]] = {}  # facet → the plan's first body clause of that facet
+        pictured: dict[str, str] = {}  # facet → the plan section with the first image writing it
         for entry in listed["items"]:
             for card in entry.get("plan") or ():
+                if card.get("source", "body") != "body" and card.get("section_path"):
+                    pictured.setdefault(entry["facet"], str(card["section_path"]))
                 anchor = _card_anchor(rows, card)
                 if anchor is not None:
                     nearest.setdefault(entry["facet"], anchor)
@@ -649,9 +717,21 @@ def _requirement_items(found: Mapping[str, Mapping[str, Any]], rows: Sequence[An
             cards = entry.get("plan") or ()
             anchor = next((found for found in (_card_anchor(rows, card) for card in cards) if found), None)
             note = ""
+            image = next((str(card["section_path"]) for card in cards
+                          if card.get("source", "body") != "body" and card.get("section_path")), "")
+            if anchor is None and image:
+                anchor = _section_anchor(rows, image)
+                note = f"方案写在第 {image} 节的图片里，锚点引该节正文" if anchor else ""
             if anchor is None and entry["facet"] in nearest:
                 anchor, note = nearest[entry["facet"]], f"借用方案写“{entry['facet']}”的同类条文作锚点（本项方案未写到）"
-            elif anchor is None:
+            if anchor is None and entry["facet"] in pictured:
+                anchor = _section_anchor(rows, pictured[entry["facet"]])
+                note = f"借用方案第 {pictured[entry['facet']]} 节（图片写“{entry['facet']}”）的正文作锚点（本项方案未写到）" if anchor else ""
+            if anchor is None:
+                found = _word_anchor(rows, (entry["facet"], *_TITLE_WORDS.get(entry["facet"], ()), *_TOPIC_PLACES.get(topic, ())))
+                if found is not None:
+                    anchor, note = found[1], f"借用方案写到“{found[0]}”的句子作锚点（本项方案未写到）"
+            if anchor is None:
                 note = "方案正文没有可引的同类条文：plan_anchor 引本主题相关章节的原文（先 plan.read）"
             said = _SAID[verdict]
             applicable = entry.get("if_applicable") or {}
@@ -670,6 +750,9 @@ def _requirement_items(found: Mapping[str, Mapping[str, Any]], rows: Sequence[An
                 own=_own(cards), cites=_cites(entry.get("evidence") or (), catalog),
                 terms=value, attribute=_terms(entry["facet"], loose=True), titled=_titled(entry["facet"], value, listed["label"]),
                 objects=objects, own_object=not objects, order=(1, position, entry["item"]),
+                wording={"facet": entry["facet"], "requirement": entry["requirement"], "scope": entry["scope"],
+                         "said": said, "note": entry.get("note") or "",
+                         "plan_said": next((str(card["said"]) for card in cards if card.get("said")), "")},
             ))
     return items
 
@@ -721,6 +804,9 @@ def _member_items(cards: Sequence[Mapping[str, Any]], rows: Sequence[Any], catal
                 own=_own(cards_said), cites=_cites(entry.get("evidence") or (), catalog) | {fact},
                 terms=_Terms(), attribute=_terms(entry["parameter"], loose=True), titled=_titled(entry["parameter"]),
                 marks=(_mark_key(mark),) if mark else (), order=(2, position, number),
+                wording={"name": name, "member": card.get("member") or "构件", "parameter": entry["parameter"],
+                         "value": entry["drawing_value"], "said": _SAID[verdict], "note": entry.get("note") or "",
+                         "plan_said": next((str(said["said"]) for said in cards_said if said.get("said")), "")},
             ))
     return items
 
@@ -744,6 +830,7 @@ def _overview_items(data: Mapping[str, Any], rows: Sequence[Any], catalog: Mappi
             else _terms(str(finding.get("title") or ""), loose=True),
             titled=_Terms(words=(compact_text(str(finding["title"])),) if finding.get("title") else ()),
             order=(0, 0, number),
+            wording={key: finding[key] for key in ("title", "label", "reason", "suggestion") if finding.get(key)},
         ))
     for number, claim in enumerate(claims.values(), 1):
         if claim.get("verdict") != OVERVIEW_NEEDS_REVIEW:
@@ -796,8 +883,167 @@ def _scan_items(candidates: Sequence[Mapping[str, Any]], rows: Sequence[Any], ov
             chapters=frozenset({overview}) if kind == KIND_OVERVIEW and overview else frozenset(),
             cites=frozenset(), terms=terms, values=spread, words=words if kind in _WORD_KINDS else (),
             order=(3, 0, number),
+            wording={"statement": str(candidate.get("statement") or ""), "kind": kind},
         ))
     return items
+
+
+# --------------------------------------------------------------------------- recording by key
+
+
+_lists: OrderedDict[tuple[str, str, str], dict[str, _Item]] = OrderedDict()  # (project, session, plan) → key → item
+_lists_lock = threading.Lock()
+
+
+def _keyed(entry_id: str, items: Sequence[_Item]) -> None:
+    """Give each item its key: "P" and KEY_SIZE characters of a hash of the plan, the item's source and its
+    reference there, so a key stays the same across pages, filters and calls; longer where two would meet."""
+
+    taken: dict[str, str] = {}
+    for item in items:
+        digest = int.from_bytes(hashlib.sha256(f"{entry_id}\n{item.source}\n{item.ref}".encode()).digest(), "big")
+        code = "".join(_KEY_ALPHABET[(digest >> (5 * place)) & 31] for place in range(20))
+        size = KEY_SIZE
+        while f"P{code[:size]}" in taken and taken[f"P{code[:size]}"] != item.ref and size < len(code):
+            size += 1
+        item.key = f"P{code[:size]}"
+        taken[item.key] = item.ref
+
+
+def _remember(place: tuple[str, str, str], items: Iterable[_Item]) -> None:
+    with _lists_lock:
+        known = _lists.pop(place, {})
+        known.update((item.key, item) for item in items if item.key)
+        _lists[place] = known
+        while len(_lists) > LISTS_MAX:
+            _lists.popitem(last=False)
+
+
+def _fits(text: str, limit: int, *shorter: str) -> str:
+    return next((option for option in (text, *shorter) if option and len(option) <= limit), _clip(text, limit))
+
+
+def _plain(note: Any) -> str:
+    """A source's note, unless it carries a tool's field or verdict names."""
+
+    note = str(note or "").strip()
+    return "" if re.search(r"[a-z]+_[a-z_]+", note) else note
+
+
+def _requirement_wording(item: _Item) -> dict[str, str]:
+    wording = item.wording
+    facet, value, scope = str(wording["facet"]), str(wording["requirement"]), str(wording["scope"])
+    where = "" if scope.startswith(_UNSCOPED) else scope
+    first = where.split("；")[0].strip()
+    plan = str(wording.get("plan_said") or "")
+    if item.verdict == STATED_DIFFERENT:
+        title = _fits(f"{facet}与图纸不符：图纸{value}{f'，方案{plan}' if plan else ''}（{first}）" if first
+                      else f"{facet}与图纸不符：图纸{value}{f'，方案{plan}' if plan else ''}",
+                      _TITLE_MAX, f"{facet}与图纸不符：图纸{value}（{first}）", f"{facet}与图纸不符：图纸{value}")
+        label, suggestion = f"{facet}与图纸不符", f"按图纸把{f'{where}的' if where else ''}{facet}改为{value}"
+    elif item.verdict == PLAN_COVERS_SUBSET:
+        title = _fits(f"{facet}{value}方案只写了部分范围（图纸用于{first}）" if first else f"{facet}{value}方案只写了部分范围",
+                      _TITLE_MAX, f"{facet}{value}方案只写了部分范围")
+        label, suggestion = f"{facet}范围不全", f"按图纸补全{facet}{value}的适用范围{f'：{where}' if where else ''}"
+    elif item.verdict == PLAN_SCOPE_UNBOUND:
+        title = _fits(f"方案的{facet}{value}未写明用于{first.replace('、', '和') or '哪些构件或部位'}",
+                      _TITLE_MAX, f"方案的{facet}{value}未写明用于哪些构件或部位")
+        label, suggestion = f"{facet}部位未写明", f"写明{facet}{value}用于{where or '哪些构件或部位'}"
+    else:
+        title = _fits(f"方案未写{facet}{value}（{first}）" if first else f"方案未写{facet}{value}",
+                      _TITLE_MAX, f"方案未写{first}{facet}", f"方案未写{facet}")
+        label, suggestion = f"{facet}未写", f"按图纸补写{facet}{value}{f'（{where}）' if where else ''}"
+    note = _plain(wording.get("note"))
+    reason = f"图纸要求{facet}为{value}{f'，用于{where}' if where else ''}；{_SAID[item.verdict]}{f'（{note}）' if note else ''}。"
+    return {"title": title, "label": label, "reason": reason, "suggestion": suggestion}
+
+
+def _member_wording(item: _Item) -> dict[str, str]:
+    wording = item.wording
+    name, member, parameter, value = (str(wording[key]) for key in ("name", "member", "parameter", "value"))
+    plan = str(wording.get("plan_said") or "")
+    if item.verdict == STATED_DIFFERENT:
+        title = _fits(f"{name}{parameter}与图纸不符：图纸{value}{f'，方案{plan}' if plan else ''}", _TITLE_MAX,
+                      f"{name}{parameter}与图纸不符：图纸{value}")
+        label, suggestion = f"{name}{parameter}不符", f"按图纸把{name}的{parameter}改为{value}"
+    elif item.verdict == PLAN_SCOPE_UNBOUND:
+        title = _fits(f"方案的{parameter}未写明用于{name}（图纸{value}）", _TITLE_MAX, f"方案的{parameter}未写明用于{name}")
+        label, suggestion = f"{name}{parameter}未对应", f"写明{name}的{parameter}{value}"
+    else:
+        title = _fits(f"方案未写{name}{parameter}（图纸{value}）", _TITLE_MAX, f"方案未写{name}{parameter}")
+        label, suggestion = f"{name}{parameter}未写", f"在方案中写明{name}的{parameter}{value}"
+    note = _plain(wording.get("note"))
+    reason = f"图纸中{name}（{member}）的{parameter}为{value}；{_SAID[item.verdict]}{f'（{note}）' if note else ''}。"
+    return {"title": title, "label": label, "reason": reason, "suggestion": suggestion}
+
+
+def _scan_wording(item: _Item) -> dict[str, str]:
+    """A candidate's statement as the reason; the title is the statement without its asides in brackets (the
+    sections, the counts), as many whole clauses as fit."""
+
+    statement = str(item.wording.get("statement") or item.what)
+    plain = re.sub(r"\s*（[^（）]*）", "", statement).strip()
+    clauses = [clause for clause in re.split(r"(?<=[：:；;。])", plain) if clause.strip()]
+    title = ""
+    for clause in clauses:
+        if len(title + clause) > _TITLE_MAX:
+            break
+        title += clause
+    title = (title or plain).rstrip("：:；;。")
+    head = re.split(r"[：:；;，,。]", plain, maxsplit=1)[0].strip()
+    return {"title": title, "label": head, "reason": statement, "suggestion": "核对两处原文后统一方案里的写法"}
+
+
+def accepted(item: _Item, *, title: str = "", severity: str = "", reason: str = "") -> dict[str, Any]:
+    """The finding review.findings.record writes for a pending item recorded by its key: the item's category,
+    severity, anchor and evidence; its title, label, reason and suggestion worded from what its source says,
+    the title, severity and reason the caller gave instead."""
+
+    if item.source == REQUIREMENTS_AGAINST_PLAN_ID:
+        wording = _requirement_wording(item)
+    elif item.source == MEMBER_AGAINST_PLAN_ID:
+        wording = _member_wording(item)
+    elif item.source == OVERVIEW_ID:
+        wording = {key: str(item.wording.get(key) or "") for key in ("title", "label", "reason", "suggestion")}
+    else:
+        wording = _scan_wording(item)
+    limits = {"title": _TITLE_MAX, "label": _LABEL_MAX, "reason": _REASON_MAX, "suggestion": _SUGGESTION_MAX}
+    wording = {key: _clip(text, limits[key]) for key, text in wording.items() if text}
+    if title:
+        wording["title"], wording["label"] = title, _clip(title, _LABEL_MAX)
+    if reason:
+        wording["reason"] = reason
+    finding: dict[str, Any] = {
+        **wording, "category": item.category, "severity": severity or item.severity,
+        "evidence": [dict(entry) for entry in item.evidence], "source_finding_id": ACCEPT_SOURCE + item.key,
+    }
+    if item.anchor:
+        finding["plan_anchor"] = dict(item.anchor)
+    return finding
+
+
+def list_project(findings_store: Any, context: Any) -> str:
+    """The project a session's pending lists are kept under, as review.findings.record names it."""
+
+    return str(getattr(findings_store, "project_ref", "") or getattr(_context_scope(context), "project_ref", "") or "")
+
+
+def pending_item(project_ref: str, session_ref: str, entry_id: str, key: str) -> _Item | None:
+    """The item listed under ``key`` for the plan in this session; KeyError when the session has no list for
+    the plan (none asked for, or the bridge restarted since)."""
+
+    with _lists_lock:
+        known = _lists.get((project_ref, session_ref, entry_id))
+    if known is None:
+        raise KeyError(entry_id)
+    return known.get(str(key or "").strip().upper())
+
+
+def recorded_by(item: _Item, records: Iterable[Mapping[str, Any]], catalog: Mapping[str, Any]) -> str:
+    """The title of an open finding already recording the item, or ""."""
+
+    return next((finding.title for finding in (_finding(record, catalog) for record in records)
+                 if _records(finding, item)), "")
 
 
 # --------------------------------------------------------------------------- response
@@ -806,6 +1052,8 @@ def _scan_items(candidates: Sequence[Mapping[str, Any]], rows: Sequence[Any], ov
 def _shown(item: _Item, number: int) -> dict[str, Any]:
     shown: dict[str, Any] = {"n": number, "topic": item.group, "source": item.source, "ref": item.ref,
                              "verdict": item.verdict, "what": item.what}
+    if item.urged and item.key:
+        shown["key"] = item.key
     if item.category:
         shown["category"] = item.category
     if item.severity:
@@ -1064,6 +1312,7 @@ def make_findings_pending_executor(
             return items
 
         items = collect(wanted, checked, warnings)
+        _keyed(entry_id, items)
         sections = list(parameters.get("sections") or ())
         section_of = {row[0].paragraph_id: row[0].section_path for row in rows}
         outside: list[_Item] = []
@@ -1075,6 +1324,7 @@ def make_findings_pending_executor(
                 "以及方案没写到的要求项与构件参数。"
             )
         listed = sorted((item for item in items if not _recorded(item, findings)), key=_order)
+        _remember((list_project(findings_store, context), session, entry_id), listed)
         recorded = len(items) - len(listed)
         hidden = _hidden_note(
             [item for item in outside if item.urged and not _recorded(item, findings)],

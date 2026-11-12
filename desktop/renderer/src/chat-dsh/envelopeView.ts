@@ -1204,6 +1204,11 @@ const REASON_LABELS: Readonly<Record<string, string>> = {
   quote_not_found: "方案原文未找到",
   evidence_unresolved: "图纸证据无法定位",
   absence_contradicted: "图纸上查到了所说的对象",
+  pending_list_missing: "本会话还没有待记清单",
+  pending_key_unknown: "清单里没有这个编号",
+  pending_needs_review: "待复核项不能按编号记入",
+  pending_no_anchor: "没有可引的方案原文",
+  pending_recorded: "这一项已经记过",
   duplicate_in_call: "与本次调用中的另一条重复",
   not_found: "问题库中没有这条问题",
   withdrawn: "问题已撤回",
@@ -1378,7 +1383,8 @@ function formatRecordLines(data: Record<string, unknown>): string[] {
       .filter(Boolean).join(" · "));
   }
   for (const row of rejected) {
-    const which = typeof row.index === "number" ? `第 ${row.index + 1} 条` : "一条";
+    const key = typeof row.pending_key === "string" ? row.pending_key : "";
+    const which = key ? `待记项 ${key} ` : typeof row.index === "number" ? `第 ${row.index + 1} 条` : "一条";
     lines.push(`${which}未记录：${labelOf(REASON_LABELS, row.reason) || "原因未说明"}`);
   }
   return lines;

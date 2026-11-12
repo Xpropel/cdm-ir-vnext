@@ -80,6 +80,12 @@ RESOLVED_REFS_MAX = 20
 RESOLVED_REFS_PER_CALL = 40
 SHOWN_LONG_REF_CHARS = 60
 DUPLICATE_IN_CALL = "duplicate_in_call"
+MAX_ACCEPT_PER_CALL = 40  # one review.findings.pending page
+PENDING_KEY_MAX = 16
+NO_PENDING_LIST = (
+    "本会话还没有该方案的待记清单（没调过，或桥接重启后清单已失效）：先调 review.findings.pending，"
+    "再按其中待记项的 key 记入。"
+)
 RECOVERY_HINT = (
     "quote 必须逐字抄自 plan.read 原文。证据引用只能抄工具返回值：handles、fact_refs 来自 "
     "plan.locate、review.drawing_evidence_for_plan、extract.column_extractor / "
@@ -213,6 +219,25 @@ _RECORD_INPUT_WITH_LIMITS = {
             "items": FINDING_INPUT,
             "description": f"本次记录的问题，≤{MAX_FINDINGS_PER_CALL} 条",
         },
+        "accept_pending": {
+            "type": "array",
+            "maxItems": MAX_ACCEPT_PER_CALL,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["key"],
+                "properties": {
+                    "key": _text(PENDING_KEY_MAX, "review.findings.pending 待记项的 key，原样传入", min_length=2),
+                    "title": _text(TITLE_MAX, f"可选：改写标题，≤{TITLE_MAX} 字", min_length=1),
+                    "severity": {"type": "string", "enum": list(FINDING_SEVERITIES)},
+                    "reason": _text(REASON_MAX, "可选：一句理由，替换按该项生成的理由", min_length=1),
+                },
+            },
+            "description": (
+                f"按 review.findings.pending 待记项的 key 直接记入，≤{MAX_ACCEPT_PER_CALL} 条；工具按该项生成"
+                "标题、理由、方案原文锚点与图纸证据，照常核对后落库。只收待记项，待复核项用 findings 自己写"
+            ),
+        },
         "withdraw_finding_ids": {
             "type": "array",
             "maxItems": MAX_WITHDRAW_PER_CALL,
@@ -326,14 +351,15 @@ def make_findings_record_executor(
         invalid = schema_error(RECORD_ID, _RECORD_VALIDATOR, parameters)
         if invalid is not None:
             return invalid
-        findings, list_notes, overflow = _prepare_ref_lists(parameters.get("findings") or ())
+        given = list(parameters.get("findings") or ())
+        accept = list(parameters.get("accept_pending") or ())
         withdraw_ids = [
             str(item).strip() for item in parameters.get("withdraw_finding_ids") or ()
             if str(item).strip()
         ]
-        if not findings and not withdraw_ids:
+        if not given and not accept and not withdraw_ids:
             return wrap_error(
-                RECORD_ID, "invalid_args", "findings 与 withdraw_finding_ids 至少一项非空。",
+                RECORD_ID, "invalid_args", "findings、accept_pending 与 withdraw_finding_ids 至少一项非空。",
             )
         if findings_store is None:
             return wrap_error(RECORD_ID, "precondition_missing", STORE_MISSING_MESSAGE)
@@ -348,6 +374,19 @@ def make_findings_record_executor(
                 RECORD_ID, "not_found", f"未知 inbox_entry_id：{entry_id}。",
                 recovery_hint="先用 ui.catalog.documents 或 plan.list 取得 inbox_entry_id，原样传入。",
             )
+        accepted, accept_rejected = _accepted_findings(
+            accept, findings_store=findings_store, context=context, entry_id=entry_id,
+            catalog=drawing_catalog(compiler_outputs_dir),
+        ) if accept else ({}, [])
+        if accepted is None:
+            if not given and not withdraw_ids:
+                return wrap_error(
+                    RECORD_ID, "precondition_missing", NO_PENDING_LIST,
+                    recovery_hint="先调 review.findings.pending（inbox_entry_id 同本次）。",
+                )
+            accepted = {}
+        findings, list_notes, overflow = _prepare_ref_lists([*given, *accepted.values()])
+        keys = {len(given) + slot: key for slot, key in enumerate(accepted)}
         parsed = None
         if findings:
             try:
@@ -386,6 +425,7 @@ def make_findings_record_executor(
         )
         prepared: list[dict[str, Any]] = []
         outcomes: list[dict[str, Any]] = []
+        placed: list[int] = []
         rejected: list[dict[str, Any]] = []
         first_index: dict[str, int] = {}
         for position, raw in enumerate(findings):
@@ -408,21 +448,25 @@ def make_findings_record_executor(
             if rejection is None and record["finding_id"] in first_index:
                 rejection = _duplicate_rejection(record, position, first_index[record["finding_id"]])
             if rejection is not None:
-                rejected.append(rejection)
+                rejected.append({**rejection, **({"pending_key": keys[position]} if position in keys else {})})
                 continue
             first_index[record["finding_id"]] = position
             prepared.append(record)
             outcomes.append(outcome)
+            placed.append(position)
         written = findings_store.append(prepared) if prepared else []
         withdrawn, withdraw_unknown = (
             findings_store.withdraw(withdraw_ids, session_ref=session_ref)
             if withdraw_ids else ([], [])
         )
         listing = _Listing()
-        rejected = [listing.rejected_row(row) for row in rejected]
+        rejected = [listing.rejected_row(row) for row in [*accept_rejected, *rejected]]
         recorded = [
-            listing.recorded_row(record, outcome, catalog) for record, outcome in zip(written, outcomes)
+            {**listing.recorded_row(record, outcome, catalog),
+             **({"pending_key": keys[position]} if position in keys else {})}
+            for record, outcome, position in zip(written, outcomes, placed)
         ]
+        by_key = sum("pending_key" in row for row in recorded)
         open_count = len(findings_store.query(inbox_entry_id=entry_id, status="open"))
         data = {
             "inbox_entry_id": entry_id,
@@ -433,7 +477,8 @@ def make_findings_record_executor(
             "open_count": open_count,
         }
         summary = (
-            f"记录 {len(recorded)} 条问题，拒绝 {len(rejected)} 条，撤回 {len(withdrawn)} 条；"
+            f"记录 {len(recorded)} 条问题{f'（其中按待记项 key 记入 {by_key} 条）' if by_key else ''}，"
+            f"拒绝 {len(rejected)} 条，撤回 {len(withdrawn)} 条；"
             f"该方案未撤回问题共 {open_count} 条。{_spread_note(written, catalog)}"
             "只写审查问题库，不写进图纸事实库。"
         )
@@ -906,6 +951,64 @@ def _recovery_hint(rejected: Sequence[Mapping[str, Any]]) -> str:
     return ABSENCE_HINT if reasons == {ABSENCE_CONTRADICTED} else RECOVERY_HINT + ABSENCE_HINT
 
 
+def _accepted_findings(
+    accept: Sequence[Mapping[str, Any]],
+    *,
+    findings_store: Any,
+    context: Any,
+    entry_id: str,
+    catalog: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, Any]] | None, list[dict[str, Any]]]:
+    """The findings ``accept_pending`` asks for (key → finding), worded from this session's pending list for
+    the plan, and the keys turned away before validation. None for the findings when the session has no
+    list for the plan: every key is turned away then."""
+
+    from .findings_pending_tools import accepted, list_project, pending_item, recorded_by  # it imports this module
+
+    project = list_project(findings_store, context)
+    session = str(getattr(context, "session_ref", "") or "").strip()
+    findings: dict[str, dict[str, Any]] = {}
+    rejected: list[dict[str, Any]] = []
+    records: list[Mapping[str, Any]] | None = None
+    for entry in accept:
+        key = str(entry.get("key") or "").strip().upper()
+        row = {"pending_key": key}
+        try:
+            item = pending_item(project, session, entry_id, key)
+        except KeyError:
+            return None, [
+                {"pending_key": str(entry.get("key") or "").strip().upper(), "reason": "pending_list_missing",
+                 "detail": NO_PENDING_LIST}
+                for entry in accept
+            ]
+        if item is None:
+            detail = "本会话的待记清单里没有这个 key：照最近一次 review.findings.pending 列出的 key 原样传入。"
+            rejected.append({**row, "reason": "pending_key_unknown", "detail": detail})
+            continue
+        if not item.urged:
+            detail = f"这是待复核项（{item.ref}），不能按 key 记入：读原文能确认的，用 findings 自己写这一条。"
+            rejected.append({**row, "reason": "pending_needs_review", "detail": detail})
+            continue
+        if key in findings:
+            rejected.append({**row, "reason": DUPLICATE_IN_CALL, "detail": "本次调用里重复传了这个 key，只记一次。"})
+            continue
+        if item.anchor is None:
+            detail = f"没有可直接引的方案原文（{item.anchor_note}）：先 plan.read 找到那句，用 findings 自己写这一条。"
+            rejected.append({**row, "reason": "pending_no_anchor", "detail": detail})
+            continue
+        if records is None:
+            records = findings_store.query(inbox_entry_id=entry_id, status="open")
+        title = recorded_by(item, records, catalog)
+        if title:
+            rejected.append({**row, "reason": "pending_recorded", "detail": f"已由问题“{title}”记过，不再记入。"})
+            continue
+        findings[key] = accepted(
+            item, title=str(entry.get("title") or "").strip(), severity=str(entry.get("severity") or ""),
+            reason=str(entry.get("reason") or "").strip(),
+        )
+    return findings, rejected
+
+
 def _duplicate_rejection(record: Mapping[str, Any], position: int, first: int) -> dict[str, Any]:
     return {
         "index": position,
@@ -1237,7 +1340,11 @@ def _unresolved_digest(rows: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _rejection_digest(rejected: Sequence[Mapping[str, Any]], unknown: Sequence[str]) -> str:
-    parts = [f"#{item.get('index')} {item.get('reason')}" for item in rejected[:5]]
+    parts = [
+        f"key {item['pending_key']} {item.get('detail') if str(item.get('reason')).startswith('pending_') else item.get('reason')}"
+        if item.get("pending_key") else f"#{item.get('index')} {item.get('reason')}"
+        for item in rejected[:5]
+    ]
     if unknown:
         parts.append("未知 finding_id " + ", ".join(list(unknown)[:5]))
     return "；".join(parts) or "无有效输入"
