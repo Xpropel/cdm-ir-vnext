@@ -207,7 +207,7 @@ def write_package(
     if wanted is None:
         raise RuntimeError(f"scope {scope_token} produced no scene")
     if not wanted.objects:
-        warnings.append(f"scope_empty:{scope_token}")
+        warnings.append(f"scope_empty:{scope_token}；可用楼层：{', '.join(used) or '无'}")
     web = build_shower3d_web(shower_root, default_scene_id=wanted.scene_id, generated_at=generated_at,
                              facet_storeys=used or None, facet_disciplines=[DISCIPLINE])
     _paint_whole(web.manifest_path, web.manifest_data_path)

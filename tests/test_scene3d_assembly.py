@@ -393,6 +393,10 @@ class SceneTest(unittest.TestCase):
             self.assertEqual(result["objects"], len(objects))
             self.assertTrue((root / "scene3d_cards.json").is_file())
             self.assertEqual(json.loads((root / "input_stamp.json").read_text())["input_stamp"], "s1")
+            other = write_package(built["objects"], built["vertical"], "p", "storey:roof", Path(tmp) / "scene-storey-roof-html",
+                                  stamp="s1", cards_payload=built["payload"])
+            self.assertEqual(other["objects"], 0)
+            self.assertEqual(other["warnings"], ["scope_empty:storey:roof；可用楼层：storey:el-3.100, storey:el-0.050, storey:el4.150"])
 
 
 class _Service(RuntimeSceneService):
