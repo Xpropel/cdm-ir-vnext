@@ -963,7 +963,7 @@
   function recordAt(x, y) {
     for (let index = state.pins.length - 1; index >= 0; index -= 1) {
       const pin = state.pins[index];
-      if (Math.hypot(pin.x - x, pin.y - y) <= 9) return pin.record;
+      if (Math.hypot(pin.x - x, pin.y - y) <= pin.r + 2) return pin.record;
     }
     if (state.mode === "webgl2") {
       syncStates();
@@ -1737,7 +1737,9 @@
     }
   }
 
-  // Markers over members that carry review findings (red) or assembly issues (amber).
+  // Markers over members: a review finding is a red pin with its count; an assembly issue (a
+  // level the builder could not resolve, say) is a small amber dot, so that hundreds of them do
+  // not bury the model or the review findings.
   function drawPins() {
     state.pins = [];
     if (!dom.findingToggle.checked) return;
@@ -1745,17 +1747,27 @@
     if (!marked.length) return;
     marked.sort((a, b) => b.review.length - a.review.length);
     const clip = activeClip();
-    marked.slice(0, PIN_LIMIT).forEach((record) => {
+    // Review pins are drawn last so that they stay on top and are picked first.
+    marked.slice(0, PIN_LIMIT).reverse().forEach((record) => {
       const bounds = displayBounds(record);
       const top = [(bounds.min[0] + bounds.max[0]) / 2, (bounds.min[1] + bounds.max[1]) / 2, bounds.max[2]];
       if (clip && [0, 1, 2].some((axis) => top[axis] < clip.min[axis] || top[axis] > clip.max[axis])) return;
       const point = project(top);
       const review = record.review.length > 0;
       const x = point[0];
-      const y = point[1] - 12;
       ctx.save();
-      ctx.strokeStyle = review ? COLORS.review : COLORS.assembly;
-      ctx.fillStyle = review ? COLORS.review : COLORS.assembly;
+      if (!review) {
+        ctx.fillStyle = COLORS.assembly;
+        ctx.strokeStyle = "rgba(11, 17, 27, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(x, point[1], 3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.restore();
+        state.pins.push({ x: x, y: point[1], r: 3, record: record });
+        return;
+      }
+      const y = point[1] - 12;
+      ctx.strokeStyle = COLORS.review;
+      ctx.fillStyle = COLORS.review;
       ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.moveTo(point[0], point[1]); ctx.lineTo(x, y + 6); ctx.stroke();
       ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
@@ -1763,10 +1775,9 @@
       ctx.font = "700 10px ui-monospace, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      const count = record.review.length + record.assembly.length;
-      ctx.fillText(count > 1 ? String(Math.min(count, 9)) : "!", x, y + 0.5);
+      ctx.fillText(record.review.length > 1 ? String(Math.min(record.review.length, 9)) : "!", x, y + 0.5);
       ctx.restore();
-      state.pins.push({ x: x, y: y, record: record });
+      state.pins.push({ x: x, y: y, r: 7, record: record });
     });
   }
 
@@ -2438,7 +2449,7 @@
       const item = scored[index];
       const px = item.x + 0.5;
       const py = item.y + 0.5;
-      if (state.pins.some((pin) => pin.record !== record && Math.hypot(pin.x - px, pin.y - py) <= 11)) { blocked = "under_pin"; continue; }
+      if (state.pins.some((pin) => pin.record !== record && Math.hypot(pin.x - px, pin.y - py) <= pin.r + 4)) { blocked = "under_pin"; continue; }
       if (document.elementFromPoint(rect.left + px, rect.top + py) !== dom.canvas) { blocked = "covered"; continue; }
       return { status: "ok", x: rect.left + px, y: rect.top + py, pixels: xs.length, interior: item.inner };
     }
