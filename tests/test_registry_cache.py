@@ -93,24 +93,24 @@ class RegistryCacheTests(unittest.TestCase):
 
     def test_a_second_identical_call_does_not_rebuild(self) -> None:
         for _ in range(3):
-            self.assertEqual(self.invoke("ground.search_text", {"text": "C30"})["status"], "ok")
+            self.assertEqual(self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})["status"], "ok")
         self.assertEqual(self.builds.count, 1)
         self.assertIs(self.runtime.tool_registry(self.display), self.runtime.tool_registry(self.display))
         self.assertEqual(self.builds.count, 1)
 
     def test_facts_written_and_indexed_after_the_build_are_found_on_the_next_call(self) -> None:
-        self.assertEqual(self.invoke("ground.search_text", {"text": "C45"})["status"], "empty")
+        self.assertEqual(self.invoke("ground.search_text", {"text": "C45", "drawing_ids": [DRAWING]})["status"], "empty")
         ref = append_fact(self.runtime, "late", "cad_text", {"text": "C45 后浇带"})
         self.runtime.refresh_ground_index()
-        self.assertEqual(self.invoke("ground.search_text", {"text": "C45"})["refs"]["facts"], [ref])
+        self.assertEqual(self.invoke("ground.search_text", {"text": "C45", "drawing_ids": [DRAWING]})["refs"]["facts"], [ref])
         self.assertEqual(self.builds.count, 2)
 
     def test_an_index_built_after_the_registry_is_bound_on_the_next_call(self) -> None:
         self.runtime.layout.ground_index.unlink()
-        self.assertEqual(self.invoke("ground.query", {"text": "C30"})["status"], "error")
+        self.assertEqual(self.invoke("ground.query", {"text": "C30", "drawing_ids": [DRAWING]})["status"], "error")
         self.assertIsNone(self.builds.calls[-1]["index"])
         self.runtime.index_ground()
-        self.assertNotEqual(self.invoke("ground.query", {"text": "C30"})["status"], "error")
+        self.assertNotEqual(self.invoke("ground.query", {"text": "C30", "drawing_ids": [DRAWING]})["status"], "error")
         self.assertEqual(self.builds.calls[-1]["index"].database_path, self.runtime.layout.ground_index)
         self.assertEqual(self.builds.count, 2)
 
@@ -120,7 +120,7 @@ class RegistryCacheTests(unittest.TestCase):
             {"drawing_id": DRAWING, "label": "A", "text": "A", "bbox": [0, 0, 1, 10]}, drawing=None,
         )
         self.runtime.refresh_ground_index()
-        self.invoke("ground.search_text", {"text": "C30"})
+        self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})
         written = self.invoke("extract.axis_grid", {})
         self.assertEqual(written["status"], "ok", written)
         self.assertEqual(self.builds.count, 2)
@@ -132,14 +132,14 @@ class RegistryCacheTests(unittest.TestCase):
         self.assertEqual(self.builds.count, 2)
 
     def test_an_intake_is_visible_on_the_next_call(self) -> None:
-        self.assertEqual(self.invoke("ground.search_text", {"text": "砂率"})["status"], "empty")
+        self.assertEqual(self.invoke("ground.search_text", {"text": "砂率", "drawing_ids": [DRAWING]})["status"], "empty")
         ref = append_fact(
             self.runtime, "candidate", "structure_extraction_candidate",
             {"raw_text": "砂率 35%", "publication_status": "active"},
         )
         self.runtime.refresh_ground_index()
         self.runtime._patch_manifest(intake_session_ref="session:intake", intake_catalog_hash="catalog:next")
-        self.assertEqual(self.invoke("ground.search_text", {"text": "砂率"})["refs"]["facts"], [ref])
+        self.assertEqual(self.invoke("ground.search_text", {"text": "砂率", "drawing_ids": [DRAWING]})["refs"]["facts"], [ref])
         self.assertEqual(self.builds.count, 2)
 
     def test_a_plan_uploaded_after_the_build_is_read_and_once_taken_in_listed(self) -> None:
@@ -218,7 +218,7 @@ class RegistryCacheTests(unittest.TestCase):
         def work() -> None:
             barrier.wait(30)
             for _ in range(3):
-                statuses.append(self.invoke("ground.search_text", {"text": "C30"})["status"])
+                statuses.append(self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})["status"])
 
         threads = [threading.Thread(target=work) for _ in range(2)]
         for thread in threads:
@@ -232,7 +232,7 @@ class RegistryCacheTests(unittest.TestCase):
         hub = SimpleNamespace(display=self.hub.display)
         SessionHub._prebuild_tool_registry(hub, "registry-cache", self.runtime)
         self.assertEqual(self.builds.count, 1)
-        self.assertEqual(self.invoke("ground.search_text", {"text": "C30"})["status"], "ok")
+        self.assertEqual(self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})["status"], "ok")
         self.assertEqual(self.builds.count, 1)
 
     def test_a_failed_prebuild_is_logged_and_the_first_call_builds(self) -> None:
@@ -240,11 +240,11 @@ class RegistryCacheTests(unittest.TestCase):
         with mock.patch.object(ports, "build_capability_registry", side_effect=RuntimeError("boom")), \
                 self.assertLogs("cdm_ir.vnext.desktop_bridge.sessions", level="WARNING"):
             SessionHub._prebuild_tool_registry(hub, "registry-cache", self.runtime)
-        self.assertEqual(self.invoke("ground.search_text", {"text": "C30"})["status"], "ok")
+        self.assertEqual(self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})["status"], "ok")
         self.assertEqual(self.builds.count, 1)
 
     def test_an_intake_through_the_bridge_rebuilds_before_it_returns(self) -> None:
-        self.invoke("ground.search_text", {"text": "C30"})
+        self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})
         written: list[str] = []
 
         def intake():
@@ -270,7 +270,7 @@ class RegistryCacheTests(unittest.TestCase):
         with mock.patch.object(self.runtime, "run_intake", intake):
             self.assertEqual(SessionHub.run_intake(hub, "registry-cache")["stop_reason"], "completed")
         self.assertEqual(self.builds.count, 2)
-        self.assertEqual(self.invoke("ground.search_text", {"text": "砂率"})["refs"]["facts"], written)
+        self.assertEqual(self.invoke("ground.search_text", {"text": "砂率", "drawing_ids": [DRAWING]})["refs"]["facts"], written)
         self.assertEqual(self.builds.count, 2)
 
     def test_a_background_plan_intake_rebuilds_before_its_thread_ends(self) -> None:
@@ -303,10 +303,10 @@ class RegistryCacheTests(unittest.TestCase):
             return overlays[-1]
 
         with mock.patch.object(type(services), "overlay", overlay):
-            self.invoke("ground.search_text", {"text": "C30"})
+            self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})
         self.assertEqual(len(overlays), 1)
         overlays[0].errors.append("structure.level_alias: RuntimeError: an earlier call")
-        self.invoke("extract.slab_extractor", {})
+        self.invoke("extract.slab_extractor", {"drawing_ids": [DRAWING]})
         self.assertEqual(overlays[0].errors, [])
 
     def test_capability_registry_and_test_doubles_are_not_cached(self) -> None:

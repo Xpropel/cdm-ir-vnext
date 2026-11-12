@@ -599,7 +599,7 @@ class ParamThenBodyTests(PlanFixture):
 class NoParamsReconcileTests(PlanFixture):
     def test_cross_check_without_params_does_not_read_as_consistent(self) -> None:
         execute = make_plan_cross_check_executor()
-        result = execute({"inbox_entry_id": ENTRY_ID}, self.context())
+        result = execute({"inbox_entry_id": ENTRY_ID, "drawing_ids": ["S1"]}, self.context())
         self.assertEqual(result["status"], "empty", result)
         self.assertIn("没有抽出可对账的参数，未做对账", result["summary"])
         self.assertIn("请改用审查流程", result["summary"])
@@ -625,7 +625,7 @@ class FilteredCrossCheckTests(PlanFixture):
 
     def test_filter_that_excludes_every_param_says_so(self) -> None:
         result = make_plan_cross_check_executor()(
-            {"inbox_entry_id": ENTRY_ID, "member_id": "KZ9"}, self.context(),
+            {"inbox_entry_id": ENTRY_ID, "drawing_ids": ["S1"], "member_id": "KZ9"}, self.context(),
         )
         self.assertEqual(result["status"], "empty", result)
         self.assertIn("按所给构件/参数类型没有可对账的方案参数", result["summary"])
@@ -682,7 +682,9 @@ class RealConcretePlanSearchTests(PlanFixture):
                 self.assertIn(section, {hit["section_path"] for hit in result["data"]["hits"]})
 
     def test_cross_check_on_the_real_plan_is_honest(self) -> None:
-        result = make_plan_cross_check_executor()({"inbox_entry_id": REAL_ENTRY_ID}, self.context())
+        result = make_plan_cross_check_executor()(
+            {"inbox_entry_id": REAL_ENTRY_ID, "drawing_ids": ["01/33"]}, self.context(),
+        )
         self.assertIn("未做对账", result["summary"])
 
 

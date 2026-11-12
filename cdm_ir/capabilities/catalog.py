@@ -8,6 +8,7 @@ from typing import Any
 from cdm_ir.capabilities.assist_tools import assist_resolve_spec, executors as assist_executors
 from cdm_ir.capabilities.column_slab_tools import column_extractor_spec, slab_extractor_spec
 from cdm_ir.capabilities.compute_tools import compute_executors
+from cdm_ir.capabilities.drawing_scope import DRAWING_IDS_FIELD, DRAWING_IDS_MAX, drawing_ids_property, per_drawing
 from cdm_ir.capabilities.envelope import (
     EXTRACT_DATA_PROPERTIES,
     GROUND_DATA_PROPERTIES,
@@ -63,6 +64,7 @@ from cdm_ir.capabilities.skeleton_tools import executors as skeleton_executors, 
 from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.capabilities.stubs import not_enabled_executor
+from cdm_ir.review.evidence_boxes import drawing_catalog
 
 
 JSON_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
@@ -190,12 +192,23 @@ DRAWING_FACT_INPUT = {
         },
     },
 }
+# Tools that read one drawing a call (``drawing_id``) given ``drawing_ids`` (``per_drawing``).
+PER_DRAWING_EXTRACTORS = (
+    "extract.annotation_object_end",
+    "extract.column_schedule_table",
+    "extract.door_window_schedule_extractor",
+    "extract.pingfa_beam_mark",
+    "extract.section_index_reconcile",
+)
 DRAWING_FACT_PAGE_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "drawing_id": {"type": "string", "minLength": 1},
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"要读的图，必填（只按 fact_refs 展开时可省），1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id，"
+            "标题栏图号（如 10/33）也认；多张图按图分组返回，看更多图就分批调用"
+        ),
         "fact_refs": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
@@ -215,16 +228,17 @@ SEARCH_TEXT_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
+    "required": [DRAWING_IDS_FIELD],
     "properties": {
         "text": {"type": "string"},
         "limit": {
             "type": "integer", "minimum": 1,
             "description": f"最多 {SEARCH_TEXT_MAX_ITEMS} 条，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回",
         },
-        "drawing_id": {
-            "type": "string", "minLength": 1, "maxLength": 40, "pattern": "\\S",
-            "description": "查哪张图：正式图号（如 06/33）或图纸 id；all 查全项目。缺省查画布当前的图",
-        },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"在哪几张图里查，必填，1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 06/33）也认；"
+            "用户问的是正在看的图就传 ui.state.get 的当前图；多张图按图分组返回，其他图上还有命中时会提示在哪些图"
+        ),
     },
 }
 MEASURE_INPUT = {
@@ -297,8 +311,13 @@ PLAN_CROSS_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
+    "required": [DRAWING_IDS_FIELD],
     "properties": {
         "inbox_entry_id": {"type": "string"},
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"拿来对账的图，必填，1～{DRAWING_IDS_MAX} 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）："
+            "按方案参数涉及的构件挑对应的平面、配筋或详图；只用这几张图上的图纸事实对账，看更多图就分批调用"
+        ),
         "member_id": {"type": "string"},
         "param_types": {
             "type": "array",
@@ -362,9 +381,14 @@ DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
-    "required": ["inbox_entry_id"],
+    "required": ["inbox_entry_id", DRAWING_IDS_FIELD],
     "properties": {
         "inbox_entry_id": {"type": "string", "minLength": 1},
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"取证据的图，必填，1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 06/33）也认。"
+            "按属性组从目录挑：强度、抗渗、保护层等通用要求看结构设计总说明类图，构件参数看对应的平面、配筋或详图；"
+            "只返回这几张图的卡片（多张图按图分组），看更多图就分批调用"
+        ),
         "filters": {
             "type": "object",
             "additionalProperties": False,
@@ -384,11 +408,6 @@ DRAWING_EVIDENCE_FOR_PLAN_INPUT = {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
                 },
-                "drawing_numbers": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "按图纸筛选：正式图号（如 06/33，也认 6/33）或图纸 id（卡片 source.drawing_number）",
-                },
                 "review_routes": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
@@ -401,9 +420,14 @@ FULL_PLAN_REVIEW_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
-    "required": ["inbox_entry_id"],
+    "required": ["inbox_entry_id", DRAWING_IDS_FIELD],
     "properties": {
         "inbox_entry_id": {"type": "string", "minLength": 1},
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"拿来对账的图，必填，1～{DRAWING_IDS_MAX} 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）："
+            "先给结构设计总说明类图，再按方案类型加对应构件的平面、配筋或详图；只用这几张图的候选对账，"
+            "其他图上还有候选时会提示在哪些图，看更多图就分批调用"
+        ),
         "filters": {
             "type": "object",
             "additionalProperties": False,
@@ -585,7 +609,9 @@ def build_full_catalog(
             assist_overlay=assist.overlay(index=index) if assist is not None else None,
         ),
         **compute_executors(),
-        **plan_executors(index, plan_inbox=plan_inbox, image_reads=plan_image_reads(assist)),
+        **plan_executors(
+            index, plan_inbox=plan_inbox, image_reads=plan_image_reads(assist), compiler_outputs_dir=compiler_outputs_dir,
+        ),
         **review_executors(index, compiler_outputs_dir=compiler_outputs_dir),
         **findings_executors(
             findings_store=findings_store,
@@ -630,6 +656,11 @@ def build_full_catalog(
         **skeleton_executors(compiler_outputs_dir=compiler_outputs_dir),
         **dict(executors or {}),
     }
+    for capability_id in PER_DRAWING_EXTRACTORS:
+        if capability_id in bound:
+            bound[capability_id] = per_drawing(
+                capability_id, bound[capability_id], lambda: drawing_catalog(compiler_outputs_dir),
+            )
     for spec, disposition, enabled_hint in _catalog_specs():
         executor = bound.get(spec.capability_id)
         if executor is None:
@@ -749,8 +780,8 @@ def _search_text_spec(policy: ResultSizePolicy) -> CapabilitySpec:
         discipline="common",
         purpose=(
             "search drawing-fact text and return summaries for closed-set admission; "
-            "默认只查画布当前的图，drawing_id 可指定别的图（图号如 06/33）或 all 查全项目，"
-            "命中带 drawing_id 和图号 formal_number；"
+            f"drawing_ids 必填（1～{DRAWING_IDS_MAX} 张，drawing_id 或标题栏图号如 06/33），只在这几张图里查，"
+            "其他图上还有命中时提示条数和图号；命中带 drawing_id 和图号 formal_number；"
             f"limit 默认且最多 {SEARCH_TEXT_MAX_ITEMS}，超出按 {SEARCH_TEXT_MAX_ITEMS} 返回，"
             "不分页，要看其余命中请换更具体的 text"
         ),

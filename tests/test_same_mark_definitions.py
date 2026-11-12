@@ -20,6 +20,7 @@ from cdm_ir.disciplines.structure.extractors.readers import clear_sheet_cache
 from tests.test_column_slab_tools import Harness, column_schedule, host_rendered_bytes, items, synthetic_project
 
 CODE = "same_mark_separate_definitions"
+SCHEDULES = ["03/07", "08/08"]
 
 
 def row(drawing, source, lower, upper, section, *, mark="KZ-1", ref=None, plans=()):
@@ -129,6 +130,14 @@ def redefined_schedule() -> list[dict]:
     return changed
 
 
+def definitions(envelope: dict) -> list[dict]:
+    """``data.same_mark_definitions`` of a call naming several drawings: on each page that has it, the same."""
+
+    found = [group["same_mark_definitions"] for group in envelope["data"]["groups"] if "same_mark_definitions" in group]
+    assert found and all(item == found[0] for item in found), found
+    return found[0]
+
+
 class ExecutorTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_column_slab_memo()
@@ -174,15 +183,16 @@ class ExecutorTests(unittest.TestCase):
 
     def test_two_schedules_defining_a_mark_differently_are_reported_in_every_result_kind(self) -> None:
         harness = self.two_schedules()
+        # The plan whose KZ-1 follow the first schedule, and both schedules.
         for kind in tools.COLUMN_RESULT_KINDS:
             with self.subTest(kind=kind):
-                envelope = harness.columns(result_kind=kind, mark="KZ-1")
+                envelope = harness.columns(result_kind=kind, mark="KZ-1", drawing_ids=["01/07", *SCHEDULES])
                 self.assertTrue(items(envelope))
                 warning = next(text for text in envelope["warnings"] if text.startswith(CODE))
                 self.assertIn("KZ-1 有 2 套：03/07《框架柱配筋表1》柱表 截面 700x700", warning)
                 self.assertIn("08/08《厂廊柱表》柱表 截面 500x700", warning)
                 self.assertIn("不要合并，也不要只取一套；这不等于图纸冲突", warning)
-                (entry,) = envelope["data"]["same_mark_definitions"]
+                (entry,) = definitions(envelope)
                 self.assertEqual(entry["mark"], "KZ-1")
                 self.assertEqual([(group["drawing"], group["title"], group["sections"]) for group in entry["groups"]],
                                  [("03/07", "框架柱配筋表1", ["700x700"]), ("08/08", "厂廊柱表", ["500x700"])])
@@ -192,20 +202,23 @@ class ExecutorTests(unittest.TestCase):
                     self.assertEqual(len(group["segments"]), 2)
         for mark in ("KZ-10", "KZ-2"):
             with self.subTest(mark=mark):
-                envelope = harness.columns(result_kind="types", mark=mark)
+                envelope = harness.columns(result_kind="types", mark=mark, drawing_id="03/07")
                 self.assertEqual(len(items(envelope)), 1)
                 self.assertNotIn("same_mark_definitions", envelope["data"])
-        listing = harness.columns(result_kind="types")
-        (entry,) = listing["data"]["same_mark_definitions"]
+        listing = harness.columns(result_kind="types", drawing_ids=SCHEDULES)
+        (entry,) = definitions(listing)
         self.assertNotIn("segments", entry["groups"][0])
 
     def test_a_page_without_room_keeps_its_items_and_names_the_marks(self) -> None:
         harness = self.two_schedules()
-        full = harness.columns(result_kind="types")
-        with mock.patch.object(tools, "INLINE_BUDGET", host_rendered_bytes(full) - 1):
-            brief = harness.columns(result_kind="types")
+        with mock.patch.object(tools, "_grouped", wraps=tools._grouped) as grouped:
+            full = harness.columns(result_kind="types", drawing_ids=SCHEDULES)
+        pages = [page for _drawing, page in grouped.call_args.args[4]]
+        # Each drawing's page gets its share of the budget: one byte short for the smaller page as it is.
+        with mock.patch.object(tools, "INLINE_BUDGET", len(pages) * (min(map(host_rendered_bytes, pages)) - 1)):
+            brief = harness.columns(result_kind="types", drawing_ids=SCHEDULES)
         self.assertEqual(items(brief), items(full))
-        self.assertNotIn("same_mark_definitions", brief["data"])
+        self.assertFalse([group for group in brief["data"]["groups"] if "same_mark_definitions" in group])
         self.assertFalse([text for text in brief["warnings"] if text.startswith("result_size_fit")])
         warning = next(text for text in brief["warnings"] if text.startswith(CODE))
         self.assertIn("KZ-1（03/07、08/08）", warning)
@@ -223,16 +236,16 @@ class ExecutorTests(unittest.TestCase):
         ], "differs": {"drawings": ["FD1", "FD2"], "quantities": ["thickness_mm"]}}}
         clear_column_slab_memo()
         with mock.patch.object(tools, "slab_definitions", return_value=detected):
-            envelope = harness.slabs(result_kind="instances", mark="BPB01")
-            fields = harness.slabs(result_kind="fields")
+            envelope = harness.slabs(result_kind="instances", mark="BPB01", drawing_ids=["05/07", "06/07"])
+            fields = harness.slabs(result_kind="fields", drawing_ids=["05/07", "06/07"])
         warning = next(text for text in envelope["warnings"] if text.startswith(CODE))
         self.assertIn("BPB01 有 2 套：05/07《基础平面布置图》 板厚 600；06/07《筏板配筋图》 板厚 500", warning)
         self.assertIn("BPB01 的卡片按 05/07 那一套给值", warning)
-        (entry,) = envelope["data"]["same_mark_definitions"]
+        (entry,) = definitions(envelope)
         self.assertEqual([(group["drawing"], group["thickness_mm"], group["mark_handle"]) for group in entry["groups"]],
                          [("05/07", 600.0, "A1"), ("06/07", 500.0, "B1")])
         self.assertEqual({group["fact_ref"] for group in entry["groups"]}, {items(envelope)[0]["fact_ref"]})
-        self.assertNotIn("same_mark_definitions", fields["data"])
+        self.assertFalse([group for group in fields["data"]["groups"] if "same_mark_definitions" in group])
 
 
 if __name__ == "__main__":

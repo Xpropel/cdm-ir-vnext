@@ -690,10 +690,10 @@ def section_detail_schedule(
 
     producer = str(getattr(section_rows, "capability_id", "") or COLUMN_EXTRACTOR_ID)
     citing = _CitingContext(context, _CitingWriter(writer, producer))
-    query: dict[str, Any] = {"result_kind": "schedule_rows", "limit": ENVELOPE_ITEM_LIMIT}
     drawing = str(parameters.get("drawing_id") or "").strip()
-    if drawing:
-        query["drawing_id"] = drawing
+    if not drawing:  # the column extractor reads named drawings only
+        return None
+    query: dict[str, Any] = {"result_kind": "schedule_rows", "limit": ENVELOPE_ITEM_LIMIT, "drawing_ids": [drawing]}
     cards: list[Mapping[str, Any]] = []
     notes: list[str] = []
     for number in range(1, SECTION_DETAIL_PAGES_MAX + 1):

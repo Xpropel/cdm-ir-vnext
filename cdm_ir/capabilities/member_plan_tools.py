@@ -24,6 +24,16 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from cdm_ir.capabilities.column_slab_tools import COLUMN_INSTANCE_KIND, SCHEDULE_ROW_KIND, SLAB_INSTANCE_KIND
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DRAWING_IDS_MAX,
+    DrawingScope,
+    DrawingScopeError,
+    drawing_ids_property,
+    elsewhere_warning,
+    resolve_drawing_scope,
+    scope_error as drawing_scope_error,
+)
 from cdm_ir.capabilities.envelope import (
     empty_counts,
     empty_refs,
@@ -56,7 +66,7 @@ from cdm_ir.capabilities.review_tools import (
 from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL, TRANSCRIPTS_WARNING
 from cdm_ir.plan.images import ELIGIBLE, unique_images
 from cdm_ir.plan.inbox import parse_inbox_document_cached
-from cdm_ir.review.evidence_boxes import drawing_catalog, formal_number_label, resolve_drawing_id
+from cdm_ir.review.evidence_boxes import drawing_catalog, formal_number_label
 
 
 MEMBER_AGAINST_PLAN_ID = "review.member_against_plan"
@@ -121,12 +131,12 @@ MEMBER_AGAINST_PLAN_INPUT: dict[str, Any] = {
         },
         "mark": {
             "type": "string", "minLength": 1, "maxLength": 40,
-            "description": "构件编号（如 KZ-1）：在提取器已写入的编号板、柱实例里找；与 fact_refs 二选一",
+            "description": "构件编号（如 KZ-1）：在提取器已写入的编号板、柱实例里找；与 fact_refs 二选一，给 mark 时必须给 drawing_ids",
         },
-        "drawing_id": {
-            "type": "string", "minLength": 1, "maxLength": 40,
-            "description": "只配合 mark：只取这张图上的构件（图号如 03/12 或内部 id）",
-        },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"只配合 mark，且给 mark 时必填，1～{DRAWING_IDS_MAX} 张：只取这几张图上的同号构件（写 ui.catalog.sheets 的 drawing_id，"
+            "标题栏图号如 03/12 也认）；其他图上还有同号构件时会提示在哪些图"
+        ),
     },
 }
 MEMBER_PLAN_DATA_PROPERTIES: dict[str, Any] = {
@@ -1295,9 +1305,10 @@ def _norm_mark(text: str) -> str:
 
 
 def _by_mark(
-    index: Any, scope: Any, mark: str, drawing: str | None,
+    index: Any, scope: Any, mark: str, drawing: str | Sequence[str] | None,
 ) -> tuple[list[tuple[Mapping[str, Any], str]], int]:
-    """(record, ref) of the latest facts with the mark, a marked slab before columns; how many matched in all."""
+    """(record, ref) of the latest facts with the mark on ``drawing`` (one or several; None: any),
+    a marked slab before columns; how many matched in all."""
 
     wanted = _norm_mark(mark)
     found: list[tuple[Mapping[str, Any], str]] = []
@@ -1313,7 +1324,8 @@ def _by_mark(
             drawings = {_text(value.get("drawing_id")).upper()} | {
                 _text(item.get("drawing_id")).upper() for item in value.get("occurrences") or () if isinstance(item, Mapping)
             } | set(_fact_numbers(value).values())
-            if drawing and not {drawing.upper(), formal_number_label(drawing)} & drawings:
+            named = (drawing,) if isinstance(drawing, str) else tuple(drawing or ())
+            if named and not {key for item in named for key in (item.upper(), formal_number_label(item))} & drawings:
                 continue
             found.append((record, _text(record.get("record_id"))))
         if found:
@@ -1325,6 +1337,19 @@ def _by_mark(
             per_drawing.setdefault(_text(_record_value(record).get("drawing_id")), (record, ref))
         found = list(per_drawing.values())
     return found, total
+
+
+def _marked_elsewhere(index: Any, scope: Any, mark: str, drawings: DrawingScope) -> dict[str, int]:
+    """Drawing → how many facts with the mark it has, for the drawings the call did not name."""
+
+    found, _total = _by_mark(index, scope, mark, None)
+    wanted = drawings.upper()
+    counts: dict[str, int] = {}
+    for record, _ref in found:
+        drawing = _text(_record_value(record).get("drawing_id"))
+        if drawing and drawing.upper() not in wanted:
+            counts[drawing] = counts.get(drawing, 0) + 1
+    return counts
 
 
 # --------------------------------------------------------------------------- the capability
@@ -1380,11 +1405,11 @@ def make_member_against_plan_executor(
             return invalid
         refs = [_text(item) for item in parameters.get("fact_refs") or ()]
         mark = _text(parameters.get("mark"))
-        drawing_arg = _text(parameters.get("drawing_id"))
+        drawing_args = parameters.get(DRAWING_IDS_FIELD)
         if bool(refs) == bool(mark):
             return wrap_error(MEMBER_AGAINST_PLAN_ID, "invalid_args", "fact_refs 与 mark 二选一，且必须给一个。")
-        if drawing_arg and not mark:
-            return wrap_error(MEMBER_AGAINST_PLAN_ID, "invalid_args", "drawing_id 只配合 mark 使用。")
+        if drawing_args is not None and not mark:
+            return wrap_error(MEMBER_AGAINST_PLAN_ID, "invalid_args", "drawing_ids 只配合 mark 使用；fact_refs 已经指明了构件所在的图。")
         if plan_inbox is None:
             return wrap_error(MEMBER_AGAINST_PLAN_ID, "precondition_missing", "资料收件箱不可用：工程运行目录未就绪。")
         index = _resolve_index(context, bound_index)
@@ -1418,22 +1443,31 @@ def make_member_against_plan_executor(
                     else:
                         missing.append({"fact_ref": ref, "reason": "Ground 里没有这条事实"})
             else:
-                drawing = resolve_drawing_id(catalog, drawing_arg) or drawing_arg if drawing_arg else None
-                found, total = _by_mark(index, scope, mark, drawing)
+                try:
+                    drawings = resolve_drawing_scope(drawing_args, catalog)
+                except DrawingScopeError as error:
+                    return drawing_scope_error(MEMBER_AGAINST_PLAN_ID, error)
+                found, total = _by_mark(index, scope, mark, drawings.ids)
+                elsewhere = _marked_elsewhere(index, scope, mark, drawings)
+                outside = elsewhere_warning(elsewhere, catalog, what=f"编号 {mark} 的构件")
+                if outside:
+                    notes.append(outside)
                 if not found:
-                    where = f"（{drawing_arg}）" if drawing_arg else ""
+                    where = f"（{drawings.labels()}）"
+                    if outside:
+                        where += f"；{outside}"
                     return wrap_error(
                         MEMBER_AGAINST_PLAN_ID, "precondition_missing",
                         f"Ground 里还没有编号 {mark}{where} 的编号板或柱实例事实。",
                         recovery_hint=(
                             f"先调 extract.slab_extractor（result_kind: instances, mark: {mark}）或 "
-                            f"extract.column_extractor（mark: {mark}），再用返回的 fact_ref 调本工具。"
+                            f"extract.column_extractor（mark: {mark}），drawing_ids 同本次，再用返回的 fact_ref 调本工具。"
                         ),
                     )
                 if total > len(found):
                     notes.append(f"编号 {mark} 共 {total} 根柱实例，每张图只取第一根核对（同图同号的柱参数相同）。")
                 if len(found) > MEMBERS_MAX:
-                    notes.append(f"编号 {mark} 出现在 {len(found)} 张图上，只核对了前 {MEMBERS_MAX} 张；其余用 drawing_id 指定。")
+                    notes.append(f"编号 {mark} 出现在 {len(found)} 张图上，只核对了前 {MEMBERS_MAX} 张；其余换 drawing_ids 再查。")
                     found = found[:MEMBERS_MAX]
             candidates = _candidates(index, scope)
         except IncompletePlanIndexError as error:

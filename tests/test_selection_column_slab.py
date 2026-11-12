@@ -460,7 +460,7 @@ class PickRuleTests(unittest.TestCase):
 
         missing = resolve(facts, handle="DEAD", drawing_id="D1", point=(300.0, 300.0))
         self.assertIn(HINT_MEMBER_FACTS_MISSING, missing.warning)
-        self.assertIn("extract.column_extractor（drawing_id=D1）", missing.warning)
+        self.assertIn("extract.column_extractor（drawing_ids=[D1]）", missing.warning)
         self.assertIn("8/33（D1）", missing.warning)
         self.assertNotIn("extract.slab_extractor", missing.warning)
         self.assertNotIn(HINT_MEMBER_FACTS_MISSING, resolve(facts, handle="A01", drawing_id="D1").warning)
@@ -573,7 +573,8 @@ class RealProjectPickTests(unittest.TestCase):
         cls.empty_picks = {name: invoke(cls.hub, RESOLVE, args) for name, args in EMPTY_PICKS.items()}
         cls.empty_pick_writes = cls.ground_lines() - lines
         cls.extracted = {
-            tool: invoke(cls.hub, tool, {}) for tool in (COLUMN_EXTRACTOR_ID, SLAB_EXTRACTOR_ID)
+            tool: invoke(cls.hub, tool, {"drawing_ids": [drawing]})
+            for tool, drawing in ((COLUMN_EXTRACTOR_ID, "57C41"), (SLAB_EXTRACTOR_ID, "170A6"))
         }
         cls.facts = cls.latest_facts()
 
@@ -808,10 +809,10 @@ class RealProjectPickTests(unittest.TestCase):
         column_query = SelectionQuery(handle="4B496", drawing_id="08/33", point=(38075.8, 148081.6))
         before = resolve_selection(column_query, facts=self.base_facts)
         self.assertIn(HINT_MEMBER_FACTS_MISSING, before.warning)
-        self.assertIn("extract.column_extractor（drawing_id=57C41）", before.warning)
+        self.assertIn("extract.column_extractor（drawing_ids=[57C41]）", before.warning)
         self.assertEqual([hit for hit in before.hits if hit.preview.get("fact_kind") in MEMBER_KINDS], [])
         panel_query = SelectionQuery(handle="FFFFF", drawing_id="16/33", point=(40298.955, 145184.78))
-        self.assertIn("extract.slab_extractor（drawing_id=170A6）", resolve_selection(panel_query, facts=self.base_facts).warning)
+        self.assertIn("extract.slab_extractor（drawing_ids=[170A6]）", resolve_selection(panel_query, facts=self.base_facts).warning)
         if not self.base_had_members:
             for name, output in self.empty_picks.items():
                 self.assertIn(HINT_MEMBER_FACTS_MISSING, " ".join(output.get("warnings") or ()), name)

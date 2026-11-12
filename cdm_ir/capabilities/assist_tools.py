@@ -5,9 +5,9 @@ Input, exactly one form:
 
 - ``{fact_refs: [≤24]}``: Ground candidates. Each goes to the task whose ``routes`` hold
   its extractor id; a ref no task takes is reported, not guessed at.
-- ``{task, drawing_id?}``: a task run by scope, from the closed set of registered tasks
-  with ``scope`` "project" or "drawing". A drawing task without ``drawing_id`` works
-  through every drawing with questions.
+- ``{task, drawing_ids?}``: a task run by scope, from the closed set of registered tasks
+  with ``scope`` "project" or "drawing". A drawing task takes 1 to 5 drawings
+  (``drawing_ids``, required); a project task takes none.
 
 Read or submit. Model requests at ``max`` take minutes, so they run in background jobs
 (``assist_background``). Per unit (the project, a drawing, the candidates still to ask):
@@ -74,6 +74,15 @@ from .assist_support import (
     evidence_texts,
     extractor_id_of,
 )
+from .drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DRAWING_IDS_MAX,
+    MISSING_HINT,
+    MISSING_MESSAGE,
+    TOO_MANY_HINT,
+    drawing_ids_property,
+    too_many_message,
+)
 from .envelope import envelope_output_schema, host_rendered_bytes, wrap_empty, wrap_error, wrap_ok, wrap_truncated
 from .models import SCOPE_FIELDS, CapabilitySpec
 from .paging import INLINE_BUDGET, page_policy
@@ -119,7 +128,7 @@ _SUBJECT_STATES = {"accepted": "proposed", "unverifiable_transcription": "unveri
 
 ASSIST_RESOLVE_PURPOSE = (
     "模型辅助判读：对确定性工具没解出的候选（fact_refs，至多 24 个）或按范围运行的辅助任务"
-    "（task，可加 drawing_id）取模型判读；已判读过的直接返回已存结果，没判读过的提交后台任务，"
+    "（task；按图运行的 task 必须给 drawing_ids，1～5 张）取模型判读；已判读过的直接返回已存结果，没判读过的提交后台任务，"
     "没跑完时返回 running，稍后用同样的参数再调；只返回代码逐字核对过的提案和证据，存入工作区，"
     "不是图纸事实；辅助未开启或额度用完时返回 empty"
 )
@@ -142,12 +151,10 @@ ASSIST_RESOLVE_INPUT_SCHEMA: dict[str, Any] = {
             "maxLength": 64,
             "description": "按范围运行的辅助任务名，只用工具提示或报错里给出的名字；与 fact_refs 二选一",
         },
-        "drawing_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "只处理这张图（图号或 drawing_id），仅用于按图运行的 task；不给则处理所有有待判读内容的图",
-        },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"按图运行的 task 必填，1～{DRAWING_IDS_MAX} 张：只处理这几张图（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）；"
+            "按项目运行的 task 和 fact_refs 不给"
+        ),
     },
 }
 
@@ -205,7 +212,7 @@ def executors(assist: AssistServices | None = None) -> dict[str, Callable[..., A
 
 
 class InvalidRequest(ValueError):
-    def __init__(self, message: str, hint: str = "fact_refs 与 task 二选一；drawing_id 只和 task 一起用。") -> None:
+    def __init__(self, message: str, hint: str = "fact_refs 与 task 二选一；drawing_ids 只和按图运行的 task 一起用。") -> None:
         super().__init__(message)
         self.hint = hint
 
@@ -215,12 +222,12 @@ class ResolveArgs:
     form: str  # facts | task (X7: gaps)
     fact_refs: tuple[str, ...] = ()
     task: str | None = None
-    drawing_id: str | None = None
+    drawing_ids: tuple[str, ...] = ()
 
     def as_arguments(self) -> dict[str, Any]:
         if self.form == "facts":
             return {"fact_refs": list(self.fact_refs)}
-        return {"task": self.task, **({"drawing_id": self.drawing_id} if self.drawing_id else {})}
+        return {"task": self.task, **({DRAWING_IDS_FIELD: list(self.drawing_ids)} if self.drawing_ids else {})}
 
 
 def parse_request(parameters: Any) -> ResolveArgs:
@@ -229,12 +236,12 @@ def parse_request(parameters: Any) -> ResolveArgs:
     unknown = sorted(set(parameters) - set(ASSIST_RESOLVE_INPUT_SCHEMA["properties"]))
     if unknown:
         raise InvalidRequest(f"未知参数 {unknown}")
-    refs, task, drawing = parameters.get("fact_refs"), parameters.get("task"), parameters.get("drawing_id")
+    refs, task, drawings = parameters.get("fact_refs"), parameters.get("task"), parameters.get(DRAWING_IDS_FIELD)
     if (refs is None) == (task is None):
         raise InvalidRequest("fact_refs 与 task 必须且只能给一个")
     if refs is not None:
-        if drawing is not None:
-            raise InvalidRequest("drawing_id 只和 task 一起用")
+        if drawings is not None:
+            raise InvalidRequest("drawing_ids 只和按图运行的 task 一起用；fact_refs 已经指明了候选所在的图")
         if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) and ref.strip() for ref in refs):
             raise InvalidRequest("fact_refs 必须是非空的引用列表")
         unique = tuple(dict.fromkeys(ref.strip() for ref in refs))
@@ -243,9 +250,14 @@ def parse_request(parameters: Any) -> ResolveArgs:
         return ResolveArgs("facts", fact_refs=unique)
     if not isinstance(task, str) or not re.fullmatch(TASK_ID_PATTERN, task):
         raise InvalidRequest("task 必须是辅助任务名，如 structure.slab_note_clause")
-    if drawing is not None and (not isinstance(drawing, str) or not drawing.strip()):
-        raise InvalidRequest("drawing_id 必须是图号或 drawing_id")
-    return ResolveArgs("task", task=task, drawing_id=drawing.strip() if drawing else None)
+    if drawings is not None and (
+        not isinstance(drawings, list) or not all(isinstance(item, str) and item.strip() for item in drawings)
+    ):
+        raise InvalidRequest("drawing_ids 必须是图号字符串数组，如 [\"582E3\"] 或 [\"10/33\"]", hint=MISSING_HINT)
+    named = tuple(dict.fromkeys(item.strip() for item in drawings or ()))
+    if len(named) > DRAWING_IDS_MAX:
+        raise InvalidRequest(too_many_message(len(named)), hint=TOO_MANY_HINT)
+    return ResolveArgs("task", task=task, drawing_ids=named)
 
 
 # --------------------------------------------------------------------------- one call
@@ -691,23 +703,24 @@ class _Call:
                 + "判读候选改传 fact_refs。",
                 warnings=self.warnings or None,
             )
-        if entry.scope == "project" and self.args.drawing_id:
+        if entry.scope == "project" and self.args.drawing_ids:
             return _refused(
-                "invalid_args", f"{self.what()}按项目运行，不接受 drawing_id", "去掉 drawing_id，task 不变。",
+                "invalid_args", f"{self.what()}按项目运行，不接受 drawing_ids", "去掉 drawing_ids，task 不变。",
             )
+        if entry.scope == "drawing" and not self.args.drawing_ids:
+            return _refused("invalid_args", MISSING_MESSAGE, MISSING_HINT)
         drawings: list[str] = []
         if entry.scope == "drawing":
             entities = self.entities()
-            if entities is not None and self.args.drawing_id:
-                drawing = entities.resolve_drawing_id(self.args.drawing_id)
+            for token in self.args.drawing_ids if entities is not None else ():
+                drawing = entities.resolve_drawing_id(token)
                 if drawing is None:
                     return _refused(
-                        "not_found", f"找不到图 {self.args.drawing_id}",
-                        "drawing_id 用 ui.catalog.sheets 返回的图号或 drawing_id。",
+                        "not_found", f"找不到图 {token}",
+                        "drawing_ids 写 ui.catalog.sheets 返回的 drawing_id（标题栏图号也认）。",
                     )
-                drawings = [drawing]
-            elif entities is not None:
-                drawings = list(entities.drawing_ids())
+                if drawing not in drawings:
+                    drawings.append(drawing)
         stop = self.blocked(entry)
         if stop is not None:
             self.runs.append(_Run(entry.task_id, *stop))
@@ -742,7 +755,7 @@ class _Call:
         return run.status
 
     def _drawings(self, entry: RegisteredTask, drawings: list[str]) -> None:
-        explicit = self.args.drawing_id is not None
+        explicit = bool(self.args.drawing_ids)
         for position, drawing in enumerate(drawings):
             if not self.background and (reason := self.out_of_budget(entry)) is not None:
                 self._leave(drawings[position:], reason)
@@ -866,7 +879,7 @@ class _Call:
         if self.args.form == "facts":
             return "要看其余的请分批少传几个候选，已答过的直接读取，不再请求模型。"
         entry = self.registry.find(self.args.task or "")
-        if entry is not None and entry.scope == "drawing" and not self.args.drawing_id:
+        if entry is not None and entry.scope == "drawing" and len(self.args.drawing_ids) > 1:
             return "要看其余的请按单张图调用，已答过的直接读取，不再请求模型。"
         return "提取器会经叠加层读到全部已存提案，不必为此再调本工具。"
 

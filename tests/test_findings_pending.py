@@ -55,6 +55,8 @@ PROJECT_REF = "project:findings-pending"
 SCOPE = RecordScope(project_ref=PROJECT_REF)
 ENTRY_ID = "inbox:reference:0123456789abcdef"
 SHEETS = {"D1": "01/20", "D2": "02/20", "D3": "03/20"}
+# Every sheet the notes are on: what a call read before drawing_ids was required.
+NAMED = {"drawing_ids": ["D1", "D2"]}
 SLAB_REF = f"ground.slab-instance:{1:032d}@1"
 COVER = "梁、柱的钢筋保护层厚度按20mm控制。"
 LONGER = "受压钢筋搭接长度不应小于300mm。"
@@ -210,7 +212,8 @@ class FindingsPendingTests(unittest.TestCase):
             bound_index=GroundRows(GROUND if records is None else records), image_reads=Reads(),
         )
         context = SimpleNamespace(scope=SCOPE, index=None, session_ref="s", action=None)
-        return execute({"inbox_entry_id": ENTRY_ID, **(parameters or {})}, context)
+        arguments = {"inbox_entry_id": ENTRY_ID, **NAMED, **(parameters or {})}
+        return execute({key: value for key, value in arguments.items() if value is not None}, context)
 
     def listed(self, result: dict) -> dict[str, dict]:
         self.assertIn(result["status"], ("ok", "truncated"), result)
@@ -322,7 +325,7 @@ class FindingsPendingTests(unittest.TestCase):
 
         def call(parameters: dict | None = None, session: str = "s") -> dict:
             context = SimpleNamespace(scope=SCOPE, index=None, session_ref=session, action=None)
-            return execute({"inbox_entry_id": ENTRY_ID, **(parameters or {})}, context)
+            return execute({"inbox_entry_id": ENTRY_ID, **NAMED, **(parameters or {})}, context)
 
         first = call()
         again = call()
@@ -332,7 +335,11 @@ class FindingsPendingTests(unittest.TestCase):
         self.assertEqual(again["data"]["counts"], first["data"]["counts"])
         self.assertIn("和上次相同", again["summary"])
         self.assertTrue(call({"limit": 2})["data"].get("unchanged"))  # a shorter page of the same list
-        for other in (call(session="t"), call({"offset": 2}), call({"topics": ["plan_internal"]}), call({"limit": 40})):
+        others = (
+            call(session="t"), call({"offset": 2}), call({"topics": ["plan_internal"]}), call({"limit": 40}),
+            call({"drawing_ids": ["D1"]}),
+        )
+        for other in others:
             self.assertNotIn("unchanged", other["data"])
         self.record(finding(1, "梁柱保护层厚度与图纸不符", "图纸要求梁、柱保护层25mm，方案写20mm。", evidence=[cited("H1")]))
         after = call()
@@ -340,7 +347,7 @@ class FindingsPendingTests(unittest.TestCase):
         self.assertEqual(after["data"]["counts"]["recorded"], 1)
         self.assertTrue(call()["data"].get("unchanged"))
         anonymous = SimpleNamespace(scope=SCOPE, index=None, session_ref=None, action=None)
-        self.assertNotIn("unchanged", execute({"inbox_entry_id": ENTRY_ID}, anonymous)["data"])
+        self.assertNotIn("unchanged", execute({"inbox_entry_id": ENTRY_ID, **NAMED}, anonymous)["data"])
 
     def test_anchors_pass_the_record_tools_quote_check(self) -> None:
         found = self.listed(self.run_tool())
@@ -430,12 +437,14 @@ class FindingsPendingTests(unittest.TestCase):
         self.assertEqual(self.run_tool({"topics": ["walls"]})["error"]["code"], "invalid_args")
         self.assertEqual(self.run_tool({"limit": 41})["error"]["code"], "invalid_args")
         missing = make_findings_pending_executor(findings_store=self.store, plan_inbox=MemoryPlanInbox([]))
-        self.assertEqual(missing({"inbox_entry_id": ENTRY_ID}, None)["error"]["code"], "not_found")
+        self.assertEqual(missing({"inbox_entry_id": ENTRY_ID, **NAMED}, None)["error"]["code"], "not_found")
         no_store = make_findings_pending_executor(plan_inbox=MemoryPlanInbox([inbox_document(plan_docx(*PLAN))]))
-        self.assertEqual(no_store({"inbox_entry_id": ENTRY_ID}, None)["error"]["code"], "precondition_missing")
+        self.assertEqual(no_store({"inbox_entry_id": ENTRY_ID, **NAMED}, None)["error"]["code"], "precondition_missing")
+        unnamed = self.run_tool({"drawing_ids": None})
+        self.assertEqual((unnamed["error"]["code"], unnamed["error"]["details"]["reason"]), ("invalid_args", "drawing_ids_missing"))
         no_index = make_findings_pending_executor(
             findings_store=self.store, plan_inbox=MemoryPlanInbox([inbox_document(plan_docx(*PLAN))]),
-        )({"inbox_entry_id": ENTRY_ID}, SimpleNamespace(scope=SCOPE, index=None))
+        )({"inbox_entry_id": ENTRY_ID, **NAMED}, SimpleNamespace(scope=SCOPE, index=None))
         self.assertEqual(no_index["status"], "ok")
         self.assertIn("review.requirements_against_plan 没有运行（图纸事实索引不可用），它会给出的项不在本清单里。", no_index["warnings"])
         self.assertTrue(no_index["data"]["pending"])  # the plan's own candidates still come

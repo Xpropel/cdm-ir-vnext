@@ -2728,7 +2728,7 @@ def _member_facts_hint(
     return (
         f"{HINT_MEMBER_FACTS_MISSING} {name}的{nouns}还没提取进 Ground"
         f"（{tools} 没读过这张图），点到{nouns}时认不出；"
-        f"需要的话先调 {tools}（drawing_id={drawing}），再重新点选。"
+        f"需要的话先调 {tools}（drawing_ids=[{drawing}]），再重新点选。"
     )
 
 

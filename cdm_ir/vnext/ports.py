@@ -19,6 +19,15 @@ from cdm_ir.capabilities.ground_writer import CapabilityGroundWriter
 from cdm_ir.ground.store import GroundStore
 from cdm_ir.capabilities.catalog import APPROVED_GROUND_WRITERS, build_full_catalog
 from cdm_ir.capabilities.context import CapabilityContext
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DRAWING_IDS_MAX,
+    DrawingScopeError,
+    drawing_ids_property,
+    elsewhere_warning,
+    resolve_drawing_scope,
+    scope_error,
+)
 from cdm_ir.capabilities.envelope import (
     COMPOSE_DATA_PROPERTIES,
     GROUND_DATA_PROPERTIES,
@@ -26,6 +35,7 @@ from cdm_ir.capabilities.envelope import (
     fact_card,
 )
 from cdm_ir.capabilities.models import ResultSizePolicy, ToolCallRequest
+from cdm_ir.capabilities.extract_tools import hits_elsewhere
 from cdm_ir.capabilities.paging import limit_warnings, page_policy
 from cdm_ir.capabilities.stubs import not_enabled_executor
 from cdm_ir.capabilities.ui_tools import NullDisplayPort, UiCapabilityFactory
@@ -40,6 +50,7 @@ from cdm_ir.harness import (
 )
 from cdm_ir.harness.runtime import extract_fact_refs
 from cdm_ir.kernel import RecordOrigin, RecordScope, canonical_hash, deserialize_record, stable_id
+from cdm_ir.review.evidence_boxes import drawing_catalog
 from cdm_ir.validation.engine import VALIDATION_ORDER
 
 from .runtime import PreparedAssembly, ProjectRuntime
@@ -68,6 +79,10 @@ GROUND_QUERY_INPUT_SCHEMA = {
             "type": "integer", "minimum": 1,
             "description": f"最多 {GROUND_QUERY_LIMIT_MAX} 条，超出按 {GROUND_QUERY_LIMIT_MAX} 返回",
         },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"不给 fact_refs 时必填，1～{DRAWING_IDS_MAX} 张：只在这几张图的事实里查（写 ui.catalog.sheets 的 drawing_id，"
+            "标题栏图号也认）；其他图上还有命中时会提示在哪些图"
+        ),
     },
 }
 GROUND_EXPAND_INPUT_SCHEMA = {
@@ -519,7 +534,15 @@ def build_capability_registry(
         text = str(parameters.get("text") or "")
         requested = max(1, int(parameters.get("limit") or GROUND_QUERY_LIMIT_DEFAULT))
         limit = min(requested, GROUND_QUERY_LIMIT_MAX)
-        rows = index.search(text, limit=limit + 1) if text else index.query(limit=limit + 1)
+        catalog = drawing_catalog(compiler_outputs_dir)
+        try:
+            drawings = resolve_drawing_scope(parameters.get(DRAWING_IDS_FIELD), catalog)
+        except DrawingScopeError as error:
+            return scope_error("ground.query", error)
+        rows = [
+            row for drawing in drawings.ids
+            for row in (index.search(text, drawing=drawing, limit=limit + 1) if text else index.query(drawing=drawing, limit=limit + 1))
+        ]
         truncated = len(rows) > limit
         rows = rows[:limit]
         locators = [str(row.get("record_id") or "") for row in rows if str(row.get("record_id") or "")]
@@ -529,6 +552,12 @@ def build_capability_registry(
         )
         if truncated:
             warnings.append("result_size_truncated")
+        if text:
+            outside = elsewhere_warning(
+                hits_elsewhere(index, text, None, drawings, substring=False), catalog, what=f"「{text.strip()}」的命中",
+            )
+            if outside:
+                warnings.append(outside)
         return {
             "facts": _ground_cards(index, locators, extra=False, locators=rows),
             "warnings": warnings,
@@ -629,7 +658,8 @@ def _core_capabilities() -> tuple[CapabilitySpec, ...]:
         (
             "ground.query",
             f"query structured Ground facts by closed references; fact_refs 每次最多 {GROUND_QUERY_REFS_MAX} 个，"
-            f"超出只查前 {GROUND_QUERY_REFS_MAX} 个，其余分批再查；按 text 查询时 limit 默认 "
+            f"超出只查前 {GROUND_QUERY_REFS_MAX} 个，其余分批再查；不给 fact_refs 时必须给 drawing_ids（1～{DRAWING_IDS_MAX} 张），"
+            "只在这几张图里查；按 text 查询时 limit 默认 "
             f"{GROUND_QUERY_LIMIT_DEFAULT}，最多 {GROUND_QUERY_LIMIT_MAX}，超出按 {GROUND_QUERY_LIMIT_MAX} 返回，不分页",
             GROUND_QUERY_INPUT_SCHEMA,
             envelope_output_schema(GROUND_DATA_PROPERTIES),

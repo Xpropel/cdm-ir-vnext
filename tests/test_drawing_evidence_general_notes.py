@@ -25,6 +25,7 @@ PROJECT_REF = "project:general-notes"
 ENTRY_ID = "inbox:reference:feedfacefeedface"
 GRADE = "material.concrete.grade"
 SHEETS = {"84944": "01/33", "6D8D4": "06/33"}
+BOTH = ("84944", "6D8D4")
 REVIEW_FLOW_PROPERTIES = (
     GRADE, "durability.impermeability_grade", "waterproof_concrete_required", "material.concrete_type",
     "durability.concrete_cover", "post_cast_strip_type", "post_cast_strip_earliest_closure_time",
@@ -102,33 +103,28 @@ class GeneralNotesTests(unittest.TestCase):
         self.index = GroundRows(records)
         self.evidence = review_executors(self.index)["review.drawing_evidence_for_plan"]
 
-    def call(self, **filters) -> dict:
+    def call(self, drawing_ids=BOTH, **filters) -> dict:
         context = SimpleNamespace(
             scope=RecordScope(project_ref=PROJECT_REF), index=self.index, session_ref="session:notes", action=None,
         )
-        return self.evidence({"inbox_entry_id": ENTRY_ID, "filters": filters}, context)
+        return self.evidence({"inbox_entry_id": ENTRY_ID, "drawing_ids": list(drawing_ids), "filters": filters}, context)
 
     @staticmethod
     def handles(output: dict) -> list[str]:
         return [card["source"]["handle"] for card in output["data"]["drawing_evidence"]]
 
-    def test_without_filters_notes_stay_off_the_pages_and_the_way_to_them_is_said(self) -> None:
+    def test_without_properties_the_named_drawings_bring_all_their_notes_after_the_cards(self) -> None:
         output = self.call()
-        self.assertEqual(sorted(self.handles(output)), ["B001", "B002"])
-        self.assertEqual(output["counts"]["total"], 2)
+        self.assertEqual(self.handles(output), ["B001", "B002", "B004", "B008", "B005", "B009", "B003", "B007", "B006"])
+        self.assertEqual(output["counts"]["total"], 9)
         counts = output["data"]["source_counts"]
         self.assertEqual(
             (counts["general_notes_total"], counts["general_notes_related"], counts["general_notes_withheld"]),
-            (7, 0, 7),
+            (7, 7, 0),
         )
-        self.assertNotIn("related_general_notes", output["data"])
-        self.assertTrue(output["summary"].endswith("另有通则 7 条未返回（取法见 warnings）。"), output["summary"])
-        self.assertIn(
-            "另有通则 7 条未返回：按属性组筛（filters.properties）时随页带上主题相关的通则，"
-            "filters.drawing_numbers 写图号时带上该图通则，filters.properties 只写 note.general 时只看通则；"
-            "也可用 ground.search_text 按原文检索。",
-            output["warnings"],
-        )
+        self.assertEqual(output["data"]["related_general_notes"]["selected_by"], "drawing_ids")
+        self.assertNotIn("另有通则", output["summary"])
+        self.assertEqual(output["warnings"], [])
 
     def test_a_property_group_brings_the_notes_of_its_topics(self) -> None:
         grades = self.call(properties=[GRADE])
@@ -141,10 +137,11 @@ class GeneralNotesTests(unittest.TestCase):
         counts = grades["data"]["source_counts"]
         self.assertEqual((counts["general_notes_related"], counts["general_notes_withheld"]), (1, 6))
         self.assertIn("本轮返回 3 条（含相关通则 1 条）", grades["summary"])
-        self.assertIn("另有通则 6 条与所选属性的主题无关，未返回：去掉 filters.properties", " ".join(grades["warnings"]))
+        self.assertIn("另有通则 6 条与所选属性的主题无关，未返回：去掉 filters.properties 时带上所给图的全部通则", " ".join(grades["warnings"]))
 
         waterproof = self.call(properties=["waterproof_concrete_required"])
-        self.assertEqual(self.handles(waterproof), ["B004", "B008", "B007", "B009", "B006"])
+        self.assertEqual(self.handles(waterproof), ["B004", "B008", "B009", "B007", "B006"])
+        self.assertEqual(self.handles(self.call(drawing_ids=["84944"], properties=["waterproof_concrete_required"])), ["B004", "B008", "B009"])
         self.assertEqual(waterproof["data"]["related_general_notes"]["topics"], ["防水等级与抗渗", "配合比与坍落度"])
         self.assertEqual(self.handles(self.call(properties=["durability.impermeability_grade"])), ["B004"])
 
@@ -153,24 +150,25 @@ class GeneralNotesTests(unittest.TestCase):
         self.assertEqual(unrelated["data"]["source_counts"]["general_notes_withheld"], 7)
 
     def test_a_drawing_brings_all_of_its_notes_after_its_cards(self) -> None:
-        output = self.call(drawing_numbers=["84944"])
+        output = self.call(drawing_ids=["84944"])
         self.assertEqual(self.handles(output), ["B001", "B004", "B008", "B005", "B009", "B003"])
-        self.assertEqual(output["data"]["related_general_notes"]["selected_by"], "drawing_numbers")
+        self.assertEqual(output["data"]["related_general_notes"]["selected_by"], "drawing_ids")
         self.assertNotIn("topics", output["data"]["related_general_notes"])
         self.assertEqual(output["data"]["source_counts"]["general_notes_withheld"], 0)
-        self.assertEqual(output["warnings"], [])
+        self.assertEqual(output["warnings"], ["另有 1 条图纸证据因不在所给图纸上未列出（在 06/33），需要时把这些图传进来再查（每次最多 5 张）。"])
 
     def test_named_notes_come_by_topic_word_then_sheet_and_handle(self) -> None:
         notes = self.call(properties=[GENERAL_NOTE_PROPERTY])
         # Topics take turns (waterproofing, mix, mass concrete), then the mix words do (water-cement
-        # ratio, sand ratio, slump, the second water-cement note); notes of no topic come last.
-        self.assertEqual(self.handles(notes), ["B004", "B008", "B005", "B007", "B009", "B006", "B003"])
+        # ratio, sand ratio, slump, the second water-cement note); notes of no topic come last. Two
+        # named drawings keep that order within each, 01/33 first.
+        self.assertEqual(self.handles(notes), ["B004", "B008", "B005", "B009", "B003", "B007", "B006"])
+        self.assertEqual(self.handles(self.call(drawing_ids=["84944"], properties=[GENERAL_NOTE_PROPERTY])), ["B004", "B008", "B005", "B009", "B003"])
         self.assertEqual(notes["data"]["source_counts"]["general_notes_withheld"], 0)
         self.assertNotIn("related_general_notes", notes["data"])
         self.assertNotIn("另有通则", notes["summary"])
         both = self.call(properties=[GENERAL_NOTE_PROPERTY, GRADE])
-        self.assertEqual(sorted(self.handles(both)[:2]), ["B001", "B002"])
-        self.assertEqual(len(both["data"]["drawing_evidence"]), 9)
+        self.assertEqual(self.handles(both), ["B001", "B004", "B008", "B005", "B009", "B003", "B002", "B007", "B006"])
 
     def test_related_notes_take_at_most_five_places_a_page_after_the_cards(self) -> None:
         cards = [published(100 + i, GRADE, "84944") for i in range(32)]
@@ -219,7 +217,7 @@ class GeneralNotesTests(unittest.TestCase):
         self.assertIn(GENERAL_NOTE_PROPERTY, filters["properties"]["description"])
         self.assertIn("主题相关的通则", filters["properties"]["description"])
         hint = load_l2_hint("review.drawing_evidence_for_plan")
-        for named in ("data.related_general_notes", "general_notes_withheld", "只按 filters.drawing_numbers 筛时带上该图全部通则"):
+        for named in ("data.related_general_notes", "general_notes_withheld", "不传 filters.properties 时带上所给图上的全部通则"):
             self.assertIn(named, hint)
 
 

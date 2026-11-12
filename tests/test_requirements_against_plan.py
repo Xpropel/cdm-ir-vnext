@@ -465,14 +465,28 @@ RULES = (
 )
 
 
+def note_drawings(records: list[dict]) -> list[str]:
+    """The drawings the notes were read from, in order (``["D1"]`` when there are none)."""
+
+    found: list[str] = []
+    for row in records:
+        source = ((row.get("value") or {}).get("candidate") or {}).get("source") or {}
+        if source.get("drawing_number") and source["drawing_number"] not in found:
+            found.append(source["drawing_number"])
+    return found or ["D1"]
+
+
 def run_tool(parameters: dict, *, drawing=(), plan: bytes | None = None, reads=None, records=None) -> dict:
+    """The tool on ``parameters``; a call naming no drawings names every drawing the notes are on."""
+
+    rows = records if records is not None else notes(*drawing)
     execute = make_requirements_against_plan_executor(
         plan_inbox=MemoryPlanInbox([inbox_document(plan if plan is not None else plan_docx())]),
-        bound_index=GroundRows(records if records is not None else notes(*drawing)),
+        bound_index=GroundRows(rows),
         image_reads=reads if reads is not None else Reads(),
     )
     context = SimpleNamespace(scope=SCOPE, index=None, session_ref="s", action=None)
-    return execute({"inbox_entry_id": ENTRY_ID, **parameters}, context)
+    return execute({"inbox_entry_id": ENTRY_ID, "drawing_ids": note_drawings(rows), **parameters}, context)
 
 
 def found(result: dict, facet: str, shown: str = "") -> dict:
@@ -657,7 +671,7 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
     def test_no_drawing_requirement(self) -> None:
         result = run_tool({"topic": "opening_reinforcement"}, drawing=("梁的混凝土保护层厚度为25mm。",))
         self.assertEqual((result["status"], result["data"]["items"]), ("ok", []))
-        self.assertIn("已提取的图纸事实里没有这类要求", result["summary"])
+        self.assertIn("所选图纸（01/20）的已提取事实里没有这类要求", result["summary"])
 
     def test_paging(self) -> None:
         drawing = ("梁的混凝土保护层厚度为25mm。", "柱的混凝土保护层厚度为30mm。", "板的混凝土保护层厚度为15mm。")
@@ -689,15 +703,21 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
 
     def test_input_checks(self) -> None:
         for parameters in ({}, {"topic": "weather"}, {"topic": "concrete_cover", "mark": "KZ1"},
-                           {"topic": "concrete_cover", "offset": -1}, {"topic": "concrete_cover", "limit": 0}):
+                           {"topic": "concrete_cover", "offset": -1}, {"topic": "concrete_cover", "limit": 0},
+                           {"topic": "concrete_cover", "drawing_ids": []}):
             self.assertEqual(run_tool(parameters)["error"]["code"], "invalid_args", parameters)
+        missing = run_tool({"topic": "concrete_cover", "drawing_ids": []})["error"]
+        self.assertEqual(missing["details"]["reason"], "drawing_ids_missing")
+        self.assertTrue(missing["message"].startswith("缺少 drawing_ids"))
+        too_many = run_tool({"topic": "concrete_cover", "drawing_ids": [f"0{n}/20" for n in range(1, 7)]})["error"]
+        self.assertTrue(too_many["message"].startswith("每次最多 5 张图，请分批调用"))
         unknown = make_requirements_against_plan_executor(
             plan_inbox=MemoryPlanInbox([]), bound_index=GroundRows([]), image_reads=Reads(),
-        )({"inbox_entry_id": ENTRY_ID, "topic": "concrete_cover"}, None)
+        )({"inbox_entry_id": ENTRY_ID, "topic": "concrete_cover", "drawing_ids": ["D1"]}, None)
         self.assertEqual(unknown["error"]["code"], "not_found")
         no_index = make_requirements_against_plan_executor(
             plan_inbox=MemoryPlanInbox([inbox_document(plan_docx())]), image_reads=Reads(),
-        )({"inbox_entry_id": ENTRY_ID, "topic": "concrete_cover"}, SimpleNamespace(scope=SCOPE, index=None))
+        )({"inbox_entry_id": ENTRY_ID, "topic": "concrete_cover", "drawing_ids": ["D1"]}, SimpleNamespace(scope=SCOPE, index=None))
         self.assertEqual(no_index["error"]["code"], "precondition_missing")
 
     def test_registered_read_only_with_hints(self) -> None:

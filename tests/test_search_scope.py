@@ -2,9 +2,10 @@
 
 A drawing is ``drawing:<id>`` in a scope (``canonical_drawing_ref``) but Ground also
 holds facts scoped with the bare id, and facts that name their drawing only in their
-value; ``fact_drawing_key`` puts each fact on one drawing. ``ground.search_text`` and
-``extract.axis_grid`` without fact_refs read the drawing on the canvas (the bridge's
-``read_scope``) while what they write keeps the session's scope.
+value; ``fact_drawing_key`` puts each fact on one drawing. ``ground.search_text`` reads the
+drawings its ``drawing_ids`` name, whatever the canvas shows, and counts the hits on the others;
+``extract.axis_grid`` without fact_refs reads the drawing on the canvas (the bridge's
+``read_scope``) while what it writes keeps the session's scope.
 
 Run::
     .venv/bin/python -m unittest tests.test_search_scope -v
@@ -21,11 +22,8 @@ from types import SimpleNamespace
 from jsonschema import Draft202012Validator
 
 from cdm_ir.capabilities.catalog import SEARCH_TEXT_INPUT
-from cdm_ir.capabilities.extract_tools import (
-    SEARCH_ALL_DRAWINGS,
-    _collect_axis_sources,
-    make_search_text_executor,
-)
+from cdm_ir.capabilities.drawing_scope import MISSING_MESSAGE
+from cdm_ir.capabilities.extract_tools import _collect_axis_sources, make_search_text_executor
 from cdm_ir.capabilities.intake_tools import NullIntakeCatalogPort
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.capabilities.runtime import FORBIDDEN_PARAMETER_KEYS
@@ -251,8 +249,8 @@ class SearchExecutorTests(GroundFixture):
     def names_of(self, output: dict) -> set[str]:
         return {self.names[card["fact_ref"]] for card in output["data"]["facts"]}
 
-    def test_the_read_scope_drawing_is_searched_and_named(self) -> None:
-        output = self.search("C35")
+    def test_the_named_drawing_is_searched_and_named(self) -> None:
+        output = self.search("C35", drawing_ids=["06/33"])
         self.assertEqual(output["status"], "ok")
         self.assertEqual(self.names_of(output), {"candidate_06_bare", "column_06_prefixed"})
         self.assertEqual(
@@ -262,78 +260,83 @@ class SearchExecutorTests(GroundFixture):
         for card in output["data"]["facts"]:
             self.assertEqual((card["drawing_id"], card["formal_number"]), (D06, "06/33"))
         self.assertTrue(output["summary"].startswith("图纸 06/33 上命中 2 条「C35」"), output["summary"])
+        self.assertEqual(
+            output["warnings"],
+            ["另有 1 条「C35」的命中因不在所给图纸上未列出（在 01/33《结构施工图设计总说明》），需要时把这些图传进来再查（每次最多 5 张）。"],
+        )
 
-    def test_without_a_read_scope_the_session_drawing_is_searched(self) -> None:
-        context = SimpleNamespace(scope=SESSION_SCOPE, index=None, allowed_fact_refs=())
-        output = self.search("C35", context)
-        self.assertEqual(output["status"], "empty")
-        self.assertEqual(output["data"]["searched"]["drawing_id"], D04)
-        self.assertIn(f"drawing_id: {SEARCH_ALL_DRAWINGS}", output["summary"])
+    def test_neither_the_canvas_nor_the_session_drawing_stands_in_for_drawing_ids(self) -> None:
+        for context in (self.context(), SimpleNamespace(scope=SESSION_SCOPE, index=None, allowed_fact_refs=())):
+            output = self.search("C35", context)
+            self.assertEqual((output["status"], output["error"]["code"]), ("error", "invalid_args"))
+            self.assertEqual(output["error"]["message"], MISSING_MESSAGE)
 
-    def test_drawing_id_names_another_drawing_or_the_project(self) -> None:
-        self.assertEqual(self.names_of(self.search("C35", drawing_id="01/33")), {"candidate_01"})
+    def test_drawing_ids_take_either_spelling_and_several_are_grouped(self) -> None:
+        self.assertEqual(self.names_of(self.search("C35", drawing_ids=["01/33"])), {"candidate_01"})
         for token, drawing, number in (
             ("01/33", D01, "01/33"), ("1/33", D01, "01/33"), (D01, D01, "01/33"), (f"drawing:{D01}", D01, "01/33"),
             (D06.lower(), D06, "06/33"), (f"Drawing:{D06}", D06, "06/33"), ("6／33", D06, "06/33"),
             ("０６/３３", D06, "06/33"),
         ):
             with self.subTest(token):
-                searched = self.search("C35", drawing_id=token)["data"]["searched"]
+                searched = self.search("C35", drawing_ids=[token])["data"]["searched"]
                 self.assertEqual((searched["drawing_id"], searched["formal_number"]), (drawing, number))
-        whole = self.search("C35", drawing_id="ALL")
+        both = self.search("C35", drawing_ids=["06/33", D01])
+        self.assertEqual(self.names_of(both), {"candidate_06_bare", "column_06_prefixed", "candidate_01"})
         self.assertEqual(
-            self.names_of(whole), {"candidate_06_bare", "column_06_prefixed", "candidate_01", "claim_project"},
+            [(group["drawing_number"], group["searched"]["drawing_id"]) for group in both["data"]["groups"]],
+            [("06/33", D06), ("01/33", D01)],
         )
-        self.assertEqual(whole["data"]["searched"], {"drawing_id": SEARCH_ALL_DRAWINGS})
-        self.assertTrue(whole["summary"].startswith("全项目命中 4 条"), whole["summary"])
-        claim = next(card for card in whole["data"]["facts"] if self.names[card["fact_ref"]] == "claim_project")
-        self.assertNotIn("drawing_id", claim)
-        self.assertNotIn("formal_number", claim)
+        # A fact on no drawing is on none of those named, nor counted as on another.
+        self.assertEqual(both["warnings"], [])
 
-    def test_a_project_level_read_scope_searches_the_project(self) -> None:
-        output = self.search("抗渗", self.context(None))
-        self.assertEqual(self.names_of(output), {"candidate_06_bare", "claim_project"})
-        self.assertEqual(output["data"]["searched"], {"drawing_id": SEARCH_ALL_DRAWINGS})
+    def test_a_project_level_read_scope_does_not_widen_the_search(self) -> None:
+        output = self.search("抗渗", self.context(None), drawing_ids=[D06])
+        self.assertEqual(self.names_of(output), {"candidate_06_bare"})
+        self.assertEqual(output["data"]["searched"]["drawing_id"], D06)
 
     def test_an_unknown_drawing_is_refused(self) -> None:
-        output = self.search("C35", drawing_id="99/33")
-        self.assertEqual(output["error"]["code"], "not_found")
-        self.assertIn("99/33", output["error"]["message"])
+        for token in ("99/33", " "):
+            with self.subTest(token):
+                output = self.search("C35", drawing_ids=[token])
+                self.assertEqual(output["error"]["code"], "invalid_args")
+                self.assertIn(token.strip() or "drawing_ids", output["error"]["message"])
 
     def test_without_a_catalog_ids_still_work(self) -> None:
         execute = make_search_text_executor(self.index)
-        output = execute({"text": "C35", "drawing_id": D01}, self.context())
+        output = execute({"text": "C35", "drawing_ids": [D01]}, self.context())
         self.assertEqual(self.names_of(output), {"candidate_01"})
         self.assertEqual(output["data"]["searched"], {"drawing_id": D01})
         self.assertNotIn("formal_number", output["data"]["facts"][0])
 
     def test_truncation_is_said_without_a_page(self) -> None:
-        output = self.search("C35", drawing_id=SEARCH_ALL_DRAWINGS, limit=2)
+        output = self.search("C35", drawing_ids=[D06], limit=1)
         self.assertEqual(output["status"], "truncated")
-        self.assertEqual(output["counts"], {"returned": 2, "truncated": True})
+        self.assertEqual(output["counts"], {"returned": 1, "truncated": True})
         self.assertIsNone(output["page"]["next"])
         self.assertIn("result_size_truncated", output["warnings"])
 
     def test_the_drawing_argument_is_declared_and_allowed(self) -> None:
         spec, _executor = build_capability_registry(None).resolve("ground.search_text", "1.0.0")
         self.assertEqual(spec.input_schema, SEARCH_TEXT_INPUT)
-        declared = spec.input_schema["properties"]["drawing_id"]
-        self.assertEqual(declared["type"], "string")
+        declared = spec.input_schema["properties"]["drawing_ids"]
+        self.assertEqual((declared["type"], declared["items"]["type"]), ("array", "string"))
         self.assertIn("06/33", declared["description"])
+        self.assertEqual(spec.input_schema["required"], ["drawing_ids"])
         self.assertFalse(spec.input_schema["additionalProperties"])
-        self.assertNotIn("drawing_id", FORBIDDEN_PARAMETER_KEYS)
-        self.assertNotIn("drawing_id", ALL_SCOPE_FIELDS)
-        self.assertIn("drawing_id", spec.purpose)
+        self.assertNotIn("drawing_ids", FORBIDDEN_PARAMETER_KEYS)
+        self.assertNotIn("drawing_ids", ALL_SCOPE_FIELDS)
+        self.assertIn("drawing_ids", spec.purpose)
         validator = Draft202012Validator(spec.input_schema)
-        self.assertTrue(validator.is_valid({"text": "C35", "drawing_id": " 06/33"}))
-        for blank in (" ", "\t", "\u3000"):
-            self.assertFalse(validator.is_valid({"text": "C35", "drawing_id": blank}), repr(blank))
+        self.assertTrue(validator.is_valid({"text": "C35", "drawing_ids": [" 06/33"]}))
+        for wrong in ({"text": "C35"}, {"text": "C35", "drawing_ids": []}, {"text": "C35", "drawing_id": "06/33"}):
+            self.assertFalse(validator.is_valid(wrong), wrong)
 
-    def test_the_hint_says_what_is_searched_by_default(self) -> None:
+    def test_the_hint_says_which_drawings_are_searched(self) -> None:
         hint = load_l2_hint("ground.search_text")
         self.assertTrue(hint.startswith("# when_to_use"))
         self.assertIn("# do_not", hint)
-        for phrase in ("画布当前", "drawing_id", "正式图号（如 03/12）", "all", "formal_number", "最多 20", "不分页", "ui.show_sheet"):
+        for phrase in ("drawing_ids（必填", "ui.state.get", "formal_number（如 03/12）", "最多 20", "不分页", "ui.show_sheet", "另有多少条"):
             self.assertIn(phrase, hint)
 
 
@@ -360,7 +363,7 @@ class SearchSkipsCrossSheetValuesTests(GroundFixture):
         self.assertTrue(any(name.startswith("cross_value_") for name in first), first)
         for limit in (1, 2, 20):
             with self.subTest(limit=limit):
-                output = execute({"text": "C35", "limit": limit}, context)
+                output = execute({"text": "C35", "drawing_ids": [D06], "limit": limit}, context)
                 names = {self.names[card["fact_ref"]] for card in output["data"]["facts"]}
                 self.assertLessEqual(names, {"candidate_06_bare", "column_06_prefixed"})
                 self.assertEqual(len(names), min(limit, 2))
@@ -437,31 +440,27 @@ class BridgeReadScopeTests(GroundFixture):
         for label, (display, read_drawing) in cases.items():
             with self.subTest(label):
                 seen.clear()
-                self.assertEqual(self.invoke(self.hub(registry, display), "ground.search_text", {"text": "C35"})["status"], "ok")
+                arguments = {"text": "C35", "drawing_ids": [D06]}
+                self.assertEqual(self.invoke(self.hub(registry, display), "ground.search_text", arguments)["status"], "ok")
                 [(scope, read_scope, action_scope)] = seen
                 self.assertEqual(scope, SESSION_SCOPE)
                 self.assertEqual(action_scope, SESSION_SCOPE)
                 self.assertEqual(read_scope, RecordScope(project_ref=PROJECT, drawing_ref=read_drawing))
 
-    def test_search_follows_the_canvas(self) -> None:
+    def test_search_reads_the_named_drawings_not_the_canvas(self) -> None:
         hub = self.hub(self.registry(), Canvas(D06))
-        output = self.invoke(hub, "ground.search_text", {"text": "C35"})
-        self.assertEqual(
-            {self.names[ref] for ref in output["refs"]["facts"]}, {"candidate_06_bare", "column_06_prefixed"},
-        )
-        self.assertEqual(output["data"]["searched"]["drawing_id"], D06)
-        other = self.invoke(hub, "ground.search_text", {"text": "C35", "drawing_id": D01})
-        self.assertEqual({self.names[ref] for ref in other["refs"]["facts"]}, {"candidate_01"})
-        blank = self.invoke(hub, "ground.search_text", {"text": "C35", "drawing_id": " "})
-        self.assertEqual(blank["error"]["code"], "invalid_args")
+        output = self.invoke(hub, "ground.search_text", {"text": "C35", "drawing_ids": [D01]})
+        self.assertEqual({self.names[ref] for ref in output["refs"]["facts"]}, {"candidate_01"})
+        self.assertEqual(output["data"]["searched"]["drawing_id"], D01)
+        unnamed = self.invoke(hub, "ground.search_text", {"text": "C35"})
+        self.assertEqual(unnamed["error"]["code"], "invalid_args")
+        self.assertEqual(unnamed["error"]["message"], MISSING_MESSAGE)
 
     def test_the_same_search_on_another_drawing_is_not_a_repeat(self) -> None:
         canvas = Canvas(D06)
         hub, guard = self.hub(self.registry(), canvas), InvokeRepeatGuard()
-        body = {"capability_id": "ground.search_text", "session_id": "s1", "arguments": {"text": "C35"}}
-
         def status(drawing: str) -> str:
-            canvas.drawing = drawing
+            body = {"capability_id": "ground.search_text", "session_id": "s1", "arguments": {"text": "C35", "drawing_ids": [drawing]}}
             return invoke_capability(hub, body, repeat_guard=guard)["value"]["status"]
 
         self.assertEqual([status(drawing) for drawing in (D06, D01, D04)], ["ok", "ok", "empty"])

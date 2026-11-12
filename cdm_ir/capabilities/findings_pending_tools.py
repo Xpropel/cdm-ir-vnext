@@ -72,6 +72,14 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from cdm_ir.capabilities.column_slab_tools import COLUMN_INSTANCE_KIND, SCHEDULE_ROW_KIND, SLAB_INSTANCE_KIND
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DRAWING_IDS_MAX,
+    DrawingScopeError,
+    drawing_ids_property,
+    elsewhere_warning,
+    scope_error as drawing_scope_error,
+)
 from cdm_ir.capabilities.envelope import (
     empty_counts,
     empty_refs,
@@ -110,6 +118,7 @@ from cdm_ir.capabilities.requirement_plan_tools import (
     _ROLE_WORDS,
     _ZONE_PATTERN,
     _ZONE_WORDS,
+    topic_drawings,
     topic_items,
 )
 from cdm_ir.capabilities.review_findings_tools import compact_text, find_quote, plan_text_rows, schema_error
@@ -218,11 +227,16 @@ PENDING_INPUT: dict[str, Any] = {
     "$schema": _JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
-    "required": ["inbox_entry_id"],
+    "required": ["inbox_entry_id", DRAWING_IDS_FIELD],
     "properties": {
         "inbox_entry_id": {
             "type": "string", "minLength": 1, "maxLength": 200, "description": "被审方案的 inbox_entry_id",
         },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"本次审查查过的图，必填，1～{DRAWING_IDS_MAX} 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）："
+            "图纸要求类的待记项只从这几张图汇总，传前面 review.requirements_against_plan 用过的那几张；"
+            f"查过的图超过 {DRAWING_IDS_MAX} 张就分批调用，每批的待记项照 key 去重记录。方案内部候选与问题库引用的构件不受影响"
+        ),
         "topics": {
             "type": "array",
             "items": {"type": "string", "enum": list(GROUPS)},
@@ -1231,7 +1245,8 @@ def make_findings_pending_executor(
         limit = int(parameters.get("limit") or ITEMS_MAX)
         session = str(getattr(context, "session_ref", "") or "").strip()
         request = (session, entry_id, getattr(document, "sha256", ""), tuple(sorted(parameters.get("topics") or ())),
-                   tuple(sorted(parameters.get("sections") or ())), offset) if session else None
+                   tuple(sorted(parameters.get("sections") or ())), tuple(parameters.get(DRAWING_IDS_FIELD) or ()),
+                   offset) if session else None
         state = tuple(sorted((str(record.get("finding_id") or ""), int(record.get("revision") or 0)) for record in records))
         if request is not None:
             with answered_lock:
@@ -1247,6 +1262,14 @@ def make_findings_pending_executor(
         catalog = drawing_catalog(compiler_outputs_dir)
         findings = [_finding(record, catalog) for record in records]
         index = _resolve_index(context, bound_index)
+        drawings = None
+        if index is not None:
+            try:
+                drawings = topic_drawings(index, _context_scope(context), parameters.get(DRAWING_IDS_FIELD), compiler_outputs_dir)
+            except DrawingScopeError as error:
+                return drawing_scope_error(PENDING_ID, error)
+            except IncompletePlanIndexError:
+                drawings = None
         checked: list[dict[str, Any]] = []
         warnings: list[str] = []
 
@@ -1258,7 +1281,10 @@ def make_findings_pending_executor(
                 warnings.append(f"{tool} 没有运行（{reason}），它会给出的项不在本清单里。")
 
             if OVERVIEW in groups:
-                answer = overview({"inbox_entry_id": entry_id}, context)
+                answer = overview({
+                    "inbox_entry_id": entry_id,
+                    DRAWING_IDS_FIELD: list(drawings.ids) if drawings is not None else parameters.get(DRAWING_IDS_FIELD),
+                }, context)
                 if answer.get("status") == "error":
                     not_run(OVERVIEW_ID, str((answer.get("error") or {}).get("message") or "调用失败"))
                 else:
@@ -1272,14 +1298,26 @@ def make_findings_pending_executor(
                 try:
                     by_topic = topic_items(
                         parsed, index, _context_scope(context), topics=topics, image_reads=image_reads,
-                        compiler_outputs_dir=compiler_outputs_dir,
+                        compiler_outputs_dir=compiler_outputs_dir, drawings=drawings,
                     )
                 except IncompletePlanIndexError:
                     not_run(REQUIREMENTS_AGAINST_PLAN_ID, "图纸事实索引不支持完整扫描")
                 else:
                     found = _requirement_items(by_topic, rows, catalog)
                     items.extend(found)
-                    checked.append({"tool": REQUIREMENTS_AGAINST_PLAN_ID, "status": "ok", "topics": topics, "items": len(found)})
+                    checked.append({
+                        "tool": REQUIREMENTS_AGAINST_PLAN_ID, "status": "ok", "topics": topics, "items": len(found),
+                        **({DRAWING_IDS_FIELD: list(drawings.ids)} if drawings is not None else {}),
+                    })
+                    elsewhere: dict[str, int] = {}
+                    for listed in by_topic.values():
+                        for drawing, count in (listed.get("elsewhere") or {}).items():
+                            elsewhere[drawing] = elsewhere.get(drawing, 0) + count
+                    outside_drawings = elsewhere_warning(
+                        elsewhere, drawings.catalog if drawings is not None else catalog, what="所查主题的图纸要求（可能有待记项）",
+                    )
+                    if outside_drawings:
+                        warnings.append(outside_drawings)
                     unchecked = max(listed["unchecked"] for listed in by_topic.values())
                     if unchecked:
                         reason = "转写未开启" if not any(listed["transcripts_shown"] for listed in by_topic.values()) else "未转写"

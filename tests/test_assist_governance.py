@@ -480,7 +480,7 @@ class SubjectSideTests(unittest.TestCase):
 class SwitchTests(unittest.TestCase):
     def test_no_argument_reaches_a_switch_or_a_level(self) -> None:
         names = set(assist_resolve_spec().input_schema["properties"])
-        self.assertEqual(names, {"fact_refs", "task", "drawing_id"})
+        self.assertEqual(names, {"fact_refs", "task", "drawing_ids"})
         self.assertFalse(assist_resolve_spec().input_schema.get("additionalProperties", True))
 
     def test_the_project_catalog_registers_assist_resolve_on_the_runtimes_services(self) -> None:

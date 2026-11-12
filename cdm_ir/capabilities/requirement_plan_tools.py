@@ -44,6 +44,17 @@ from cdm_ir.capabilities.envelope import (
     wrap_truncated,
 )
 from cdm_ir.capabilities.column_slab_tools import SLAB_INSTANCE_KIND, SLAB_PANEL_KIND
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DRAWING_IDS_MAX,
+    DrawingScope,
+    DrawingScopeError,
+    catalog_with,
+    drawing_ids_property,
+    elsewhere_warning,
+    resolve_drawing_scope,
+    scope_error as drawing_scope_error,
+)
 from cdm_ir.capabilities.member_plan_tools import (
     _FOUNDATION_SLABS,
     _GRADE,
@@ -122,11 +133,17 @@ REQUIREMENTS_AGAINST_PLAN_INPUT: dict[str, Any] = {
     "$schema": _JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
-    "required": ["inbox_entry_id", "topic"],
+    "required": ["inbox_entry_id", "topic", DRAWING_IDS_FIELD],
     "properties": {
         "inbox_entry_id": {
             "type": "string", "minLength": 1, "maxLength": 200, "description": "被核对方案的 inbox_entry_id",
         },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"取图纸要求的图，必填，1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 01/33）也认。"
+            "按主题从目录挑：强度、抗渗、防水、保护层、钢筋牌号、连接与锚固等通用要求先看结构设计总说明类图"
+            "（含地下室、专项设计说明），构件或部位的要求再加对应的平面、配筋或详图；只核对这几张图上的要求，"
+            "其余图的要求不返回，看更多图就分批调用"
+        ),
         "topic": {
             "type": "string",
             "enum": list(TOPICS),
@@ -151,6 +168,8 @@ REQUIREMENTS_PLAN_DATA_PROPERTIES: dict[str, Any] = {
     "plan_scope": {"type": "object"},
     "plan_only": {"type": "array"},
     "next_offset": {"type": ["integer", "null"]},
+    "drawings": {"type": "array"},
+    "drawing_groups": {"type": "array"},
 }
 _VALIDATOR = Draft202012Validator(REQUIREMENTS_AGAINST_PLAN_INPUT)
 NEXT_HINTS = [
@@ -2964,9 +2983,17 @@ def _plan_only(topic: _Topic, requirements: Sequence[_Requirement], plan: _PlanS
     return list(found.values())
 
 
-def _summary(topic: _Topic, tally: Mapping[str, int], total: int, offset: int, count: int) -> str:
+def _summary(
+    topic: _Topic, tally: Mapping[str, int], total: int, offset: int, count: int, drawings: DrawingScope | None = None,
+) -> str:
     counted = "，".join(f"{_NAMES[verdict]} {tally[verdict]}" for verdict in VERDICTS if tally.get(verdict))
+    where = f"（{drawings.labels()}）" if drawings is not None else ""
     if not total:
+        if drawings is not None:
+            return (
+                f"「{topic.label}」：所选图纸{where}的已提取事实里没有这类要求，无可对齐项"
+                "（不是图纸没有；换总说明类或相关构件的图再查，或换主题）。"
+            )
         return f"「{topic.label}」：已提取的图纸事实里没有这类要求，无可对齐项（不是图纸没有，可换主题或用 review.drawing_evidence_for_plan 翻页）。"
     shown = f"本页第 {offset + 1}–{offset + count} 项" if count < total else "全部"
     asks = [  # the summary is cut at 120 characters: what only some items need goes first
@@ -2974,14 +3001,24 @@ def _summary(topic: _Topic, tally: Mapping[str, int], total: int, offset: int, c
         *(["not_applicable 不记"] if tally.get(NOT_APPLICABLE) else []),
         "按每项 record_as 记问题，stated_different 先读原文确认；needs_review 按 note 读原文再定",
     ]
-    return f"「{topic.label}」图纸要求 {total} 项（{shown}）：{counted}。{'；'.join(asks)}。"
+    return f"「{topic.label}」{where}图纸要求 {total} 项（{shown}）：{counted}。{'；'.join(asks)}。"
+
+
+def _first_drawing(judged: _Judged) -> str:
+    return judged.requirement.sources[0].drawing if judged.requirement.sources else ""
 
 
 def _respond(
     entry_id: str, topic: _Topic, judged: list[_Judged], plan: _PlanSide, plan_only: list[dict[str, Any]],
-    numbers: Mapping[str, str], offset: int, limit: int,
+    numbers: Mapping[str, str], offset: int, limit: int, *, drawings: DrawingScope | None = None, elsewhere: str = "",
 ) -> dict[str, Any]:
-    judged = sorted(judged, key=lambda item: _order(item, topic, numbers))
+    """Items grouped by the drawing of their first source in the order the drawings were named
+    (``data.drawing_groups`` counts each group), then in the tool's order."""
+
+    grouped = drawings is not None and len(drawings.ids) > 1
+    judged = sorted(judged, key=lambda item: (
+        (drawings.order(_first_drawing(item)),) if grouped else ()
+    ) + _order(item, topic, numbers))
     tally = {verdict: 0 for verdict in VERDICTS}
     for item in judged:
         tally[item.verdict] += 1
@@ -3007,6 +3044,8 @@ def _respond(
         next_offset = following if following < len(judged) else None
         if next_offset is not None:
             warnings.append(f"还有 {len(judged) - following} 项，用 offset={following} 继续。")
+        if elsewhere:
+            warnings.append(elsewhere)
         data: dict[str, Any] = {
             "inbox_entry_id": entry_id,
             "topic": topic.key,
@@ -3018,13 +3057,20 @@ def _respond(
         }
         if plan_only:
             data["plan_only"] = plan_only
+        if drawings is not None:
+            data["drawings"] = drawings.rows()
+            if grouped:
+                data["drawing_groups"] = [
+                    {**row, "items": sum(1 for item in judged if drawings.resolve(_first_drawing(item)) == drawing)}
+                    for drawing, row in zip(drawings.ids, drawings.rows())
+                ]
         refs = empty_refs()
         refs["facts"] = list(dict.fromkeys(
             ref for item in items for entry in item.get("evidence", ()) for ref in entry.get("fact_refs", ())
         ))
         wrap = wrap_truncated if next_offset is not None else wrap_ok
         return wrap(
-            REQUIREMENTS_AGAINST_PLAN_ID, _summary(topic, tally, len(judged), offset, count), data,
+            REQUIREMENTS_AGAINST_PLAN_ID, _summary(topic, tally, len(judged), offset, count, drawings), data,
             counts=empty_counts(total=len(judged), returned=count, truncated=next_offset is not None),
             refs=refs, warnings=warnings, next_hints=NEXT_HINTS,
         )
@@ -3121,11 +3167,25 @@ def make_requirements_against_plan_executor(
                 REQUIREMENTS_AGAINST_PLAN_ID, "precondition_missing", "Ground 索引不支持完整扫描，拒绝返回可能不全的结果。",
                 details={"reason": str(error)},
             )
-        requirements, plan, judged = _judge_topic(topic, parsed, candidates, index, scope, image_reads)
-        numbers = _drawing_numbers(drawing_catalog(compiler_outputs_dir), candidates)
+        catalog = drawing_catalog(compiler_outputs_dir)
+        try:
+            drawings = resolve_drawing_scope(
+                parameters.get(DRAWING_IDS_FIELD), catalog_with(catalog, _candidate_drawings(candidates)),
+            )
+        except DrawingScopeError as error:
+            return drawing_scope_error(REQUIREMENTS_AGAINST_PLAN_ID, error)
+        scoped = _on_drawings(candidates, drawings)
+        requirements, plan, judged = _judge_topic(topic, parsed, scoped, index, scope, image_reads, pool=candidates)
+        numbers = _drawing_numbers(catalog, candidates)
         offset = int(parameters.get("offset") or 0)
         limit = int(parameters.get("limit") or ITEMS_MAX)
-        return _respond(entry_id, topic, judged, plan, _plan_only(topic, requirements, plan), numbers, offset, limit)
+        elsewhere = elsewhere_warning(
+            requirements_elsewhere(topic, candidates, drawings), drawings.catalog, what="本主题的图纸要求",
+        )
+        return _respond(
+            entry_id, topic, judged, plan, _plan_only(topic, requirements, plan), numbers, offset, limit, drawings=drawings,
+            elsewhere=elsewhere,
+        )
 
     execute_requirements_against_plan.capability_id = REQUIREMENTS_AGAINST_PLAN_ID  # type: ignore[attr-defined]
     execute_requirements_against_plan.enabled = True  # type: ignore[attr-defined]
@@ -3136,10 +3196,14 @@ def make_requirements_against_plan_executor(
 
 def _judge_topic(
     topic: _Topic, parsed: Any, candidates: Sequence[Mapping[str, Any]], index: Any, scope: Any, image_reads: Any | None,
+    *, pool: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[_Requirement], _PlanSide, list[_Judged]]:
+    """Judge the requirements ``candidates`` state; the project's seismic grade, which settles
+    conditions, is read from the whole ``pool`` (default: the candidates)."""
+
     requirements = _requirements(topic, candidates)
     plan = _plan_side(topic, parsed, image_reads)
-    grade = _project_grade(candidates)
+    grade = _project_grade(candidates if pool is None else pool)
     thickness: dict[str, tuple[float, float, int, str]] = {}
     if any(item.scope.size is not None for item in requirements) and topic.size_label == "厚度":
         try:
@@ -3153,29 +3217,81 @@ def _judge_topic(
     return requirements, plan, judged
 
 
+def topic_drawings(index: Any, scope: Any, raw: Any, compiler_outputs_dir: Any | None = None) -> DrawingScope:
+    """``raw`` drawing_ids resolved against the catalog and the drawings the candidates were read from.
+
+    Raises DrawingScopeError (and IncompletePlanIndexError when the index cannot be read whole)."""
+
+    candidates = _candidates(index, scope)
+    return resolve_drawing_scope(raw, catalog_with(drawing_catalog(compiler_outputs_dir), _candidate_drawings(candidates)))
+
+
 def topic_items(
     parsed: Any, index: Any, scope: Any, *, topics: Sequence[str], image_reads: Any | None = None,
-    compiler_outputs_dir: Any | None = None,
+    compiler_outputs_dir: Any | None = None, drawings: DrawingScope | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Topic → every item as this tool lists it (same order and numbers, no paging), with the plan's pictures
-    left unread (``unchecked``) and whether transcripts are shown; the candidate pool is read once.
+    left unread (``unchecked``) and whether transcripts are shown; the candidate pool is read once. With
+    ``drawings`` only the requirements stated on them are listed, as a call naming them would.
 
     Raises IncompletePlanIndexError when the index cannot be read whole."""
 
     candidates = _candidates(index, scope)
     numbers = _drawing_numbers(drawing_catalog(compiler_outputs_dir), candidates)
+    scoped = candidates if drawings is None else _on_drawings(candidates, drawings)
     found: dict[str, dict[str, Any]] = {}
     for key in topics:
         topic = _TOPICS[key]
-        _requirements_found, plan, judged = _judge_topic(topic, parsed, candidates, index, scope, image_reads)
+        _requirements_found, plan, judged = _judge_topic(topic, parsed, scoped, index, scope, image_reads, pool=candidates)
         judged = sorted(judged, key=lambda item: _order(item, topic, numbers))
         found[key] = {
             "label": topic.label,
             "items": [_item(entry, number, topic, SAYINGS_MAX, numbers) for number, entry in enumerate(judged, 1)],
             "unchecked": plan.unchecked,
             "transcripts_shown": bool(plan.shown),
+            "elsewhere": requirements_elsewhere(topic, candidates, drawings) if drawings is not None else {},
         }
     return found
+
+
+def _candidate_source(candidate: Mapping[str, Any]) -> tuple[str, str]:
+    source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+    locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+    return _text(source.get("drawing_number")), _text(locator.get("title_block_drawing_number"))
+
+
+def _candidate_drawings(candidates: Sequence[Mapping[str, Any]]) -> list[tuple[str, str, str]]:
+    """``(drawing, title-block number, "")`` of the drawings the candidates were read from."""
+
+    found: dict[str, tuple[str, str, str]] = {}
+    for candidate in candidates:
+        drawing, number = _candidate_source(candidate)
+        if drawing and drawing.upper() not in found:
+            found[drawing.upper()] = (drawing, number, "")
+    return list(found.values())
+
+
+def requirements_elsewhere(
+    topic: _Topic | str, candidates: Sequence[Mapping[str, Any]], drawings: DrawingScope,
+) -> dict[str, int]:
+    """Drawing → how many of the topic's requirements are stated only on it and other drawings
+    the call did not name (a requirement also stated on a named drawing is listed already)."""
+
+    topic = _TOPICS[topic] if isinstance(topic, str) else topic
+    wanted = drawings.upper()
+    found: dict[str, int] = {}
+    for requirement in _requirements(topic, candidates):
+        sheets = {source.drawing for source in requirement.sources if source.drawing}
+        if not sheets or any(sheet.upper() in wanted for sheet in sheets):
+            continue
+        first = requirement.sources[0].drawing or sorted(sheets)[0]
+        found[first] = found.get(first, 0) + 1
+    return found
+
+
+def _on_drawings(candidates: Sequence[Mapping[str, Any]], drawings: DrawingScope) -> list[Mapping[str, Any]]:
+    wanted = drawings.upper()
+    return [candidate for candidate in candidates if _candidate_source(candidate)[0].upper() in wanted]
 
 
 def _drawing_numbers(catalog: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]) -> dict[str, str]:
@@ -3223,6 +3339,8 @@ __all__ = [
     "STATED_SAME",
     "TOPICS",
     "executors",
+    "requirements_elsewhere",
+    "topic_drawings",
     "make_requirements_against_plan_executor",
     "requirements_against_plan_spec",
     "topic_items",

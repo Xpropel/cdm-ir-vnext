@@ -397,11 +397,11 @@ class MemberAgainstPlanTests(unittest.TestCase):
         self.assertEqual(found["截面"]["evidence"][0]["handles"], ["T2"])
 
     def test_lookup_by_mark(self) -> None:
-        by_mark = self.run_tool({"mark": "fb01"})
+        by_mark = self.run_tool({"mark": "fb01", "drawing_ids": ["03/12"]})
         self.assertEqual(by_mark["data"]["members"][0]["fact_ref"], SLAB_REF)
-        column_on = self.run_tool({"mark": "KZ1", "drawing_id": "08/12"})
+        column_on = self.run_tool({"mark": "KZ1", "drawing_ids": ["08/12"]})
         self.assertEqual([item["fact_ref"] for item in column_on["data"]["members"]], [COLUMN_REF])
-        missing = self.run_tool({"mark": "QB7"})
+        missing = self.run_tool({"mark": "QB7", "drawing_ids": ["03/12"]})
         self.assertEqual(missing["error"]["code"], "precondition_missing")
         self.assertIn("extract.slab_extractor（result_kind: instances, mark: QB7）", missing["error"]["recovery_hint"])
         retired = self.run_tool(

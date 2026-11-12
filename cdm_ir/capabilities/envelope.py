@@ -1218,7 +1218,17 @@ def from_runtime_denied(
     details: dict[str, Any] = {}
     if code == "invalid_args":
         details["runtime_message"] = _one_line(str(exc))
-    if code == "result_size_exceeded" and input_schema is not None:
+    scoped = None
+    if code == "invalid_args":
+        from cdm_ir.capabilities.drawing_scope import drawing_ids_schema_message
+
+        scoped = drawing_ids_schema_message(str(exc))
+    if scoped is not None:
+        from cdm_ir.capabilities.drawing_scope import MISSING_HINT, TOO_MANY_HINT
+
+        message = scoped
+        hint = TOO_MANY_HINT if "分批" in scoped else MISSING_HINT
+    elif code == "result_size_exceeded" and input_schema is not None:
         hint = result_size_recovery(input_schema)
     else:
         hint = recovery_hint_for(code, capability_id)
@@ -2071,7 +2081,7 @@ def _wrap_section_detail_schedule(
     if uncited:
         args: dict[str, Any] = {"result_kind": "schedule_rows"}
         if raw.get("drawing_id"):
-            args["drawing_id"] = str(raw["drawing_id"])
+            args["drawing_ids"] = [str(raw["drawing_id"])]
         warnings = [*warnings, (
             f"uncited_rows：本页 {uncited} 条柱表行还没有被 {producer} 写入 Ground，没有 fact_ref；"
             f"要引用或画框，先调 {producer}（result_kind=schedule_rows），再引用它返回的 fact_ref。"

@@ -106,7 +106,7 @@ class AcceptPendingTests(unittest.TestCase):
             findings_store=self.store, plan_inbox=self.inbox, compiler_outputs_dir=self.outputs,
             bound_index=GroundRows(NOTES), image_reads=Reads(),
         )
-        result = execute({"inbox_entry_id": ENTRY_ID, **parameters}, self.context())
+        result = execute({"inbox_entry_id": ENTRY_ID, "drawing_ids": list(SHEETS), **parameters}, self.context())
         self.assertIn(result["status"], ("ok", "truncated"), result)
         return result
 

@@ -23,6 +23,7 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
+from cdm_ir.capabilities.drawing_scope import MISSING_HINT, MISSING_MESSAGE, TOO_MANY_HINT, drawing_ids_schema_message
 from cdm_ir.capabilities.paging import limit_warnings as page_limit_warnings
 from cdm_ir.capabilities.plan_tools import _context_scope, _resolve_index
 from cdm_ir.plan.inbox import parse_inbox_document_cached
@@ -684,6 +685,15 @@ def schema_error(
         "constraint": str(first.validator),
         "violations": len(errors),
     }
+    scoped = next(filter(None, (
+        drawing_ids_schema_message(f"{_json_path(item.absolute_path)} {item.validator} {item.message}") for item in errors
+    )), None)
+    if scoped is not None:
+        reason = "drawing_ids_missing" if scoped == MISSING_MESSAGE else "drawing_ids_invalid"
+        return wrap_error(
+            capability_id, "invalid_args", scoped,
+            recovery_hint=TOO_MANY_HINT if "分批" in scoped else MISSING_HINT, details={**details, "reason": reason},
+        )
     if not sizes:
         return wrap_error(
             capability_id,

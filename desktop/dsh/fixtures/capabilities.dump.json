@@ -2,7 +2,7 @@
   "result": [
     {
       "capability_id": "assist.resolve",
-      "purpose": "模型辅助判读：对确定性工具没解出的候选（fact_refs，至多 24 个）或按范围运行的辅助任务（task，可加 drawing_id）取模型判读；已判读过的直接返回已存结果，没判读过的提交后台任务，没跑完时返回 running，稍后用同样的参数再调；只返回代码逐字核对过的提案和证据，存入工作区，不是图纸事实；辅助未开启或额度用完时返回 empty",
+      "purpose": "模型辅助判读：对确定性工具没解出的候选（fact_refs，至多 24 个）或按范围运行的辅助任务（task；按图运行的 task 必须给 drawing_ids，1～5 张）取模型判读；已判读过的直接返回已存结果，没判读过的提交后台任务，没跑完时返回 running，稍后用同样的参数再调；只返回代码逐字核对过的提案和证据，存入工作区，不是图纸事实；辅助未开启或额度用完时返回 empty",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -27,11 +27,15 @@
             "maxLength": 64,
             "description": "按范围运行的辅助任务名，只用工具提示或报错里给出的名字；与 fact_refs 二选一"
           },
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "只处理这张图（图号或 drawing_id），仅用于按图运行的 task；不给则处理所有有待判读内容的图"
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "按图运行的 task 必填，1～5 张：只处理这几张图（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）；按项目运行的 task 和 fact_refs 不给"
           }
         }
       },
@@ -276,7 +280,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n确定性工具返回的候选标着“未解出/不合格”且与当前问题相关时，把这些候选的 fact_refs 传进来（每次至多 24 个，抄自工具返回值）；或者某个工具的 next_hints 明确给出了 task 参数时照着调（按图运行的 task 可加 drawing_id 只处理一张图）。fact_refs 与 task 二选一。已判读过的内容直接返回已存结果，不再请求模型；没判读过的提交到后台判读（深度思考，单次常要几分钟），本次调用最多等几十秒。没等到时 data.assist.status 为 running，带任务进度和预计等待；带 poll_after_s 时稍后用同样的参数再调取回结果，期间可以先做别的（这样的重复调用是允许的）。running 却不带 poll_after_s，表示本会话的等待额度已用完：结果会出现在之后提取器调用的叠加里。还有图没处理时 pending 列出图号，带 poll_after_s 时 next_hints 给出继续调用的参数。返回的 proposals 都已由代码逐字核对，provenance 为 llm_assisted，存在工作区（不是 Ground），每条带 evidence（底层 handle 或 Ground 引用及原文）；unchanged 表示之前已存。subjects 逐个说明每个 fact_ref 的结果：proposed / abstained / dropped / running / not_found / no_assist_task / not_run 等，answered_before 表示读的是之前的判读。\n\n# do_not\n不要对已合格的候选调用；不要为了凑批量全量翻页再整批调用；不要自己猜 task 名，只用工具提示或报错里列出的。running 时不要换参数重提，也不要在 poll_after_s 之前反复轮询；不带 poll_after_s 时不要再调本工具。提案是线索，不是图纸事实：可以用来定位和排序，用它支撑问题时证据引用底层的 handle 或方案原文；结论依赖的关联（哪个构件、哪个范围）来自提案时，问题类别用 needs_confirmation，或在理由里写明“范围为模型辅助判定”。返回 empty 且没有 running（辅助未开启、会话额度或项目预算用完、模型不可用或判读失败）时不要重试，继续用确定性结果，并在结论里说明没做模型辅助复核。",
+      "l2_hint": "# when_to_use\n确定性工具返回的候选标着“未解出/不合格”且与当前问题相关时，把这些候选的 fact_refs 传进来（每次至多 24 个，抄自工具返回值）；或者某个工具的 next_hints 明确给出了 task 参数时照着调（按图运行的 task 必须给 drawing_ids，1～5 张，只处理这几张图；按项目运行的 task 不给）。fact_refs 与 task 二选一。已判读过的内容直接返回已存结果，不再请求模型；没判读过的提交到后台判读（深度思考，单次常要几分钟），本次调用最多等几十秒。没等到时 data.assist.status 为 running，带任务进度和预计等待；带 poll_after_s 时稍后用同样的参数再调取回结果，期间可以先做别的（这样的重复调用是允许的）。running 却不带 poll_after_s，表示本会话的等待额度已用完：结果会出现在之后提取器调用的叠加里。还有图没处理时 pending 列出图号，带 poll_after_s 时 next_hints 给出继续调用的参数。返回的 proposals 都已由代码逐字核对，provenance 为 llm_assisted，存在工作区（不是 Ground），每条带 evidence（底层 handle 或 Ground 引用及原文）；unchanged 表示之前已存。subjects 逐个说明每个 fact_ref 的结果：proposed / abstained / dropped / running / not_found / no_assist_task / not_run 等，answered_before 表示读的是之前的判读。\n\n# do_not\n不要对已合格的候选调用；不要为了凑批量全量翻页再整批调用；不要自己猜 task 名，只用工具提示或报错里列出的。running 时不要换参数重提，也不要在 poll_after_s 之前反复轮询；不带 poll_after_s 时不要再调本工具。提案是线索，不是图纸事实：可以用来定位和排序，用它支撑问题时证据引用底层的 handle 或方案原文；结论依赖的关联（哪个构件、哪个范围）来自提案时，问题类别用 needs_confirmation，或在理由里写明“范围为模型辅助判定”。返回 empty 且没有 running（辅助未开启、会话额度或项目预算用完、模型不可用或判读失败）时不要重试，继续用确定性结果，并在结论里说明没做模型辅助复核。",
       "timeout_seconds": 60,
       "read_only": false,
       "concurrency_safe": false,
@@ -1042,9 +1046,15 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "要读的图，必填（只按 fact_refs 展开时可省），1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 10/33）也认；多张图按图分组返回，看更多图就分批调用"
           },
           "fact_refs": {
             "type": "array",
@@ -1432,7 +1442,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n需要把指示路径绑到对象端，确认标注是否 paired / unbound 时。ok 返回即证据。配不上给 reason，不要猜。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止就近文字、就近对象回退。表区/说明区不配。不要解析平法。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；多张图按图分组返回（data.groups），每张图各自分页。\n需要把指示路径绑到对象端，确认标注是否 paired / unbound 时。ok 返回即证据。配不上给 reason，不要猜。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止就近文字、就近对象回退。表区/说明区不配。不要解析平法。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -3418,11 +3428,19 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "drawing_ids"
+        ],
         "properties": {
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1,
-            "description": "图号（如 08/33）或内部 id；不给 = 全部柱平面图和柱表图"
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "要读的柱平面图或柱表图，必填，1～5 张：写 ui.catalog.sheets 的 drawing_id（如 582E3），标题栏图号（如 10/33）也认；每张图的柱各自成组，本图柱号对应的柱表行和取自说明的值照常带上，其他图的柱不返回，看更多图就分批调用"
           },
           "mark": {
             "type": "string",
@@ -3458,7 +3476,7 @@
               "minLength": 1
             },
             "uniqueItems": true,
-            "description": "只展开这些事实（本工具返回过的 fact_ref），最多 40 个；给了就忽略其余过滤条件"
+            "description": "只展开这些事实（本工具返回过的 fact_ref），最多 40 个；给了就忽略 mark、标高等过滤条件和翻页参数，这些事实所在的图不在 drawing_ids 里也照样展开"
           },
           "page": {
             "type": "integer",
@@ -3892,7 +3910,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问平面上的柱（柱号、截面、在哪条轴线、标高段、和柱表是否一致）、柱表行或柱类型时调用；审查问题要把某根柱或某条柱表行框在图上时，先用它取 fact_ref。方案问答和审查里先用 plan.search / plan.read 取方案原文，再用本工具取图纸事实与 fact_ref，只作核对和证据。result_kind：instances（默认，平面上的每根柱）、types（柱号 × 标高段汇总）、schedule_rows（柱表行）。drawing_id 写图号如 08/33，不给就是全部柱平面图和柱表图；mark 按规范化柱号精确匹配（KZ-1 不匹配 KZ-10）；按数值查标高用 elevation_m，按名称查用 level（如 基础顶面）。每页 limit 默认 20、最多 40（传更大值按 40 返回），翻页用 page；fact_refs 每次最多 40 个，只展开本工具返回过的事实，给了就忽略其余过滤条件。本工具会把读到的事实写入 Ground，内容没变的复用原修订，第一次调用可能要等十几秒。引用：把卡片的 fact_ref（带 @修订号）写进 review.findings.record 的 evidence.fact_refs，drawing_id 用卡片的 drawing，构件出现在几张图上就每张图各写一项；柱表行框在它所在的柱表图上。结果说明：unresolved_levels 列出只写了名称的标高端点（如 楼梯屋面），规则没定出它对应的标高，数值可能写在别的图上；conflicts 和 mark_alias_conflict 列出两侧说法（如平面 LZ-36 对柱表 KZ-36）；warnings 里的 same_mark_separate_definitions 表示同一柱号在不同图上有两套及以上互不相同的定义（如一张柱表和另一张图上的原位标注），data.same_mark_definitions 按来源逐组列出图号 drawing、图名 title、source（table 柱表 / in_place 原位标注）、plans（与该柱表一致的平面图）、sections、elevation_range 和 fact_ref（带 mark 查询时另给 segments 逐段截面与配筋；页面放不下时警告只点名编号和图号，请再按 mark 查询），回答时按图名分别说明各套，不要合并、不要只取一套，这不等于图纸冲突，也不要据此断定属于哪个单体；卡片标 not_refreshed 表示那张图本次读不到，给的是 Ground 里的当前修订；warnings 里的 not_written 表示还有事实没写入也没列出；fact_refs 展开时 missing_refs 的 superseded_moved / superseded_unverified 表示该修订已指向别处的构件，要按图号和柱号重新查询取得新的 fact_ref，revision_not_found 表示没有这个修订，retired 表示已撤回。跨图取值：本图没写、按规则从别的图取得的属性（如柱的混凝土强度等级取自总说明）列在 data.cross_sheet_values，一种取值一条：text 如「混凝土 C40（01/33）」，property、status、value；status 为 resolved 时另给 source_formal_number（来源图号）、raw（原文）、handles、also_on（同样写了的其他图）、basis（所用规则）、notes（随值要一并说明的话）；status 为 conflict 时 value 为空，statements 逐句列出说法（drawing、value、text、role、applies、handles）。applies_to 是它适用的本页条目（如 第 1–5、9 条），value_ref 是其中一条的 fact_ref、fact_count 是条数；记审查问题时把 value_ref 写进 evidence.fact_refs，drawing_id 写说法所在的图（来源图），不写柱所在的图。data.gaps 列出本页条目还没定下的属性：attribute（缺什么）、need（要找什么，如 柱表中对应的行）、status 和 status_text、reason、candidates（找到但未采用的说法，最多 2 条，candidates_total 是总数）、applies_to；data.counts.gaps 是各状态的数目。\n\n# do_not\n不要替名称标高（基础顶面、楼梯屋面等）填数值，也不要说图纸没给数值；照实说「柱表写的是〈名称〉，本工具未定出对应标高」。冲突照实报告两侧，不要合并、不要选一边。不要把柱表行抄到平面，不要给无号柱补号。not_refreshed、not_written 的内容不要说成本次读到的。superseded_moved 时不要改用该键的当前修订。不要为统计而逐页翻完全部结果，用 data.counts。不要把 provenance 为 llm_assisted 的字段当图纸事实。跨图取值要写明来源图号，不要说成柱所在图写的；status 为 conflict 的照实报告每一句说法和图号，不要选边、不要合并，也不要说成图纸没写。data.gaps 里 unresolved、candidates_found 的属性不要说成图纸没有，只说本工具未定出；candidates 不是取值，不要拿来作答。不要拿本工具的结果代替方案原文作答。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；只返回这几张图的内容和它们明确引用的跨图内容（柱号对应的柱表行、取自说明的值）。\n用户问平面上的柱（柱号、截面、在哪条轴线、标高段、和柱表是否一致）、柱表行或柱类型时调用；审查问题要把某根柱或某条柱表行框在图上时，先用它取 fact_ref。方案问答和审查里先用 plan.search / plan.read 取方案原文，再用本工具取图纸事实与 fact_ref，只作核对和证据。result_kind：instances（默认，平面上的每根柱）、types（柱号 × 标高段汇总）、schedule_rows（柱表行）。drawing_ids 写柱平面定位图或柱配筋表图（用户正在看的柱图一般也带上），多张图按图分组返回；mark 按规范化柱号精确匹配（KZ-1 不匹配 KZ-10）；按数值查标高用 elevation_m，按名称查用 level（如 基础顶面）。每页 limit 默认 20、最多 40（传更大值按 40 返回），翻页用 page；fact_refs 每次最多 40 个，只展开本工具返回过的事实，给了就忽略其余过滤条件。本工具会把读到的事实写入 Ground，内容没变的复用原修订，第一次调用可能要等十几秒。引用：把卡片的 fact_ref（带 @修订号）写进 review.findings.record 的 evidence.fact_refs，drawing_id 用卡片的 drawing，构件出现在几张图上就每张图各写一项；柱表行框在它所在的柱表图上。结果说明：unresolved_levels 列出只写了名称的标高端点（如 楼梯屋面），规则没定出它对应的标高，数值可能写在别的图上；conflicts 和 mark_alias_conflict 列出两侧说法（如平面 LZ-36 对柱表 KZ-36）；warnings 里的 same_mark_separate_definitions 表示同一柱号在不同图上有两套及以上互不相同的定义（如一张柱表和另一张图上的原位标注），data.same_mark_definitions 按来源逐组列出图号 drawing、图名 title、source（table 柱表 / in_place 原位标注）、plans（与该柱表一致的平面图）、sections、elevation_range 和 fact_ref（带 mark 查询时另给 segments 逐段截面与配筋；页面放不下时警告只点名编号和图号，请再按 mark 查询），回答时按图名分别说明各套，不要合并、不要只取一套，这不等于图纸冲突，也不要据此断定属于哪个单体；卡片标 not_refreshed 表示那张图本次读不到，给的是 Ground 里的当前修订；warnings 里的 not_written 表示还有事实没写入也没列出；fact_refs 展开时 missing_refs 的 superseded_moved / superseded_unverified 表示该修订已指向别处的构件，要按图号和柱号重新查询取得新的 fact_ref，revision_not_found 表示没有这个修订，retired 表示已撤回。跨图取值：本图没写、按规则从别的图取得的属性（如柱的混凝土强度等级取自总说明）列在 data.cross_sheet_values，一种取值一条：text 如「混凝土 C40（01/33）」，property、status、value；status 为 resolved 时另给 source_formal_number（来源图号）、raw（原文）、handles、also_on（同样写了的其他图）、basis（所用规则）、notes（随值要一并说明的话）；status 为 conflict 时 value 为空，statements 逐句列出说法（drawing、value、text、role、applies、handles）。applies_to 是它适用的本页条目（如 第 1–5、9 条），value_ref 是其中一条的 fact_ref、fact_count 是条数；记审查问题时把 value_ref 写进 evidence.fact_refs，drawing_id 写说法所在的图（来源图），不写柱所在的图。data.gaps 列出本页条目还没定下的属性：attribute（缺什么）、need（要找什么，如 柱表中对应的行）、status 和 status_text、reason、candidates（找到但未采用的说法，最多 2 条，candidates_total 是总数）、applies_to；data.counts.gaps 是各状态的数目。\n\n# do_not\n不要替名称标高（基础顶面、楼梯屋面等）填数值，也不要说图纸没给数值；照实说「柱表写的是〈名称〉，本工具未定出对应标高」。冲突照实报告两侧，不要合并、不要选一边。不要把柱表行抄到平面，不要给无号柱补号。not_refreshed、not_written 的内容不要说成本次读到的。superseded_moved 时不要改用该键的当前修订。不要为统计而逐页翻完全部结果，用 data.counts。不要把 provenance 为 llm_assisted 的字段当图纸事实。跨图取值要写明来源图号，不要说成柱所在图写的；status 为 conflict 的照实报告每一句说法和图号，不要选边、不要合并，也不要说成图纸没写。data.gaps 里 unresolved、candidates_found 的属性不要说成图纸没有，只说本工具未定出；candidates 不是取值，不要拿来作答。不要拿本工具的结果代替方案原文作答。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -3909,9 +3927,15 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "要读的图，必填（只按 fact_refs 展开时可省），1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 10/33）也认；多张图按图分组返回，看更多图就分批调用"
           },
           "fact_refs": {
             "type": "array",
@@ -4299,7 +4323,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问 KZ 截面、柱表行、标高段、配筋原文时，直接调本能力。ok 信封含 mark / section / elevation_range。没有柱号就不是身份行。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。图上是截面大样式柱表（没有行列式柱表）时，返回的是 extract.column_extractor 读出的柱表行（data.source 为 section_detail），fact_ref 也是它写的；行上没有 fact_ref 时，要引用或画框先调 extract.column_extractor（result_kind=schedule_rows）。\n\n# do_not\n禁止把表行抄到平面。禁止就近给无号柱补号。柱涂黑是院内方言，不升格身份。名称标高（unresolved_levels）不要自行填数。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；多张图按图分组返回（data.groups），每张图各自分页。\n用户问 KZ 截面、柱表行、标高段、配筋原文时，直接调本能力。ok 信封含 mark / section / elevation_range。没有柱号就不是身份行。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。图上是截面大样式柱表（没有行列式柱表）时，返回的是 extract.column_extractor 读出的柱表行（data.source 为 section_detail），fact_ref 也是它写的；行上没有 fact_ref 时，要引用或画框先调 extract.column_extractor（result_kind=schedule_rows）。\n\n# do_not\n禁止把表行抄到平面。禁止就近给无号柱补号。柱涂黑是院内方言，不升格身份。名称标高（unresolved_levels）不要自行填数。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -5104,9 +5128,15 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "要读的图，必填（只按 fact_refs 展开时可省），1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 10/33）也认；多张图按图分组返回，看更多图就分批调用"
           },
           "fact_refs": {
             "type": "array",
@@ -5494,7 +5524,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n需要门窗表身份行（编号 / 宽 / 高）时调用。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n不要把门窗表行抄到方案侧。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；多张图按图分组返回（data.groups），每张图各自分页。\n需要门窗表身份行（编号 / 宽 / 高）时调用。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n不要把门窗表行抄到方案侧。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -8298,9 +8328,15 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "要读的图，必填（只按 fact_refs 展开时可省），1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 10/33）也认；多张图按图分组返回，看更多图就分批调用"
           },
           "fact_refs": {
             "type": "array",
@@ -8688,7 +8724,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问 KL / WKL / L 是什么梁、截面、跨数时，本回合必须先调本能力再作答。drawing_id 可省；不要传 unknown。不要先 ground.search_text，不要用快照 plan_param。ok 信封含 mark / span_count / section_mm。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n不要用图层名或颜色当规则。不要让 LLM 当 producer。不要把未解析编号写成梁身份。快照方案参数不是图纸截面；只加来源声明不算作答。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；多张图按图分组返回（data.groups），每张图各自分页。\n用户问 KL / WKL / L 是什么梁、截面、跨数时，本回合必须先调本能力再作答。不要先 ground.search_text，不要用快照 plan_param。ok 信封含 mark / span_count / section_mm。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n不要用图层名或颜色当规则。不要让 LLM 当 producer。不要把未解析编号写成梁身份。快照方案参数不是图纸截面；只加来源声明不算作答。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -9413,9 +9449,15 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "要读的图，必填（只按 fact_refs 展开时可省），1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 10/33）也认；多张图按图分组返回，看更多图就分批调用"
           },
           "fact_refs": {
             "type": "array",
@@ -9803,7 +9845,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问剖面/索引指哪一页、索引圈绑上几条时，直接调本能力。ok 信封含 bound/unbound 与 reason_counts。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止就近猜页。配不上给 unresolved + reason。索引圈同径不必在轴线延长线上，直径是证据不是唯一门槛。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；多张图按图分组返回（data.groups），每张图各自分页。\n用户问剖面/索引指哪一页、索引圈绑上几条时，直接调本能力。ok 信封含 bound/unbound 与 reason_counts。每页 limit 默认且最多 40（传更大值按 40 返回），翻页用 page。\n\n# do_not\n禁止就近猜页。配不上给 unresolved + reason。索引圈同径不必在轴线延长线上，直径是证据不是唯一门槛。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -10204,11 +10246,19 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "drawing_ids"
+        ],
         "properties": {
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1,
-            "description": "图号（如 19/33）或内部 id；不给 = 全部板平面图和带编号板的基础图"
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "要读的板平面图或基础图，必填，1～5 张：写 ui.catalog.sheets 的 drawing_id（如 239FD），标题栏图号（如 19/33）也认；每张图的板各自成组，出现在本图的编号板和取自说明的值照常带上，其他图的板不返回，看更多图就分批调用"
           },
           "mark": {
             "type": "string",
@@ -10248,7 +10298,7 @@
               "minLength": 1
             },
             "uniqueItems": true,
-            "description": "只展开这些事实（本工具返回过的 fact_ref），最多 40 个；给了就忽略其余过滤条件"
+            "description": "只展开这些事实（本工具返回过的 fact_ref），最多 40 个；给了就忽略 mark、标高等过滤条件和翻页参数，这些事实所在的图不在 drawing_ids 里也照样展开"
           },
           "page": {
             "type": "integer",
@@ -10682,7 +10732,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户问板厚、板面标高、哪里是洞口或楼梯间、某个区格的配筋，或问有编号的板（如某编号筏板的厚度、板底和板面标高、混凝土、抗渗等级）时调用；审查问题要把板区格或编号板框在图上时，先用它取 fact_ref。方案问答和审查里先用 plan.search / plan.read 取方案原文，再用本工具取图纸事实与 fact_ref，只作核对和证据。result_kind：fields（默认，每张板图一条：说明里的默认板厚、默认板面标高、例外条款和区格计数）、panels（板区格，可用 classification 只看 slab / void / unresolved）、instances（有编号的板）。板图上没有板号时先看 fields；区格的 thickness_basis / top_basis 为 sheet_note_default 表示数值取自说明默认值（见 data.card_defaults），pending 表示有例外条款没在图上定位、数值仍按默认。问编号板用 mark=板号、result_kind=instances，卡片的 occurrences 列出它出现的每张图。warnings 里的 same_mark_separate_definitions 表示同一板号在几张图上各自标注、轮廓不相连且取值不同，卡片只给其中一张图那套的取值，data.same_mark_definitions 逐图列出图号 drawing、图名 title、各项取值、mark_handle 和 fact_ref，回答时按图名分别说明各套，不要合并、不要只取一套，这不等于图纸冲突。drawing_id 写图号如 03/12，不给就是全部板图和带编号板的基础图。每页 limit 默认 20、最多 40（传更大值按 40 返回；include_geometry 为 true 时区格每页最多 30），翻页用 page；fact_refs 每次最多 40 个，只展开本工具返回过的事实。本工具会把读到的事实写入 Ground，第一次调用可能要等十几秒。引用：fact_ref（带 @修订号）写进 review.findings.record 的 evidence.fact_refs；构件出现在几张图上就每张图各写一项（如编号板在基础平面图和它的配筋图上各写一项，同一个 fact_ref）；编号板每张图只写它这一个 fact_ref，不要把 plan.locate 的说明文字候选叠进同一项。unit_unresolved、subview_grid_unresolved 表示那张图分不出区格，改看 fields。not_refreshed、not_written、superseded_moved、revision_not_found 的含义与 extract.column_extractor 相同。跨图取值：本图没写、按规则从别的图取得的属性（如编号板的抗渗等级、垫层做法取自总说明或基础说明）列在 data.cross_sheet_values，写法与 extract.column_extractor 相同：resolved 给 value、来源图号、原文和句柄；conflict（几张图说法不一）value 为空，statements 逐句列出每张图的说法；applies_to 是适用的本页条目，记审查问题时把 value_ref 写进 evidence.fact_refs，drawing_id 写说法所在的图。data.gaps 列出本页条目还没定下的属性（attribute、need、status_text、reason、candidates），data.counts.gaps 是各状态数目。\n\n# do_not\nvalue_conflict（同一块板的同一项在不同图或不同位置写法不一）照实报告两种说法，不要选一边。跨图取值要写明来源图号，不要说成板所在图写的；status 为 conflict 的照实报告全部说法和图号，不要选边、不要合并，也不要说成图纸没写。data.gaps 里 unresolved、candidates_found 的属性不要说成图纸没有，candidates 不是取值。不要把说明默认值说成图上逐格标注的值，不要替 pending 的例外条款猜范围。没有板号的区格不要编号。superseded_moved 时不要改用该键的当前修订，按图号重新查询。不要为统计逐页翻完全部区格，用 summary 和 data.counts。不要拿本工具的结果代替方案原文作答。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；只返回这几张图的内容和它们明确引用的跨图内容（柱号对应的柱表行、取自说明的值）。\n用户问板厚、板面标高、哪里是洞口或楼梯间、某个区格的配筋，或问有编号的板（如某编号筏板的厚度、板底和板面标高、混凝土、抗渗等级）时调用；审查问题要把板区格或编号板框在图上时，先用它取 fact_ref。方案问答和审查里先用 plan.search / plan.read 取方案原文，再用本工具取图纸事实与 fact_ref，只作核对和证据。result_kind：fields（默认，每张板图一条：说明里的默认板厚、默认板面标高、例外条款和区格计数）、panels（板区格，可用 classification 只看 slab / void / unresolved）、instances（有编号的板）。板图上没有板号时先看 fields；区格的 thickness_basis / top_basis 为 sheet_note_default 表示数值取自说明默认值（见 data.card_defaults），pending 表示有例外条款没在图上定位、数值仍按默认。问编号板用 mark=板号、result_kind=instances，卡片的 occurrences 列出它出现的每张图。warnings 里的 same_mark_separate_definitions 表示同一板号在几张图上各自标注、轮廓不相连且取值不同，卡片只给其中一张图那套的取值，data.same_mark_definitions 逐图列出图号 drawing、图名 title、各项取值、mark_handle 和 fact_ref，回答时按图名分别说明各套，不要合并、不要只取一套，这不等于图纸冲突。drawing_ids 写现浇板配筋图，筏板、底板写基础平面图或基础配筋图（用户正在看的板图一般也带上），多张图按图分组返回。每页 limit 默认 20、最多 40（传更大值按 40 返回；include_geometry 为 true 时区格每页最多 30），翻页用 page；fact_refs 每次最多 40 个，只展开本工具返回过的事实。本工具会把读到的事实写入 Ground，第一次调用可能要等十几秒。引用：fact_ref（带 @修订号）写进 review.findings.record 的 evidence.fact_refs；构件出现在几张图上就每张图各写一项（如编号板在基础平面图和它的配筋图上各写一项，同一个 fact_ref）；编号板每张图只写它这一个 fact_ref，不要把 plan.locate 的说明文字候选叠进同一项。unit_unresolved、subview_grid_unresolved 表示那张图分不出区格，改看 fields。not_refreshed、not_written、superseded_moved、revision_not_found 的含义与 extract.column_extractor 相同。跨图取值：本图没写、按规则从别的图取得的属性（如编号板的抗渗等级、垫层做法取自总说明或基础说明）列在 data.cross_sheet_values，写法与 extract.column_extractor 相同：resolved 给 value、来源图号、原文和句柄；conflict（几张图说法不一）value 为空，statements 逐句列出每张图的说法；applies_to 是适用的本页条目，记审查问题时把 value_ref 写进 evidence.fact_refs，drawing_id 写说法所在的图。data.gaps 列出本页条目还没定下的属性（attribute、need、status_text、reason、candidates），data.counts.gaps 是各状态数目。\n\n# do_not\nvalue_conflict（同一块板的同一项在不同图或不同位置写法不一）照实报告两种说法，不要选一边。跨图取值要写明来源图号，不要说成板所在图写的；status 为 conflict 的照实报告全部说法和图号，不要选边、不要合并，也不要说成图纸没写。data.gaps 里 unresolved、candidates_found 的属性不要说成图纸没有，candidates 不是取值。不要把说明默认值说成图上逐格标注的值，不要替 pending 的例外条款猜范围。没有板号的区格不要编号。superseded_moved 时不要改用该键的当前修订，按图号重新查询。不要为统计逐页翻完全部区格，用 summary 和 data.counts。不要拿本工具的结果代替方案原文作答。",
       "timeout_seconds": 30,
       "read_only": false,
       "concurrency_safe": false,
@@ -15136,7 +15186,7 @@
     },
     {
       "capability_id": "ground.query",
-      "purpose": "query structured Ground facts by closed references; fact_refs 每次最多 50 个，超出只查前 50 个，其余分批再查；按 text 查询时 limit 默认 20，最多 50，超出按 50 返回，不分页",
+      "purpose": "query structured Ground facts by closed references; fact_refs 每次最多 50 个，超出只查前 50 个，其余分批再查；不给 fact_refs 时必须给 drawing_ids（1～5 张），只在这几张图里查；按 text 查询时 limit 默认 20，最多 50，超出按 50 返回，不分页",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
@@ -15160,6 +15210,16 @@
             "type": "integer",
             "minimum": 1,
             "description": "最多 50 条，超出按 50 返回"
+          },
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "不给 fact_refs 时必填，1～5 张：只在这几张图的事实里查（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）；其他图上还有命中时会提示在哪些图"
           }
         }
       },
@@ -15401,7 +15461,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n按 fact_refs 读取图纸事实卡，或按 text 查询图纸事实。fact_refs 每次最多 50 个（超出只查前 50 个，其余分批再查）。按 text 查询时 limit 默认 20，最多 50（传更大值按 50 返回），不分页；要看其余结果请换更具体的 text。title 超过 200 字的卡片只保留前 199 字并标 title_clipped: true，不是完整原文；要逐字引用请用 ground.expand 按 fact_ref 取全文。\n\n# do_not\n不要编造 fact_ref；不要传 path。不要把标了 title_clipped 的 title 当原文引用。",
+      "l2_hint": "# when_to_use\n按 fact_refs 读取图纸事实卡，或按 text 查询图纸事实。不给 fact_refs 时必须给 drawing_ids（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认，每次最多 5 张），只查这几张图；所给图之外还有相关内容时，warnings 里一句话说明另有多少条、在哪些图，需要时把那些图传进来再查。fact_refs 每次最多 50 个（超出只查前 50 个，其余分批再查）。按 text 查询时 limit 默认 20，最多 50（传更大值按 50 返回），不分页；要看其余结果请换更具体的 text。title 超过 200 字的卡片只保留前 199 字并标 title_clipped: true，不是完整原文；要逐字引用请用 ground.expand 按 fact_ref 取全文。\n\n# do_not\n不要编造 fact_ref；不要传 path。不要把标了 title_clipped 的 title 当原文引用。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -15410,13 +15470,16 @@
     },
     {
       "capability_id": "ground.search_text",
-      "purpose": "search drawing-fact text and return summaries for closed-set admission; 默认只查画布当前的图，drawing_id 可指定别的图（图号如 06/33）或 all 查全项目，命中带 drawing_id 和图号 formal_number；limit 默认且最多 20，超出按 20 返回，不分页，要看其余命中请换更具体的 text",
+      "purpose": "search drawing-fact text and return summaries for closed-set admission; drawing_ids 必填（1～5 张，drawing_id 或标题栏图号如 06/33），只在这几张图里查，其他图上还有命中时提示条数和图号；命中带 drawing_id 和图号 formal_number；limit 默认且最多 20，超出按 20 返回，不分页，要看其余命中请换更具体的 text",
       "enabled": true,
       "disposition": "llm",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "drawing_ids"
+        ],
         "properties": {
           "text": {
             "type": "string"
@@ -15426,12 +15489,15 @@
             "minimum": 1,
             "description": "最多 20 条，超出按 20 返回"
           },
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 40,
-            "pattern": "\\S",
-            "description": "查哪张图：正式图号（如 06/33）或图纸 id；all 查全项目。缺省查画布当前的图"
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "在哪几张图里查，必填，1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 06/33）也认；用户问的是正在看的图就传 ui.state.get 的当前图；多张图按图分组返回，其他图上还有命中时会提示在哪些图"
           }
         }
       },
@@ -15673,7 +15739,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n需要按文本检索 Ground 摘要、再由 Supervisor admit 进闭集时。只读可同轮并行。limit 默认且最多 20（传更大值按 20 返回），不分页；命中被截断时换更具体的 text 再查。\n默认只查画布当前显示的图（没有画布状态时查会话的图）；要查别的图，drawing_id 传正式图号（如 03/12）或图纸 id；要查全项目传 drawing_id: all。data.searched 说明这次查的是哪张图。\n刚用 ui.show_sheet 切了图就检索时，显式传 drawing_id：渲染端回报新画布状态可能有延迟，不传可能还在查旧图。\n每条命中带 drawing_id，图号已知时带 formal_number（如 03/12），引用时用它；方案条文、三维模型构件等不在任何图上的事实只在全项目检索里出现，也不带图号。\n当前图没有命中不等于全项目没有，需要时再用 all 查一遍。\n柱、板提取器按规则从别的图取得的值（跨图取值）不在检索结果里，检索命中的是写出它的那条说明本身；要看某构件的跨图取值，用 extract.column_extractor / extract.slab_extractor 或 review.drawing_evidence_for_plan。\n\n# do_not\n不要把检索结果当成已授权事实；不要传 path；不要拿 sheet_ref 等内部 ref 当 drawing_id。",
+      "l2_hint": "# when_to_use\n需要按文本检索 Ground 摘要、再由 Supervisor admit 进闭集时。只读可同轮并行。limit 默认且最多 20（传更大值按 20 返回），不分页；命中被截断时换更具体的 text 再查。\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；问的是正在看的图就传 ui.state.get 的当前图（刚用 ui.show_sheet 切了图，就传切到的那张）。只查这几张图，data.searched 说明查的是哪张图，多张图按图分组（data.groups）。\n每条命中带 drawing_id，图号已知时带 formal_number（如 03/12），引用时用它；方案条文用 plan.search 查，三维模型构件等不在任何图上的事实不在结果里。\n所给图上没有命中不等于别的图没有：所给图之外还有相关内容时，warnings 里一句话说明另有多少条、在哪些图，需要时把那些图传进来再查。\n柱、板提取器按规则从别的图取得的值（跨图取值）不在检索结果里，检索命中的是写出它的那条说明本身；要看某构件的跨图取值，用 extract.column_extractor / extract.slab_extractor 或 review.drawing_evidence_for_plan。\n\n# do_not\n不要把检索结果当成已授权事实；不要传 path；不要拿 sheet_ref 等内部 ref 当 drawing_ids。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -16376,9 +16442,22 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "drawing_ids"
+        ],
         "properties": {
           "inbox_entry_id": {
             "type": "string"
+          },
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "拿来对账的图，必填，1～5 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）：按方案参数涉及的构件挑对应的平面、配筋或详图；只用这几张图上的图纸事实对账，看更多图就分批调用"
           },
           "member_id": {
             "type": "string"
@@ -16748,7 +16827,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n用户明确要求核对/校核/比对方案与图纸一致性时，按 (构件号, 参数类型) 对账。一轮看总量与 P0/P1；其余只给 finding_id。接着 ui.show_plan_check。参数为 0 时不做对账，改走审查流程（plan.search / plan.read → 图纸证据 → review.findings.record）。只问方案写了多少、两侧分别怎么说、或只问图面不要调用。四态：consistent / deviation / missing_in_drawing / missing_in_plan。混凝土用 concrete_grade。\n\n# do_not\n不要把偏差说成已一致或基本一致；资料不足占多数只说无法判定。不要发明图纸侧数值；图缺报 missing_in_drawing；方案值不得当图纸截面。不要分页空转。不要用 bash/文件系统翻工具溢出文件。",
+      "l2_hint": "# when_to_use\n用户明确要求核对/校核/比对方案与图纸一致性时，按 (构件号, 参数类型) 对账。一轮看总量与 P0/P1；其余只给 finding_id。接着 ui.show_plan_check。参数为 0 时不做对账，改走审查流程（plan.search / plan.read → 图纸证据 → review.findings.record）。只问方案写了多少、两侧分别怎么说、或只问图面不要调用。drawing_ids 必填（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认，每次最多 5 张）：按方案参数涉及的构件挑对应的平面、配筋或详图，只用这几张图的图纸事实对账；所给图之外还有相关内容时，warnings 里一句话说明另有多少条、在哪些图，需要时把那些图传进来再查。四态：consistent / deviation / missing_in_drawing / missing_in_plan。混凝土用 concrete_grade。\n\n# do_not\n不要把偏差说成已一致或基本一致；资料不足占多数只说无法判定。不要发明图纸侧数值；图缺报 missing_in_drawing；方案值不得当图纸截面。不要分页空转。不要用 bash/文件系统翻工具溢出文件。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -17519,7 +17598,8 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "inbox_entry_id"
+          "inbox_entry_id",
+          "drawing_ids"
         ],
         "properties": {
           "inbox_entry_id": {
@@ -17542,13 +17622,13 @@
           },
           "drawing_ids": {
             "type": "array",
-            "maxItems": 20,
             "items": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 40
+              "minLength": 1
             },
-            "description": "只在这些图纸里找（drawing_id 或正式图号）"
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "只在这几张图里找，必填，1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 03/12）也认；按这段方案说的内容挑图（通用要求看总说明类图，构件看对应平面、配筋或详图），看更多图就分批调用"
           },
           "limit": {
             "type": "integer",
@@ -17783,7 +17863,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、带单位尺寸等，≤200 字），二者至少一个；可选 drawing_ids（正式图号如 03/12，或候选的 drawing_id；认不出的在 warnings 里列出）、limit（默认 10，最多 20，传更大值按 20 返回）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]。只按具体字面量（C30、P10、KL2、350mm、-1.200m 等）和专业术语对应，裸数字不算；同一图同一行文字只给一条（handles 已合并）。排序：有 handle 且术语/构件号命中的在前，其次有 handle 的字面量命中，再次无 handle 的术语命中；无 handle 的纯字面量命中只在别无候选时给出。match=term 为与方案段共享构件号或专业术语（可能同时命中数值），literal 为只命中编号/带单位数值。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选、review.drawing_evidence_for_plan 返回的 handles / fact_refs，以及柱、板区格、编号板（如某编号筏板）用 extract.column_extractor / extract.slab_extractor 取的 fact_ref 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；只返回这几张图的内容和它们明确引用的跨图内容（柱号对应的柱表行、取自说明的值）。\n审查时把方案某段原文对应到图纸候选证据。给 inbox_entry_id，以及 paragraph_id（plan.read 返回）或 query（原文片段、构件编号、强度等级、带单位尺寸等，≤200 字），二者至少一个；drawing_ids 必填（1～5 张，写目录的 drawing_id，标题栏图号如 03/12 也认；认不出的直接报错并列出目录；所给图之外也有候选时 warnings 写明在哪些图）；可选 limit（默认 10，最多 20，传更大值按 20 返回）。返回 plan{paragraph_id, section, text} 和 candidates[{drawing_id, drawing_number, drawing_title, fact_ref, property, value, raw_text, handles, match}]。只按具体字面量（C30、P10、KL2、350mm、-1.200m 等）和专业术语对应，裸数字不算；同一图同一行文字只给一条（handles 已合并）。排序：有 handle 且术语/构件号命中的在前，其次有 handle 的字面量命中，再次无 handle 的术语命中；无 handle 的纯字面量命中只在别无候选时给出。match=term 为与方案段共享构件号或专业术语（可能同时命中数值），literal 为只命中编号/带单位数值。只读可同轮并行。\n\n# do_not\n候选不是结论，也没有数值置信度：是否冲突由模型比对 raw_text 后判断。只有候选、review.drawing_evidence_for_plan 返回的 handles / fact_refs，以及柱、板区格、编号板（如某编号筏板）用 extract.column_extractor / extract.slab_extractor 取的 fact_ref 才能写进 review.findings.record。没命中不代表图纸没有，需要时用 review.drawing_evidence_for_plan 分页核查。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -19211,12 +19291,23 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "inbox_entry_id"
+          "inbox_entry_id",
+          "drawing_ids"
         ],
         "properties": {
           "inbox_entry_id": {
             "type": "string",
             "minLength": 1
+          },
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "取证据的图，必填，1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 06/33）也认。按属性组从目录挑：强度、抗渗、保护层等通用要求看结构设计总说明类图，构件参数看对应的平面、配筋或详图；只返回这几张图的卡片（多张图按图分组），看更多图就分批调用"
           },
           "filters": {
             "type": "object",
@@ -19244,14 +19335,6 @@
                   "type": "string",
                   "minLength": 1
                 }
-              },
-              "drawing_numbers": {
-                "type": "array",
-                "items": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "description": "按图纸筛选：正式图号（如 06/33，也认 6/33）或图纸 id（卡片 source.drawing_number）"
               },
               "review_routes": {
                 "type": "array",
@@ -19606,7 +19689,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n模型依据图纸解析结果审查技术方案、plan.locate 给出的候选不够时调用。只返回图纸侧结构化候选。没有取值的通则（property 为 note.general，只有条文原文，如大体积混凝土的判定、防水等级的例外、配合比限值）也是图纸依据，但不单独占页：按属性组筛时（filters.properties）随页带上与该组主题相关的通则（强度等级带大体积与温控，抗渗带防水等级，防水混凝土和混凝土类型带配合比、坍落度、水灰比/水胶比、砂率，后浇带、施工缝、保护层、外加剂各带本主题），只按 filters.drawing_numbers 筛时带上该图全部通则；可判卡片翻完前每页至多 5 条、排在可判卡片之后，翻完后剩下的通则接着返回，data.related_general_notes 给出本页和后续页各有几条，翻到 next_offset 为空才算取全。其余通则不返回（data.source_counts.general_notes_withheld 是条数，warnings 写取法）：filters.properties 写 note.general 只看通则（可与 filters.drawing_numbers 同用），也可用 ground.search_text 按原文检索。先用 filters.properties、filters.object_classes、filters.drawing_numbers、filters.review_routes 缩小范围（filters.drawing_numbers 写正式图号，如 03/12 或 3/12，也可写卡片的 source.drawing_number），再按 filters.offset / filters.limit 分页（每页最多 20，传更大值按 20 返回；下一页把 filters.offset 设为 data.page.next_offset）。审查时按属性分组翻页：一组 filters.properties（分组见 review.full_plan_against_drawings 的审查流程）翻到 next_offset 为空再换下一组，不同组的首页可同一轮并行发出；不要不加 filters 从头翻全池。每张卡片给出 fact_ref、property、subject、scope、operator、value、unit、modality、raw_text、confidence、unresolved、decision_eligibility_reasons 和 source{drawing_number, formal_drawing_number（正式图号，如 03/12；图纸目录或图签里有才给，向用户提图纸时用它）, drawing_title, handle}；空字段不返回。decision_eligibility_reasons 列出该候选不能直接用于确定性判定的原因（candidate_unresolved 有未决字段，confidence_below_threshold 置信度低于阈值，candidate_id_collision 同一 candidate_id 有内容不同的候选，cross_sheet_value 是按规则从其他图取得的跨图取值）；有原因的卡片 review_route 为 model_review_required，没有的为 deterministic_or_model。raw_text 超过 240 字时截断并标 raw_text_clipped: true，全文用 ground.expand 按 fact_ref 取；raw_text 是整段表格或说明时，clause_text 给出该事实所在的那一条（超过 240 字同样截断并标 clause_text_clipped: true）。柱、板提取器按规则从其他图取得的值（跨图取值）也作为卡片返回，kind 为 cross_sheet_value，按 filters.properties、filters.object_classes 筛（如 material.concrete.grade 得到柱、板从总说明取得的强度等级）；按 filters.drawing_numbers 筛时不返回（说法本身已是那张图的候选卡片）。同一说法用于几组构件时合成一张：subjects 列出构件（超过 5 组另给 subjects_total），fact_ref 是其中一条，fact_count 是条数。status 为 resolved 时 value 是取值，source_formal_number、raw、handles 是来源图号、原文和句柄，also_on 是同样写了的其他图；status 为 conflict 时 value 为空，statements 逐句列出说法（drawing、value、text、role、applies、handles）。data.source_counts.cross_sheet_values_total / cross_sheet_values_filtered 是跨图取值卡片数。模型再与 plan.read 的原文自行比较。\n\n# do_not\n不得传入方案数值，不得按 confidence 丢弃图纸候选，不得把预分类当最终结论。不要用 run_code、bash 批量导出候选池。低置信度、未决字段和同ID冲突候选都应作为证据质量信息交给模型。跨图取值不是构件所在图写的，引用时写来源图号；conflict 卡片照实列出全部说法和图号，不要选边、不要合并，也不要说成图纸没写。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；只返回这几张图的内容和它们明确引用的跨图内容（柱号对应的柱表行、取自说明的值）。\n模型依据图纸解析结果审查技术方案、plan.locate 给出的候选不够时调用。只返回图纸侧结构化候选。没有取值的通则（property 为 note.general，只有条文原文，如大体积混凝土的判定、防水等级的例外、配合比限值）也是图纸依据，但不单独占页：按属性组筛时（filters.properties）随页带上与该组主题相关的通则（强度等级带大体积与温控，抗渗带防水等级，防水混凝土和混凝土类型带配合比、坍落度、水灰比/水胶比、砂率，后浇带、施工缝、保护层、外加剂各带本主题），不传 filters.properties 时带上所给图上的全部通则；可判卡片翻完前每页至多 5 条、排在可判卡片之后，翻完后剩下的通则接着返回，data.related_general_notes 给出本页和后续页各有几条，翻到 next_offset 为空才算取全。其余通则不返回（data.source_counts.general_notes_withheld 是条数，warnings 写取法）：filters.properties 写 note.general 只看通则，也可用 ground.search_text 按原文检索。drawing_ids 按属性组挑图：强度、抗渗、防水、保护层、钢筋牌号、连接锚固等通用要求看结构设计总说明类图（含地下室、专项设计说明），构件参数看对应的平面、配筋或详图；再用 filters.properties、filters.object_classes、filters.review_routes 缩小范围，再按 filters.offset / filters.limit 分页（每页最多 20，传更大值按 20 返回；下一页把 filters.offset 设为 data.page.next_offset）。审查时按属性分组翻页：一组 filters.properties（分组见 review.full_plan_against_drawings 的审查流程）翻到 next_offset 为空再换下一组，不同组的首页可同一轮并行发出；不要不加 filters 从头翻全池。每张卡片给出 fact_ref、property、subject、scope、operator、value、unit、modality、raw_text、confidence、unresolved、decision_eligibility_reasons 和 source{drawing_number, formal_drawing_number（正式图号，如 03/12；图纸目录或图签里有才给，向用户提图纸时用它）, drawing_title, handle}；空字段不返回。decision_eligibility_reasons 列出该候选不能直接用于确定性判定的原因（candidate_unresolved 有未决字段，confidence_below_threshold 置信度低于阈值，candidate_id_collision 同一 candidate_id 有内容不同的候选，cross_sheet_value 是按规则从其他图取得的跨图取值）；有原因的卡片 review_route 为 model_review_required，没有的为 deterministic_or_model。raw_text 超过 240 字时截断并标 raw_text_clipped: true，全文用 ground.expand 按 fact_ref 取；raw_text 是整段表格或说明时，clause_text 给出该事实所在的那一条（超过 240 字同样截断并标 clause_text_clipped: true）。柱、板提取器按规则从其他图取得的值（跨图取值）也作为卡片返回，kind 为 cross_sheet_value，按 filters.properties、filters.object_classes 筛（如 material.concrete.grade 得到柱、板从总说明取得的强度等级）；只返回构件在所给图上的那些（来源图不必在 drawing_ids 里）。同一说法用于几组构件时合成一张：subjects 列出构件（超过 5 组另给 subjects_total），fact_ref 是其中一条，fact_count 是条数。status 为 resolved 时 value 是取值，source_formal_number、raw、handles 是来源图号、原文和句柄，also_on 是同样写了的其他图；status 为 conflict 时 value 为空，statements 逐句列出说法（drawing、value、text、role、applies、handles）。data.source_counts.cross_sheet_values_total / cross_sheet_values_filtered 是跨图取值卡片数。模型再与 plan.read 的原文自行比较。\n\n# do_not\n不得传入方案数值，不得按 confidence 丢弃图纸候选，不得把预分类当最终结论。不要用 run_code、bash 批量导出候选池。低置信度、未决字段和同ID冲突候选都应作为证据质量信息交给模型。跨图取值不是构件所在图写的，引用时写来源图号；conflict 卡片照实列出全部说法和图号，不要选边、不要合并，也不要说成图纸没写。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -19907,7 +19990,8 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "inbox_entry_id"
+          "inbox_entry_id",
+          "drawing_ids"
         ],
         "properties": {
           "inbox_entry_id": {
@@ -19915,6 +19999,16 @@
             "minLength": 1,
             "maxLength": 200,
             "description": "被审方案的 inbox_entry_id"
+          },
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "本次审查查过的图，必填，1～5 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）：图纸要求类的待记项只从这几张图汇总，传前面 review.requirements_against_plan 用过的那几张；查过的图超过 5 张就分批调用，每批的待记项照 key 去重记录。方案内部候选与问题库引用的构件不受影响"
           },
           "topics": {
             "type": "array",
@@ -20204,7 +20298,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n审查流程里用 review.findings.record 全部记完后调用一次，在 ui.reveal_findings 上图之前（分主题审查也调）；再调前先把上一次的待记项处理完。它汇总只读核对工具对这份方案已经给出的可记问题——plan.consistency_scan 的候选，review.requirements_against_plan 各主题里 stated_different / plan_covers_subset / plan_scope_unbound / not_mentioned 的项，review.plan_overview_check 的 to_record，问题库已引用构件在 review.member_against_plan 下未写、写法不同或作用域未绑定的参数——减去问题库里已记录（未撤回）的同一问题（问题把该项的构件或部位当作问题对象写出——只在理由里作为图纸依据列出的不算——且标题写到该项的属性、正文写到其取值；同图、同句柄或同值都不算），返回还没记的清单。data.pending 是待记项，每项有 key（编号，同一方案在本会话里翻页、换条件再调都不变）、what（一句说明）、source 与 ref（出自哪个工具的哪一项）、category 与 severity（建议值）、plan_anchor（已按方案正文校验，可直接用）、evidence（可直接照抄）、same_place（指向同一处或写到同一属性、但没写到这一项要求的已记问题，供对照）。待记项全部记入：把清单里待记项的 key 全部一次传进 review.findings.record 的 accept_pending（如 [{\"key\": \"P7KQ2M\"}]，可另给 title、severity 或一句 reason），主题外的也传，只有读原文后确认不成立的才不传（不必说明）；工具按该项生成标题和理由、照它的 plan_anchor 与 evidence 落库，不必逐条重写；severity 按 review.findings.record 的口径调整（critical 只给结构安全、强度或抗渗等级低于设计要求的问题）；plan_internal 的候选先 plan.read 读两处原文，确认同一对象、同一工况再记；同一问题在要求项和构件参数里各出现一次的记一条即可；same_place 里的已记问题其实已写到这一项的，不再记。data.review 是待复核的项（needs_review、check_applicability、标“需复核”的候选）：待复核项读原文能确认才记，确认不了的不记；check_applicability 先确认本工程有此构件或工况。不记的不必在答复里逐条说明，答复只讲已记的问题。记完的项再调就不再出现；同一会话里问题库没变时，同样的调用只回“和上次相同”，不再列出。topics：整份审查传 plan_overview、members、plan_internal 加本方案类型的必查主题（同 review.full_plan_against_drawings 第 3) 步：混凝土方案 concrete_grade、waterproof_grade、concrete_cover；钢筋方案 rebar_grade、rebar_connection、lap_anchorage、concrete_cover、bar_supports、opening_reinforcement、seismic_values）；只审某个主题时传本主题相关的几项（如 concrete_grade、members、plan_internal）；不传则列出全部来源，含与本方案类型无关的主题。只审方案某几章时 sections 再传这些章节号（如 5.2、7.7，含其下小节），清单只列这几章里写到的项（与工程概况不符的用语也算在概况一章）和方案没写到的要求项与构件参数。传了 topics 或 sections 时，被排除的待记项在提示里给出条数和所在章节、主题；与本题有关的，不带这些参数再调一次查看。每页默认 20 项，next_offset 不为空就传 offset 翻完。只读，不调用模型。\n\n# do_not\n不要一开始就调，也不要当待办清单记几条调一次；不要把清单原样转述给用户当结论，待复核的项不要不读原文就整批记入；不要用本工具代替 3)、4)、5) 的逐组核对。plan_anchor 为空（anchor_note 说明了原因）时先 plan.read 找正文里的那句再引，不编造 quote 或证据引用。答复里不写 pending、same_place、verdict 等字段名，也不逐条解释没记的项，用中文讲记了哪些问题。",
+      "l2_hint": "# when_to_use\n审查流程里用 review.findings.record 全部记完后调用一次，在 ui.reveal_findings 上图之前（分主题审查也调）；再调前先把上一次的待记项处理完。它汇总只读核对工具对这份方案已经给出的可记问题——plan.consistency_scan 的候选，review.requirements_against_plan 各主题里 stated_different / plan_covers_subset / plan_scope_unbound / not_mentioned 的项，review.plan_overview_check 的 to_record，问题库已引用构件在 review.member_against_plan 下未写、写法不同或作用域未绑定的参数——减去问题库里已记录（未撤回）的同一问题（问题把该项的构件或部位当作问题对象写出——只在理由里作为图纸依据列出的不算——且标题写到该项的属性、正文写到其取值；同图、同句柄或同值都不算），返回还没记的清单。data.pending 是待记项，每项有 key（编号，同一方案在本会话里翻页、换条件再调都不变）、what（一句说明）、source 与 ref（出自哪个工具的哪一项）、category 与 severity（建议值）、plan_anchor（已按方案正文校验，可直接用）、evidence（可直接照抄）、same_place（指向同一处或写到同一属性、但没写到这一项要求的已记问题，供对照）。待记项全部记入：把清单里待记项的 key 全部一次传进 review.findings.record 的 accept_pending（如 [{\"key\": \"P7KQ2M\"}]，可另给 title、severity 或一句 reason），主题外的也传，只有读原文后确认不成立的才不传（不必说明）；工具按该项生成标题和理由、照它的 plan_anchor 与 evidence 落库，不必逐条重写；severity 按 review.findings.record 的口径调整（critical 只给结构安全、强度或抗渗等级低于设计要求的问题）；plan_internal 的候选先 plan.read 读两处原文，确认同一对象、同一工况再记；同一问题在要求项和构件参数里各出现一次的记一条即可；same_place 里的已记问题其实已写到这一项的，不再记。data.review 是待复核的项（needs_review、check_applicability、标“需复核”的候选）：待复核项读原文能确认才记，确认不了的不记；check_applicability 先确认本工程有此构件或工况。不记的不必在答复里逐条说明，答复只讲已记的问题。记完的项再调就不再出现；同一会话里问题库没变时，同样的调用只回“和上次相同”，不再列出。topics：整份审查传 plan_overview、members、plan_internal 加本方案类型的必查主题（同 review.full_plan_against_drawings 第 3) 步：混凝土方案 concrete_grade、waterproof_grade、concrete_cover；钢筋方案 rebar_grade、rebar_connection、lap_anchorage、concrete_cover、bar_supports、opening_reinforcement、seismic_values）；只审某个主题时传本主题相关的几项（如 concrete_grade、members、plan_internal）；不传则列出全部来源，含与本方案类型无关的主题。只审方案某几章时 sections 再传这些章节号（如 5.2、7.7，含其下小节），清单只列这几章里写到的项（与工程概况不符的用语也算在概况一章）和方案没写到的要求项与构件参数。传了 topics 或 sections 时，被排除的待记项在提示里给出条数和所在章节、主题；与本题有关的，不带这些参数再调一次查看。drawing_ids 必填（1～5 张），传本次审查里 review.requirements_against_plan 用过的图，图纸要求类的待记项只从这几张图汇总；用过的图超过 5 张就分批调用。每页默认 20 项，next_offset 不为空就传 offset 翻完。只读，不调用模型。\n\n# do_not\n不要一开始就调，也不要当待办清单记几条调一次；不要把清单原样转述给用户当结论，待复核的项不要不读原文就整批记入；不要用本工具代替 3)、4)、5) 的逐组核对。plan_anchor 为空（anchor_note 说明了原因）时先 plan.read 找正文里的那句再引，不编造 quote 或证据引用。答复里不写 pending、same_place、verdict 等字段名，也不逐条解释没记的项，用中文讲记了哪些问题。",
       "timeout_seconds": 120,
       "read_only": true,
       "concurrency_safe": true,
@@ -20656,12 +20750,23 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "inbox_entry_id"
+          "inbox_entry_id",
+          "drawing_ids"
         ],
         "properties": {
           "inbox_entry_id": {
             "type": "string",
             "minLength": 1
+          },
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "拿来对账的图，必填，1～5 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）：先给结构设计总说明类图，再按方案类型加对应构件的平面、配筋或详图；只用这几张图的候选对账，其他图上还有候选时会提示在哪些图，看更多图就分批调用"
           },
           "filters": {
             "type": "object",
@@ -21074,7 +21179,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n【审查流程】审查、核对、找问题、标注施工方案（分主题或整份，含“全面审查”）都按下列步骤逐类做，不要用本工具代替。本工具只在用户明确要导出全量比对表或覆盖概览时调用；它的输出只是覆盖概览（方案侧参数与图纸候选的对账，多数条目待复核），不等于审查完成，图纸要求而方案没写的缺项仍要按 3) 查。\n1) 读方案：ui.catalog.documents → plan.read 分页读完要审的章节（每页 limit≤50）；单段、单处先用 plan.locate 取候选图号与 handle。\n2) 方案→图纸：方案写了的参数，用 plan.locate、review.drawing_evidence_for_plan 找图纸证据比对。\n3) 图纸→方案（每次都做）：review.drawing_evidence_for_plan 按属性分组翻页（filters.properties），每组翻到 next_offset 为空再换下一组，组内每条图纸要求都回方案查写没写、写得对不对。每组翻完再用 review.requirements_against_plan 按对应主题对齐一次（强度与抗渗组用 concrete_grade，保护层组用 concrete_cover）；保护层组必翻，钢筋方案也翻。另按方案类型把它的必查主题各调一遍、每个主题翻到 next_offset 为空：混凝土方案 concrete_grade（强度、抗渗、垫层）、waterproof_grade（防水等级，各部位及例外房间）与 concrete_cover；钢筋方案 rebar_grade（牌号）、rebar_connection（连接与接头）、lap_anchorage（搭接锚固）、concrete_cover（保护层）、bar_supports（支撑与定位筋），以及 opening_reinforcement、seismic_values；这些钢筋主题没有属性组，直接用它查。它的结论按 record_as 记：not_mentioned 与 plan_covers_subset 记 missing_in_plan，plan_scope_unbound 记 scope_mismatch（答复里不说“一致”），stated_different 读原文、双方都明确写了才记 drawing_conflict，needs_review 按 note 读原文再定，check_applicability 先确认本工程有此构件或工况再按 if_applicable 记，not_applicable 不记。分组：分部位强度等级 material.concrete.grade 与抗渗等级 durability.impermeability_grade；采用防水混凝土的构件 waterproof_concrete_required、material.concrete_type；保护层 durability.concrete_cover；垫层（强度与厚度，在前几组的垫层条里）；后浇带位置、封闭时机、材料与养护 post_cast_strip_type、post_cast_strip_earliest_closure_time；施工缝构造与止水做法 construction_joint_presence、detail_reference；大体积判据与温控；外加剂与掺合料 concrete_admixture；养护；坍落度、水胶比、砂率（多在防水混凝土条款原文里）。各组的页里会随带与本组主题相关的通则（note.general，如大体积判据随强度等级组、坍落度与水胶比随防水混凝土组，排在可判卡片之后），它们同样是图纸要求，逐条回方案查。没有属性键的组用 filters.properties: [\"note.general\"] 加 filters.drawing_numbers 翻总说明类图纸的通则，或用 plan.locate 从方案相应段落找图纸候选，不要改用 ground_*。方案没写的图纸要求记为缺项；但内容可能在未转写图片里的（相关章节有未转写的嵌入图片），按 review.findings.record 的图片规则记 needs_confirmation，写“方案文字未写，图片内容未核对”，不记缺项；图片已有转写（标“图片转写·待核对”）的按转写内容判断，转写文字照 review.findings.record 的图片规则写进 reason（注明“图片转写·待核对”和图片位置，如“1.3 节的表格图片”，不写 img: 开头的编号；quote 仍抄图片前的正文）。只审一个主题时翻与它相关的组；不同组的首页可同一轮并行发出。\n4) 点名构件（问题或方案点到的某编号筏板、某柱、某类板）：点名了编号构件（如编号筏板、编号柱）时必须调 review.member_against_plan，不能只凭 3) 的结论答复。先用 extract.slab_extractor / extract.column_extractor 取构件事实，drawing_id 先给它的配筋图或详图（图名含该构件或部位的那张），平面图上另有标注的再取一次；再把返回的 fact_ref 交给 review.member_against_plan 逐项核对厚度或截面、顶/底标高、强度、抗渗、垫层与所在部位。not_mentioned 的每一项都记方案缺项（missing_in_plan），reason 里写明“方案未写”（每个参数各算一项，可在该构件的一条里逐项列出；可能在未转写图片里的照 3) 的图片例外记），不要只当图纸背景写；stated_different 先读 plan 里的原文、确认是同一对象再记冲突；needs_review 按 note 读原文判断，不直接记冲突；plan_scope_unbound（方案只写泛称，作用域未绑定到该构件）记口径未声明（scope_mismatch），答复里不说“一致”。evidence 照抄该项的 evidence（fact_ref 与图号），构件出现在几张图就每张图各写一项，上图时每张都要框到。\n5) 方案内部（不靠图纸）：每条先确认两处说的是同一对象、同一适用小节，某类构件或某种基础形式小节下的条款只管该小节的对象，不拿来和别的构件或基础形式的条款比，对象不同不记。有 plan.consistency_scan 时先用它取候选，候选原文用 plan.read 读过、确认同一对象同一工况再记；没有这个工具或它没覆盖的，照样逐类查：同一参数（温度、时间、厚度、比例、人数）在各节取值不同；表格分项与合计复算；占位名称，以及与本方案工程概况不符的地名、建筑类型和用语等模板残留。\n6) “全面审查”：plan.read 读完全文、3) 的各组翻完后，按主题逐个核对，每个主题查完再进下一个：工程概况（先调 review.plan_overview_check，按它的结论记），强度等级，抗渗与防水，基础/筏板与大体积（含 4) 的点名构件核对），钢筋（3) 里 review.requirements_against_plan 的各主题），后浇带与施工缝，冬期施工，方案内部一致性（5）。已翻过的页不要重翻；不要一遍读完就下结论。\n7) 判定口径与严重度按 review.findings.record 的说明；先 review.findings.record 落库；全部记完、上图之前调一次 review.findings.pending（topics 按方案类型传，见该工具说明；再调前先把上一次的待记项处理完）：待记项全部记入（把清单里所有待记项的 key 一次传进 review.findings.record 的 accept_pending，不必逐条重写，主题外的也传，读原文确认不成立的才不传），待复核项读原文能确认才记；不记的不必在答复里逐条说明，答复只讲已记的问题，先讲本题主题的，主题外的一句带过；再 ui.reveal_findings 上图，最后中文简短结论，每条一句含图号。\n\n【本工具】必须先用 plan.list 取得真实 inbox_entry_id。审查以图纸事实为准，方案里的说法逐条核对。问题卡片分页返回：filters.limit 每页最多 20（传更大值按 20 返回），翻页把 filters.offset 设为 data.page.next_offset。卡片的 subject / scope 取自方案声明（没有方案声明时取自图纸事实），plan_claim 里不再重复；plan_claim 只含声明本身（fact_ref、property、operator、value、unit、modality、raw_text，及所在段落 paragraph_id / section_path），drawing_fact 与 review.drawing_evidence_for_plan 的卡片同形；空字段不返回。方案内部冲突的卡片用 related_plan_claims 列出与 plan_claim 冲突的其他方案声明（最多 3 条，每条 fact_ref 与 paragraph_id；related_plan_claim_count 为总数），其原文用 plan.locate 按 paragraph_id 读取，或用 ground.expand 按 fact_ref 取。coverage.include_details: true 时 coverage.drawing 列出各图纸覆盖记录的 extractor_id、drawing_id、region_id、status、candidate_count、unresolved_count（最多 20 条）。\n\n# do_not\n不要传文件路径、文件名或外部图纸数值。不要把 partial/unresolved 说成符合；图纸事实未证明覆盖完整时，不得拿“图纸上没找到”报方案缺项或图纸缺项（图纸卡片写明的要求而方案没写，照 3) 记缺项）。普通单构件参数核对继续用 plan.cross_check。清单只决定查什么，结论仍以方案原文和图纸证据为准；不要用 run_code、bash 批量导出方案或候选池。",
+      "l2_hint": "# when_to_use\n【审查流程】审查、核对、找问题、标注施工方案（分主题或整份，含“全面审查”）都按下列步骤逐类做，不要用本工具代替。本工具只在用户明确要导出全量比对表或覆盖概览时调用；它的输出只是覆盖概览（方案侧参数与图纸候选的对账，多数条目待复核），不等于审查完成，图纸要求而方案没写的缺项仍要按 3) 查。\n1) 读方案：ui.catalog.documents → plan.read 分页读完要审的章节（每页 limit≤50）；单段、单处先用 plan.locate 取候选图号与 handle。\n2) 方案→图纸：方案写了的参数，用 plan.locate、review.drawing_evidence_for_plan 找图纸证据比对。\n0) 选图：先 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按方案类型挑相关图——通用要求看结构设计总说明类图（含地下室、危大专项设计说明），构件看对应的平面、配筋、详图，用户正在看的图也带上；下面读图的工具都要传 drawing_ids（必填，每次最多 5 张，超过就分批调用）；工具的 warnings 说所给图之外另有多少条、在哪些图时，需要就把那些图传进来再查。\n3) 图纸→方案（每次都做）：review.drawing_evidence_for_plan 按属性分组翻页（filters.properties），每组翻到 next_offset 为空再换下一组，组内每条图纸要求都回方案查写没写、写得对不对。每组翻完再用 review.requirements_against_plan 按对应主题对齐一次（强度与抗渗组用 concrete_grade，保护层组用 concrete_cover）；保护层组必翻，钢筋方案也翻。另按方案类型把它的必查主题各调一遍、每个主题翻到 next_offset 为空：混凝土方案 concrete_grade（强度、抗渗、垫层）、waterproof_grade（防水等级，各部位及例外房间）与 concrete_cover；钢筋方案 rebar_grade（牌号）、rebar_connection（连接与接头）、lap_anchorage（搭接锚固）、concrete_cover（保护层）、bar_supports（支撑与定位筋），以及 opening_reinforcement、seismic_values；这些钢筋主题没有属性组，直接用它查。它的结论按 record_as 记：not_mentioned 与 plan_covers_subset 记 missing_in_plan，plan_scope_unbound 记 scope_mismatch（答复里不说“一致”），stated_different 读原文、双方都明确写了才记 drawing_conflict，needs_review 按 note 读原文再定，check_applicability 先确认本工程有此构件或工况再按 if_applicable 记，not_applicable 不记。分组：分部位强度等级 material.concrete.grade 与抗渗等级 durability.impermeability_grade；采用防水混凝土的构件 waterproof_concrete_required、material.concrete_type；保护层 durability.concrete_cover；垫层（强度与厚度，在前几组的垫层条里）；后浇带位置、封闭时机、材料与养护 post_cast_strip_type、post_cast_strip_earliest_closure_time；施工缝构造与止水做法 construction_joint_presence、detail_reference；大体积判据与温控；外加剂与掺合料 concrete_admixture；养护；坍落度、水胶比、砂率（多在防水混凝土条款原文里）。各组的页里会随带与本组主题相关的通则（note.general，如大体积判据随强度等级组、坍落度与水胶比随防水混凝土组，排在可判卡片之后），它们同样是图纸要求，逐条回方案查。没有属性键的组用 filters.properties: [\"note.general\"]、drawing_ids 给总说明类图纸翻它们的通则，或用 plan.locate 从方案相应段落找图纸候选，不要改用 ground_*。方案没写的图纸要求记为缺项；但内容可能在未转写图片里的（相关章节有未转写的嵌入图片），按 review.findings.record 的图片规则记 needs_confirmation，写“方案文字未写，图片内容未核对”，不记缺项；图片已有转写（标“图片转写·待核对”）的按转写内容判断，转写文字照 review.findings.record 的图片规则写进 reason（注明“图片转写·待核对”和图片位置，如“1.3 节的表格图片”，不写 img: 开头的编号；quote 仍抄图片前的正文）。只审一个主题时翻与它相关的组；不同组的首页可同一轮并行发出。\n4) 点名构件（问题或方案点到的某编号筏板、某柱、某类板）：点名了编号构件（如编号筏板、编号柱）时必须调 review.member_against_plan，不能只凭 3) 的结论答复。先用 extract.slab_extractor / extract.column_extractor 取构件事实，drawing_ids 先给它的配筋图或详图（图名含该构件或部位的那张），平面图上另有标注的一并传入；再把返回的 fact_ref 交给 review.member_against_plan 逐项核对厚度或截面、顶/底标高、强度、抗渗、垫层与所在部位。not_mentioned 的每一项都记方案缺项（missing_in_plan），reason 里写明“方案未写”（每个参数各算一项，可在该构件的一条里逐项列出；可能在未转写图片里的照 3) 的图片例外记），不要只当图纸背景写；stated_different 先读 plan 里的原文、确认是同一对象再记冲突；needs_review 按 note 读原文判断，不直接记冲突；plan_scope_unbound（方案只写泛称，作用域未绑定到该构件）记口径未声明（scope_mismatch），答复里不说“一致”。evidence 照抄该项的 evidence（fact_ref 与图号），构件出现在几张图就每张图各写一项，上图时每张都要框到。\n5) 方案内部（不靠图纸）：每条先确认两处说的是同一对象、同一适用小节，某类构件或某种基础形式小节下的条款只管该小节的对象，不拿来和别的构件或基础形式的条款比，对象不同不记。有 plan.consistency_scan 时先用它取候选，候选原文用 plan.read 读过、确认同一对象同一工况再记；没有这个工具或它没覆盖的，照样逐类查：同一参数（温度、时间、厚度、比例、人数）在各节取值不同；表格分项与合计复算；占位名称，以及与本方案工程概况不符的地名、建筑类型和用语等模板残留。\n6) “全面审查”：plan.read 读完全文、3) 的各组翻完后，按主题逐个核对，每个主题查完再进下一个：工程概况（先调 review.plan_overview_check，按它的结论记），强度等级，抗渗与防水，基础/筏板与大体积（含 4) 的点名构件核对），钢筋（3) 里 review.requirements_against_plan 的各主题），后浇带与施工缝，冬期施工，方案内部一致性（5）。已翻过的页不要重翻；不要一遍读完就下结论。\n7) 判定口径与严重度按 review.findings.record 的说明；先 review.findings.record 落库；全部记完、上图之前调一次 review.findings.pending（topics 按方案类型传，见该工具说明；再调前先把上一次的待记项处理完）：待记项全部记入（把清单里所有待记项的 key 一次传进 review.findings.record 的 accept_pending，不必逐条重写，主题外的也传，读原文确认不成立的才不传），待复核项读原文能确认才记；不记的不必在答复里逐条说明，答复只讲已记的问题，先讲本题主题的，主题外的一句带过；再 ui.reveal_findings 上图，最后中文简短结论，每条一句含图号。\n\n【本工具】必须先用 plan.list 取得真实 inbox_entry_id；drawing_ids 必填（每次最多 5 张），只用这几张图的图纸事实对账。审查以图纸事实为准，方案里的说法逐条核对。问题卡片分页返回：filters.limit 每页最多 20（传更大值按 20 返回），翻页把 filters.offset 设为 data.page.next_offset。卡片的 subject / scope 取自方案声明（没有方案声明时取自图纸事实），plan_claim 里不再重复；plan_claim 只含声明本身（fact_ref、property、operator、value、unit、modality、raw_text，及所在段落 paragraph_id / section_path），drawing_fact 与 review.drawing_evidence_for_plan 的卡片同形；空字段不返回。方案内部冲突的卡片用 related_plan_claims 列出与 plan_claim 冲突的其他方案声明（最多 3 条，每条 fact_ref 与 paragraph_id；related_plan_claim_count 为总数），其原文用 plan.locate 按 paragraph_id 读取，或用 ground.expand 按 fact_ref 取。coverage.include_details: true 时 coverage.drawing 列出各图纸覆盖记录的 extractor_id、drawing_id、region_id、status、candidate_count、unresolved_count（最多 20 条）。\n\n# do_not\n不要传文件路径、文件名或外部图纸数值。不要把 partial/unresolved 说成符合；图纸事实未证明覆盖完整时，不得拿“图纸上没找到”报方案缺项或图纸缺项（图纸卡片写明的要求而方案没写，照 3) 记缺项）。普通单构件参数核对继续用 plan.cross_check。清单只决定查什么，结论仍以方案原文和图纸证据为准；不要用 run_code、bash 批量导出方案或候选池。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -21116,13 +21221,17 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 40,
-            "description": "构件编号（如 KZ-1）：在提取器已写入的编号板、柱实例里找；与 fact_refs 二选一"
+            "description": "构件编号（如 KZ-1）：在提取器已写入的编号板、柱实例里找；与 fact_refs 二选一，给 mark 时必须给 drawing_ids"
           },
-          "drawing_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 40,
-            "description": "只配合 mark：只取这张图上的构件（图号如 03/12 或内部 id）"
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "只配合 mark，且给 mark 时必填，1～5 张：只取这几张图上的同号构件（写 ui.catalog.sheets 的 drawing_id，标题栏图号如 03/12 也认）；其他图上还有同号构件时会提示在哪些图"
           }
         }
       },
@@ -21355,7 +21464,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n核对图纸上点名构件的参数方案写没写、写得对不对时调用（审查流程第 4 步）。先用 extract.slab_extractor（result_kind: instances）或 extract.column_extractor 取构件，把返回的 fact_ref（最多 4 个）连同方案的 inbox_entry_id 传入；也可只给 mark（如 KZ-1，可加 drawing_id 如 03/12），取提取器已写入 Ground 的同号构件，Ground 里还没有时先调提取器。编号板查板厚、板底标高、强度、抗渗、垫层强度与厚度、所在区域与轴范围；柱查截面、标高段、强度（取图纸强度说明里标高段覆盖该柱的那条）。每项的 evidence 可直接照抄进 review.findings.record（图号、fact_ref、handle）；plan 列出方案里的说法（said 取值、object 对象词、tie 绑定方式、quote 与 section_path，来自图片转写的标“图片转写·待核对”和图片位置）。\n- not_mentioned：正文和已转写的图片里都没写，每项记“方案未写”（missing_in_plan）；note 提到图片未转写或转写未开启的，照 review.findings.record 的图片规则记。\n- stated_same：方案点到本构件或同类构件（如“筏板”“垫层”）而取值相同，不记。\n- plan_scope_unbound：取值相同但方案只写泛称（“基础”“地下构件”“±0.000以下”），作用域未绑定到本构件；记口径未声明（scope_mismatch），答复里不要说“一致”，也不当作方案已写明该构件。\n- stated_different：方案点到本构件或同类构件而取值不同；先用 plan.read 读原文、确认同一对象再记冲突。\n- needs_review：图纸本身有两种说法、方案对本构件有不同写法，或只有泛称、混写（某标高以下的取值只用于另一部位之类）的取值与图纸不同；按 note 读原文判断，不直接记冲突。\nderived 列出的推算值（如由板底标高加板厚推出的板面标高）不单独记缺项。只读，可同轮并行。\n\n# do_not\n不要编造 fact_ref，不要用 plan.cross_check 代替逐项核对；对象或标高段对不上的方案说法本工具已不计入，不要拿别的构件、别的标高段的取值硬比。转写内容写进 reason 并标“图片转写·待核对”和图片位置，plan_anchor.quote 仍抄方案正文（可用 plan_mentions 里点到该构件的原句）。复述时用中文说清参数与取值，不照抄 verdict、tie 等字段名或英文。",
+      "l2_hint": "# when_to_use\n核对图纸上点名构件的参数方案写没写、写得对不对时调用（审查流程第 4 步）。先用 extract.slab_extractor（result_kind: instances）或 extract.column_extractor 取构件，把返回的 fact_ref（最多 4 个）连同方案的 inbox_entry_id 传入；也可只给 mark（如 KZ-1）加 drawing_ids（必填，1～5 张，图号如 03/12 也认），取这几张图上提取器已写入 Ground 的同号构件，Ground 里还没有时先调提取器；同号构件在别的图上也有时 warnings 会说在哪些图。编号板查板厚、板底标高、强度、抗渗、垫层强度与厚度、所在区域与轴范围；柱查截面、标高段、强度（取图纸强度说明里标高段覆盖该柱的那条）。每项的 evidence 可直接照抄进 review.findings.record（图号、fact_ref、handle）；plan 列出方案里的说法（said 取值、object 对象词、tie 绑定方式、quote 与 section_path，来自图片转写的标“图片转写·待核对”和图片位置）。\n- not_mentioned：正文和已转写的图片里都没写，每项记“方案未写”（missing_in_plan）；note 提到图片未转写或转写未开启的，照 review.findings.record 的图片规则记。\n- stated_same：方案点到本构件或同类构件（如“筏板”“垫层”）而取值相同，不记。\n- plan_scope_unbound：取值相同但方案只写泛称（“基础”“地下构件”“±0.000以下”），作用域未绑定到本构件；记口径未声明（scope_mismatch），答复里不要说“一致”，也不当作方案已写明该构件。\n- stated_different：方案点到本构件或同类构件而取值不同；先用 plan.read 读原文、确认同一对象再记冲突。\n- needs_review：图纸本身有两种说法、方案对本构件有不同写法，或只有泛称、混写（某标高以下的取值只用于另一部位之类）的取值与图纸不同；按 note 读原文判断，不直接记冲突。\nderived 列出的推算值（如由板底标高加板厚推出的板面标高）不单独记缺项。只读，可同轮并行。\n\n# do_not\n不要编造 fact_ref，不要用 plan.cross_check 代替逐项核对；对象或标高段对不上的方案说法本工具已不计入，不要拿别的构件、别的标高段的取值硬比。转写内容写进 reason 并标“图片转写·待核对”和图片位置，plan_anchor.quote 仍抄方案正文（可用 plan_mentions 里点到该构件的原句）。复述时用中文说清参数与取值，不照抄 verdict、tie 等字段名或英文。",
       "timeout_seconds": 60,
       "read_only": true,
       "concurrency_safe": true,
@@ -21372,7 +21481,8 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "inbox_entry_id"
+          "inbox_entry_id",
+          "drawing_ids"
         ],
         "properties": {
           "inbox_entry_id": {
@@ -21380,6 +21490,16 @@
             "minLength": 1,
             "maxLength": 200,
             "description": "方案的 inbox_entry_id"
+          },
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "拿来核对的图，必填，1～5 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）：层数、层高、建筑高度看结构设计总说明类图（含地下室总说明）和剖面或各层平面（图名带标高），结构形式、基础形式看总说明和基础平面；只用这几张图的说法和标高核对，看更多图就分批调用"
           },
           "section": {
             "type": "string",
@@ -21627,7 +21747,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n审查方案“工程概况”（层数、层高、标高、建筑高度、面积、结构与基础形式、用途）时先调本能力，给 inbox_entry_id；概况不在标题含“概况/概述/简介”的章节里时用 section 指定。只读、不调模型，可与其他只读工具同轮并行。\n每条声明一个结论：consistent（图纸写明且一致）不记问题；basis_undeclared（标高链能解释但图纸没写明计数或取值口径，或只对应局部）记 scope_mismatch，理由写“口径未声明”；not_checkable_from_structure（面积、用途等结构图纸没有对应事实）记 scope_mismatch，理由写“结构图无法核对”；conflict（图纸原文写明了不同的值，附原文与 handle）才记 drawing_conflict；needs_review 先读 evidence 与 plan.read 原文再定，仍拿不准记 needs_confirmation。\nclosure 是面积算术闭合：分项之和与总面积不符时记 plan_internal。\n记录时把 to_record 每项的 finding 原样放进 review.findings.record 的 findings（标题、类别、严重程度、理由、plan_anchor、evidence 都已按结论填好），可一次记多条。\n要追查某个标高的全部出处或某段高度怎么来，再调 extract.project_skeleton。\n\n# do_not\n不要把 basis_undeclared、not_checkable_from_structure 或 needs_review 升级成 drawing_conflict 或 high；按柱分段、按每个楼面标高计层得到不同层数时，是口径未声明，不是冲突。\n不要把仅房间、构件或局部轴线范围的标高当整层楼面，不要用它们或相邻楼面标高之差当层高、地下层高。\n标“图片转写·待核对”的声明只在理由里引用转写，quote 用 plan_anchor 给的正文；转写来的数不判冲突，需要时用 plan.read_images 看原图。\ncoverage 与 not_checked 列出没核对的内容（防水、耐火、装饰、单位工期等，立面剖面详图里的标高）；没核对不等于没有问题，也不等于图纸缺项。",
+      "l2_hint": "# when_to_use\n审查方案“工程概况”（层数、层高、标高、建筑高度、面积、结构与基础形式、用途）时先调本能力，给 inbox_entry_id 和 drawing_ids（必填，每次最多 5 张，写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）：挑结构设计总说明类图和标出楼层标高、建筑高度的图（立面、剖面或楼层平面），只用这几张图核对；所给图之外还有相关内容时，warnings 里一句话说明另有多少条、在哪些图，需要时把那些图传进来再查；层数、层高、标高的依据通常分散在多张图上，只给其中几张时得出的 drawing_conflict 先按 warnings 把列出的图传进来复核再记。概况不在标题含“概况/概述/简介”的章节里时用 section 指定。只读、不调模型，可与其他只读工具同轮并行。\n每条声明一个结论：consistent（图纸写明且一致）不记问题；basis_undeclared（标高链能解释但图纸没写明计数或取值口径，或只对应局部）记 scope_mismatch，理由写“口径未声明”；not_checkable_from_structure（面积、用途等结构图纸没有对应事实）记 scope_mismatch，理由写“结构图无法核对”；conflict（图纸原文写明了不同的值，附原文与 handle）才记 drawing_conflict；needs_review 先读 evidence 与 plan.read 原文再定，仍拿不准记 needs_confirmation。\nclosure 是面积算术闭合：分项之和与总面积不符时记 plan_internal。\n记录时把 to_record 每项的 finding 原样放进 review.findings.record 的 findings（标题、类别、严重程度、理由、plan_anchor、evidence 都已按结论填好），可一次记多条。\n要追查某个标高的全部出处或某段高度怎么来，再调 extract.project_skeleton。\n\n# do_not\n不要把 basis_undeclared、not_checkable_from_structure 或 needs_review 升级成 drawing_conflict 或 high；按柱分段、按每个楼面标高计层得到不同层数时，是口径未声明，不是冲突。\n不要把仅房间、构件或局部轴线范围的标高当整层楼面，不要用它们或相邻楼面标高之差当层高、地下层高。\n标“图片转写·待核对”的声明只在理由里引用转写，quote 用 plan_anchor 给的正文；转写来的数不判冲突，需要时用 plan.read_images 看原图。\ncoverage 与 not_checked 列出没核对的内容（防水、耐火、装饰、单位工期等，立面剖面详图里的标高）；没核对不等于没有问题，也不等于图纸缺项。",
       "timeout_seconds": 30,
       "read_only": true,
       "concurrency_safe": true,
@@ -21645,7 +21765,8 @@
         "additionalProperties": false,
         "required": [
           "inbox_entry_id",
-          "topic"
+          "topic",
+          "drawing_ids"
         ],
         "properties": {
           "inbox_entry_id": {
@@ -21653,6 +21774,16 @@
             "minLength": 1,
             "maxLength": 200,
             "description": "被核对方案的 inbox_entry_id"
+          },
+          "drawing_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "取图纸要求的图，必填，1～5 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 01/33）也认。按主题从目录挑：强度、抗渗、防水、保护层、钢筋牌号、连接与锚固等通用要求先看结构设计总说明类图（含地下室、专项设计说明），构件或部位的要求再加对应的平面、配筋或详图；只核对这几张图上的要求，其余图的要求不返回，看更多图就分批调用"
           },
           "topic": {
             "type": "string",
@@ -21753,6 +21884,12 @@
                   "integer",
                   "null"
                 ]
+              },
+              "drawings": {
+                "type": "array"
+              },
+              "drawing_groups": {
+                "type": "array"
               }
             }
           },
@@ -21924,7 +22061,7 @@
           }
         }
       },
-      "l2_hint": "# when_to_use\n审查流程第 3 步（图纸→方案）里，review.drawing_evidence_for_plan 每翻完一个属性组，用本工具按对应的图纸要求类别对齐一次；没有属性组的类别也用它查。topic 取：concrete_grade（混凝土强度与抗渗）、waterproof_grade（防水等级，各部位及例外房间）、concrete_cover（保护层，按构件类型与环境类别）、rebar_connection（钢筋连接方式与接头位置，按直径与构件）、lap_anchorage（搭接与锚固长度及其取值依据）、opening_reinforcement（洞口补强）、seismic_values（抗震等级及随之变化的取值，如箍筋加密区长度）、bar_supports（马凳、支架、梯子筋等支撑与定位筋绑到哪种构件）、rebar_grade（钢筋牌号）。按方案类型把必查主题各调一遍：钢筋方案八个主题都查（至少 rebar_grade、rebar_connection、lap_anchorage、concrete_cover、bar_supports），混凝土方案至少查 concrete_grade（强度、抗渗、垫层）、waterproof_grade 与 concrete_cover。图纸侧是候选池里该类要求（含总说明通则）连同适用范围（构件、环境类别、迎水面、部位、钢筋类别、直径、洞口尺寸或厚度、抗震等级、标高段）：一句里几个子句各有范围的分成几项、各带自己的范围，跨行的续句（且……）并入上一行，部位图（图名点到某一部位）上的说明带该部位；牌号先认“仅……采用……”这类范围句，图纸只在符号约定或表注（Φ为……、fy=……）里出现的牌号不当要求。方案侧是正文、图形文本框和已存图片转写里的同类条文；按适用范围对齐后每项给 verdict、record_as、note，evidence（图号、fact_ref、handle）可直接照抄进 review.findings.record，plan 列出方案的说法（said、scope、quote、section_path，来自图片转写的标“图片转写·待核对”和图片位置）。\n- stated_same：适用范围对得上、取值相同，且方案别处没有不同写法、没有另设条件，不记。\n- stated_different：范围对得上、双方都明确写了而取值不同；方案规则在图纸某一直径段上做法相反（note 写“含图纸……段”），或方案专条与图纸不同而通则照抄图纸的，也是这一类；先用 plan.read 读 plan 里的原文、确认同一对象再记 drawing_conflict。\n- plan_covers_subset：方案只写了要求的一部分（只写了其中某些构件，或保护层只写了某一环境类别、某一构件）；记 missing_in_plan，reason 写清方案写了哪部分、缺哪部分。\n- plan_scope_unbound：方案写了这个取值（或同类牌号），但没说用于哪类构件或部位（支撑只写间距；牌号只在材料表或加工规定里；部位图的要求方案只写“基础”“地下室”没写到该部位），或图纸按条件分别取值（某几类房间或部位例外、按环境类别、迎水面、直径段分档）而方案只写一个笼统值、没区分这个条件，note 写明漏了哪个条件或例外；记 scope_mismatch（口径未声明），答复里不要说“一致”，也不要说方案牌号写错。\n- not_mentioned：正文和已转写的图片里都没写；记 missing_in_plan，reason 写“方案未写”；note 提到图片未转写或转写未开启的，照 review.findings.record 的图片规则记 needs_confirmation。\n- needs_review：图纸各处取值不一、方案几处写法不一（一处与图纸相同、另处写法或分级不同）、方案另设图纸没有的直径或厚度条件、方案“一律”而图纸只对某条件（取值相同）、范围只部分重叠、分级体系或写法不同、一方为“宜/优先”、图纸牌号只见于符号约定；按 note 读原文判断，不直接记冲突。\n- check_applicability：要求只见于通用模板说明（危大工程专项设计说明一类，如幕墙、人工挖孔桩）；先确认本工程有此构件或工况，有才按 if_applicable 的 verdict 与 record_as 记，没有不记；不要直接记方案缺项或一致。\n- not_applicable：图纸条件按已提取的构件事实或图纸抗震等级不成立（厚度大于某值的底板而已提取的底板都更薄，某抗震等级时的取值而本工程是另一等级）；不记，note 写了依据。\n带 basis 的项是由图纸写的抗震等级按规范表推出的取值（图纸没直接写这个数），evidence 引用图纸写抗震等级的那条，reason 写明推算依据。data.plan_only 是方案写了而已提取的图纸事实里未见的牌号，不等于图纸没有，看过图纸材料表再定。每页最多 12 项，next_offset 不为空就传 offset 翻完。只读，可同轮并行。\n\n# do_not\n不要用本工具代替 3) 的分组翻页或 4) 的点名构件核对；不要编造 fact_ref。适用范围对不上的方案说法本工具不计入，不要拿别的构件、别的环境类别或别的直径段的取值硬比；方案“设计未注明时……”一类默认做法不算与图纸明确取值冲突。转写内容写进 reason 并标“图片转写·待核对”和图片位置，plan_anchor.quote 仍抄方案正文。复述时用中文说清要求、取值和适用范围，不照抄 verdict、record_as、tie 等字段名或英文。",
+      "l2_hint": "# when_to_use\n调用前先用 ui.catalog.sheets 看图纸目录、ui.state.get 看用户当前在看的图，按问题挑相关的图写进 drawing_ids（必填，写目录里的 drawing_id，标题栏图号如 10/33 也认），每次最多 5 张，看更多图就分批调用；只返回这几张图的内容和它们明确引用的跨图内容（柱号对应的柱表行、取自说明的值）。\n审查流程第 3 步（图纸→方案）里，review.drawing_evidence_for_plan 每翻完一个属性组，用本工具按对应的图纸要求类别对齐一次；没有属性组的类别也用它查。topic 取：concrete_grade（混凝土强度与抗渗）、waterproof_grade（防水等级，各部位及例外房间）、concrete_cover（保护层，按构件类型与环境类别）、rebar_connection（钢筋连接方式与接头位置，按直径与构件）、lap_anchorage（搭接与锚固长度及其取值依据）、opening_reinforcement（洞口补强）、seismic_values（抗震等级及随之变化的取值，如箍筋加密区长度）、bar_supports（马凳、支架、梯子筋等支撑与定位筋绑到哪种构件）、rebar_grade（钢筋牌号）。drawing_ids 按主题挑图：强度、抗渗、防水、保护层、钢筋牌号、连接锚固、抗震等级等通用要求看结构设计总说明类图（含地下室、危大专项设计说明），某类构件或部位的要求再加该构件的平面、配筋或详图；只汇总这几张图上的要求，图纸侧其余要求不出现，需要就换图分批调用。按方案类型把必查主题各调一遍：钢筋方案八个主题都查（至少 rebar_grade、rebar_connection、lap_anchorage、concrete_cover、bar_supports），混凝土方案至少查 concrete_grade（强度、抗渗、垫层）、waterproof_grade 与 concrete_cover。图纸侧是候选池里该类要求（含总说明通则）连同适用范围（构件、环境类别、迎水面、部位、钢筋类别、直径、洞口尺寸或厚度、抗震等级、标高段）：一句里几个子句各有范围的分成几项、各带自己的范围，跨行的续句（且……）并入上一行，部位图（图名点到某一部位）上的说明带该部位；牌号先认“仅……采用……”这类范围句，图纸只在符号约定或表注（Φ为……、fy=……）里出现的牌号不当要求。方案侧是正文、图形文本框和已存图片转写里的同类条文；按适用范围对齐后每项给 verdict、record_as、note，evidence（图号、fact_ref、handle）可直接照抄进 review.findings.record，plan 列出方案的说法（said、scope、quote、section_path，来自图片转写的标“图片转写·待核对”和图片位置）。\n- stated_same：适用范围对得上、取值相同，且方案别处没有不同写法、没有另设条件，不记。\n- stated_different：范围对得上、双方都明确写了而取值不同；方案规则在图纸某一直径段上做法相反（note 写“含图纸……段”），或方案专条与图纸不同而通则照抄图纸的，也是这一类；先用 plan.read 读 plan 里的原文、确认同一对象再记 drawing_conflict。\n- plan_covers_subset：方案只写了要求的一部分（只写了其中某些构件，或保护层只写了某一环境类别、某一构件）；记 missing_in_plan，reason 写清方案写了哪部分、缺哪部分。\n- plan_scope_unbound：方案写了这个取值（或同类牌号），但没说用于哪类构件或部位（支撑只写间距；牌号只在材料表或加工规定里；部位图的要求方案只写“基础”“地下室”没写到该部位），或图纸按条件分别取值（某几类房间或部位例外、按环境类别、迎水面、直径段分档）而方案只写一个笼统值、没区分这个条件，note 写明漏了哪个条件或例外；记 scope_mismatch（口径未声明），答复里不要说“一致”，也不要说方案牌号写错。\n- not_mentioned：正文和已转写的图片里都没写；记 missing_in_plan，reason 写“方案未写”；note 提到图片未转写或转写未开启的，照 review.findings.record 的图片规则记 needs_confirmation。\n- needs_review：图纸各处取值不一、方案几处写法不一（一处与图纸相同、另处写法或分级不同）、方案另设图纸没有的直径或厚度条件、方案“一律”而图纸只对某条件（取值相同）、范围只部分重叠、分级体系或写法不同、一方为“宜/优先”、图纸牌号只见于符号约定；按 note 读原文判断，不直接记冲突。\n- check_applicability：要求只见于通用模板说明（危大工程专项设计说明一类，如幕墙、人工挖孔桩）；先确认本工程有此构件或工况，有才按 if_applicable 的 verdict 与 record_as 记，没有不记；不要直接记方案缺项或一致。\n- not_applicable：图纸条件按已提取的构件事实或图纸抗震等级不成立（厚度大于某值的底板而已提取的底板都更薄，某抗震等级时的取值而本工程是另一等级）；不记，note 写了依据。\n带 basis 的项是由图纸写的抗震等级按规范表推出的取值（图纸没直接写这个数），evidence 引用图纸写抗震等级的那条，reason 写明推算依据。data.plan_only 是方案写了而已提取的图纸事实里未见的牌号，不等于图纸没有，看过图纸材料表再定。每页最多 12 项，next_offset 不为空就传 offset 翻完。只读，可同轮并行。\n\n# do_not\n不要用本工具代替 3) 的分组翻页或 4) 的点名构件核对；不要编造 fact_ref。适用范围对不上的方案说法本工具不计入，不要拿别的构件、别的环境类别或别的直径段的取值硬比；方案“设计未注明时……”一类默认做法不算与图纸明确取值冲突。转写内容写进 reason 并标“图片转写·待核对”和图片位置，plan_anchor.quote 仍抄方案正文。复述时用中文说清要求、取值和适用范围，不照抄 verdict、record_as、tie 等字段名或英文。",
       "timeout_seconds": 60,
       "read_only": true,
       "concurrency_safe": true,

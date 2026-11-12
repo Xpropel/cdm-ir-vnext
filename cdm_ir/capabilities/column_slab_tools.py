@@ -33,7 +33,7 @@ import math
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
@@ -73,8 +73,20 @@ from cdm_ir.harness.admission import EMITTED_REF_LIMIT
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
 from cdm_ir.review.evidence_boxes import CROSS_SHEET_VALUE_KIND, drawing_catalog
 
+from .drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DRAWING_IDS_MAX,
+    DrawingScopeError,
+    catalog_with,
+    drawing_ids_property,
+    in_parallel,
+    merged_warnings,
+    resolve_drawing_scope,
+    scope_error,
+)
 from .envelope import (
     EXTRACT_DATA_PROPERTIES,
+    clip_summary,
     envelope_output_schema,
     host_rendered_bytes,
     wrap_empty,
@@ -291,17 +303,22 @@ _FACT_REFS_PROPERTY = {
     "type": "array",
     "items": {"type": "string", "minLength": 1},
     "uniqueItems": True,
-    "description": f"只展开这些事实（本工具返回过的 fact_ref），最多 {FACT_REFS_MAX} 个；给了就忽略其余过滤条件",
+    "description": (
+        f"只展开这些事实（本工具返回过的 fact_ref），最多 {FACT_REFS_MAX} 个；给了就忽略 mark、标高等过滤条件和翻页参数，"
+        "这些事实所在的图不在 drawing_ids 里也照样展开"
+    ),
 }
 COLUMN_EXTRACTOR_INPUT_SCHEMA: dict[str, Any] = {
     "$schema": _JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
+    "required": [DRAWING_IDS_FIELD],
     "properties": {
-        "drawing_id": {
-            "type": "string", "minLength": 1,
-            "description": "图号（如 08/33）或内部 id；不给 = 全部柱平面图和柱表图",
-        },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"要读的柱平面图或柱表图，必填，1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id（如 582E3），"
+            "标题栏图号（如 10/33）也认；每张图的柱各自成组，本图柱号对应的柱表行和取自说明的值照常带上，"
+            "其他图的柱不返回，看更多图就分批调用"
+        ),
         "mark": {"type": "string", "minLength": 1, "description": "柱号，按规范化编号精确匹配（KZ-1 不匹配 KZ-10）"},
         "elevation_m": {
             "type": "number",
@@ -325,11 +342,13 @@ SLAB_EXTRACTOR_INPUT_SCHEMA: dict[str, Any] = {
     "$schema": _JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
+    "required": [DRAWING_IDS_FIELD],
     "properties": {
-        "drawing_id": {
-            "type": "string", "minLength": 1,
-            "description": "图号（如 19/33）或内部 id；不给 = 全部板平面图和带编号板的基础图",
-        },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"要读的板平面图或基础图，必填，1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id（如 239FD），"
+            "标题栏图号（如 19/33）也认；每张图的板各自成组，出现在本图的编号板和取自说明的值照常带上，"
+            "其他图的板不返回，看更多图就分批调用"
+        ),
         "mark": {"type": "string", "minLength": 1, "description": "板号（图上标注的板编号），按规范化编号精确匹配"},
         "elevation_m": {"type": "number", "description": "只要板面标高为该值（米，容差 1 mm；区间则包含该值）的结果"},
         "result_kind": {
@@ -3011,6 +3030,34 @@ class _Written:
     peers: frozenset[str] = frozenset()
     retracted_from: dict[str, tuple[str, int]] = field(default_factory=dict)
     cross_paused: str = ""
+    outcome: dict[str, bool] = field(default_factory=dict)
+
+    def scoped(self, build: Any, drawings: Collection[str]) -> "_Written":
+        """The counts and warnings of a call on ``drawings``: the facts ``_scoped_keys`` names and
+        the retractions on those drawings; ``refs`` stays whole (cards cite rows elsewhere)."""
+
+        keys = _scoped_keys(build, drawings)
+        wanted = set(drawings)
+
+        def ours(fact: _Fact) -> bool:
+            return fact.key in keys or bool(_member_sheets(fact) & wanted)
+
+        held = {key: fact for key, fact in self.held.items() if ours(fact)}
+        kept = [fact for fact in self.kept if ours(fact)]
+        unwritten = [fact for fact in self.unwritten if ours(fact)]
+        named = {sheet for fact in (*held.values(), *kept, *unwritten) for sheet in fact.stale}
+        retracted_from = {drawing: item for drawing, item in self.retracted_from.items() if drawing in wanted}
+        return replace(
+            self,
+            written=sum(1 for key, reused in self.outcome.items() if key in keys and not reused),
+            reused=sum(1 for key, reused in self.outcome.items() if key in keys and reused),
+            retracted=sum(count for _number, count in retracted_from.values()),
+            held=held, kept=kept, unwritten=unwritten, retracted_from=retracted_from,
+            unreadable={
+                drawing: cause for drawing, cause in self.unreadable.items()
+                if drawing in wanted or drawing in named or drawing in self.sources or drawing in self.peers
+            },
+        )
 
     def block(self) -> dict[str, int]:
         found = {"written": self.written, "reused": self.reused, "retracted": self.retracted}
@@ -3193,6 +3240,24 @@ def _cross_subject_drawing(record: Any) -> str | None:
     return str(subject.get("drawing_id") or "") or None if isinstance(subject, Mapping) else None
 
 
+def _scoped_keys(build: Any, drawings: Iterable[str]) -> set[str]:
+    """The facts of the reading a call on ``drawings`` writes: those on the drawings (a marked
+    slab occurring there, a cross-sheet value for a member there) and, transitively, the facts
+    they take as input (a column's schedule rows, a panel's slab field) wherever those are."""
+
+    wanted = set(drawings)
+    by_key = {fact.key: fact for fact in build.facts}
+    keys = {fact.key for fact in build.facts if _member_sheets(fact) & wanted}
+    pending = list(keys)
+    while pending:
+        fact = by_key.get(pending.pop())
+        for key in fact.input_keys if fact is not None else ():
+            if key not in keys and key in by_key:
+                keys.add(key)
+                pending.append(key)
+    return keys
+
+
 def _write(
     writer: Any, context: Any, capability_id: str, build: Any, kinds: Sequence[str],
     lost: Mapping[str, Mapping[str, str]] | None = None,
@@ -3218,6 +3283,9 @@ def _write(
     A cross-sheet value may rest on any sheet of the set: while one is unreadable (or the
     completion did not run) none is written and none is retracted (``cross_paused``). One for
     a sheet whose panels are kept for an unproven unit factor stays with them.
+
+    ``outcome``: fact → whether its revision was reused, for the counts of a call on some
+    drawings (``_Written.scoped``).
     """
 
     lost = {str(key): dict(value) for key, value in (lost or {}).items()}
@@ -3236,11 +3304,13 @@ def _write(
         held: dict[str, _Fact] = {}
         unwritten: list[_Fact] = []
         written = reused = 0
+        outcome: dict[str, bool] = {}
         for fact in build.facts:
             if fact.kind == CROSS_SHEET_VALUE_KIND:
                 if not cross_paused:
                     ref, was_reused = batch.add(**_fact_payload(fact, build.project_ref, refs))
                     refs[fact.key] = ref
+                    outcome[fact.key] = was_reused
                     reused += int(was_reused)
                     written += int(not was_reused)
                 continue
@@ -3271,6 +3341,7 @@ def _write(
                 continue
             ref, was_reused = batch.add(**_fact_payload(fact, build.project_ref, refs))
             refs[fact.key] = ref
+            outcome[fact.key] = was_reused
             reused += int(was_reused)
             written += int(not was_reused)
         unproven = set() if columns else {
@@ -3328,7 +3399,7 @@ def _write(
         refs, written, reused, len(gone), frozenset(retired),
         held=held, kept=kept, unwritten=unwritten, unreadable=unreadable, lost=lost, sources=sources,
         peers=frozenset(sheet for fact in build.facts for sheet in fact.peers) & blocked,
-        retracted_from=retracted_from, cross_paused=cross_paused,
+        retracted_from=retracted_from, cross_paused=cross_paused, outcome=outcome,
     )
 
 
@@ -3400,7 +3471,7 @@ class _BadInput(ValueError):
 @dataclass
 class _Args:
     result_kind: str
-    drawing: str | None = None
+    drawings: tuple[str, ...] = ()
     mark: str | None = None
     mark_key: str | None = None
     elevation: float | None = None
@@ -3420,7 +3491,7 @@ class _Args:
         """This query's arguments, for a next-page hint."""
 
         found = {
-            "drawing_id": self.drawing,
+            DRAWING_IDS_FIELD: list(self.drawings) or None,
             "mark": self.mark,
             "elevation_m": self.elevation,
             "level": self.level,
@@ -3432,7 +3503,7 @@ class _Args:
         return {key: value for key, value in found.items() if value is not None}
 
     def filtered(self) -> bool:
-        return any(value is not None for value in (self.drawing, self.mark, self.elevation, self.level, self.classification))
+        return bool(self.drawings) or any(value is not None for value in (self.mark, self.elevation, self.level, self.classification))
 
 
 def _whole(value: Any) -> int | None:
@@ -3460,7 +3531,11 @@ def _parse_args(arguments: Mapping[str, Any], schema: Mapping[str, Any], kinds: 
             raise _BadInput(f"{name} 必须是非空字符串。")
         return value.strip()
 
-    args.drawing = text("drawing_id")
+    drawings = arguments.get(DRAWING_IDS_FIELD)
+    if drawings is not None:
+        if not isinstance(drawings, (list, tuple)) or not all(isinstance(item, str) and item.strip() for item in drawings):
+            raise _BadInput(f"{DRAWING_IDS_FIELD} 必须是图号字符串数组，如 [\"582E3\"] 或 [\"10/33\"]。")
+        args.drawings = tuple(dict.fromkeys(item.strip() for item in drawings))
     args.mark = text("mark")
     if args.mark is not None:
         args.mark_key = mark_key(args.mark) or "".join(args.mark.split()).upper()
@@ -3533,6 +3608,7 @@ class _Run:
     lookup: Callable[[str], Mapping[str, Any] | None] | None = None
     cross_values: dict[str, dict[str, Any]] = field(default_factory=dict)
     cross_gaps: dict[str, dict[str, Any]] = field(default_factory=dict)
+    scope: frozenset[str] | None = None  # every drawing the call names; None: the whole set
 
     def ref(self, key: str | None) -> str | None:
         found = self.written.refs.get(key) if key else None
@@ -3564,8 +3640,8 @@ def _numbers(run: _Run, drawings: Iterable[str]) -> list[str]:
     return [run.number(drawing) or drawing for drawing in drawings]
 
 
-def _scope_text(run: _Run, everything: str) -> str:
-    return run.number(run.drawing) if run.drawing else everything
+def _scope_text(run: _Run, everything: str, *, at: str = "") -> str:
+    return run.number(run.drawing) + at if run.drawing else everything
 
 
 def _drawings_block(run: _Run, drawings: Iterable[str]) -> dict[str, Any]:
@@ -3734,7 +3810,7 @@ def _hidden_text(run: _Run, hidden: Sequence[_Fact]) -> str:
         kinds[fact.kind] = kinds.get(fact.kind, 0) + 1
     sheets = sorted({sheet for fact in hidden for sheet in fact.stale}, key=lambda item: run.build.order.get(item, 0))
     return (
-        f"{_scope_text(run, '全项目')}另有 {_kinds_text(kinds)}可能依赖读取失败的 {'、'.join(_numbers(run, sheets))}，"
+        f"{_scope_text(run, '全项目', at=' 上')}另有 {_kinds_text(kinds)}可能依赖读取失败的 {'、'.join(_numbers(run, sheets))}，"
         "Ground 里还没有"
     )
 
@@ -3780,7 +3856,7 @@ def _finish(
             data["counts"]["not_written"] = len(hidden)
         if items:
             run.warn(f"not_written：{_hidden_text(run, hidden)}，本次不写入、不列出，也不计入 total；这些图恢复后再查。")
-            summary = summary.removesuffix("。") + f"；{_scope_text(run, '全项目')}另有 {len(hidden)} 条未写入、未列出（见 warnings）。"
+            summary = summary.removesuffix("。") + f"；{_scope_text(run, '全项目', at=' 上')}另有 {len(hidden)} 条未写入、未列出（见 warnings）。"
     own = [str(item["fact_ref"]) for item in items if item.get("fact_ref")]
     emitted = list(dict.fromkeys([*own, *run.cited]))[:EMITTED_REFS_MAX]
     refs = {"facts": emitted} if emitted else None
@@ -3996,8 +4072,11 @@ def _expand_refs(run: _Run, card_of: Callable[[_Fact, str], dict[str, Any]], nam
 
     args = run.args
     requested = list(args.fact_refs)
-    if args.filtered() or args.requested_limit is not None or args.page != 1:
-        run.warn("给了 fact_refs：drawing_id、mark、elevation_m 等过滤条件和翻页参数已忽略。")
+    if (
+        any(value is not None for value in (args.mark, args.elevation, args.level, args.classification))
+        or args.requested_limit is not None or args.page != 1
+    ):
+        run.warn("给了 fact_refs：mark、elevation_m 等过滤条件和翻页参数已忽略。")
     count = min(FACT_REFS_MAX, args.expand_limit or FACT_REFS_MAX)
     if len(requested) > FACT_REFS_MAX:
         run.warn(
@@ -4047,7 +4126,7 @@ def _expand_refs(run: _Run, card_of: Callable[[_Fact, str], dict[str, Any]], nam
             "没有时请按 missing_refs 里的图号、轴网区格和 bbox 重新查询，取得现在对应的 fact_ref。"
         )
         first = moved[0]
-        hint_args = {"drawing_id": first.get("drawing")}
+        hint_args = {DRAWING_IDS_FIELD: [first.get("drawing")]}
         if run.capability_id == SLAB_EXTRACTOR_ID and first.get("bay"):
             hint_args["result_kind"] = "panels"
         elif first.get("mark"):
@@ -4704,10 +4783,37 @@ def _definition_segment(segment: Mapping[str, Any]) -> str:
     return f"{segment['elevation'] or '（无标高）'}：{'，'.join(parts)}"
 
 
+def _scoped_same_mark(run: _Run, item: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """A same-mark entry as far as the call's drawings reach: the definitions on them and the
+    schedule definitions their columns follow (plans named only among them); None when fewer
+    than two definitions remain."""
+
+    if run.scope is None:
+        return item
+    groups = []
+    for group in item["groups"]:
+        plans = [plan for plan in group.get("plans") or () if plan in run.scope]
+        if group["drawing_id"] in run.scope or plans:
+            groups.append({**group, "plans": plans} if "plans" in group else group)
+    if len(groups) < 2:
+        return None
+    kept = {group["drawing_id"] for group in groups}
+    differs = item.get("differs")
+    if isinstance(differs, Mapping) and "elevations" in differs:
+        rows = [row for row in zip(differs["drawings"], differs["elevations"], differs["sections"]) if row[0] in kept]
+        differs = {"drawings": [row[0] for row in rows], "elevations": [row[1] for row in rows], "sections": [row[2] for row in rows]}
+    return {**item, "groups": groups, "differs": differs}
+
+
+def _same_marks(run: _Run, keys: Iterable[str]) -> list[Mapping[str, Any]]:
+    found = (_scoped_same_mark(run, run.build.same_mark[key]) for key in dict.fromkeys(keys) if key in run.build.same_mark)
+    return [item for item in found if item is not None]
+
+
 def _column_definitions(run: _Run, keys: Iterable[str]) -> list[dict[str, Any]]:
     """``data.same_mark_definitions`` for the page's marks whose sources disagree, with its warning."""
 
-    found = [run.build.same_mark[key] for key in dict.fromkeys(keys) if key in run.build.same_mark]
+    found = _same_marks(run, keys)
     if found and run.args.definitions_brief:
         _same_mark_brief(run, "编号", found)
         return []
@@ -4942,8 +5048,8 @@ def _narrow_undetermined(run: _Run, found: _Selection, block: dict[str, Any]) ->
         ordered = sorted(by_drawing.items(), key=lambda entry: run.build.order.get(entry[0], 0))
         block["by_drawing"] = {run.number(drawing): count for drawing, count in ordered}
         top, count = max(ordered, key=lambda entry: entry[1])
-        run.hint(run.capability_id, f"只看 {run.number(top)} 上无法按标高判断的 {count} 条", {**query, "drawing_id": run.number(top)})
-        how = "按 by_drawing 加 drawing_id 缩小范围再查"
+        run.hint(run.capability_id, f"只看 {run.number(top)} 上无法按标高判断的 {count} 条", {**query, DRAWING_IDS_FIELD: [run.number(top)]})
+        how = f"按 by_drawing 把 {DRAWING_IDS_FIELD} 换成其中一张图再查"
     elif not run.args.mark and by_mark:
         ordered = sorted(by_mark.items(), key=lambda entry: (-entry[1], _mark_order(mark_key(entry[0]))))
         block["by_mark"] = dict(ordered[:UNDETERMINED_LISTED])
@@ -5312,15 +5418,15 @@ def _column_empty(
         if drawing in build.schedule_sheets:
             detail += "是柱表图，"
         if plans:
-            run.hint(run.capability_id, f"柱平面图是 {plans}", {"drawing_id": run.number(build.plan_sheets[0])})
+            run.hint(run.capability_id, f"柱平面图是 {plans}", {DRAWING_IDS_FIELD: [run.number(build.plan_sheets[0])]})
         if drawing in build.schedule_sheets:
-            run.hint(run.capability_id, "该图的柱表行", {"drawing_id": run.number(drawing), "result_kind": "schedule_rows"})
+            run.hint(run.capability_id, "该图的柱表行", {DRAWING_IDS_FIELD: [run.number(drawing)], "result_kind": "schedule_rows"})
         return _finish(run, f"{scope} 上没有带柱号的柱实例。", data, [], total=0, more=False,
                        reason="no_column_marks_on_sheet",
                        recovery=f"{scope} {detail}没有可读的柱号；柱实例请查柱平面图 {plans or '（本项目没有）'}。")
     if drawing and kind == "schedule_rows" and drawing not in build.schedule_sheets:
         if schedules:
-            run.hint(run.capability_id, f"柱表图是 {schedules}", {"drawing_id": run.number(build.schedule_sheets[0]), "result_kind": "schedule_rows"})
+            run.hint(run.capability_id, f"柱表图是 {schedules}", {DRAWING_IDS_FIELD: [run.number(build.schedule_sheets[0])], "result_kind": "schedule_rows"})
         inline = any(fact.value["inline_annotation"] for fact in build.instances if fact.drawing_id == drawing)
         note = "该图的截面和配筋是平面原位标注，见 instances 的 inline 字段；" if inline else ""
         if "wall_column_schedule" in build.view_types.get(drawing, ()):
@@ -5598,7 +5704,7 @@ def _slab_definitions(run: _Run, keys: Iterable[str]) -> list[dict[str, Any]]:
     """``data.same_mark_definitions`` for the page's marked slabs read with different values on
     unlinked drawings, with its warning (the card keeps its own drawing's values)."""
 
-    found = [run.build.same_mark[key] for key in dict.fromkeys(keys) if key in run.build.same_mark]
+    found = _same_marks(run, keys)
     if found and run.args.definitions_brief:
         _same_mark_brief(run, "板号", found)
         return []
@@ -5868,11 +5974,15 @@ def _respond_slabs(run: _Run, overlay: AssistOverlayReader | None) -> dict[str, 
         if read.status == "not_run" and not read.failed and not running:
             number = run.number(fact.drawing_id)
             run.hint(ASSIST_TOOL, f"{number} 有板说明未能解析，可让辅助解析条款后再查本工具",
-                     {"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": number})
+                     {"task": SLAB_NOTE_CLAUSE_TASK, DRAWING_IDS_FIELD: [number]})
             break
+    def on_this_sheet(conflict: Mapping[str, Any]) -> bool:
+        subject = build.by_key.get(conflict["subject_key"])
+        return not drawing or drawing in conflict["drawings"] or (subject is not None and _on_sheet(subject, drawing))
+
     scoped = [
         conflict for conflict in build.conflicts
-        if (not drawing or drawing in conflict["drawings"] or _on_sheet(build.by_key[conflict["subject_key"]], drawing))
+        if on_this_sheet(conflict)
         and (kind != "instances" or not args.mark_key or mark_key(conflict.get("mark") or "") == args.mark_key)
     ]
     on_page = {fact.key for fact, _ in chunk}
@@ -5953,10 +6063,10 @@ def _slab_empty(
         return unsure
     fields = [fact for fact in build.fields if not drawing or fact.drawing_id == drawing]
     marked = [fact for fact in build.instances if not drawing or _on_sheet(fact, drawing)]
-    target = {"drawing_id": run.number(drawing)} if drawing else {}
+    target = {DRAWING_IDS_FIELD: [run.number(drawing)]} if drawing else {}
     if not fields and not marked:
         if drawing and build.slab_sheets:
-            run.hint(run.capability_id, f"板平面图和带编号板的基础图是 {sheets}", {"drawing_id": run.number(build.slab_sheets[0])})
+            run.hint(run.capability_id, f"板平面图和带编号板的基础图是 {sheets}", {DRAWING_IDS_FIELD: [run.number(build.slab_sheets[0])]})
         return _finish(run, f"{scope} 上没有板的说明，也没有板号。", data, [], total=0, more=False,
                        reason="no_slab_definition_on_sheet", recovery=f"板请查 {sheets or '（本项目没有板图）'}。")
     if kind in ("fields", "panels") and not fields:
@@ -6015,14 +6125,34 @@ def _bad_input(tool: _Tool, error: _BadInput) -> dict[str, Any]:
 
 def _unknown_drawing(tool: _Tool, build: Any, token: str) -> dict[str, Any]:
     available = [build.drawings.get(drawing, {}).get("number") or drawing for drawing in tool.sheets(build)]
-    example = f"（如 {available[0]}）" if available else ""
-    return wrap_error(
-        tool.capability_id, "invalid_args",
-        f"不认识图号「{token}」。读到{tool.noun}的图号：{'、'.join(available) or '（无）'}"
-        f"（项目共 {len(build.drawings)} 张图，其余图号也可以查，只是没有{tool.noun}）。",
-        details={"reason": "invalid_input", "available_drawings": available, "project_drawings": len(build.drawings)},
-        recovery_hint=f"drawing_id 用图号{example}或内部 id。",
-    )
+    catalog = catalog_with({}, (
+        (drawing, str(info.get("number") or ""), str(info.get("title") or "")) for drawing, info in build.drawings.items()
+    ))
+    try:
+        resolve_drawing_scope([token], catalog)
+    except DrawingScopeError as error:
+        envelope = scope_error(tool.capability_id, error)
+    else:  # the catalog knows the token but the reading has no such sheet
+        envelope = wrap_error(tool.capability_id, "invalid_args", f"不认识图号「{token}」。", details={"reason": "unknown_drawing"})
+    envelope["error"]["message"] += f"读到{tool.noun}的图：{'、'.join(available) or '（无）'}。"
+    envelope["error"]["details"]["drawings_with_members"] = available
+    return envelope
+
+
+def _scope_missing(tool: _Tool) -> dict[str, Any]:
+    try:
+        resolve_drawing_scope(None, {})
+    except DrawingScopeError as error:
+        return scope_error(tool.capability_id, error)
+    raise AssertionError("an empty drawing_ids always fails")
+
+
+def _too_many(tool: _Tool, count: int) -> dict[str, Any]:
+    try:
+        resolve_drawing_scope([f"#{index}" for index in range(count)], {})
+    except DrawingScopeError as error:
+        return scope_error(tool.capability_id, error)
+    raise AssertionError(f"more than {DRAWING_IDS_MAX} drawing_ids always fail")
 
 
 def _resolve_drawing(token: str, port: Any, drawings: Mapping[str, Mapping[str, Any]]) -> str | None:
@@ -6071,33 +6201,158 @@ def _render(
     port: Any = None,
     lookup: Callable[[str], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
-    """One page of a reading already written to Ground (the executor's second half)."""
+    """One page of a reading already written to Ground (the executor's second half); several
+    drawings give one page per drawing, grouped (``_grouped``)."""
 
     try:
         args = _parse_args(arguments, tool.schema, tool.result_kinds)
     except _BadInput as error:
         return _bad_input(tool, error)
     view = _with_ground(build, written)
-    drawing = None
-    if args.drawing is not None:
-        drawing = _resolve_drawing(args.drawing, port, view.drawings)
+    drawings: list[str] = []
+    for token in args.drawings:
+        drawing = _resolve_drawing(token, port, view.drawings)
         if drawing is None:
-            return _unknown_drawing(tool, view, args.drawing)
+            return _unknown_drawing(tool, view, token)
+        if drawing not in drawings:
+            drawings.append(drawing)
+    for ref in args.fact_refs:
+        fact = view.by_key.get(_ref_key(ref))
+        drawings.extend(sorted(_member_sheets(fact) - set(drawings)) if fact is not None else ())
+    scope = frozenset(drawings) or None
+    if scope is not None:
+        written = written.scoped(view, scope)
+    if len(drawings) <= 1 or args.fact_refs:
+        return _render_one(
+            tool, view, written, args, drawings[0] if len(drawings) == 1 and not args.fact_refs else None,
+            scope=scope, project_ref=project_ref, overlay=overlay, lookup=lookup,
+        )
+    budget = INLINE_BUDGET // len(drawings)
+
+    def page_of(drawing: str) -> dict[str, Any]:
+        number = (view.drawings.get(drawing) or {}).get("number") or drawing
+        return _render_one(
+            tool, view, written, _replace_args(args, drawings=(number,)),
+            drawing, scope=scope, project_ref=project_ref, overlay=overlay, lookup=lookup, budget=budget,
+        )
+
+    return _grouped(tool, view, written, args, list(zip(drawings, in_parallel(page_of, drawings))))
+
+
+def _render_one(
+    tool: _Tool,
+    view: Any,
+    written: _Written,
+    args: _Args,
+    drawing: str | None,
+    *,
+    scope: frozenset[str] | None,
+    project_ref: str,
+    overlay: AssistOverlayReader | None,
+    lookup: Callable[[str], Mapping[str, Any] | None] | None,
+    budget: int | None = None,
+) -> dict[str, Any]:
+    budget = INLINE_BUDGET if budget is None else budget
 
     def respond(current: _Args) -> dict[str, Any]:
         ledger = _AssistLedger(default=_overlay_default(overlay, tool.assist_task))
-        run = _Run(tool.capability_id, view, written, current, project_ref, drawing, ledger, lookup=lookup)
+        run = _Run(tool.capability_id, view, written, current, project_ref, drawing, ledger, lookup=lookup, scope=scope)
         return tool.respond(run, overlay)
 
     envelope = respond(args)
-    if host_rendered_bytes(envelope) <= INLINE_BUDGET or int(envelope["counts"].get("returned") or 0) <= 1:
+    if host_rendered_bytes(envelope) <= budget or int(envelope["counts"].get("returned") or 0) <= 1:
         return envelope
     if "same_mark_definitions" in envelope["data"]:
         args = _replace_args(args, definitions_brief=True)
         envelope = respond(args)
-        if host_rendered_bytes(envelope) <= INLINE_BUDGET:
+        if host_rendered_bytes(envelope) <= budget:
             return envelope
-    return _fit(envelope, args, respond)
+    return _fit(envelope, args, respond, budget)
+
+
+def _grouped(
+    tool: _Tool, view: Any, written: _Written, args: _Args, pages: Sequence[tuple[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """One envelope for several drawings: ``data.groups`` holds each drawing's page in the order
+    the drawings were named (its ``data`` plus status and summary; paging is per drawing, a next
+    page is fetched with that drawing alone), ``data.items`` all cards in group order, the write
+    counts once for the call. A warning every page gives is listed once as it is; one only some
+    pages give names their drawing numbers."""
+
+    groups: list[dict[str, Any]] = []
+    items: list[Any] = []
+    warned: dict[str, list[str]] = {}
+    hints: list[dict[str, Any]] = []
+    facts: list[str] = []
+    total = returned = 0
+    more = False
+    for drawing, envelope in pages:
+        info = view.drawings.get(drawing, {})
+        number = info.get("number") or drawing
+        data = dict(envelope.get("data") or {})
+        data.pop("write", None)
+        data.pop("drawing_id", None)
+        group_items = list(data.pop("items", None) or ())
+        group: dict[str, Any] = {
+            "drawing_id": drawing, "drawing": number, "title": info.get("title"),
+            "status": envelope.get("status"), "summary": envelope.get("summary"),
+            "returned": len(group_items), "page": envelope.get("page"), **data,
+        }
+        if envelope.get("error"):
+            group["error"] = envelope["error"].get("message")
+        groups.append(_slim(group))
+        items.extend(group_items)
+        for text in envelope.get("warnings") or ():
+            if number not in warned.setdefault(text, []):
+                warned[text].append(number)
+        hints.extend(dict(item) for item in envelope.get("next_hints") or () if isinstance(item, Mapping))
+        facts.extend(str(ref) for ref in (envelope.get("refs") or {}).get("facts") or ())
+        counts = envelope.get("counts") or {}
+        total += int(counts.get("total") or 0)
+        returned += int(counts.get("returned") or 0)
+        more = more or envelope.get("status") == "truncated"
+    write = next(
+        (dict(envelope["data"]["write"]) for _drawing, envelope in pages
+         if isinstance(envelope.get("data"), Mapping) and isinstance(envelope["data"].get("write"), Mapping)),
+        written.block(),
+    )
+    warnings = merged_warnings(warned, len(pages))
+
+    def gist(group: Mapping[str, Any]) -> str:
+        first = str(group.get("summary") or "").split("，")[0].split("；")[0].rstrip("。")
+        return first if str(group["drawing"]) in first else f"{group['drawing']} {first}"
+
+    summary = clip_summary(
+        f"{tool.noun} {len(groups)} 张图分组返回（data.groups）：" + "；".join(gist(group) for group in groups)
+        + f"。Ground 新写 {write['written']}、复用 {write['reused']}。"
+    )
+    data = {
+        "result_kind": args.result_kind,
+        DRAWING_IDS_FIELD: [drawing for drawing, _ in pages],
+        "groups": groups,
+        "items": items,
+        "write": write,
+    }
+    shown = [str(item["fact_ref"]) for item in items if isinstance(item, Mapping) and item.get("fact_ref")]
+    refs = {"facts": list(dict.fromkeys([*shown, *facts]))[:EMITTED_REFS_MAX]} if facts else None
+    if any((group.get("assist") or {}).get("status") == "running" for group in groups):
+        hints = [hint for hint in hints if hint.get("tool") != ASSIST_TOOL]
+    hints = hints[:3]
+    if not items:
+        envelope = wrap_empty(tool.capability_id, summary, data, total=total, refs=refs, warnings=warnings, next_hints=hints)
+    elif more:
+        envelope = wrap_truncated(
+            tool.capability_id, summary, data, counts={"total": total, "returned": returned},
+            refs=refs, warnings=warnings, next_hints=hints,
+        )
+    else:
+        envelope = wrap_ok(
+            tool.capability_id, summary, data, counts={"total": total, "returned": returned, "truncated": False},
+            refs=refs, warnings=warnings, next_hints=hints,
+        )
+    if isinstance(envelope.get("data"), dict):
+        envelope["data"].pop("emitted_fact_refs", None)
+    return envelope
 
 
 def _smaller_limits(page: int, limit: int) -> list[int]:
@@ -6109,14 +6364,19 @@ def _smaller_limits(page: int, limit: int) -> list[int]:
     return [size for size in range(limit - 1, 0, -1) if start % size == 0]
 
 
-def _fit(envelope: dict[str, Any], args: _Args, respond: Callable[[_Args], dict[str, Any]]) -> dict[str, Any]:
-    """Re-render a page that exceeds the inline byte budget with fewer items (stated in a warning)."""
+def _fit(
+    envelope: dict[str, Any], args: _Args, respond: Callable[[_Args], dict[str, Any]], budget: int | None = None,
+) -> dict[str, Any]:
+    """Re-render a page that exceeds the inline byte budget (a drawing's share of it when a call
+    names several) with fewer items (stated in a warning)."""
+
+    budget = INLINE_BUDGET if budget is None else budget
 
     if args.fact_refs:
         def expanded(count: int) -> dict[str, Any]:
             smaller = respond(_replace_args(args, expand_limit=count))
             smaller["warnings"].append(
-                f"result_size_fit：全部展开会超过 {INLINE_BUDGET} 字节的返回上限，只展开了前 {count} 个 fact_ref；"
+                f"result_size_fit：全部展开会超过 {budget} 字节的返回上限，只展开了前 {count} 个 fact_ref；"
                 "其余见 data.unexpanded_refs，请分批再展开。"
             )
             return smaller
@@ -6126,7 +6386,7 @@ def _fit(envelope: dict[str, Any], args: _Args, respond: Callable[[_Args], dict[
         while low <= high:
             middle = (low + high) // 2
             smaller = expanded(middle)
-            if host_rendered_bytes(smaller) <= INLINE_BUDGET:
+            if host_rendered_bytes(smaller) <= budget:
                 best, low = smaller, middle + 1
             else:
                 high = middle - 1
@@ -6138,10 +6398,10 @@ def _fit(envelope: dict[str, Any], args: _Args, respond: Callable[[_Args], dict[
         page = (args.page - 1) * args.limit // size + 1
         smaller = respond(_replace_args(args, limit=size, page=page, requested_limit=size))
         smaller["warnings"][:0] = [*clamped, (
-            f"result_size_fit：limit {args.limit} 的这一页超过 {INLINE_BUDGET} 字节的返回上限，已改为 limit {size} 的第 {page} 页"
+            f"result_size_fit：limit {args.limit} 的这一页超过 {budget} 字节的返回上限，已改为 limit {size} 的第 {page} 页"
             f"（内容与原页开头相同）；继续翻页请用 limit = {size}、page = {page + 1}。"
         )]
-        if host_rendered_bytes(smaller) <= INLINE_BUDGET or size == 1:
+        if host_rendered_bytes(smaller) <= budget or size == 1:
             return smaller
         envelope = smaller
     return envelope
@@ -6186,10 +6446,18 @@ def _execute(
             details={"reason": "precondition_missing"},
             recovery_hint="在项目会话里调用本工具。",
         )
+    if not args.drawings:
+        return _scope_missing(tool)
+    if len(args.drawings) > DRAWING_IDS_MAX:
+        return _too_many(tool, len(args.drawings))
     build = _built(tool.memo, tool.build, port, project_ref)
     lost = _entities_missing(writer, tool.capability_id, build, port, tool.fact_kinds)
-    if args.drawing is not None and _resolve_drawing(args.drawing, port, {**build.drawings, **lost}) is None:
-        return _unknown_drawing(tool, build, args.drawing)
+    drawings: list[str] = []
+    for token in args.drawings:
+        drawing = _resolve_drawing(token, port, {**build.drawings, **lost})
+        if drawing is None:
+            return _unknown_drawing(tool, build, token)
+        drawings.append(drawing)
     written = _write(writer, context, tool.capability_id, build, tool.fact_kinds, lost)
     return _render(
         tool, build, written, arguments, project_ref=project_ref, overlay=assist_overlay, port=port,

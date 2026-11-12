@@ -8,7 +8,7 @@ import re
 import sqlite3
 import unicodedata
 from io import BytesIO
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +26,17 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DrawingScope,
+    DrawingScopeError,
+    elsewhere_warning,
+    resolve_drawing_scope,
+    scope_error as drawing_scope_error,
+)
 from cdm_ir.capabilities.paging import INLINE_BUDGET, limit_warnings
+from cdm_ir.ground.index.sqlite_index import fact_drawing_key
+from cdm_ir.review.evidence_boxes import drawing_catalog
 from cdm_ir.kernel.contracts import RecordScope, canonical_hash, stable_id
 from cdm_ir.plan.cross_check import (
     FINDING_STATUSES,
@@ -137,9 +147,11 @@ def plan_executors(
     *,
     plan_inbox: PlanInboxPort | None = None,
     image_reads: Any | None = None,
+    compiler_outputs_dir: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """``image_reads``: the stored image transcripts and their switch (``PlanImageReads``),
-    read only; without it plan.read and plan.search show no transcript."""
+    read only; without it plan.read and plan.search show no transcript. ``compiler_outputs_dir``
+    gives the drawing catalog plan.cross_check resolves ``drawing_ids`` against."""
 
     inbox = plan_inbox if plan_inbox is not None else PlanInboxPort()
     return {
@@ -148,7 +160,7 @@ def plan_executors(
         "plan.read": make_plan_read_executor(inbox, image_reads=image_reads),
         "plan.sections": make_plan_sections_executor(index),
         "plan.search": make_plan_search_executor(index, plan_inbox=inbox, image_reads=image_reads),
-        "plan.cross_check": make_plan_cross_check_executor(index),
+        "plan.cross_check": make_plan_cross_check_executor(index, compiler_outputs_dir=compiler_outputs_dir),
         "plan.annotate_review": make_plan_annotation_executor(index, inbox),
     }
 
@@ -1795,13 +1807,18 @@ def _summary_label(label: str) -> str:
     return label if len(label) <= SEARCH_LABEL_LIMIT else label[:SEARCH_LABEL_LIMIT - 1] + "…"
 
 
-def make_plan_cross_check_executor(bound_index: Any | None = None):
+def make_plan_cross_check_executor(bound_index: Any | None = None, *, compiler_outputs_dir: Any | None = None):
     def execute_plan_cross_check(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         index = _resolve_index(context, bound_index)
         if index is None:
             return wrap_error(
                 "plan.cross_check", "precondition_missing", "Ground 索引不存在，请先建立索引。",
             )
+        catalog = drawing_catalog(compiler_outputs_dir)
+        try:
+            drawings = resolve_drawing_scope(parameters.get(DRAWING_IDS_FIELD), catalog)
+        except DrawingScopeError as error:
+            return drawing_scope_error("plan.cross_check", error)
         inbox_entry_id = str(parameters.get("inbox_entry_id") or "").strip()
         member_id = str(parameters.get("member_id") or "").strip()
         raw_types = parameters.get("param_types")
@@ -1879,10 +1896,11 @@ def make_plan_cross_check_executor(bound_index: Any | None = None):
             )
         members = {str(item.get("member_id_norm") or "") for item in plan_params}
         try:
-            drawing = _drawing_records(index, scope, members)
+            drawing, elsewhere = _on_drawings(_drawing_records(index, scope, members), drawings)
         except IncompletePlanIndexError as error:
             return _incomplete_index_error("plan.cross_check", error)
         findings = cross_check_params(plan_params, drawing)
+        outside = elsewhere_warning(elsewhere, catalog, what="这些构件的图纸事实")
         if wanted_types:
             findings = [item for item in findings if item.param_type in wanted_types]
         if wanted_statuses:
@@ -1917,6 +1935,7 @@ def make_plan_cross_check_executor(bound_index: Any | None = None):
         return wrap_ok(
             "plan.cross_check", summary, data,
             counts=empty_counts(total=len(findings), returned=len(cards), truncated=False),
+            warnings=[outside] if outside else None,
             next_hints=[
                 {
                     "tool": "ui.show_plan_check",
@@ -2312,6 +2331,24 @@ def _incomplete_index_error(capability_id: str, error: Exception) -> dict[str, A
         recovery_hint="使用标准 SQLite GroundIndex 或重建 Ground 索引后再查。",
         details={"reason": str(error), "query_limit": PLAN_FACT_QUERY_LIMIT},
     )
+
+
+def _on_drawings(
+    records: Sequence[dict[str, Any]], drawings: DrawingScope,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The records on the named drawings (and those on none), and drawing → how many are on each
+    drawing the call did not name."""
+
+    wanted = drawings.upper()
+    kept: list[dict[str, Any]] = []
+    elsewhere: dict[str, int] = {}
+    for record in records:
+        drawing = fact_drawing_key(record)
+        if drawing and drawing.upper() not in wanted:
+            elsewhere[drawing] = elsewhere.get(drawing, 0) + 1
+        else:
+            kept.append(record)
+    return kept, elsewhere
 
 
 def _drawing_records(index: Any, scope: RecordScope | None, members: set[str]) -> list[dict[str, Any]]:

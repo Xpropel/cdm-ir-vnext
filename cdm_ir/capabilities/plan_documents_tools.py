@@ -17,6 +17,15 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DRAWING_IDS_MAX,
+    DrawingScopeError,
+    drawing_ids_property,
+    elsewhere_warning,
+    resolve_drawing_scope,
+    scope_error as drawing_scope_error,
+)
 from cdm_ir.capabilities.envelope import (
     empty_counts,
     empty_refs,
@@ -55,7 +64,6 @@ from cdm_ir.review.evidence_boxes import (
     drawing_catalog,
     formal_number_label,
     normalize_handle,
-    resolve_drawing_id,
 )
 
 
@@ -80,7 +88,7 @@ PLAN_LOCATE_INPUT = {
     "$schema": JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
-    "required": ["inbox_entry_id"],
+    "required": ["inbox_entry_id", DRAWING_IDS_FIELD],
     "properties": {
         "inbox_entry_id": {
             "type": "string", "minLength": 1, "maxLength": 200,
@@ -94,12 +102,10 @@ PLAN_LOCATE_INPUT = {
             "type": "string", "minLength": 1, "maxLength": LOCATE_QUERY_MAX,
             "description": f"方案原文片段或关键词（编号、数值、术语），≤{LOCATE_QUERY_MAX} 字",
         },
-        "drawing_ids": {
-            "type": "array",
-            "maxItems": 20,
-            "items": {"type": "string", "minLength": 1, "maxLength": 40},
-            "description": "只在这些图纸里找（drawing_id 或正式图号）",
-        },
+        DRAWING_IDS_FIELD: drawing_ids_property(
+            f"只在这几张图里找，必填，1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id，标题栏图号（如 03/12）也认；"
+            "按这段方案说的内容挑图（通用要求看总说明类图，构件看对应平面、配筋或详图），看更多图就分批调用"
+        ),
         "limit": {
             "type": "integer", "minimum": 1,
             "description": f"最多 {LOCATE_LIMIT_MAX} 条，超出按 {LOCATE_LIMIT_MAX} 返回",
@@ -454,12 +460,11 @@ def make_plan_locate_executor(
         full_text = str(plan.pop("full_text", "") or "")
         basis = query or full_text
         catalog = drawing_catalog(compiler_outputs_dir)
-        requested = {
-            str(item).strip(): resolve_drawing_id(catalog, item)
-            for item in parameters.get("drawing_ids") or ()
-            if str(item).strip()
-        }
-        wanted = {resolved or item.upper() for item, resolved in requested.items()}
+        try:
+            drawings = resolve_drawing_scope(parameters.get(DRAWING_IDS_FIELD), catalog)
+        except DrawingScopeError as error:
+            return drawing_scope_error(LOCATE_ID, error)
+        wanted = set(drawings.upper())
         tokens = match_tokens(basis)
         records: list[dict[str, Any]] = []
         if not tokens.empty:
@@ -481,15 +486,16 @@ def make_plan_locate_executor(
         ranked = rank_candidates(records, tokens, catalog=catalog, drawing_ids=wanted)
         candidates = [card for _score, card in ranked[:limit]]
         truncated = len(ranked) > len(candidates)
-        drawn = {_record_drawing(row).upper() for row in records}
-        unknown = [item for item, resolved in requested.items() if resolved is None and item.upper() not in drawn]
-        warnings = [
-            f"drawing_ids 里的 {'、'.join(unknown)} 不是本项目已知的图纸，没有按它筛到候选；"
-            "请用正式图号（如 03/12）或候选卡片的 drawing_id。"
-        ] if unknown else []
+        outside: dict[str, int] = {}
+        for _score, card in rank_candidates(records, tokens, catalog=catalog):
+            drawing = str(card.get("drawing_id") or "")
+            if drawing.upper() not in wanted:
+                outside[drawing] = outside.get(drawing, 0) + 1
+        elsewhere = elsewhere_warning(outside, catalog, what="图纸候选")
+        warnings = [elsewhere] if elsewhere else []
         warnings.extend(limit_warnings(
             requested_limit, LOCATE_LIMIT_MAX, paged=False,
-            more="还有候选未返回，请换更具体的 query 或加 drawing_ids。" if truncated else "",
+            more="还有候选未返回，请换更具体的 query 或少给几张图。" if truncated else "",
         ))
         data = {"inbox_entry_id": entry_id, "plan": plan, "candidates": candidates}
         refs = empty_refs()
@@ -698,11 +704,6 @@ def _candidate_payload(record: Mapping[str, Any]) -> dict[str, Any]:
     value = _value(record)
     nested = value.get("candidate")
     return dict(nested) if isinstance(nested, Mapping) else value
-
-
-def _record_drawing(record: Mapping[str, Any]) -> str:
-    source = _candidate_payload(record).get("source")
-    return _candidate_drawing(record, source if isinstance(source, Mapping) else {})
 
 
 def _candidate_drawing(record: Mapping[str, Any], source: Mapping[str, Any]) -> str:

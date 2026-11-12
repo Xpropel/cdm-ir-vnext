@@ -1,5 +1,5 @@
 # when_to_use
-审查方案“工程概况”（层数、层高、标高、建筑高度、面积、结构与基础形式、用途）时先调本能力，给 inbox_entry_id；概况不在标题含“概况/概述/简介”的章节里时用 section 指定。只读、不调模型，可与其他只读工具同轮并行。
+审查方案“工程概况”（层数、层高、标高、建筑高度、面积、结构与基础形式、用途）时先调本能力，给 inbox_entry_id 和 drawing_ids（必填，每次最多 5 张，写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）：挑结构设计总说明类图和标出楼层标高、建筑高度的图（立面、剖面或楼层平面），只用这几张图核对；所给图之外还有相关内容时，warnings 里一句话说明另有多少条、在哪些图，需要时把那些图传进来再查；层数、层高、标高的依据通常分散在多张图上，只给其中几张时得出的 drawing_conflict 先按 warnings 把列出的图传进来复核再记。概况不在标题含“概况/概述/简介”的章节里时用 section 指定。只读、不调模型，可与其他只读工具同轮并行。
 每条声明一个结论：consistent（图纸写明且一致）不记问题；basis_undeclared（标高链能解释但图纸没写明计数或取值口径，或只对应局部）记 scope_mismatch，理由写“口径未声明”；not_checkable_from_structure（面积、用途等结构图纸没有对应事实）记 scope_mismatch，理由写“结构图无法核对”；conflict（图纸原文写明了不同的值，附原文与 handle）才记 drawing_conflict；needs_review 先读 evidence 与 plan.read 原文再定，仍拿不准记 needs_confirmation。
 closure 是面积算术闭合：分项之和与总面积不符时记 plan_internal。
 记录时把 to_record 每项的 finding 原样放进 review.findings.record 的 findings（标题、类别、严重程度、理由、plan_anchor、evidence 都已按结论填好），可一次记多条。

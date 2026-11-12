@@ -68,8 +68,12 @@ from cdm_ir.vnext.runtime import ProjectRuntime
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_PROJECT = REPO_ROOT / ".runtime" / "desktop-projects" / "official-structure"
+# The real section-detail column schedules (框架柱配筋表1–3).
+REAL_SCHEDULE_DRAWINGS = ("11/33", "12/33", "13/33")
 SKILLS = REPO_ROOT / "cdm_ir" / "skills"
 PROJECT = "project:wpf-test"
+# Scripted extractors read no drawing; the schema still asks for one.
+NAMED = {"drawing_ids": ["01/01"]}
 TOOLS = (COLUMN_EXTRACTOR_ID, SLAB_EXTRACTOR_ID)
 STILL_STUBS = ("extract.beam_extractor", "extract.structure_schedule_row_extractor")
 SCHEDULE_TABLE_ID = "extract.column_schedule_table"
@@ -230,7 +234,7 @@ class BridgeIndexTests(unittest.TestCase):
         return self.runtime.ground_index().get_many([ref])[0] is not None
 
     def test_a_writers_refs_are_indexed_before_they_are_returned(self) -> None:
-        output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {})
+        output = invoke(self.hub, COLUMN_EXTRACTOR_ID, NAMED)
         self.assertEqual(output["status"], "ok", output)
         [ref] = output["refs"]["facts"]
         self.assertTrue(self.indexed(ref))
@@ -241,7 +245,7 @@ class BridgeIndexTests(unittest.TestCase):
 
     def test_a_call_that_wrote_then_failed_is_indexed_too(self) -> None:
         with self.assertLogs("cdm_ir.vnext.desktop_bridge.tool_invoke", level="WARNING"):
-            output = invoke(self.hub, SLAB_EXTRACTOR_ID, {})
+            output = invoke(self.hub, SLAB_EXTRACTOR_ID, NAMED)
         self.assertEqual(output["error"]["code"], "internal", output)
         written = [json.loads(line) for line in self.runtime.layout.ground.read_text(encoding="utf-8").splitlines()]
         ref = f"{written[-1]['stable_key']}@{written[-1]['revision']}"
@@ -251,14 +255,14 @@ class BridgeIndexTests(unittest.TestCase):
     def test_a_failed_index_update_is_said_in_the_result(self) -> None:
         with mock.patch.object(tool_invoke, "update_ground_index", side_effect=OSError("disk full")):
             with self.assertLogs("cdm_ir.vnext.desktop_bridge.tool_invoke", level="ERROR"):
-                output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {})
+                output = invoke(self.hub, COLUMN_EXTRACTOR_ID, NAMED)
         self.assertEqual(output["status"], "ok", output)
         self.assertIn(INDEX_NOT_REFRESHED_WARNING, output["warnings"])
 
     def test_a_call_that_appended_nothing_skips_the_index_update(self) -> None:
-        invoke(self.hub, COLUMN_EXTRACTOR_ID, {})
+        invoke(self.hub, COLUMN_EXTRACTOR_ID, NAMED)
         with mock.patch.object(tool_invoke, "update_ground_index") as update:
-            output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {"limit": 0})
+            output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {**NAMED, "limit": 0})
         self.assertEqual(output["error"]["code"], "invalid_args", output)
         update.assert_not_called()
         self.assertEqual(output["warnings"], [])
@@ -269,7 +273,7 @@ class BridgeIndexTests(unittest.TestCase):
             connection.execute("UPDATE metadata SET value = '0.0.0' WHERE key = 'schema_version'")
         before = database.read_bytes()
         with self.assertLogs("cdm_ir.vnext.desktop_bridge.tool_invoke", level="WARNING"):
-            output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {})
+            output = invoke(self.hub, COLUMN_EXTRACTOR_ID, NAMED)
         self.assertEqual(output["status"], "ok", output)
         self.assertIn(INDEX_REBUILD_REQUIRED_WARNING, output["warnings"])
         self.assertNotIn(INDEX_NOT_REFRESHED_WARNING, output["warnings"])
@@ -277,13 +281,13 @@ class BridgeIndexTests(unittest.TestCase):
 
     def test_refs_missing_from_ground_reach_the_extractor(self) -> None:
         missing = "ground.wpf-test:gone@1"
-        output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {"fact_refs": [" " + missing]})
+        output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {**NAMED, "fact_refs": [" " + missing]})
         self.assertEqual(output["status"], "ok", output)
         self.assertEqual(self.seen, [[missing]])
 
     def test_without_an_index_none_is_built(self) -> None:
         self.runtime.layout.ground_index.unlink()
-        output = invoke(self.hub, COLUMN_EXTRACTOR_ID, {})
+        output = invoke(self.hub, COLUMN_EXTRACTOR_ID, NAMED)
         self.assertEqual(output["status"], "ok", output)
         self.assertFalse(self.runtime.layout.ground_index.exists())
 
@@ -292,6 +296,8 @@ class BridgeIndexTests(unittest.TestCase):
 
 
 ROW_COUNT = 45
+# What extract.column_schedule_table passes on: the drawing the call named.
+SCHEDULE_DRAWING = "12/33"
 
 
 def row_payload(number: int, *, section: str = "700x700") -> dict:
@@ -360,6 +366,7 @@ class ScheduleTableTests(unittest.TestCase):
         return {number: writer.append_fact(**row_payload(number))[0][0] for number in numbers}
 
     def table(self, tool, **parameters) -> dict:
+        parameters = {"drawing_id": SCHEDULE_DRAWING, **parameters}
         executor = make_column_schedule_executor(EmptyCatalogPort(), section_rows=tool)
         context = SimpleNamespace(
             writer=CapabilityGroundWriter(self.store, self.table_spec), scope=RecordScope(project_ref=PROJECT),
@@ -388,7 +395,7 @@ class ScheduleTableTests(unittest.TestCase):
         uncited = [text for text in output["warnings"] if text.startswith("uncited_rows")]
         self.assertEqual(len(uncited), 1)
         self.assertEqual(output["next_hints"][0]["tool"], COLUMN_EXTRACTOR_ID)
-        self.assertEqual(output["next_hints"][0]["args"], {"result_kind": "schedule_rows"})
+        self.assertEqual(output["next_hints"][0]["args"], {"result_kind": "schedule_rows", "drawing_ids": [SCHEDULE_DRAWING]})
         self.assertIn("named_level_unresolved：基础顶面没有数值。", output["warnings"])
         self.assertFalse([text for text in output["warnings"] if text.startswith(("page ", "not_refreshed"))])
 
@@ -403,7 +410,9 @@ class ScheduleTableTests(unittest.TestCase):
         self.assertEqual(len(rows), ROW_COUNT)
         self.assertEqual({row["mark"]: row["fact_ref"] for row in rows if "fact_ref" in row},
                          {f"KZ-{number}": ref for number, ref in cited.items()})
-        self.assertEqual(tool.calls[0], {"result_kind": "schedule_rows", "limit": 40, "page": 1})
+        self.assertEqual(
+            tool.calls[0], {"result_kind": "schedule_rows", "limit": 40, "drawing_ids": [SCHEDULE_DRAWING], "page": 1},
+        )
 
     def test_a_fully_cited_page_names_the_column_extractor_as_producer(self) -> None:
         self.write_rows(self.column_spec, range(ROW_COUNT))
@@ -415,9 +424,15 @@ class ScheduleTableTests(unittest.TestCase):
 
     def test_a_drawing_filter_reaches_the_column_extractor(self) -> None:
         tool = section_rows_tool()
-        output = self.table(tool, drawing_id="12/33")
-        self.assertEqual({call.get("drawing_id") for call in tool.calls}, {"12/33"})
-        self.assertEqual(output["next_hints"][0]["args"], {"result_kind": "schedule_rows", "drawing_id": "12/33"})
+        output = self.table(tool, drawing_id="13/33")
+        self.assertEqual({tuple(call["drawing_ids"]) for call in tool.calls}, {("13/33",)})
+        self.assertEqual(output["next_hints"][0]["args"], {"result_kind": "schedule_rows", "drawing_ids": ["13/33"]})
+
+    def test_without_a_drawing_the_column_extractor_is_not_asked(self) -> None:
+        tool = section_rows_tool()
+        output = self.table(tool, drawing_id="")
+        self.assertEqual(tool.calls, [])
+        self.assertNotEqual((output.get("data") or {}).get("source"), SECTION_DETAIL_SOURCE)
 
     def test_when_the_column_extractor_reads_nothing_the_row_style_answer_stands(self) -> None:
         output = self.table(section_rows_tool(status="error"))
@@ -482,11 +497,13 @@ class RealProjectBridgeTests(unittest.TestCase):
             return sum(1 for _ in handle)
 
     def schedule_rows(self) -> list[dict]:
-        rows, page = [], 1
-        while page:
-            output = self.call(SCHEDULE_TABLE_ID, {"page": page})
-            rows.extend(output["data"]["items"])
-            page = (output.get("page") or {}).get("next")
+        rows = []
+        for drawing in REAL_SCHEDULE_DRAWINGS:
+            page = 1
+            while page:
+                output = self.call(SCHEDULE_TABLE_ID, {"drawing_ids": [drawing], "page": page})
+                rows.extend(output["data"]["items"])
+                page = (output.get("page") or {}).get("next")
         return rows
 
     def plan_quote(self) -> tuple[str, str]:
@@ -503,12 +520,12 @@ class RealProjectBridgeTests(unittest.TestCase):
 
     def test_the_chain_from_extraction_to_evidence_boxes(self) -> None:
         lines = self.ground_lines()
-        first = self.call(SCHEDULE_TABLE_ID, {})
-        self.assertEqual(first["data"]["source"], SECTION_DETAIL_SOURCE)
-        self.assertEqual(first["counts"]["total"], 211)
+        firsts = [self.call(SCHEDULE_TABLE_ID, {"drawing_ids": [drawing]}) for drawing in REAL_SCHEDULE_DRAWINGS]
+        self.assertEqual({first["data"]["source"] for first in firsts}, {SECTION_DETAIL_SOURCE})
+        self.assertEqual(sum(first["counts"]["total"] for first in firsts), 211)
         self.assertEqual(self.ground_lines(), lines)
 
-        rows = self.call(COLUMN_EXTRACTOR_ID, {"result_kind": "schedule_rows", "mark": "KZ-1"})
+        rows = self.call(COLUMN_EXTRACTOR_ID, {"result_kind": "schedule_rows", "mark": "KZ-1", "drawing_ids": ["12/33"]})
         write = rows["data"]["write"]
         self.assertGreater(write["written"] + write["reused"], 0)
         # A runtime whose Ground the extractors already wrote is copied with those facts and reuses them.
@@ -518,16 +535,19 @@ class RealProjectBridgeTests(unittest.TestCase):
             self.assertEqual(self.ground_lines(), lines)
         row = next(item for item in rows["data"]["items"] if item.get("fact_ref"))
         column = next(
-            item for item in self.call(COLUMN_EXTRACTOR_ID, {"mark": "KZ-1", "limit": 5})["data"]["items"]
+            item for item in self.call(COLUMN_EXTRACTOR_ID, {"mark": "KZ-1", "limit": 5, "drawing_ids": ["08/33"]})["data"]["items"]
             if item.get("fact_ref")
         )
-        panel = self.call(SLAB_EXTRACTOR_ID, {"result_kind": "panels", "drawing_id": "19/33", "limit": 1})["data"]["items"][0]
-        [raft] = self.call(SLAB_EXTRACTOR_ID, {"result_kind": "instances", "mark": "BPB01"})["data"]["items"]
+        panel = self.call(SLAB_EXTRACTOR_ID, {"result_kind": "panels", "drawing_ids": ["19/33"], "limit": 1})["data"]["items"][0]
+        [raft] = self.call(SLAB_EXTRACTOR_ID, {"result_kind": "instances", "mark": "BPB01", "drawing_ids": ["05/33"]})["data"]["items"]
         refs = [column["fact_ref"], row["fact_ref"], panel["fact_ref"], raft["fact_ref"]]
 
         self.assertEqual(self.call("ground.query", {"fact_refs": refs})["status"], "ok")
         self.assertEqual(
-            sorted(item["fact_ref"] for item in self.call(SLAB_EXTRACTOR_ID, {"fact_refs": refs[2:]})["data"]["items"]),
+            sorted(
+                item["fact_ref"]
+                for item in self.call(SLAB_EXTRACTOR_ID, {"fact_refs": refs[2:], "drawing_ids": ["19/33"]})["data"]["items"]
+            ),
             sorted(refs[2:]),
         )
 

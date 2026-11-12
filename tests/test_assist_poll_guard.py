@@ -49,7 +49,7 @@ PROJECT = "project:int0-guard"
 DRAWING = "84201"
 OTHER = "84202"
 TASK = "drawing.note_value"
-ARGS = {"task": TASK}
+ARGS = {"task": TASK, "drawing_ids": [DRAWING]}
 CANDIDATE = f"ground.drawing-candidate:{1:032x}@1"
 
 
@@ -189,7 +189,7 @@ class BridgeGuardTests(unittest.TestCase):
             audit_path=root / "assist" / "calls.jsonl",
             jobs_path=root / "assist" / "jobs.jsonl",
             project_settings_path=settings,
-            entities=Sheets({DRAWING: [("1B1", "说明1：抗渗等级P8")]}),
+            entities=Sheets({DRAWING: [("1B1", "说明1：抗渗等级P8")], OTHER: [("2B1", "说明1：抗渗等级P6")]}),
             environ={"CDM_IR_ASSIST": "1"},
             provider=self.provider,
             registry=note_registry(),
@@ -237,7 +237,7 @@ class BridgeGuardTests(unittest.TestCase):
         codes = []
         for drawing in (DRAWING, DRAWING, OTHER, OTHER, OTHER):
             self.canvas.drawing = drawing
-            codes.append((self.call().get("error") or {}).get("code"))
+            codes.append((self.call({**ARGS, "drawing_ids": [drawing]}).get("error") or {}).get("code"))
         self.assertEqual(codes, [None, None, None, None, REPEATED_IDENTICAL_CALL_CODE])
 
 

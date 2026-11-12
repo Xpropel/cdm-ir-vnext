@@ -37,11 +37,11 @@ from cdm_ir.capabilities.assist_background import (
     _JobStop,
     _ProjectCharges,
 )
+from cdm_ir.capabilities import assist_tools
 from cdm_ir.capabilities.assist_tools import (
     ASSIST_RESOLVE_ID,
     ASSIST_RESOLVE_TIMEOUT_S,
     MAX_FACT_REFS,
-    MAX_MODEL_CALLS,
     POLL_MAX_S,
     POLL_MIN_S,
     RESPONSE_BUDGET,
@@ -446,10 +446,19 @@ class Harness:
         self.settings_path.write_text(json.dumps(settings), encoding="utf-8")
 
     def call(self, parameters: dict, *, session: str = "desktop:s1") -> dict:
+        """``parameters`` through the runtime; a drawing task naming no drawings names every
+        sheet (what such a call ran on before ``drawing_ids`` was required)."""
+
         refs = parameters.get("fact_refs")
         return call_through_runtime(
-            self.catalog, parameters, allowed=tuple(refs) if isinstance(refs, list) else (), session=session,
+            self.catalog, self.scoped(parameters), allowed=tuple(refs) if isinstance(refs, list) else (), session=session,
         )
+
+    def scoped(self, parameters: dict) -> dict:
+        entry = self.registry.find(str(parameters.get("task") or ""))
+        if entry is None or entry.scope != "drawing" or {"drawing_ids", "fact_refs"} & set(parameters) or not self.sheets:
+            return parameters
+        return {**parameters, "drawing_ids": list(self.sheets.drawing_ids())}
 
     def stream(self) -> list[dict]:
         if not self.proposals_path.is_file():
@@ -701,40 +710,47 @@ class ResolveFactsTests(unittest.TestCase):
 
 
 class ScopedRunTests(unittest.TestCase):
-    def test_without_drawing_id_at_most_eight_requests_of_new_jobs_then_the_rest_is_named(self) -> None:
+    def test_at_most_max_model_calls_requests_of_new_jobs_then_the_rest_is_named(self) -> None:
         harness = Harness(self, sheets=sheets_of(10))
-        first = harness.call({"task": "drawing.note_value"})
-        self.assertEqual(len(harness.provider.calls), MAX_MODEL_CALLS)
-        self.assertEqual(first["data"]["assist"]["model_calls"], MAX_MODEL_CALLS)
-        self.assertEqual(first["data"]["assist"]["poll_after_s"], 0)
-        pending = first["data"]["pending"]
-        self.assertEqual(pending["count"], 2)
-        self.assertEqual(pending["reason"], "max_calls")
-        self.assertEqual(pending["drawing_ids"], ["84208", "84209"])
-        self.assertEqual(first["next_hints"], [{
-            "tool": ASSIST_RESOLVE_ID,
-            "why": "还有 2 张图待处理，再调一次继续（已答过的直接读取，不再请求模型）",
-            "args": {"task": "drawing.note_value"},
-        }])
-        self.assertIn("还有 2 张图待处理", first["summary"])
-        self.assertEqual(len(first["data"]["proposals"]), 8)
-        self.assertEqual({row["drawing_id"] for row in first["data"]["proposals"]}, {f"{84200 + n}" for n in range(8)})
+        named = [f"{84200 + n}" for n in range(5)]
+        with mock.patch.object(assist_tools, "MAX_MODEL_CALLS", 3):
+            first = harness.call({"task": "drawing.note_value", "drawing_ids": named})
+            self.assertEqual(len(harness.provider.calls), 3)
+            self.assertEqual(first["data"]["assist"]["model_calls"], 3)
+            self.assertEqual(first["data"]["assist"]["poll_after_s"], 0)
+            pending = first["data"]["pending"]
+            self.assertEqual(pending["count"], 2)
+            self.assertEqual(pending["reason"], "max_calls")
+            self.assertEqual(pending["drawing_ids"], ["84203", "84204"])
+            self.assertEqual(first["next_hints"], [{
+                "tool": ASSIST_RESOLVE_ID,
+                "why": "还有 2 张图待处理，再调一次继续（已答过的直接读取，不再请求模型）",
+                "args": {"task": "drawing.note_value", "drawing_ids": named},
+            }])
+            self.assertIn("还有 2 张图待处理", first["summary"])
+            self.assertEqual({row["drawing_id"] for row in first["data"]["proposals"]}, set(named[:3]))
 
-        second = harness.call({"task": "drawing.note_value"})
-        self.assertEqual(len(harness.provider.calls), 10)
+            second = harness.call({"task": "drawing.note_value", "drawing_ids": named})
+        self.assertEqual(len(harness.provider.calls), 5)
         self.assertNotIn("pending", second["data"])
         self.assertNotIn("poll_after_s", second["data"]["assist"])
         self.assertEqual(second["next_hints"], [])
         rows = second["data"]["proposals"]
-        self.assertEqual(len(rows), 10)
-        self.assertEqual({row["drawing_id"] for row in rows if not row.get("unchanged")}, {"84208", "84209"})
+        self.assertEqual(len(rows), 5)
+        self.assertEqual({row["drawing_id"] for row in rows if not row.get("unchanged")}, {"84203", "84204"})
+        # the drawings not named are not asked
+        self.assertEqual({row["drawing_id"] for row in rows}, set(named))
 
-        third = harness.call({"task": "drawing.note_value"})
-        self.assertEqual(len(harness.provider.calls), 10)
+        third = harness.call({"task": "drawing.note_value", "drawing_ids": named})
+        self.assertEqual(len(harness.provider.calls), 5)
         self.assertEqual(third["status"], "ok")
         self.assertTrue(all(row["unchanged"] for row in third["data"]["proposals"]))
         self.assertEqual(third["data"]["assist"]["model_calls"], 0)
-        self.assertEqual(len(harness.stream()), 10)
+        self.assertEqual(len(harness.stream()), 5)
+        others = [f"{84200 + n}" for n in range(5, 10)]
+        rest = harness.call({"task": "drawing.note_value", "drawing_ids": others})
+        self.assertEqual(len(harness.provider.calls), 10)
+        self.assertEqual({row["drawing_id"] for row in rest["data"]["proposals"]}, set(others))
 
     def test_a_drawing_that_needs_more_requests_than_are_left_waits(self) -> None:
         task = sheet_task(max_cases_per_call=1)
@@ -755,18 +771,18 @@ class ScopedRunTests(unittest.TestCase):
         sheets.numbers = {"84201": "06/33"}
         harness = Harness(self, sheets=sheets)
         harness.call({"task": "drawing.note_value"})
-        output = harness.call({"task": "drawing.note_value", "drawing_id": "06/33"})
+        output = harness.call({"task": "drawing.note_value", "drawing_ids": ["06/33"]})
         self.assertEqual(len(harness.provider.calls), 3)
         self.assertEqual([row["drawing_id"] for row in output["data"]["proposals"]], ["84201"])
         self.assertTrue(output["data"]["proposals"][0]["unchanged"])
         self.assertEqual(output["data"]["assist"]["reason"], "answered_before")
         self.assertEqual(len(harness.stream()), 3)
         sheets.sheets["84201"] = [("1B1", "说明1：抗渗等级P8（修订）")]
-        changed = harness.call({"task": "drawing.note_value", "drawing_id": "06/33"})
+        changed = harness.call({"task": "drawing.note_value", "drawing_ids": ["06/33"]})
         self.assertEqual(len(harness.provider.calls), 4)
         self.assertNotIn("unchanged", changed["data"]["proposals"][0])
 
-        missing = harness.call({"task": "drawing.note_value", "drawing_id": "99/99"})
+        missing = harness.call({"task": "drawing.note_value", "drawing_ids": ["99/99"]})
         self.assertEqual(missing["status"], "error")
         self.assertEqual(missing["error"]["code"], "not_found")
 
@@ -779,7 +795,7 @@ class ScopedRunTests(unittest.TestCase):
                 self.assertEqual(output["error"]["code"], "invalid_args")
                 self.assertIn("drawing.note_value", output["error"]["recovery_hint"])
                 self.assertIn("structure.test_clause", output["error"]["recovery_hint"])
-        project = harness.call({"task": "structure.test_clause", "drawing_id": "84200"})
+        project = harness.call({"task": "structure.test_clause", "drawing_ids": ["84200"]})
         self.assertEqual(project["error"]["code"], "invalid_args")
         self.assertEqual(harness.provider.calls, [])
 
@@ -805,7 +821,7 @@ class ScopedRunTests(unittest.TestCase):
 
     def test_no_sheets_means_no_drawing_run(self) -> None:
         harness = Harness(self, sheets=None)
-        output = harness.call({"task": "drawing.note_value"})
+        output = harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]})
         self.assertEqual(output["status"], "empty")
         self.assertEqual(output["data"]["runs"][0]["reason"], "no_drawings")
         self.assertIn("没有可读的图纸数据", output["data"]["recovery_hint"])
@@ -848,10 +864,10 @@ class AgentTextTests(unittest.TestCase):
 
     def test_a_refused_call_names_the_task_in_words(self) -> None:
         harness = Harness(self, registry=task_registry())
-        output = harness.call({"task": "structure.test_clause", "drawing_id": "84200"})
+        output = harness.call({"task": "structure.test_clause", "drawing_ids": ["84200"]})
         self.assertEqual(output["error"]["code"], "invalid_args")
-        self.assertEqual(output["summary"], "模型辅助判读失败：说明数值按项目运行，不接受 drawing_id")
-        self.assertEqual(output["error"]["recovery_hint"], "去掉 drawing_id，task 不变。")
+        self.assertEqual(output["summary"], "模型辅助判读失败：说明数值按项目运行，不接受 drawing_ids")
+        self.assertEqual(output["error"]["recovery_hint"], "去掉 drawing_ids，task 不变。")
 
 
 class SwitchTests(unittest.TestCase):
@@ -972,7 +988,7 @@ class BudgetTests(unittest.TestCase):
 
         provider = ScriptedProvider(answer_with(), on_call=slow)
         registry = task_registry(sheet=sheet_task(thinking="off"))
-        harness = Harness(self, sheets=sheets_of(6), provider=provider, clock=clock, registry=registry, background=False)
+        harness = Harness(self, sheets=sheets_of(5), provider=provider, clock=clock, registry=registry, background=False)
         start = clock.now
         output = harness.call({"task": "drawing.note_value"})
         # A 45 s window: requests at +0, +15 and +30 s, none at +45 s (a 60 s window would
@@ -982,18 +998,18 @@ class BudgetTests(unittest.TestCase):
             self.assertLessEqual(request.timeout_s, 45.0 - elapsed)
         self.assertEqual([run["drawing_id"] for run in output["data"]["runs"]], ["84200", "84201", "84202"])
         self.assertEqual(output["data"]["pending"]["reason"], "deadline")
-        self.assertEqual(output["data"]["pending"]["count"], 3)
+        self.assertEqual(output["data"]["pending"]["count"], 2)
         # left at the deadline is continued like max_calls: the hint and poll_after_s agree
         self.assertEqual(output["data"]["assist"]["poll_after_s"], 0)
         [hint] = output["next_hints"]
-        self.assertEqual(hint["args"], {"task": "drawing.note_value"})
+        self.assertEqual(hint["args"], {"task": "drawing.note_value", "drawing_ids": [f"{84200 + n}" for n in range(5)]})
         self.assertIn("再调一次继续", hint["why"])
 
 
 class SizeTests(unittest.TestCase):
     def test_answer_stays_inside_the_inline_budget_and_says_what_was_cut(self) -> None:
         text = "抗渗等级P8；" + "说明" * 150
-        harness = Harness(self, sheets=sheets_of(8, lines=10, text=text))
+        harness = Harness(self, sheets=sheets_of(5, lines=16, text=text))
         output = harness.call({"task": "drawing.note_value"})
         self.assertEqual(output["status"], "truncated")
         self.assertLessEqual(host_rendered_bytes(output), RESPONSE_BUDGET)
@@ -1023,8 +1039,8 @@ class ArgumentTests(unittest.TestCase):
         ref = candidate(1)["record_id"]
         for parameters in (
             {"fact_refs": [ref], "task": "drawing.note_value"},
-            {"fact_refs": [ref], "drawing_id": "84194"},
-            {"drawing_id": "84194"},
+            {"fact_refs": [ref], "drawing_ids": ["84194"]},
+            {"drawing_ids": ["84194"]},
         ):
             with self.subTest(parameters=parameters):
                 output = harness.call(parameters)
@@ -1351,14 +1367,14 @@ class BackgroundTests(unittest.TestCase):
         running = [row for row in output["data"]["runs"] if row["status"] == "running"]
         self.assertEqual([row["drawing_id"] for row in running], ["84201"])
         self.assertTrue(any(warning.startswith("模型判读正在后台进行（") for warning in output["warnings"]))
-        self.assertEqual(output["next_hints"][0]["args"], {"task": "drawing.note_value"})
+        self.assertEqual(output["next_hints"][0]["args"], {"task": "drawing.note_value", "drawing_ids": ["84200", "84201", "84202"]})
         self.assertEqual(len(harness.provider.calls), 3)
 
     def test_one_job_per_unit_across_calls_sessions_and_services(self) -> None:
         sheets = sheets_of(1)
         harness, hold = held(self, sheets=sheets)
         first = harness.call({"task": "drawing.note_value"})
-        explicit = harness.call({"task": "drawing.note_value", "drawing_id": "84200"}, session="desktop:s2")
+        explicit = harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]}, session="desktop:s2")
         twin = AssistServices(
             project_ref=PROJECT, proposals_path=harness.proposals_path, jobs_path=harness.jobs_path,
             project_settings_path=harness.settings_path, entities=sheets, index=harness.index,
@@ -1368,7 +1384,7 @@ class BackgroundTests(unittest.TestCase):
         catalog = CapabilityRegistry()
         spec = assist_resolve_spec()
         catalog.register(spec, executors(twin)[spec.capability_id])
-        from_twin = call_through_runtime(catalog, {"task": "drawing.note_value"})
+        from_twin = call_through_runtime(catalog, {"task": "drawing.note_value", "drawing_ids": ["84200"]})
         self.assertIs(twin.jobs, harness.services.jobs)
         job_ids = {job_of(output)["job_id"] for output in (first, explicit, from_twin)}
         self.assertEqual(len(job_ids), 1)
@@ -1390,7 +1406,7 @@ class BackgroundTests(unittest.TestCase):
         registry.register(task, scope="drawing", builder=late_build)
         harness, hold = held(self, sheets=sheets_of(1), registry=registry, clock=clock, wait_cap_s=None)
         started = time.monotonic()
-        output = harness.call({"task": "drawing.note_value", "drawing_id": "84200"})
+        output = harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]})
         elapsed = time.monotonic() - started
         self.assertEqual(output["data"]["assist"]["status"], "running")
         self.assertGreaterEqual(elapsed, 0.15)
@@ -1491,18 +1507,19 @@ class BackgroundTests(unittest.TestCase):
         )
 
     def test_poll_after_s_is_present_exactly_when_the_same_call_should_be_made_again(self) -> None:
-        harness, hold = held(self, sheets=sheets_of(10))
-        running = harness.call({"task": "drawing.note_value"})
-        self.assertGreaterEqual(running["data"]["assist"]["poll_after_s"], POLL_MIN_S)
-        self.assertEqual(running["data"]["pending"]["reason"], "max_calls")
-        hold.release.set()
-        self.assertTrue(until(lambda: len(harness.stream()) == MAX_MODEL_CALLS))
-        harness.services.wait_cap_s = 5.0
-        finished = harness.call({"task": "drawing.note_value"})
-        self.assertEqual(len(harness.stream()), 10)
+        harness, hold = held(self, sheets=sheets_of(5))
+        with mock.patch.object(assist_tools, "MAX_MODEL_CALLS", 3):
+            running = harness.call({"task": "drawing.note_value"})
+            self.assertGreaterEqual(running["data"]["assist"]["poll_after_s"], POLL_MIN_S)
+            self.assertEqual(running["data"]["pending"]["reason"], "max_calls")
+            hold.release.set()
+            self.assertTrue(until(lambda: len(harness.stream()) == 3))
+            harness.services.wait_cap_s = 5.0
+            finished = harness.call({"task": "drawing.note_value"})
+        self.assertEqual(len(harness.stream()), 5)
         self.assertEqual(finished["data"]["assist"]["status"], "completed")
         self.assertNotIn("poll_after_s", finished["data"]["assist"])
-        missing = harness.call({"task": "drawing.note_value", "drawing_id": "99999"})
+        missing = harness.call({"task": "drawing.note_value", "drawing_ids": ["99999"]})
         self.assertEqual(missing["status"], "error")
         self.assertNotIn("assist", missing.get("data") or {})
 
@@ -1539,7 +1556,7 @@ class UnitLifecycleTests(unittest.TestCase):
             self, sheets=sheets, registry=sheet_registry(max_cases_per_call=1), provider=ScriptedProvider(answer_verbatim),
             cache=True, wait_cap_s=5.0,
         )
-        arguments = {"task": "drawing.note_value", "drawing_id": "84200"}
+        arguments = {"task": "drawing.note_value", "drawing_ids": ["84200"]}
         with mock.patch("cdm_ir.capabilities.assist_background.SWITCH_CHECK_S", 0.0):
             first = harness.call(arguments)
             sheets.sheets["84200"].append(("3B0", "说明3：抗渗等级P12"))
@@ -1560,7 +1577,7 @@ class UnitLifecycleTests(unittest.TestCase):
             self, sheets=sheets, registry=sheet_registry(max_cases_per_call=1), provider=ScriptedProvider(answer_or_abstain),
             cache=True, wait_cap_s=5.0,
         )
-        arguments = {"task": "drawing.note_value", "drawing_id": "84200"}
+        arguments = {"task": "drawing.note_value", "drawing_ids": ["84200"]}
         first = harness.call(arguments)
         self.assertEqual([row["answer"]["value_text"] for row in first["data"]["proposals"]], ["P8"])
         sheets.sheets["84200"][0] = ("1B0", "说明1：抗渗等级P10")
@@ -1576,7 +1593,7 @@ class UnitLifecycleTests(unittest.TestCase):
             self, sheets=sheets, registry=sheet_registry(max_cases_per_call=1), provider=ScriptedProvider(answer_or_abstain),
             wait_cap_s=5.0,
         )
-        arguments = {"task": "drawing.note_value", "drawing_id": "84200"}
+        arguments = {"task": "drawing.note_value", "drawing_ids": ["84200"]}
         first = harness.call(arguments)
         self.assertEqual(sorted(row["answer"]["value_text"] for row in first["data"]["proposals"]), ["P10", "P8"])
         del sheets.sheets["84200"][2]
@@ -1633,8 +1650,8 @@ class UnitLifecycleTests(unittest.TestCase):
         self.assertTrue(hold.sent.wait(5.0))
         clock.now += 1_000.0  # far past its typical time: the ETA bottoms out
         self.assertEqual(harness.call({"task": "drawing.note_value"})["data"]["assist"]["poll_after_s"], POLL_MIN_S)
-        harness, _hold = held(self, sheets=sheets_of(8), clock=FakeClock())
-        queued = harness.call({"task": "drawing.note_value"})  # two run, six wait behind them
+        harness, _hold = held(self, sheets=sheets_of(5), clock=FakeClock())
+        queued = harness.call({"task": "drawing.note_value"})  # two run, three wait behind them
         self.assertEqual(queued["data"]["assist"]["poll_after_s"], POLL_MAX_S)
 
     def test_jobs_closed_while_a_call_waits_read_as_interrupted(self) -> None:
@@ -1709,7 +1726,7 @@ class SessionWaitTests(unittest.TestCase):
         from cdm_ir.vnext.desktop_bridge.tool_invoke import InvokeRepeatGuard, signature
 
         guard = InvokeRepeatGuard()
-        arguments = {"task": "drawing.note_value"}
+        arguments = {"task": "drawing.note_value", "drawing_ids": ["84200"]}
         key = signature(ASSIST_RESOLVE_ID, arguments, drawing="84200")
         results: list[dict | None] = []
         with mock.patch("cdm_ir.capabilities.assist_support.SESSION_MAX_WAIT_S", 0.3):
@@ -1733,8 +1750,9 @@ class SessionWaitTests(unittest.TestCase):
         self.assertEqual(len(harness.provider.calls), 1)
 
     def test_drawings_left_get_no_continue_hint_once_the_session_cannot_wait(self) -> None:
-        with mock.patch("cdm_ir.capabilities.assist_support.SESSION_MAX_WAIT_S", 0.1):
-            harness, _hold = held(self, sheets=sheets_of(MAX_MODEL_CALLS + 2), wait_cap_s=None)
+        with mock.patch("cdm_ir.capabilities.assist_support.SESSION_MAX_WAIT_S", 0.1), \
+                mock.patch.object(assist_tools, "MAX_MODEL_CALLS", 3):
+            harness, _hold = held(self, sheets=sheets_of(5), wait_cap_s=None)
             output = harness.call({"task": "drawing.note_value"})
         self.assertEqual(output["data"]["pending"]["reason"], "max_calls")
         self.assertNotIn("poll_after_s", output["data"]["assist"])
@@ -1905,7 +1923,7 @@ class StopRuleTests(unittest.TestCase):
     def test_another_drawing_imported_again_does_not_stop_this_one(self) -> None:
         with mock.patch("cdm_ir.capabilities.assist_background.SWITCH_CHECK_S", 0.2):
             harness, hold = held(self, sheets=sheets_of(2, lines=6), registry=sheet_registry(max_cases_per_call=1))
-            output = harness.call({"task": "drawing.note_value", "drawing_id": "84200"})
+            output = harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]})
             self.assertTrue(until(lambda: len(harness.provider.calls) == 4))
             other = harness.sheets.sheets["84201"]
             harness.sheets.sheets["84201"] = [(handle, text.replace("P8", "P10")) for handle, text in other]
@@ -1975,7 +1993,7 @@ class ProjectBudgetTests(unittest.TestCase):
 
     def test_a_job_stops_at_the_budget_and_no_unit_is_submitted_after_it(self) -> None:
         harness = self.harness(sheets_of(2, lines=5))
-        output = harness.call({"task": "drawing.note_value", "drawing_id": "84200"})
+        output = harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]})
         assist = output["data"]["assist"]
         self.assertEqual((assist["status"], assist["reason"], assist["model_calls"]), ("partial", PROJECT_BUDGET, 3))
         self.assertEqual((len(harness.provider.calls), len(output["data"]["proposals"])), (3, 3))
@@ -1988,7 +2006,7 @@ class ProjectBudgetTests(unittest.TestCase):
         for restarted in (False, True):
             if restarted:
                 harness.restart()
-            other = harness.call({"task": "drawing.note_value", "drawing_id": "84201"})
+            other = harness.call({"task": "drawing.note_value", "drawing_ids": ["84201"]})
             self.assertEqual(
                 (other["data"]["assist"]["status"], other["data"]["assist"]["reason"]), ("budget_exhausted", PROJECT_BUDGET),
             )
@@ -1999,7 +2017,7 @@ class ProjectBudgetTests(unittest.TestCase):
 
     def test_drawings_after_the_budget_is_spent_are_left_without_a_continue_hint(self) -> None:
         harness = self.harness(sheets_of(3, lines=3))
-        harness.call({"task": "drawing.note_value", "drawing_id": "84200"})
+        harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]})
         output = harness.call({"task": "drawing.note_value"})
         self.assertEqual((output["data"]["pending"]["reason"], output["data"]["pending"]["count"]), (PROJECT_BUDGET, 1))
         self.assertTrue(harness.services.session_waits("desktop:s1").admit_request())  # the session could still wait
@@ -2038,18 +2056,18 @@ class ProjectBudgetTests(unittest.TestCase):
         sheets = sheets_of(2, lines=3)
         harness = self.harness(sheets)
         with mock.patch("cdm_ir.capabilities.assist_background.SWITCH_CHECK_S", 0.0):
-            harness.call({"task": "drawing.note_value", "drawing_id": "84200"})
+            harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]})
             self.assertEqual(harness.services.background.project_calls_left(), 0)
             sheets.sheets["84201"] = [("1B1", "说明1：抗渗等级P10")]
             self.assertEqual(harness.services.background.project_calls_left(), 3)
-            output = harness.call({"task": "drawing.note_value", "drawing_id": "84201"})
+            output = harness.call({"task": "drawing.note_value", "drawing_ids": ["84201"]})
         self.assertEqual(output["data"]["assist"]["status"], "completed")
         self.assertEqual(len(harness.provider.calls), 4)
         self.assertEqual(len({charge["ledger"] for charge in self.charges(harness)}), 2)
 
     def test_prewarm_stops_once_the_budget_is_spent(self) -> None:
         harness = self.harness(sheets_of(3, lines=3))
-        harness.call({"task": "drawing.note_value", "drawing_id": "84200"})
+        harness.call({"task": "drawing.note_value", "drawing_ids": ["84200"]})
         with self.assertLogs("cdm_ir.capabilities.assist_background", level="INFO") as logs:
             self.assertEqual(harness.services.background.prewarm_now(), [])
         self.assertIn("project budget", "\n".join(logs.output))

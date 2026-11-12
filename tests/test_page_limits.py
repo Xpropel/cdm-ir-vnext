@@ -32,6 +32,7 @@ from pathlib import Path
 from docx import Document
 
 from cdm_ir.capabilities.catalog import APPROVED_GROUND_WRITERS
+from cdm_ir.capabilities.drawing_scope import DRAWING_IDS_MAX
 from cdm_ir.capabilities.envelope import (
     VIEW_BROWSE_LIMIT,
     empty_counts,
@@ -69,6 +70,7 @@ from cdm_ir.ground import GroundStore
 from cdm_ir.harness.admission import EMITTED_REF_LIMIT, extract_emitted_fact_refs
 from cdm_ir.kernel import RecordScope
 from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox
+from cdm_ir.review.evidence_boxes import drawing_catalog
 from cdm_ir.review.findings_store import ReviewFindingsStore
 from cdm_ir.review.full_audit import full_plan_review
 from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
@@ -77,6 +79,11 @@ from cdm_ir.vnext.runtime import ProjectRuntime
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_PROJECT = REPO_ROOT / ".runtime" / "desktop-projects" / "official-structure"
+REAL_OUTPUTS = REPO_ROOT / "outputs" / "official-structure"
+# Real drawings: the general notes and the foundation sheets carry most review findings; the column
+# schedules most long notes holding 说明.
+REAL_REVIEW_DRAWINGS = ["01/33", "03/33", "04/33", "05/33", "06/33"]
+REAL_NOTE_DRAWINGS = ["12/33", "13/33", "11/33", "30/33"]
 PROJECT_REF = "project:demo"
 ENTRY_ID = "inbox:reference:0123456789abcdef"
 DRAWING = "6D8D4"
@@ -86,13 +93,13 @@ FULL_PAGES = {
     "plan.list": ({"limit": 20}, "documents", 20),
     "plan.search": ({"text": "C35", "limit": 20}, "hits", 20),
     "plan.locate": (
-        {"inbox_entry_id": ENTRY_ID, "query": "筏板 C35", "limit": 20}, "candidates", 20,
+        {"inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "query": "筏板 C35", "limit": 20}, "candidates", 20,
     ),
     "review.drawing_evidence_for_plan": (
-        {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 20}}, "drawing_evidence", 20,
+        {"inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "filters": {"limit": 20}}, "drawing_evidence", 20,
     ),
     "review.full_plan_against_drawings": (
-        {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 20}}, "findings", 20,
+        {"inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "filters": {"limit": 20}}, "findings", 20,
     ),
     "review.findings.list": ({"limit": 50}, "findings", 50),
 }
@@ -113,17 +120,19 @@ NEXT_PAGE = "limit 80 超过每页上限 40，已调整为 40；继续翻页请�
 LAST_PAGE = "limit 80 超过每页上限 40，已调整为 40。"
 PAGED_DRAWING_TOOLS = {
     "extract.region_extractor": {"drawing_id": "S1"},
-    "extract.annotation_object_end": {},
-    "extract.pingfa_beam_mark": {},
-    "extract.door_window_schedule_extractor": {},
+    "extract.annotation_object_end": {"drawing_ids": ["S1"]},
+    "extract.pingfa_beam_mark": {"drawing_ids": ["S1"]},
+    "extract.door_window_schedule_extractor": {"drawing_ids": ["S1"]},
 }
 # capability_id: (arguments without limit, card list under data or None, the warning for limit 80)
 OVER_LIMIT_CALLS = {
     "ground.query": (
-        {"text": "KL"}, "facts", "limit 80 超过上限 50，已调整为 50；还有结果未返回，请用更具体的 text 再查。",
+        {"text": "KL", "drawing_ids": [DRAWING]}, "facts",
+        "limit 80 超过上限 50，已调整为 50；还有结果未返回，请用更具体的 text 再查。",
     ),
     "ground.search_text": (
-        {"text": "KL"}, "facts", "limit 80 超过上限 20，已调整为 20；还有命中未返回，请换更具体的 text 再查。",
+        {"text": "KL", "drawing_ids": [DRAWING]}, "facts",
+        "limit 80 超过上限 20，已调整为 20；还有命中未返回，请换更具体的 text 再查。",
     ),
     **{capability_id: (arguments, "items", NEXT_PAGE) for capability_id, arguments in PAGED_DRAWING_TOOLS.items()},
     "ui.selection.resolve": ({"handle": "6B8DC"}, None, "limit 80 超过上限 50，已调整为 50。"),
@@ -157,7 +166,7 @@ FINDING_CARD_KEYS = {
 COVERAGE_DETAIL_KEYS = {
     "extractor_id", "drawing_id", "region_id", "status", "candidate_count", "unresolved_count",
 }
-EVIDENCE_FILTERS = ("properties", "object_classes", "drawing_numbers", "review_routes")
+EVIDENCE_FILTERS = ("properties", "object_classes", "review_routes")
 INTERNAL_MARKS = (
     '"locator"', '"source_refs"', '"bbox"', '"candidate_id"', '"extractor_id"', '"review_metadata"',
     '"drawing_id"', "sheet:", "frame:",
@@ -448,7 +457,7 @@ class FullPageTests(unittest.TestCase):
         ):
             with self.subTest(capability_id):
                 first = run(self.registry, capability_id, {
-                    "inbox_entry_id": ENTRY_ID, "filters": {"limit": 80},
+                    "inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "filters": {"limit": 80},
                 })
                 total = first["counts"]["total"]
                 self.assertGreater(total, cap)
@@ -457,7 +466,7 @@ class FullPageTests(unittest.TestCase):
                     first["warnings"],
                 )
                 last = run(self.registry, capability_id, {
-                    "inbox_entry_id": ENTRY_ID,
+                    "inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING],
                     "filters": {"limit": 80, "offset": total - 1},
                 })
                 self.assertEqual(last["counts"]["returned"], 1)
@@ -465,7 +474,7 @@ class FullPageTests(unittest.TestCase):
                 self.assertIn(f"filters.limit 80 超过每页上限 {cap}，已调整为 {cap}。", last["warnings"])
                 self.assertNotIn("继续翻页", " ".join(last["warnings"]))
                 beyond = run(self.registry, capability_id, {
-                    "inbox_entry_id": ENTRY_ID, "filters": {"offset": total + 5},
+                    "inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "filters": {"offset": total + 5},
                 })
                 self.assertEqual(beyond["status"], "empty")
                 self.assertEqual(beyond["counts"], {"returned": 0, "truncated": False, "total": total})
@@ -496,10 +505,10 @@ class FullPageTests(unittest.TestCase):
 
     def test_pages_carry_slim_cards_only(self) -> None:
         evidence = run(self.registry, "review.drawing_evidence_for_plan", {
-            "inbox_entry_id": ENTRY_ID, "filters": {"limit": 20},
+            "inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "filters": {"limit": 20},
         })
         review = run(self.registry, "review.full_plan_against_drawings", {
-            "inbox_entry_id": ENTRY_ID, "filters": {"limit": 20},
+            "inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "filters": {"limit": 20},
         })
         read = run(self.registry, "plan.read", {"inbox_entry_id": ENTRY_ID, "limit": 50})
         for card in evidence["data"]["drawing_evidence"]:
@@ -524,7 +533,7 @@ class ResultSizePolicyTests(unittest.TestCase):
     """ToolRuntime.execute against a capability's size budget, with a stub executor."""
 
     CAPABILITY = "review.drawing_evidence_for_plan"
-    PARAMETERS = {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 20}}
+    PARAMETERS = {"inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "filters": {"limit": 20}}
 
     def setUp(self) -> None:
         self.spec, _executor = build_capability_registry(RecordIndex([])).resolve(self.CAPABILITY, "1.0.0")
@@ -650,7 +659,7 @@ class ResultSizePolicyTests(unittest.TestCase):
         spec, _executor = build_capability_registry(RecordIndex([])).resolve(
             "review.full_plan_against_drawings", "1.0.0",
         )
-        details = {"inbox_entry_id": ENTRY_ID, "coverage": {"include_details": True}}
+        details = {"inbox_entry_id": ENTRY_ID, "drawing_ids": [DRAWING], "coverage": {"include_details": True}}
         drop = "去掉 coverage.include_details 后重查，仍超出时再用更小的 filters.limit 分页读取"
         self.assertEqual(size_narrowing_advice(spec.input_schema, details), drop)
         for arguments in (
@@ -813,7 +822,7 @@ class DrawingPageLimitTests(unittest.TestCase):
             for count, more in ((cap, False), (cap + 1, True)):
                 with self.subTest(capability_id, count=count):
                     registry = build_capability_registry(RecordIndex([text_fact(i) for i in range(count)]))
-                    output = run(registry, capability_id, {"text": "KL", "limit": 80})
+                    output = run(registry, capability_id, {"text": "KL", "drawing_ids": [DRAWING], "limit": 80})
                     self.assertEqual(len(output["data"]["facts"]), cap)
                     self.assertEqual(output["status"], "truncated" if more else "ok")
                     self.assertEqual(output["counts"]["truncated"], more)
@@ -821,7 +830,7 @@ class DrawingPageLimitTests(unittest.TestCase):
                     [warning] = [item for item in output["warnings"] if item.startswith(note)]
                     self.assertEqual(warning.endswith("再查。"), more, warning)
                     self.assertEqual(warning == f"{note}。", not more, warning)
-        one = run(self.registry, "ground.search_text", {"text": "KL7 ", "limit": 80})
+        one = run(self.registry, "ground.search_text", {"text": "KL7 ", "drawing_ids": [DRAWING], "limit": 80})
         self.assertEqual(len(one["data"]["facts"]), 1)
         self.assertEqual(one["warnings"], ["limit 80 超过上限 20，已调整为 20。"])
 
@@ -858,7 +867,7 @@ class DrawingPageLimitTests(unittest.TestCase):
             record(f"ground.cad-text:{10:032d}@1", "cad_text", {"text": "KL10 " + long_text}, drawing=DRAWING),
         ]
         registry = build_capability_registry(RecordIndex(rows))
-        query = run(registry, "ground.query", {"text": "KL"})
+        query = run(registry, "ground.query", {"text": "KL", "drawing_ids": [DRAWING]})
         cards = {card["fact_ref"]: card for card in query["data"]["facts"]}
         clipped = [card for card in cards.values() if card.get("title_clipped")]
         self.assertEqual(len(clipped), 2)
@@ -875,7 +884,7 @@ class DrawingPageLimitTests(unittest.TestCase):
         self.assertEqual(expand["data"]["facts"][0]["text"], long_text)
         self.assertFalse([item for item in expand["warnings"] if "title_clipped" in item])
 
-        short = run(registry, "ground.query", {"text": "300x600"})
+        short = run(registry, "ground.query", {"text": "300x600", "drawing_ids": [DRAWING]})
         self.assertEqual(len(short["data"]["facts"]), 3)
         self.assertFalse([card for card in short["data"]["facts"] if "title_clipped" in card])
         self.assertFalse([item for item in short["warnings"] if "title_clipped" in item])
@@ -934,6 +943,9 @@ class DrawingPageLimitTests(unittest.TestCase):
         evidence, _executor = self.registry.resolve("review.drawing_evidence_for_plan", "1.0.0")
         hint = load_l2_hint("review.drawing_evidence_for_plan")
         filters = evidence.input_schema["properties"]["filters"]["properties"]
+        self.assertIn("drawing_ids", evidence.input_schema["required"])
+        self.assertNotIn("drawing_numbers", filters)
+        self.assertIn("drawing_ids", hint)
         for name in EVIDENCE_FILTERS:
             with self.subTest(name):
                 self.assertIn(name, filters)
@@ -955,7 +967,7 @@ class DrawingPageLimitTests(unittest.TestCase):
         self.assertIn("从 plan.read 返回的 chunks[].text 原样摘取，≥8 字", load_l2_hint("plan.annotate_review"))
 
     def test_search_text_does_not_offer_a_page_it_cannot_take(self) -> None:
-        output = run(self.registry, "ground.search_text", {"text": "KL"})
+        output = run(self.registry, "ground.search_text", {"text": "KL", "drawing_ids": [DRAWING]})
         self.assertEqual(output["status"], "truncated")
         self.assertIsNone(output["page"]["next"])
         self.assertNotIn("page", json.dumps(output["next_hints"], ensure_ascii=False))
@@ -1204,10 +1216,22 @@ class RealProjectPageSizeTests(unittest.TestCase):
             self._pages[cache_key] = found
         return self._pages[cache_key]
 
+    def batches(self) -> list[list[str]]:
+        """Every drawing of the project, at most as many a call as a call takes."""
+
+        numbers = sorted(info.number or drawing for drawing, info in drawing_catalog(REAL_OUTPUTS).items())
+        return [numbers[start:start + DRAWING_IDS_MAX] for start in range(0, len(numbers), DRAWING_IDS_MAX)]
+
+    def evidence_batches(self, **filters) -> list[list[dict]]:
+        return [
+            self.pages("review.drawing_evidence_for_plan", "drawing_evidence", {
+                "inbox_entry_id": self.entry_id(), "drawing_ids": drawings, "filters": {"limit": 20, **filters},
+            })
+            for drawings in self.batches()
+        ]
+
     def evidence_pages(self, **filters) -> list[dict]:
-        return self.pages("review.drawing_evidence_for_plan", "drawing_evidence", {
-            "inbox_entry_id": self.entry_id(), "filters": {"limit": 20, **filters},
-        })
+        return [output for pages in self.evidence_batches(**filters) for output in pages]
 
     def assert_every_page_fits(self, capability_id: str, key: str, cap: int, outputs: list[dict]) -> None:
         for number, output in enumerate(outputs, 1):
@@ -1225,13 +1249,14 @@ class RealProjectPageSizeTests(unittest.TestCase):
         self.assert_every_page_fits(
             "review.full_plan_against_drawings", "findings", 20,
             self.pages("review.full_plan_against_drawings", "findings", {
-                "inbox_entry_id": self.entry_id(), "filters": {"limit": 20},
+                "inbox_entry_id": self.entry_id(), "drawing_ids": REAL_REVIEW_DRAWINGS, "filters": {"limit": 20},
             }),
         )
 
     def test_every_review_page_with_coverage_details_fits(self) -> None:
         outputs = self.pages("review.full_plan_against_drawings", "findings", {
-            "inbox_entry_id": self.entry_id(), "filters": {"limit": 20}, "coverage": {"include_details": True},
+            "inbox_entry_id": self.entry_id(), "drawing_ids": REAL_REVIEW_DRAWINGS,
+            "filters": {"limit": 20}, "coverage": {"include_details": True},
         })
         self.assert_every_page_fits("review.full_plan_against_drawings", "findings", 20, outputs)
         coverage = outputs[0]["data"]["coverage"]
@@ -1244,14 +1269,16 @@ class RealProjectPageSizeTests(unittest.TestCase):
     def test_every_card_that_cannot_decide_a_verdict_says_why(self) -> None:
         index = self.runtime.ground_index()
         cards = [card for output in self.evidence_pages() for card in output["data"]["drawing_evidence"]]
-        self.assertEqual(len(cards), self.evidence_pages()[0]["counts"]["total"])
+        self.assertEqual(len(cards), sum(pages[0]["counts"]["total"] for pages in self.evidence_batches() if pages))
         eligible, ineligible = set(), set()
+        undecidable = 0
         for card in cards:
             if card.get("kind") == "cross_sheet_value":
                 # Taken by rule from other drawings: always the model's, with that as the reason.
                 with self.subTest(card["fact_ref"]):
                     self.assertEqual(card["decision_eligibility_reasons"], ["cross_sheet_value"])
                 ineligible.add(card["fact_ref"])
+                undecidable += 1
                 continue
             value = (index.get(card["fact_ref"]) or {}).get("value") or {}
             reasons = list(value.get("decision_eligibility_reasons") or ())
@@ -1259,6 +1286,7 @@ class RealProjectPageSizeTests(unittest.TestCase):
                 self.assertEqual(card.get("decision_eligibility_reasons", []), reasons)
                 self.assertEqual(bool(reasons), not value.get("decision_eligible"))
             (ineligible if reasons else eligible).add(card["fact_ref"])
+            undecidable += bool(reasons)
         self.assertTrue(ineligible, "the real project has no candidate that cannot decide a verdict")
 
         # The route filter selects exactly the cards that do or do not show a reason.
@@ -1268,12 +1296,17 @@ class RealProjectPageSizeTests(unittest.TestCase):
             for card in output["data"]["drawing_evidence"]
         }
         self.assertEqual(routed, eligible)
-        review = self.call("review.drawing_evidence_for_plan", {
-            "inbox_entry_id": self.entry_id(),
-            "filters": {"limit": 1, "review_routes": ["model_review_required"]},
-        })
-        self.assertEqual(review["counts"]["total"], len(ineligible))
-        self.assertIn("decision_eligibility_reasons", review["data"]["drawing_evidence"][0])
+        reviews = [
+            self.call("review.drawing_evidence_for_plan", {
+                "inbox_entry_id": self.entry_id(), "drawing_ids": drawings,
+                "filters": {"limit": 1, "review_routes": ["model_review_required"]},
+            })
+            for drawings in self.batches()
+        ]
+        self.assertEqual(sum(review["counts"]["total"] for review in reviews), undecidable)
+        for review in reviews:
+            for card in review["data"].get("drawing_evidence") or ():
+                self.assertIn("decision_eligibility_reasons", card)
 
     def test_every_full_plan_read_page_fits(self) -> None:
         self.assert_every_page_fits("plan.read", "chunks", 50, self.pages("plan.read", "chunks", {
@@ -1318,7 +1351,7 @@ class RealProjectPageSizeTests(unittest.TestCase):
         self.assert_fits(expand)
 
     def test_a_full_query_page_of_long_notes_fits_and_says_which_titles_are_cut(self) -> None:
-        query = self.call("ground.query", {"text": "说明", "limit": 50})
+        query = self.call("ground.query", {"text": "说明", "drawing_ids": REAL_NOTE_DRAWINGS, "limit": 50})
         self.assert_fits(query)
         facts = query["data"]["facts"]
         refs = [card["fact_ref"] for card in facts]
@@ -1344,8 +1377,8 @@ class RealProjectPageSizeTests(unittest.TestCase):
 
 @unittest.skipUnless((REAL_PROJECT / "project.json").is_file(), "real official-structure project is not present")
 class RealProjectDrawingFilterTests(unittest.TestCase):
-    """Read-only, on a temporary copy of the real project: filters.drawing_numbers takes the formal
-    number a model reads off a sheet (06/33 or 6/33) as well as the drawing id on the cards."""
+    """Read-only, on a temporary copy of the real project: drawing_ids takes the formal number a
+    model reads off a sheet (06/33 or 6/33) as well as the drawing id on the cards."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1363,18 +1396,18 @@ class RealProjectDrawingFilterTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
 
-    def page(self, drawing_numbers: list[str], offset: int = 0, **filters) -> dict:
+    def page(self, drawing_ids: list[str], offset: int = 0, **filters) -> dict:
         if not self.entry_id:
             self.skipTest("the real project has no ingested plan")
         return run(self.registry, "review.drawing_evidence_for_plan", {
-            "inbox_entry_id": self.entry_id,
-            "filters": {"drawing_numbers": drawing_numbers, "limit": 20, "offset": offset, **filters},
+            "inbox_entry_id": self.entry_id, "drawing_ids": drawing_ids,
+            "filters": {"limit": 20, "offset": offset, **filters},
         }, project_ref=self.runtime.project_ref)
 
-    def cards(self, drawing_numbers: list[str], **filters) -> list[dict]:
+    def cards(self, drawing_ids: list[str], **filters) -> list[dict]:
         found, offset = [], 0
         while offset is not None:
-            output = self.page(drawing_numbers, offset, **filters)
+            output = self.page(drawing_ids, offset, **filters)
             found.extend(output["data"]["drawing_evidence"])
             offset = output["data"]["page"]["next_offset"]
         return found
@@ -1386,7 +1419,10 @@ class RealProjectDrawingFilterTests(unittest.TestCase):
         ):
             with self.subTest(formal):
                 first = self.page([formal])
-                self.assertEqual(first["warnings"], [])
+                # Only the note that other drawings hold more evidence, none of it on this one.
+                [elsewhere] = first["warnings"]
+                self.assertTrue(elsewhere.startswith("另有 "), elsewhere)
+                self.assertNotIn(formal, elsewhere)
                 cards = self.cards([formal])
                 self.assertTrue(cards, f"no drawing evidence selected by {formal}")
                 self.assertEqual(len(cards), first["counts"]["total"])
@@ -1407,14 +1443,11 @@ class RealProjectDrawingFilterTests(unittest.TestCase):
         self.assertTrue([card for card in impermeability if "P6" in json.dumps(card, ensure_ascii=False)])
         self.assertEqual({card["source"]["formal_drawing_number"] for card in impermeability}, {"06/33"})
 
-    def test_an_unknown_drawing_is_named_in_a_warning(self) -> None:
+    def test_an_unknown_drawing_is_refused_naming_the_drawings_there_are(self) -> None:
         output = self.page(["99/33"])
-        self.assertEqual(output["status"], "empty")
-        self.assertEqual(output["counts"]["total"], 0)
-        self.assertIn(
-            "filters.drawing_numbers 里的 99/33 不是本项目已知的图纸；请用正式图号（如 06/33）或卡片 source.drawing_number。",
-            output["warnings"],
-        )
+        self.assertEqual((output["status"], output["error"]["code"]), ("error", "invalid_args"))
+        self.assertIn("不认识图号「99/33」", output["error"]["message"])
+        self.assertIn("84944=01/33 结构施工图设计总说明", output["error"]["message"])
 
 
 if __name__ == "__main__":

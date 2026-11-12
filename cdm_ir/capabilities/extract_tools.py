@@ -11,9 +11,18 @@ from cdm_ir.capabilities.envelope import (
     empty_counts,
     empty_refs,
     wrap_empty,
-    wrap_error,
     wrap_ok,
     wrap_truncated,
+)
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DrawingScope,
+    DrawingScopeError,
+    elsewhere_warning,
+    grouped_pages,
+    in_parallel,
+    resolve_drawing_scope,
+    scope_error,
 )
 from cdm_ir.capabilities.paging import limit_warnings
 from cdm_ir.ground.index.sqlite_index import drawing_key, fact_drawing_key
@@ -23,7 +32,6 @@ from cdm_ir.review.evidence_boxes import (
     DrawingInfo,
     drawing_catalog,
     formal_number_label,
-    resolve_drawing_id,
 )
 from cdm_ir.spatial.axis_geometry import bbox, classify_axis_label
 from cdm_ir.spatial.grids import grid_axis_id, grid_system_id
@@ -33,8 +41,6 @@ from cdm_ir.spatial.grids import grid_axis_id, grid_system_id
 AXIS_SNAP_TOL_MM = 1.0
 LABEL_MATCH_TOL_MM = 1.0
 SEARCH_TEXT_MAX_ITEMS = 20
-# ``drawing_id`` value that searches the whole project instead of one drawing.
-SEARCH_ALL_DRAWINGS = "all"
 # A cross-sheet value repeats the words of the note it was read from, filed under the member's
 # drawing, one per member group: a text search finds the note itself, never these copies.
 SEARCH_SKIPPED_KINDS = frozenset({CROSS_SHEET_VALUE_KIND})
@@ -123,7 +129,8 @@ def register_extract_capabilities(registry: Any, context_factory: Any = None) ->
 def make_search_text_executor(
     bound_index: Any | None = None, *, compiler_outputs_dir: Any | None = None,
 ) -> Callable[..., Any]:
-    """Search one drawing -- the one on the canvas unless ``drawing_id`` names another -- or the project.
+    """Search the drawings ``drawing_ids`` names (one page each, several grouped); hits on other
+    drawings are only counted, in a warning.
 
     ``compiler_outputs_dir`` gives the drawing catalog: formal numbers in, formal numbers on the cards.
     """
@@ -139,55 +146,66 @@ def make_search_text_executor(
         limit = min(requested, SEARCH_TEXT_MAX_ITEMS)
         scope = _read_scope(context)
         catalog = drawing_catalog(compiler_outputs_dir)
-        token = drawing_key(parameters.get("drawing_id"))
-        if token is None:
-            drawing = drawing_key(scope.drawing_ref) if scope else None
-        elif token.casefold() == SEARCH_ALL_DRAWINGS:
-            drawing = None
-        else:
-            drawing = resolve_drawing_id(catalog, token)
-            if drawing is None and catalog:
-                return wrap_error(
-                    "ground.search_text", "not_found", f"未知图纸：{token}。",
-                    recovery_hint=f"drawing_id 传正式图号（如 03/12）或图纸 id；查全项目传 {SEARCH_ALL_DRAWINGS}。",
-                )
-            drawing = drawing or token
-        fetch = limit + 1
-        while True:
-            found = index.search(
-                text,
-                project_ref=scope.project_ref if scope else None,
-                drawing=drawing,
-                substring=True,
-                limit=fetch,
+        try:
+            drawings = resolve_drawing_scope(parameters.get(DRAWING_IDS_FIELD), catalog)
+        except DrawingScopeError as error:
+            return scope_error("ground.search_text", error)
+        project_ref = scope.project_ref if scope else None
+
+        def one(drawing: str) -> dict[str, Any]:
+            fetch = limit + 1
+            while True:
+                found = index.search(text, project_ref=project_ref, drawing=drawing, substring=True, limit=fetch)
+                rows = [row for row in found if row.get("fact_kind") not in SEARCH_SKIPPED_KINDS]
+                if len(rows) > limit or len(found) < fetch or fetch >= SEARCH_FETCH_MAX:
+                    break
+                fetch = min(fetch * 4, SEARCH_FETCH_MAX)
+            truncated = len(rows) > limit
+            rows = rows[:limit]
+            records = _index_get_many(index, [str(row["record_id"]) for row in rows])
+            facts = [_search_card(row, record, catalog) for row, record in zip(rows, records)]
+            warnings = limit_warnings(
+                requested, SEARCH_TEXT_MAX_ITEMS, paged=False,
+                more="还有命中未返回，请换更具体的 text 再查。" if truncated else "",
             )
-            rows = [row for row in found if row.get("fact_kind") not in SEARCH_SKIPPED_KINDS]
-            if len(rows) > limit or len(found) < fetch or fetch >= SEARCH_FETCH_MAX:
-                break
-            fetch = min(fetch * 4, SEARCH_FETCH_MAX)
-        truncated = len(rows) > limit
-        rows = rows[:limit]
-        records = _index_get_many(index, [str(row["record_id"]) for row in rows])
-        facts = [_search_card(row, record, catalog) for row, record in zip(rows, records)]
-        warnings = limit_warnings(
-            requested, SEARCH_TEXT_MAX_ITEMS, paged=False,
-            more="还有命中未返回，请换更具体的 text 再查。" if truncated else "",
-        )
-        return _search_envelope(
-            text, facts, _searched(catalog, drawing),
-            limit=limit, truncated=truncated, warnings=warnings,
-        )
+            return _search_envelope(
+                text, facts, _searched(catalog, drawing),
+                limit=limit, truncated=truncated, warnings=warnings,
+            )
+
+        pages = in_parallel(one, list(drawings.ids))
+        envelope = pages[0] if len(pages) == 1 else grouped_pages("ground.search_text", drawings, pages, items_key="facts")
+        elsewhere = hits_elsewhere(index, text, project_ref, drawings)
+        hint = elsewhere_warning(elsewhere, catalog, what=f"「{text.strip()}」的命中")
+        if hint:
+            envelope.setdefault("warnings", []).append(hint)
+        return envelope
 
     execute_search_text.capability_id = "ground.search_text"
     execute_search_text.enabled = True
     return execute_search_text
 
 
-def _searched(catalog: Mapping[str, DrawingInfo], drawing: str | None) -> dict[str, Any]:
-    """Where a search looked, as the model would name it in ``drawing_id``."""
+def hits_elsewhere(
+    index: Any, text: str, project_ref: str | None, drawings: DrawingScope, *, substring: bool = True,
+) -> dict[str, int]:
+    """Drawing → how many hits for ``text`` it has, for the drawings the call did not name;
+    ``substring`` matching as the call's own search does."""
 
-    if drawing is None:
-        return {"drawing_id": SEARCH_ALL_DRAWINGS}
+    wanted = drawings.upper()
+    found: dict[str, int] = {}
+    for row in index.search(text, project_ref=project_ref, substring=substring, limit=SEARCH_FETCH_MAX):
+        if row.get("fact_kind") in SEARCH_SKIPPED_KINDS:
+            continue
+        drawing = drawing_key(row.get("drawing_ref"))
+        if drawing and drawing.upper() not in wanted:
+            found[drawing] = found.get(drawing, 0) + 1
+    return found
+
+
+def _searched(catalog: Mapping[str, DrawingInfo], drawing: str) -> dict[str, Any]:
+    """Where a search looked, as the model would name it in ``drawing_ids``."""
+
     info = catalog.get(drawing)
     searched = {"drawing_id": drawing}
     if info is not None and info.number:
@@ -231,17 +249,15 @@ def _search_envelope(
     truncated: bool,
     warnings: list[str],
 ) -> dict[str, Any]:
-    drawing = searched["drawing_id"]
-    where = "全项目" if drawing == SEARCH_ALL_DRAWINGS else f"图纸 {searched.get('formal_number') or drawing} 上"
+    where = f"图纸 {searched.get('formal_number') or searched['drawing_id']} 上"
     quoted = f"「{text.strip() or '查询'}」"
     refs = empty_refs()
     refs["facts"] = [card["fact_ref"] for card in facts]
     data = {"facts": facts, "emitted_fact_refs": list(refs["facts"]), "searched": dict(searched)}
     page = {"page": 1, "limit": limit, "next": None}
     if not facts:
-        wider = "" if drawing == SEARCH_ALL_DRAWINGS else f"；查全项目传 drawing_id: {SEARCH_ALL_DRAWINGS}"
         return wrap_empty(
-            "ground.search_text", f"{where}没有匹配{quoted}的 Ground 文本{wider}。", data,
+            "ground.search_text", f"{where}没有匹配{quoted}的 Ground 文本。", data,
             refs=refs, page=page, warnings=warnings,
         )
     if truncated:
@@ -822,7 +838,6 @@ __all__ = [
     "AXIS_SNAP_TOL_MM",
     "LABEL_MATCH_TOL_MM",
     "SEARCH_TEXT_MAX_ITEMS",
-    "SEARCH_ALL_DRAWINGS",
     "AXIS_EMPTY_RECOVERY",
     "assemble_axis_grid",
     "cad_entity_key",

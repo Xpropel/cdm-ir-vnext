@@ -13,6 +13,15 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from cdm_ir.capabilities.column_slab_tools import cross_value_entry, cross_value_subject
+from cdm_ir.capabilities.drawing_scope import (
+    DRAWING_IDS_FIELD,
+    DrawingScope,
+    DrawingScopeError,
+    catalog_with,
+    elsewhere_warning,
+    resolve_drawing_scope,
+    scope_error,
+)
 from cdm_ir.capabilities.envelope import (
     SUMMARY_MAX,
     empty_counts,
@@ -95,7 +104,7 @@ PROPERTY_NOTE_TOPICS: dict[str, tuple[str, ...]] = {
     "detail_reference": ("施工缝",),
 }
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-ALLOWED_PARAMETERS = frozenset({"inbox_entry_id", "filters", "coverage"})
+ALLOWED_PARAMETERS = frozenset({"inbox_entry_id", DRAWING_IDS_FIELD, "filters", "coverage"})
 PRIORITIES = frozenset({"P0", "P1", "insufficient"})
 PLAN_COVERAGE_STATUSES = frozenset({"complete", "partial"})
 
@@ -163,20 +172,20 @@ def make_drawing_evidence_executor(
 
     Candidates name their drawing by its internal id (``6D8D4``); the drawing
     catalog of ``compiler_outputs_dir`` and the candidates' own title-block
-    numbers let filters.drawing_numbers also take the formal number (``06/33``
+    numbers let drawing_ids also take the formal number (``06/33``
     or ``6/33``), and give every card of a catalogued drawing that number.
     """
 
     def execute_drawing_evidence(
         parameters: Mapping[str, Any], context: Any,
     ) -> dict[str, Any]:
-        allowed = {"inbox_entry_id", "filters"}
+        allowed = {"inbox_entry_id", DRAWING_IDS_FIELD, "filters"}
         unknown = sorted(set(parameters) - allowed)
         if unknown:
             return wrap_error(
                 DRAWING_EVIDENCE_CAPABILITY_ID,
                 "invalid_args",
-                "只允许 inbox_entry_id 和 filters；方案值不得作为图纸输入。",
+                f"只允许 inbox_entry_id、{DRAWING_IDS_FIELD} 和 filters；方案值不得作为图纸输入。",
                 details={"unknown": unknown, "allowed": sorted(allowed)},
             )
         inbox_entry_id = str(parameters.get("inbox_entry_id") or "").strip()
@@ -192,10 +201,7 @@ def make_drawing_evidence_executor(
                 DRAWING_EVIDENCE_CAPABILITY_ID, "invalid_args", "filters 必须是对象。",
             )
         filters = dict(raw_filters or {})
-        allowed_filters = {
-            "offset", "limit", "properties", "object_classes",
-            "drawing_numbers", "review_routes",
-        }
+        allowed_filters = {"offset", "limit", "properties", "object_classes", "review_routes"}
         unknown_filters = sorted(set(filters) - allowed_filters)
         if unknown_filters:
             return wrap_error(
@@ -207,9 +213,7 @@ def make_drawing_evidence_executor(
                     "allowed": sorted(allowed_filters),
                 },
             )
-        for key in (
-            "properties", "object_classes", "drawing_numbers", "review_routes",
-        ):
+        for key in ("properties", "object_classes", "review_routes"):
             if filters.get(key) is not None and not _is_string_list(filters.get(key)):
                 return wrap_error(
                     DRAWING_EVIDENCE_CAPABILITY_ID,
@@ -282,53 +286,62 @@ def make_drawing_evidence_executor(
             str(item).strip() for item in (filters.get("object_classes") or ())
         }
         catalog = drawing_catalog(compiler_outputs_dir)
-        drawings, unknown_drawings = _wanted_drawings(
-            filters.get("drawing_numbers") or (), catalog, candidates,
-        )
+        try:
+            scope_drawings = resolve_drawing_scope(
+                parameters.get(DRAWING_IDS_FIELD), catalog_with(catalog, _candidate_drawings(candidates)),
+            )
+        except DrawingScopeError as error:
+            return scope_error(DRAWING_EVIDENCE_CAPABILITY_ID, error)
+        drawings, unknown_drawings = _wanted_drawings(scope_drawings.ids, catalog, candidates)
         review_routes = {
             str(item).strip() for item in (filters.get("review_routes") or ())
         }
         filtered: list[dict[str, Any]] = []
         notes: list[dict[str, Any]] = []
+        elsewhere: dict[str, int] = {}
         for candidate in candidates:
             subject = candidate.get("subject") if isinstance(candidate.get("subject"), Mapping) else {}
             source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
             metadata = candidate.get("review_metadata") if isinstance(candidate.get("review_metadata"), Mapping) else {}
             if object_classes and str(subject.get("object_class") or "") not in object_classes:
                 continue
-            if drawings and _source_drawing(source).upper() not in drawings:
-                continue
             if review_routes and str(metadata.get("review_route") or "") not in review_routes:
+                continue
+            if drawings and _source_drawing(source).upper() not in drawings:
+                if candidate.get("property") != GENERAL_NOTE_PROPERTY and (not properties or candidate.get("property") in properties):
+                    elsewhere[_source_drawing(source)] = elsewhere.get(_source_drawing(source), 0) + 1
                 continue
             if candidate.get("property") == GENERAL_NOTE_PROPERTY and GENERAL_NOTE_PROPERTY not in properties:
                 notes.append(candidate)
             elif not properties or candidate.get("property") in properties:
                 filtered.append(candidate)
-        cross_values = _cross_values(cross_rows, catalog)
+        # A value taken from another drawing for a member on a named drawing comes along (the
+        # member's drawing cites it); one for a member elsewhere does not.
+        cross_values = _cross_values([row for row in cross_rows if _cross_row_drawing(row).upper() in drawings], catalog)
         for entry in cross_values:
-            # A drawing's page is what that drawing says: the statement a value was taken from is
-            # already one of its candidates there, and the member's drawing does not say it.
-            if drawings or (object_classes and entry["subject"]["object_class"] not in object_classes):
+            if object_classes and entry["subject"]["object_class"] not in object_classes:
                 continue
             if review_routes and entry["review_metadata"]["review_route"] not in review_routes:
                 continue
             if not properties or entry["property"] in properties:
                 filtered.append(entry)
-        # Unnamed notes: with filters.properties those of the group's topics come along, with
-        # only filters.drawing_numbers all of those drawings'; with neither none do.
+        # Unnamed notes of the named drawings: with filters.properties those of the group's topics
+        # come along, without it all of them.
         topics = _note_topics(properties)
         if properties:
             related = _ranked_notes(notes, topics, catalog)
-        elif drawings:
-            related = _ranked_notes(notes, ALL_NOTE_TOPICS, catalog, unmatched=True)
         else:
-            related = []
+            related = _ranked_notes(notes, ALL_NOTE_TOPICS, catalog, unmatched=True)
         named_notes = [item for item in filtered if item.get("property") == GENERAL_NOTE_PROPERTY]
         note_rank = {
             id(item): rank
             for rank, item in enumerate(_ranked_notes(named_notes, ALL_NOTE_TOPICS, catalog, unmatched=True))
         }
-        filtered.sort(key=lambda item: _evidence_order(item, note_rank))
+        filtered.sort(key=lambda item: (
+            (scope_drawings.order(_item_drawing(item)),) if len(scope_drawings.ids) > 1 else ()
+        ) + _evidence_order(item, note_rank))
+        if len(scope_drawings.ids) > 1:
+            related.sort(key=lambda item: scope_drawings.order(_item_drawing(item)))
         sequence = _with_related_notes(filtered, related)
         page_rows = sequence[offset:offset + limit]
         next_offset = offset + len(page_rows)
@@ -339,9 +352,13 @@ def make_drawing_evidence_executor(
         related_here = sum(id(item) in related_ids for item in page_rows)
         related_later = sum(id(item) in related_ids for item in sequence[offset + len(page_rows):])
         warnings = [
-            f"filters.drawing_numbers 里的 {'、'.join(unknown_drawings)} 不是本项目已知的图纸；"
-            "请用正式图号（如 06/33）或卡片 source.drawing_number。"
+            f"{'、'.join(unknown_drawings)} 上没有解析出的图纸证据卡片。"
         ] if unknown_drawings else []
+        outside = elsewhere_warning(
+            elsewhere, scope_drawings.catalog, what="符合本次筛选条件的图纸证据" if properties or object_classes or review_routes else "图纸证据",
+        )
+        if outside:
+            warnings.append(outside)
         warnings.extend(page_limit_warnings(
             requested_limit, MAX_EVIDENCE_CARDS, field="filters.limit",
             more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
@@ -362,6 +379,7 @@ def make_drawing_evidence_executor(
         data = {
             "inbox_entry_id": inbox_entry_id,
             "decision_policy": "model_compares_verbatim_plan_to_drawing_ground_truth",
+            "drawings": scope_drawings.rows(),
             "drawing_evidence": cards,
             "source_counts": {
                 "drawing_candidates_total": len(candidates),
@@ -381,9 +399,11 @@ def make_drawing_evidence_executor(
                 "next_offset": next_offset,
             },
         }
+        if len(scope_drawings.ids) > 1:
+            data["drawing_groups"] = _drawing_groups(scope_drawings, sequence, page_rows)
         if related:
             data["related_general_notes"] = {
-                "selected_by": "property_topics" if properties else "drawing_numbers",
+                "selected_by": "property_topics" if properties else DRAWING_IDS_FIELD,
                 **({"topics": list(topics)} if properties else {}),
                 "per_page_max": RELATED_NOTES_PER_PAGE,
                 "on_this_page": related_here,
@@ -393,13 +413,13 @@ def make_drawing_evidence_executor(
             f"（含{label} {count} 条）" for label, count in (("相关通则", related_here), ("跨图取值", cross_here)) if count
         )
         summary = (
-            f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(sequence)} 条，"
+            f"图纸解析证据（{scope_drawings.labels()}）：筛选后 {len(sequence)} 条，"
             f"本轮返回 {len(cards)} 条{notes_here}；未读取或结构化方案参数。"
         )
         if related_later:
             summary += f"另有相关通则 {related_later} 条在后续页，按 data.page.next_offset 翻页取。"
         if withheld_general_notes:
-            warnings.append(_withheld_notes_guide(withheld_general_notes, by_properties=bool(properties)))
+            warnings.append(_withheld_notes_guide(withheld_general_notes))
             pointer = f"另有通则 {withheld_general_notes} 条未返回（取法见 warnings）。"
             if len(summary) + len(pointer) <= SUMMARY_MAX:
                 summary += pointer
@@ -409,7 +429,7 @@ def make_drawing_evidence_executor(
         if not cards:
             if sequence:
                 summary = (
-                    f"图纸解析证据：总计 {len(candidates)} 条，筛选后 {len(sequence)} 条；"
+                    f"图纸解析证据（{scope_drawings.labels()}）：筛选后 {len(sequence)} 条；"
                     f"filters.offset {offset} 已超出末尾，本轮没有内容。"
                 )
             return wrap_empty(
@@ -514,6 +534,12 @@ def make_full_plan_review_executor(
             )
             drawing_candidates = [_drawing_candidate(row) for row in candidate_rows]
             drawing_coverage = [_drawing_coverage(row) for row in coverage_rows]
+            named = resolve_drawing_scope(
+                parameters.get(DRAWING_IDS_FIELD),
+                catalog_with(drawing_catalog(compiler_outputs_dir), _candidate_drawings(drawing_candidates)),
+            )
+        except DrawingScopeError as error:
+            return scope_error(CAPABILITY_ID, error)
         except (TypeError, ValueError) as error:
             return wrap_error(
                 CAPABILITY_ID,
@@ -523,6 +549,17 @@ def make_full_plan_review_executor(
                 details={"reason": str(error)},
             )
 
+        wanted = named.upper()
+        elsewhere: dict[str, int] = {}
+        for candidate in drawing_candidates:
+            drawing = _item_drawing(candidate)
+            if drawing and drawing.upper() not in wanted:
+                elsewhere[drawing] = elsewhere.get(drawing, 0) + 1
+        drawing_candidates = [item for item in drawing_candidates if _item_drawing(item).upper() in wanted]
+        drawing_coverage = [
+            item for item in drawing_coverage
+            if not _coverage_drawing(item) or _coverage_drawing(item).upper() in wanted
+        ]
         requested_plan_status = str(
             (parameters.get("coverage") or {}).get("plan_status") or ""
         ).strip()
@@ -535,6 +572,9 @@ def make_full_plan_review_executor(
             warnings.append("drawing_coverage_not_published")
         if not drawing_candidates:
             warnings.append("drawing_candidates_not_published")
+        outside = elsewhere_warning(elsewhere, named.catalog, what="图纸事实")
+        if outside:
+            warnings.append(outside)
 
         review = full_plan_review(
             plan_claims,
@@ -666,7 +706,7 @@ def _validate_parameters(parameters: Mapping[str, Any]) -> dict[str, Any] | None
         return wrap_error(
             CAPABILITY_ID,
             "invalid_args",
-            "只允许 inbox_entry_id、filters 和 coverage；不得传文件路径或图纸参数。",
+            f"只允许 inbox_entry_id、{DRAWING_IDS_FIELD}、filters 和 coverage；不得传文件路径或图纸参数。",
             details={"unknown": unknown, "allowed": sorted(ALLOWED_PARAMETERS)},
         )
     entry_id = parameters.get("inbox_entry_id")
@@ -769,12 +809,58 @@ def _source_drawing(source: Mapping[str, Any]) -> str:
     return str(source.get("drawing_number") or source.get("drawing_id") or "").strip()
 
 
+def _candidate_drawings(candidates: Sequence[Mapping[str, Any]]) -> list[tuple[str, str, str]]:
+    """``(drawing, title-block number, "")`` of the drawings the candidates were read from."""
+
+    found: dict[str, tuple[str, str, str]] = {}
+    for candidate in candidates:
+        source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
+        locator = source.get("locator") if isinstance(source.get("locator"), Mapping) else {}
+        drawing = _source_drawing(source)
+        if drawing and drawing.upper() not in found:
+            found[drawing.upper()] = (drawing, str(locator.get("title_block_drawing_number") or ""), "")
+    return list(found.values())
+
+
+def _coverage_drawing(coverage: Mapping[str, Any]) -> str:
+    return str(coverage.get("drawing_id") or "")
+
+
+def _cross_row_drawing(row: Mapping[str, Any]) -> str:
+    """The drawing of the member a cross-sheet value fact is for."""
+
+    subject = _value(row).get("subject")
+    return str(subject.get("drawing_id") or "") if isinstance(subject, Mapping) else ""
+
+
+def _item_drawing(item: Mapping[str, Any]) -> str:
+    if "card" in item:
+        return str(item.get("member_drawing") or "")
+    source = item.get("source") if isinstance(item.get("source"), Mapping) else {}
+    return _source_drawing(source)
+
+
+def _drawing_groups(
+    drawings: DrawingScope, sequence: Sequence[Mapping[str, Any]], page_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Per named drawing: how many cards the filters keep on it and how many are on this page."""
+
+    groups = []
+    for drawing, row in zip(drawings.ids, drawings.rows()):
+        groups.append({
+            **row,
+            "cards": sum(1 for item in sequence if drawings.resolve(_item_drawing(item)) == drawing),
+            "on_this_page": sum(1 for item in page_rows if drawings.resolve(_item_drawing(item)) == drawing),
+        })
+    return groups
+
+
 def _wanted_drawings(
     tokens: Sequence[str],
     catalog: Mapping[str, DrawingInfo],
     candidates: Sequence[Mapping[str, Any]],
 ) -> tuple[set[str], list[str]]:
-    """The upper-cased candidate drawings filters.drawing_numbers names, and the tokens naming none.
+    """The upper-cased candidate drawings drawing_ids names, and the tokens naming none.
 
     A token is a drawing id (any case, ``drawing:`` optional) or a formal
     number (``06/33`` = ``6/33``); formal numbers are looked up in the drawing
@@ -921,18 +1007,11 @@ def _with_related_notes(main: list[dict[str, Any]], notes: list[dict[str, Any]])
     return merged
 
 
-def _withheld_notes_guide(count: int, *, by_properties: bool) -> str:
-    if by_properties:
-        head = (
-            f"另有通则 {count} 条与所选属性的主题无关，未返回：去掉 filters.properties、"
-            "只写 filters.drawing_numbers 时带上该图全部通则，"
-        )
-    else:
-        head = (
-            f"另有通则 {count} 条未返回：按属性组筛（filters.properties）时随页带上主题相关的通则，"
-            "filters.drawing_numbers 写图号时带上该图通则，"
-        )
-    return head + f"filters.properties 只写 {GENERAL_NOTE_PROPERTY} 时只看通则；也可用 ground.search_text 按原文检索。"
+def _withheld_notes_guide(count: int) -> str:
+    return (
+        f"另有通则 {count} 条与所选属性的主题无关，未返回：去掉 filters.properties 时带上所给图的全部通则，"
+        f"filters.properties 只写 {GENERAL_NOTE_PROPERTY} 时只看通则；也可用 ground.search_text 按原文检索。"
+    )
 
 
 def _latest_many(index: Any, kinds: Sequence[str], scope: Any) -> list[dict[str, Any]]:
@@ -1078,6 +1157,7 @@ def _cross_values(
             "entry": entry,
             "subjects": set(),
             "refs": [],
+            "drawing": str(subject.get("drawing_id") or ""),
         })
         found["refs"].append(str(row.get("record_id") or ""))
         found["subjects"].add(cross_value_subject(value, number))
@@ -1096,7 +1176,7 @@ def _cross_values(
         entries.append({
             "candidate_id": f"cross:{subjects[0] if subjects else ''}:{reading}",
             "property": found["property"], "subject": found["subject"], "review_metadata": found["review_metadata"],
-            "ground_fact_ref": card["fact_ref"], "card": card,
+            "ground_fact_ref": card["fact_ref"], "card": card, "member_drawing": found["drawing"],
         })
     return entries
 

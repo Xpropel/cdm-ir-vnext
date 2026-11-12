@@ -52,6 +52,10 @@ from cdm_ir.capabilities.column_slab_tools import (
     SLAB_INSTANCE_KIND,
     SLAB_NOTE_CLAUSE_TASK,
     SLAB_PANEL_KIND,
+    _COLUMN_TOOL,
+    _SLAB_TOOL,
+    _built,
+    _port_of,
     clear_column_slab_memo,
     column_extractor_spec,
     make_column_extractor_executor,
@@ -460,6 +464,17 @@ def _in_scope(item: dict, scope: dict) -> bool:
     return drawing is None or item.get("drawing_id") in (None, drawing)
 
 
+def _scoped(arguments: dict, sheets) -> dict:
+    """``drawing_id=X`` as the one drawing ``drawing_ids`` names; with neither, ``sheets()``."""
+
+    if "drawing_ids" in arguments:
+        return arguments
+    if "drawing_id" not in arguments:
+        return {**arguments, "drawing_ids": sheets()}
+    rest = {key: value for key, value in arguments.items() if key != "drawing_id"}
+    return {**rest, "drawing_ids": [arguments["drawing_id"]]}
+
+
 class Harness:
     """Both executors over one port, writing into one temporary Ground."""
 
@@ -483,11 +498,24 @@ class Harness:
             action=SimpleNamespace(action_id="action:wpd-test"), session_ref="session:wpd-test",
         )
 
+    def sheets(self, tool) -> list[str]:
+        """The drawings ``tool`` reads members on (all drawings when it reads none): what a call
+        naming no drawing read before ``drawing_ids`` was required."""
+
+        port = _port_of(self.port)
+        if port is None or not port.drawing_ids():
+            return ["01/01"]
+        try:
+            found = list(tool.sheets(_built(tool.memo, tool.build, port, self.project_ref)))
+        except Exception:
+            found = []
+        return found or list(port.drawing_ids())
+
     def columns(self, **arguments) -> dict:
-        return self.column(arguments, self.context(COLUMN_EXTRACTOR_ID))
+        return self.column(_scoped(arguments, lambda: self.sheets(_COLUMN_TOOL)), self.context(COLUMN_EXTRACTOR_ID))
 
     def slabs(self, **arguments) -> dict:
-        return self.slab(arguments, self.context(SLAB_EXTRACTOR_ID))
+        return self.slab(_scoped(arguments, lambda: self.sheets(_SLAB_TOOL)), self.context(SLAB_EXTRACTOR_ID))
 
     def lines(self) -> list[str]:
         if not self.path.is_file():
@@ -715,9 +743,13 @@ class SpecTests(unittest.TestCase):
                 for keyword in ("maximum", "maxItems", "maxLength", "exclusiveMaximum"):
                     self.assertNotIn(f'"{keyword}"', text)
                 validator = Draft202012Validator(schema)
-                validator.validate({"limit": 500, "fact_refs": [f"ground.x:{n}@1" for n in range(60)]})
-                self.assertFalse(validator.is_valid({"assist": True}))
-                self.assertFalse(validator.is_valid({"file_path": "x"}))
+                validator.validate({
+                    "drawing_ids": [f"{n:02d}/07" for n in range(1, 8)],
+                    "limit": 500, "fact_refs": [f"ground.x:{n}@1" for n in range(60)],
+                })
+                self.assertFalse(validator.is_valid({"limit": 5}))
+                self.assertFalse(validator.is_valid({"drawing_ids": ["01/07"], "assist": True}))
+                self.assertFalse(validator.is_valid({"drawing_ids": ["01/07"], "file_path": "x"}))
 
     def test_result_kinds_and_filters(self) -> None:
         column = COLUMN_EXTRACTOR_INPUT_SCHEMA["properties"]
@@ -725,10 +757,13 @@ class SpecTests(unittest.TestCase):
         self.assertEqual(column["result_kind"]["enum"], ["instances", "types", "schedule_rows"])
         self.assertEqual(slab["result_kind"]["enum"], ["fields", "panels", "instances"])
         self.assertEqual(slab["classification"]["enum"], ["slab", "void", "unresolved"])
-        for name in ("drawing_id", "mark", "elevation_m", "level", "include_geometry", "fact_refs", "page", "limit"):
+        for name in ("drawing_ids", "mark", "elevation_m", "level", "include_geometry", "fact_refs", "page", "limit"):
             self.assertIn(name, column)
-        for name in ("drawing_id", "mark", "elevation_m", "classification", "include_geometry", "fact_refs", "page", "limit"):
+        for name in ("drawing_ids", "mark", "elevation_m", "classification", "include_geometry", "fact_refs", "page", "limit"):
             self.assertIn(name, slab)
+        for schema in (COLUMN_EXTRACTOR_INPUT_SCHEMA, SLAB_EXTRACTOR_INPUT_SCHEMA):
+            self.assertEqual(schema["required"], ["drawing_ids"])
+            self.assertNotIn("drawing_id", schema["properties"])
 
     def test_specs(self) -> None:
         for spec, kinds in ((column_extractor_spec(), COLUMN_FACT_KINDS), (slab_extractor_spec(), SLAB_FACT_KINDS)):
@@ -868,7 +903,7 @@ class ColumnWriteTests(SyntheticCase):
         self.h.columns()
         bare_key = self.column_key("CP2", self.made["bare"]["c1"])
         self.port.replace("CP2", [])
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07"])
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         self.assertTrue([text for text in warned(envelope, "sheet_unreadable") if "02/07" in text])
         self.assertEqual(self.h.latest()[bare_key]["revision"], 1)
@@ -882,7 +917,7 @@ class ColumnWriteTests(SyntheticCase):
         rows = [record for record in latest.values() if record["fact_kind"] == SCHEDULE_ROW_KIND]
         self.assertTrue(bound and rows and instances - bound)
         self.port.corrupt_sheet("CS1")
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07", "03/07"])
         write = envelope["data"]["write"]
         self.assertEqual((write["written"], write["retracted"], write["not_written"]), (0, 0, 0))
         self.assertEqual(self.h.lines(), before)
@@ -902,23 +937,23 @@ class ColumnWriteTests(SyntheticCase):
         self.assertEqual({card["fact_ref"] for card in items(listed)}, {record["record_id"] for record in rows})
         self.assertEqual({tuple(card["not_refreshed"]) for card in items(listed)}, {("03/07",)})
         self.assertTrue(warned(listed, "not_refreshed："))
-        unknown = self.h.columns(mark="KZ-99")
+        unknown = self.h.columns(mark="KZ-99", drawing_id="01/07")
         self.assertEqual((unknown["status"], unknown["data"]["reason"]), ("empty", "sheet_unreadable"))
         self.assertIn("不能断定没有", unknown["summary"])
         self.assertIn("03/07", unknown["summary"])
-        types = self.h.columns(result_kind="types")
+        types = self.h.columns(result_kind="types", drawing_id="01/07")
         self.assertTrue(warned(types, "types_partial：柱类型由本次读到的柱表行汇总，03/07 读取失败"))
 
         self.port.corrupt.discard("CS1")
         self.port.generations["CS1"] += 1
-        again = self.h.columns()
+        again = self.h.columns(drawing_ids=["01/07", "02/07", "03/07"])
         self.assertEqual((again["data"]["write"]["written"], again["data"]["write"]["retracted"]), (1, 0))
         self.assertNotIn("not_refreshed", again["data"]["write"])
-        self.assertFalse(warned(self.h.columns(result_kind="types"), "types_partial："))
+        self.assertFalse(warned(self.h.columns(result_kind="types", drawing_id="01/07"), "types_partial："))
 
     def test_a_new_fact_that_depends_on_an_unreadable_sheet_is_neither_written_nor_shown(self) -> None:
         self.port.corrupt_sheet("CS1")
-        envelope = self.h.columns(limit=40)
+        envelope = self.h.columns(limit=40, drawing_id="01/07")
         write = envelope["data"]["write"]
         self.assertGreater(write["not_written"], 0)
         self.assertEqual((write["not_refreshed"], write["retracted"]), (0, 0))
@@ -927,11 +962,14 @@ class ColumnWriteTests(SyntheticCase):
         self.assertEqual((envelope["status"], envelope["data"]["reason"]), ("empty", "sheet_unreadable"))
         self.assertIn("不能断定没有", envelope["summary"])
         self.assertIn("可能依赖读取失败的 03/07，Ground 里还没有，本次不写入、不列出", envelope["summary"])
-        self.assertEqual((envelope["data"]["counts"]["outlines"], envelope["data"]["counts"]["not_written"]), (0, 10))
+        self.assertEqual((envelope["data"]["counts"]["outlines"], envelope["data"]["counts"]["not_written"]), (0, 5))
         self.assertEqual(envelope["data"]["coverage"], {})
         (warning,) = warned(envelope, "sheet_unreadable：03/07")
         self.assertIn("图名「框架柱配筋表1」是柱表图，所有柱实例都可能引用它的柱表行", warning)
-        self.assertIn("可能依赖它的 10 根柱实例、2 条柱覆盖记录，Ground 里还没有，本次不写入、不列出（计入 write.not_written）", warning)
+        self.assertIn("可能依赖它的 5 根柱实例、1 条柱覆盖记录，Ground 里还没有，本次不写入、不列出（计入 write.not_written）", warning)
+        both = self.h.columns(limit=40, drawing_ids=["01/07", "02/07"])
+        self.assertEqual(both["data"]["write"]["not_written"], 10 + 2)
+        self.assertEqual([group["reason"] for group in both["data"]["groups"]], ["sheet_unreadable"] * 2)
         self.assertNotIn("不依赖", warning)
 
     def test_a_sheet_whose_entities_file_is_missing_is_unreadable_not_deleted(self) -> None:
@@ -939,7 +977,7 @@ class ColumnWriteTests(SyntheticCase):
         bare = {record["stable_key"] for record in self.h.latest().values() if record["scope"].get("drawing_ref") == "drawing:CP2"}
         self.assertTrue(bare)
         self.port.lose_entities("CP2")
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07"])
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         (warning,) = [text for text in warned(envelope, "sheet_unreadable：") if text.startswith("sheet_unreadable：02/07")]
         self.assertIn("实体文件或整个图目录不在磁盘上", warning)
@@ -954,11 +992,13 @@ class ColumnWriteTests(SyntheticCase):
         bare = {record["stable_key"] for record in self.h.latest().values() if record["scope"].get("drawing_ref") == "drawing:CP2"}
         self.port.forget("CP2")
         envelope = self.h.columns()
-        self.assertEqual(envelope["data"]["write"]["retracted"], len(bare))
+        self.assertEqual(envelope["data"]["drawing_ids"], ["CP1", "CS1"])
         self.assertFalse([text for text in warned(envelope, "sheet_unreadable：") if "02/07" in text])
         self.assertEqual({self.h.latest()[key]["value"].get("publication_status") for key in bare}, {"withdrawn"})
-        (retracted,) = warned(envelope, "retracted：")
-        self.assertIn(f"02/07 {len(bare)} 条（图目录清单里已没有这张图）", retracted)
+        self.assertEqual(envelope["data"]["write"]["retracted"], 0)
+        self.assertFalse(warned(envelope, "retracted："))
+        gone = self.h.columns(drawing_id="02/07")
+        self.assertEqual((gone["status"], gone["error"]["details"]["reason"]), ("error", "unknown_drawing"))
 
     def test_a_drawing_gone_while_the_catalogue_cannot_be_read_keeps_its_facts(self) -> None:
         self.h.columns()
@@ -973,7 +1013,7 @@ class ColumnWriteTests(SyntheticCase):
             return listed(drawing_id)
 
         self.port.drawing_info = catalogue
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07"])
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         self.assertEqual(self.h.lines(), before)
         (warning,) = warned(envelope, "sheet_unreadable：02/07")
@@ -987,7 +1027,7 @@ class ColumnWriteTests(SyntheticCase):
         self.port.lose_entities("CP2")
         listed = self.port.drawing_info
         self.port.drawing_info = lambda drawing_id: None if drawing_id == "CP2" else listed(drawing_id)
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07"])
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         self.assertEqual(self.h.lines(), before)
         (warning,) = warned(envelope, "sheet_unreadable：02/07")
@@ -998,20 +1038,23 @@ class ColumnWriteTests(SyntheticCase):
         self.port.sheets["XX1"] = (notes.rows, "08/07", "")
         self.port.generations["XX1"] = 1
         self.port.corrupt_sheet("XX1")
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07", "03/07", "08/07"])
         write = envelope["data"]["write"]
         self.assertEqual(write["by_sheet"], {"08/07": {"not_written": write["not_written"]}})
         self.assertEqual(self.h.of_kind(COLUMN_INSTANCE_KIND), [])
         (warning,) = warned(envelope, "sheet_unreadable：08/07")
         self.assertIn("读不到它的图名，Ground 里也没有它上次的读取记录，只能按可能有柱表处理", warning)
-        slabs = self.h.slabs(result_kind="instances")
+        slabs = self.h.slabs(result_kind="instances", drawing_id="05/07")
         self.assertEqual(self.h.of_kind(SLAB_INSTANCE_KIND), [])
         self.assertEqual((slabs["status"], slabs["data"]["reason"]), ("empty", "sheet_unreadable"))
         self.assertIn("只能按可能有编号板处理", warned(slabs, "sheet_unreadable：08/07")[0])
 
     def test_an_unreadable_sheet_nothing_may_depend_on_holds_nothing_back(self) -> None:
         self.port.corrupt_sheet("NT1")
-        for envelope in (self.h.columns(), self.h.slabs()):
+        for envelope in (
+            self.h.columns(drawing_ids=["01/07", "02/07", "03/07", "07/07"]),
+            self.h.slabs(drawing_ids=["04/07", "05/07", "06/07", "07/07"]),
+        ):
             write = envelope["data"]["write"]
             self.assertEqual((write["not_written"], write["not_refreshed"]), (0, 0))
             self.assertNotIn("by_sheet", write)
@@ -1044,7 +1087,7 @@ class ColumnWriteTests(SyntheticCase):
 
 class ColumnQueryTests(SyntheticCase):
     def test_default_lists_every_instance_with_its_evidence(self) -> None:
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07"])
         cards = items(envelope)
         self.assertEqual(envelope["data"]["result_kind"], "instances")
         self.assertEqual(len(cards), 10)
@@ -1057,7 +1100,8 @@ class ColumnQueryTests(SyntheticCase):
         self.assertEqual(envelope["refs"]["facts"][: len(cards)], [card["fact_ref"] for card in cards])
         self.assertEqual(envelope["emitted_fact_refs"][: len(cards)], [card["fact_ref"] for card in cards])
         self.assertNotIn("emitted_fact_refs", envelope["data"])
-        self.assertEqual(set(envelope["data"]["drawings"]), {"01/07", "02/07"})
+        self.assertEqual([group["drawing"] for group in envelope["data"]["groups"]], ["01/07", "02/07"])
+        self.assertEqual([group["returned"] for group in envelope["data"]["groups"]], [5, 5])
         Draft202012Validator(COLUMN_SLAB_OUTPUT_SCHEMA).validate(envelope)
 
     def test_drawing_by_formal_number_internal_id_or_ref(self) -> None:
@@ -1076,23 +1120,25 @@ class ColumnQueryTests(SyntheticCase):
             self.assertEqual(items(self.h.columns(mark=spelling)), kz1, spelling)
         kz10 = items(self.h.columns(mark="KZ-10"))
         self.assertEqual((len(kz10), {card["mark"] for card in kz10}), (2, {"KZ-10"}))
-        missing = self.h.columns(mark="KZ-3")
+        missing = self.h.columns(mark="KZ-3", drawing_id="01/07")
         self.assertEqual((missing["status"], missing["data"]["reason"]), ("empty", "no_match"))
+        self.assertEqual(self.h.columns(mark="KZ-3")["status"], "empty")
 
     def test_schedule_rows_and_header_alias(self) -> None:
         rows = self.h.columns(result_kind="schedule_rows")
         self.assertEqual(len(items(rows)), 5)
+        self.assertEqual({card["drawing"] for card in items(rows)}, {"03/07"})
         kz1 = items(self.h.columns(result_kind="schedule_rows", mark="KZ-1"))
         self.assertEqual([card["detail_handle"] for card in kz1], [self.made["schedule"]["a1_detail"], self.made["schedule"]["a2_detail"]])
         self.assertEqual([card["elevation"] for card in kz1], ["基础顶面 - (-0.050)", "(-0.050)-7.750"])
         self.assertEqual(kz1[0]["unresolved_levels"], "基础顶面")
-        by_header = self.h.columns(result_kind="schedule_rows", mark="LZ-9")
+        by_header = self.h.columns(result_kind="schedule_rows", mark="LZ-9", drawing_id="03/07")
         (card,) = items(by_header)
         self.assertEqual((card["mark"], card["header_mark"], card["mark_match"]), ("KZ-9", "LZ-9", "header"))
         self.assertTrue(warned(by_header, "mark_header："))
 
     def test_types(self) -> None:
-        types = items(self.h.columns(result_kind="types", mark="KZ-1"))
+        types = items(self.h.columns(result_kind="types", mark="KZ-1", drawing_id="01/07"))
         table = [entry for entry in types if entry["source"] == "table"]
         self.assertEqual([entry["elevation"] for entry in table], ["基础顶面 - (-0.050)", "(-0.050)-7.750"])
         for entry in table:
@@ -1103,7 +1149,8 @@ class ColumnQueryTests(SyntheticCase):
         upper = self.h.columns(elevation_m=9.0)
         self.assertEqual({card["drawing"] for card in items(upper)}, {"02/07"})
         self.assertTrue(all("elevation_match" not in card for card in items(upper)))
-        lower = self.h.columns(elevation_m=3.0)
+        self.assertEqual(self.h.columns(elevation_m=3.0)["status"], "empty")
+        lower = self.h.columns(elevation_m=3.0, drawing_id="01/07")
         self.assertEqual((lower["status"], lower["data"]["reason"], items(lower)), ("empty", "elevation_undetermined", []))
         self.assertIn("不能断定没有", lower["summary"])
         block = lower["data"]["elevation_undetermined"]
@@ -1115,7 +1162,7 @@ class ColumnQueryTests(SyntheticCase):
         self.assertIn("（基础顶面），规则未能确定名称对应的标高，无法按标高判断是否包含 3 m；", undetermined)
         above = self.h.columns(elevation_m=30.0)
         self.assertEqual(above["status"], "empty")
-        rows = self.h.columns(result_kind="schedule_rows", elevation_m=-0.5)
+        rows = self.h.columns(result_kind="schedule_rows", elevation_m=-0.5, drawing_id="03/07")
         a1 = stable_id("ground.schedule-row", PROJECT, "CS1", "KZ-1", "基础顶面 - (-0.050)")
         self.assertNotIn(a1, {card["fact_ref"].split("@")[0] for card in items(rows)})
         self.assertIn(a1, {entry["fact_ref"].split("@")[0] for entry in rows["data"]["elevation_undetermined"]["items"]})
@@ -1128,21 +1175,21 @@ class ColumnQueryTests(SyntheticCase):
         numeric = self.h.columns(level="标高11.500m")
         self.assertEqual(numeric["status"], "empty")
         self.assertTrue(warned(numeric, "level 只按标高名称端点过滤"))
-        misspelt = self.h.columns(level="基础面")
+        misspelt = self.h.columns(level="基础面", drawing_id="01/07")
         self.assertEqual(misspelt["status"], "empty")
         (warning,) = warned(misspelt, "level_unknown：")
         self.assertIn("「基础面」", warning)
         self.assertIn("基础顶面", warning)
-        self.assertFalse(warned(named, "level_unknown："))
+        self.assertFalse(warned(self.h.columns(level="基础顶面", drawing_id="01/07"), "level_unknown："))
 
     def test_size_guard_cuts_pages_and_fact_ref_expansions(self) -> None:
-        whole = self.h.columns(limit=5)
+        whole = self.h.columns(limit=5, drawing_id="01/07")
         total = whole["counts"]["total"]
         refs = [card["fact_ref"] for card in items(whole)]
-        budget = host_rendered_bytes(self.h.columns(limit=2)) + 300
+        budget = host_rendered_bytes(self.h.columns(limit=2, drawing_id="01/07")) + 300
         self.assertGreater(host_rendered_bytes(whole), budget)
         with mock.patch.object(tools, "INLINE_BUDGET", budget):
-            page = self.h.columns(limit=5)
+            page = self.h.columns(limit=5, drawing_id="01/07")
         self.assertLessEqual(host_rendered_bytes(page), budget)
         self.assertLess(page["page"]["limit"], 5)
         self.assertEqual((page["status"], page["counts"]["total"]), ("truncated", total))
@@ -1242,7 +1289,7 @@ class ColumnQueryTests(SyntheticCase):
         self.assertIn(f"{partly}@2", expanded["refs"]["facts"])
         self.assertEqual({missing[ref]["reason"] for ref in requested[4:]}, {"revision_not_found"})
         self.assertTrue(warned(expanded, "superseded_moved：2 个 fact_ref"))
-        self.assertTrue([args for args in hint_args(expanded, COLUMN_EXTRACTOR_ID) if args == {"drawing_id": "01/07", "mark": "KZ-2"}])
+        self.assertTrue([args for args in hint_args(expanded, COLUMN_EXTRACTOR_ID) if args == {"drawing_ids": ["01/07"], "mark": "KZ-2"}])
         bare_key = self.h.columns(fact_refs=[moved])
         (bare,) = items(bare_key)
         self.assertEqual((bare["fact_ref"], bare.get("requested_ref")), (f"{moved}@2", None))
@@ -1253,7 +1300,7 @@ class ColumnQueryTests(SyntheticCase):
         self.assertEqual([entry["reason"] for entry in unverified["data"]["missing_refs"]], ["superseded_unverified"] * 2)
 
     def test_the_fact_refs_cap_warning_names_what_was_expanded(self) -> None:
-        cards = items(self.h.columns(limit=5))
+        cards = items(self.h.columns(limit=5, drawing_id="01/07"))
         refs = [card["fact_ref"] for card in cards] + [f"ground.column-instance:{n:04d}@1" for n in range(FACT_REFS_MAX)]
         budget = host_rendered_bytes(self.h.columns(fact_refs=refs[:2])) + 300
         with mock.patch.object(tools, "INLINE_BUDGET", budget):
@@ -1266,27 +1313,30 @@ class ColumnQueryTests(SyntheticCase):
         self.assertIn(f"其余 {len(refs) - expanded} 个", cap)
 
     def test_paging(self) -> None:
-        first = self.h.columns(limit=3)
-        self.assertEqual((first["status"], first["counts"]["returned"], first["counts"]["total"]), ("truncated", 3, 10))
-        self.assertEqual(first["page"], {"page": 1, "limit": 3, "next": 2})
+        first = self.h.columns(limit=2, drawing_id="01/07")
+        self.assertEqual((first["status"], first["counts"]["returned"], first["counts"]["total"]), ("truncated", 2, 5))
+        self.assertEqual(first["page"], {"page": 1, "limit": 2, "next": 2})
         (nxt,) = hint_args(first, COLUMN_EXTRACTOR_ID)
-        self.assertEqual((nxt["page"], nxt["limit"]), (2, 3))
-        pages = [items(first)] + [items(self.h.columns(limit=3, page=page)) for page in (2, 3, 4)]
+        self.assertEqual((nxt["page"], nxt["limit"], nxt["drawing_ids"]), (2, 2, ["01/07"]))
+        pages = [items(first)] + [items(self.h.columns(limit=2, page=page, drawing_id="01/07")) for page in (2, 3)]
         refs = [card["fact_ref"] for page in pages for card in page]
-        self.assertEqual(len(refs), 10)
-        self.assertEqual(len(set(refs)), 10)
-        self.assertEqual(refs, [card["fact_ref"] for card in items(self.h.columns())])
-        last = self.h.columns(limit=3, page=4)
+        self.assertEqual(len(refs), 5)
+        self.assertEqual(len(set(refs)), 5)
+        self.assertEqual(refs, [card["fact_ref"] for card in items(self.h.columns(drawing_id="01/07"))])
+        last = self.h.columns(limit=2, page=3, drawing_id="01/07")
         self.assertEqual((last["status"], last["page"]["next"]), ("ok", None))
-        beyond = self.h.columns(limit=3, page=9)
+        beyond = self.h.columns(limit=2, page=9, drawing_id="01/07")
         self.assertEqual((beyond["status"], beyond["data"]["reason"]), ("empty", "page_out_of_range"))
-        self.assertEqual(beyond["counts"]["total"], 10)
+        self.assertEqual(beyond["counts"]["total"], 5)
+        grouped = self.h.columns(limit=3)
+        self.assertEqual([group["page"] for group in grouped["data"]["groups"][:2]], [{"page": 1, "limit": 3, "next": 2}] * 2)
+        self.assertEqual((grouped["status"], grouped["counts"]["returned"], grouped["counts"]["total"]), ("truncated", 6, 10))
 
     def test_default_limit_and_clamp_warning(self) -> None:
-        self.assertEqual(self.h.columns()["page"]["limit"], PAGE_LIMIT_DEFAULT)
-        clamped = self.h.columns(limit=500)
+        self.assertEqual(self.h.columns(drawing_id="01/07")["page"]["limit"], PAGE_LIMIT_DEFAULT)
+        clamped = self.h.columns(limit=500, drawing_id="01/07")
         self.assertEqual(clamped["page"]["limit"], PAGE_LIMIT_MAX)
-        self.assertEqual(len(items(clamped)), 10)
+        self.assertEqual(len(items(clamped)), 5)
         warning = [text for text in clamped["warnings"] if "500" in text and str(PAGE_LIMIT_MAX) in text]
         self.assertEqual(len(warning), 1, clamped["warnings"])
 
@@ -1319,19 +1369,23 @@ class ColumnFailureTests(SyntheticCase):
         no_writer = SimpleNamespace(scope=RecordScope(project_ref=PROJECT), writer=None)
         envelope = make_column_extractor_executor(self.port)({}, no_writer)
         self.assertEqual(envelope["error"]["code"], "precondition_missing")
-        envelope = make_column_extractor_executor(lambda: self.port)({}, self.h.context(COLUMN_EXTRACTOR_ID))
+        unnamed = make_column_extractor_executor(self.port)({}, self.h.context(COLUMN_EXTRACTOR_ID))
+        self.assertEqual((unnamed["error"]["code"], unnamed["error"]["details"]["reason"]), ("invalid_args", "drawing_ids_missing"))
+        self.assertEqual(self.h.lines(), [])
+        envelope = make_column_extractor_executor(lambda: self.port)({"drawing_ids": ["01/07"]}, self.h.context(COLUMN_EXTRACTOR_ID))
         self.assertEqual(envelope["status"], "ok")
 
     def test_unknown_drawing_lists_the_drawing_numbers(self) -> None:
         envelope = self.h.columns(drawing_id="99/99")
         self.assertEqual((envelope["status"], envelope["error"]["code"]), ("error", "invalid_args"))
         details = envelope["error"]["details"]
-        self.assertEqual(details["reason"], "invalid_input")
-        self.assertEqual((details["available_drawings"], details["project_drawings"]), (["01/07", "02/07", "03/07"], 7))
+        self.assertEqual((details["reason"], details["unknown"]), ("unknown_drawing", ["99/99"]))
+        self.assertEqual(details["drawings_with_members"], ["01/07", "02/07", "03/07"])
+        self.assertEqual(len(details["available_drawings"]), 7)
+        self.assertIn("不认识图号「99/99」", envelope["error"]["message"])
         self.assertIn("01/07、02/07、03/07", envelope["error"]["message"])
-        self.assertEqual(self.h.lines(), [])
         slab = self.h.slabs(drawing_id="99/99")
-        self.assertEqual(slab["error"]["details"]["available_drawings"], ["04/07", "05/07", "06/07"])
+        self.assertEqual(slab["error"]["details"]["drawings_with_members"], ["04/07", "05/07", "06/07"])
 
     def test_sheet_without_column_marks(self) -> None:
         for number in ("07/07", "04/07"):
@@ -1391,7 +1445,7 @@ class ColumnFailureTests(SyntheticCase):
         self.assertEqual(conflict["schedule"]["detail_handle"], self.made["schedule"]["d1_detail"])
         self.assertTrue(conflict["schedule"]["row_ref"].startswith("ground.schedule-row:"))
         self.assertTrue(warned(envelope, "mark_alias_conflict："))
-        by_schedule_side = self.h.columns(mark="KZ-9", result_kind="schedule_rows")
+        by_schedule_side = self.h.columns(mark="KZ-9", result_kind="schedule_rows", drawing_id="03/07")
         self.assertEqual(by_schedule_side["data"]["conflicts"], envelope["data"]["conflicts"])
 
     def test_named_levels_stay_unresolved_without_assist(self) -> None:
@@ -1404,10 +1458,10 @@ class ColumnFailureTests(SyntheticCase):
         self.assertEqual(fact["elevation_range"]["lower"], {"name": "基础顶面", "value_m": None, "raw": "基础顶面"})
 
     def test_coverage(self) -> None:
-        envelope = self.h.columns()
-        coverage = envelope["data"]["coverage"]
-        self.assertEqual(set(coverage), {"01/07", "02/07", "03/07"})
-        self.assertEqual(coverage["01/07"]["status"], "partial")
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07", "03/07"])
+        coverage = [group["coverage"] for group in envelope["data"]["groups"]]
+        self.assertEqual([set(block) for block in coverage], [{"01/07"}, {"02/07"}, {"03/07"}])
+        self.assertEqual(coverage[0]["01/07"]["status"], "partial")
         latest = self.h.latest()
         record = latest[stable_id("ground.column-extraction-coverage", PROJECT, "CP2")]
         self.assertEqual(record["fact_kind"], COLUMN_COVERAGE_KIND)
@@ -1458,9 +1512,9 @@ class SlabWriteTests(SyntheticCase):
         self.h.slabs()
         raft_one = self.made["raft_one"]
         self.port.replace("FD1", self.made["raft_one_rows"].without(raft_one["mark"], raft_one["leader"], raft_one["bottom"]))
-        envelope = self.h.slabs(result_kind="instances")
+        envelope = self.h.slabs(result_kind="instances", drawing_id="05/07")
         self.assertEqual(envelope["data"]["write"]["retracted"], 3)
-        self.assertEqual((envelope["status"], envelope["data"]["reason"]), ("empty", "no_marked_slab_on_sheet"))
+        self.assertEqual((envelope["status"], envelope["data"]["reason"]), ("empty", "no_slab_definition_on_sheet"))
         gone = self.h.latest()[self.BPB01()]
         self.assertEqual((gone["revision"], gone["value"]["publication_status"]), (2, "withdrawn"))
         values = self.h.of_kind(CROSS_SHEET_VALUE_KIND)
@@ -1474,7 +1528,7 @@ class SlabWriteTests(SyntheticCase):
         self.h.slabs()
         slab = self.made["slab"]
         self.port.replace("SP1", self.made["slab_rows"].without(slab["h150"]))
-        envelope = self.h.slabs(result_kind="panels")
+        envelope = self.h.slabs(result_kind="panels", drawing_id="04/07")
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         panels = {record["value"]["grid_bay"]["x"][0]: record for record in self.h.of_kind(SLAB_PANEL_KIND)}
         self.assertEqual(panels["3"]["revision"], 2)
@@ -1490,7 +1544,7 @@ class SlabWriteTests(SyntheticCase):
         before = self.h.lines()
         bpb01 = self.h.latest()[self.BPB01()]
         self.port.corrupt_sheet("FD1")
-        envelope = self.h.slabs(result_kind="instances", mark="BPB01")
+        envelope = self.h.slabs(result_kind="instances", mark="BPB01", drawing_id="05/07")
         write = envelope["data"]["write"]
         self.assertEqual((write["written"], write["retracted"]), (0, 0))
         self.assertEqual(self.h.lines(), before)
@@ -1502,7 +1556,7 @@ class SlabWriteTests(SyntheticCase):
         self.assertTrue(warned(envelope, "not_refreshed："))
         on_second = items(self.h.slabs(result_kind="instances", drawing_id="06/07"))
         self.assertEqual([(item["mark"], item["not_refreshed"]) for item in on_second], [("BPB01", ["05/07"])])
-        unknown = self.h.slabs(result_kind="instances", mark="BPB02")
+        unknown = self.h.slabs(result_kind="instances", mark="BPB02", drawing_id="05/07")
         self.assertEqual((unknown["status"], unknown["data"]["reason"]), ("empty", "sheet_unreadable"))
         self.assertIn("不能断定没有", unknown["summary"])
         self.assertEqual(items(self.h.slabs(drawing_id="04/07"))[0].get("not_refreshed"), None)
@@ -1521,18 +1575,18 @@ class SlabWriteTests(SyntheticCase):
 
     def test_a_corrupt_raft_rebar_sheet_on_an_empty_ground_writes_no_marked_slab_until_it_reads(self) -> None:
         self.port.corrupt_sheet("FD2")
-        envelope = self.h.slabs(result_kind="instances")
+        envelope = self.h.slabs(result_kind="instances", drawing_id="05/07")
         self.assertEqual(self.h.of_kind(SLAB_INSTANCE_KIND), [])
         write = envelope["data"]["write"]
         self.assertEqual(write["by_sheet"], {"06/07": {"not_written": write["not_written"]}})
         self.assertEqual(envelope["status"], "empty")
-        self.assertIn("全项目另有 1 块标注板可能依赖读取失败的 06/07，Ground 里还没有，本次不写入、不列出", envelope["summary"])
+        self.assertIn("05/07 上另有 1 块标注板可能依赖读取失败的 06/07，Ground 里还没有，本次不写入、不列出", envelope["summary"])
         (warning,) = warned(envelope, "sheet_unreadable：06/07")
         self.assertIn("图名「筏板配筋图」是基础或筏板类图，所有编号板都可能出现在它上面", warning)
         self.assertIn("可能依赖它的 1 块标注板", warning)
         self.port.corrupt.discard("FD2")
         self.port.generations["FD2"] += 1
-        self.assertEqual(self.h.slabs(result_kind="instances")["counts"]["total"], 1)
+        self.assertEqual(self.h.slabs(result_kind="instances", drawing_id="05/07")["counts"]["total"], 1)
         self.assertEqual(ground_state(self.h), self.never_broken("FD2"))
 
     def test_a_corrupt_raft_sheet_on_an_empty_ground_writes_no_coverage_of_the_other_raft_sheet(self) -> None:
@@ -1582,7 +1636,7 @@ class SlabWriteTests(SyntheticCase):
         self.port.sheets["FD3"] = (notes.rows, "08/07", "承台平面布置图")
         self.port.generations["FD3"] = 1
         self.port.corrupt_sheet("FD3")
-        envelope = self.h.slabs(result_kind="instances")
+        envelope = self.h.slabs(result_kind="instances", drawing_id="05/07")
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         (card,) = items(envelope)
         self.assertEqual((card["fact_ref"], card["not_refreshed"]), (bpb01["record_id"], ["08/07"]))
@@ -1597,7 +1651,7 @@ class SlabWriteTests(SyntheticCase):
         self.assertEqual((coverage["marked_slabs"], coverage["occurrences_of"]), ([], []))
         self.assertEqual([view["view_type"] for view in coverage["other_views"]], ["foundation_plan"])
         self.port.corrupt_sheet("FD1")
-        envelope = self.h.slabs()
+        envelope = self.h.slabs(drawing_ids=["04/07", "05/07", "06/07"])
         (warning,) = warned(envelope, "sheet_unreadable：05/07")
         self.assertIn("上次成功读取时它上面有编号板、编号板的出现位置或基础平面，所有编号板都可能出现在它上面", warning)
         self.assertEqual(envelope["data"]["write"]["by_sheet"], {"05/07": {"not_refreshed": 2}})
@@ -1617,7 +1671,7 @@ class SlabWriteTests(SyntheticCase):
             "fact_ref": f"{self.BPB01()}@1", "reason": "superseded_moved", "drawing": "05/07", "mark": "BPB01",
             "overlapping_refs": [f"{self.BPB01()}@2"],
         }])
-        self.assertTrue([args for args in hint_args(expanded, SLAB_EXTRACTOR_ID) if args == {"drawing_id": "05/07", "mark": "BPB01"}])
+        self.assertTrue([args for args in hint_args(expanded, SLAB_EXTRACTOR_ID) if args == {"drawing_ids": ["05/07"], "mark": "BPB01"}])
 
     def test_a_new_sheet_fingerprint_gives_members_no_revision(self) -> None:
         self.h.slabs()
@@ -1656,7 +1710,7 @@ class SlabWriteTests(SyntheticCase):
 
 class SlabQueryTests(SyntheticCase):
     def test_fields(self) -> None:
-        envelope = self.h.slabs()
+        envelope = self.h.slabs(drawing_id="04/07")
         self.assertEqual(envelope["data"]["result_kind"], "fields")
         (card,) = items(envelope)
         self.assertEqual((card["drawing"], card["default_thickness_mm"], card["default_top_elevation_m"]), ("04/07", 140.0, 7.75))
@@ -1679,10 +1733,10 @@ class SlabQueryTests(SyntheticCase):
         self.assertEqual((local["thickness_mm"], local["thickness_basis"]), (150.0, "local_text"))
         self.assertEqual((local["top_elevation_m"], local["top_basis"]), (7.7, "sheet_note_exception"))
         self.assertNotIn("thickness_mm", opening)
-        self.assertEqual(self.h.slabs(result_kind="panels")["data"]["card_defaults"], tools.PANEL_CARD_DEFAULTS)
+        self.assertEqual(self.h.slabs(result_kind="panels", drawing_id="04/07")["data"]["card_defaults"], tools.PANEL_CARD_DEFAULTS)
         voids = items(self.h.slabs(result_kind="panels", classification="void"))
         self.assertEqual([card["bay"] for card in voids], ["2~3/A~B"])
-        none = self.h.slabs(result_kind="panels", classification="unresolved")
+        none = self.h.slabs(result_kind="panels", classification="unresolved", drawing_id="04/07")
         self.assertEqual((none["status"], none["data"]["reason"]), ("empty", "no_match"))
         ignored = self.h.slabs(classification="void")
         self.assertTrue([text for text in ignored["warnings"] if text.startswith("classification 只用于")])
@@ -1698,12 +1752,12 @@ class SlabQueryTests(SyntheticCase):
         fields = items(self.h.slabs(elevation_m=7.7))
         self.assertEqual([card["drawing"] for card in fields], ["04/07"])
         self.assertEqual(self.h.slabs(elevation_m=12.0)["status"], "empty")
-        rafts = items(self.h.slabs(result_kind="instances", elevation_m=-2.5))
+        rafts = items(self.h.slabs(result_kind="instances", elevation_m=-2.5, drawing_id="05/07"))
         self.assertEqual([card["mark"] for card in rafts], ["BPB01"])
         self.assertEqual(self.h.slabs(result_kind="instances", elevation_m=5.0)["status"], "empty")
 
     def test_instances_mark_and_occurrences(self) -> None:
-        envelope = self.h.slabs(result_kind="instances")
+        envelope = self.h.slabs(result_kind="instances", drawing_id="05/07")
         (card,) = items(envelope)
         self.assertEqual((card["mark"], card["drawing"]), ("BPB01", "05/07"))
         first, second = (occurrence(text) for text in card["occurrences"])
@@ -1720,7 +1774,7 @@ class SlabQueryTests(SyntheticCase):
         self.assertTrue(own_side.startswith("P6（") and own_side.endswith("抗渗等级P6）") and "05/07" not in own_side, own_side)
         self.assertTrue(other_side.startswith("P8（06/07 ") and other_side.endswith("抗渗等级P8）"), other_side)
         for spelling in ("bpb-01", "BPB 01", "BPB01"):
-            self.assertEqual(items(self.h.slabs(result_kind="instances", mark=spelling)), [card], spelling)
+            self.assertEqual(items(self.h.slabs(result_kind="instances", mark=spelling, drawing_id="05/07")), [card], spelling)
         for prefix_or_other in ("BPB1", "BPB0", "BPB011", "PB01"):
             self.assertEqual(self.h.slabs(result_kind="instances", mark=prefix_or_other)["status"], "empty", prefix_or_other)
         on_second = items(self.h.slabs(result_kind="instances", drawing_id="06/07"))
@@ -1729,7 +1783,7 @@ class SlabQueryTests(SyntheticCase):
         self.assertTrue([text for text in ignored["warnings"] if text.startswith("mark 只用于")])
 
     def test_value_conflict_keeps_both_sides(self) -> None:
-        envelope = self.h.slabs(result_kind="instances")
+        envelope = self.h.slabs(result_kind="instances", drawing_id="05/07")
         conflicts = [item for item in envelope["data"]["conflicts"] if item["quantity"] == "impermeability"]
         self.assertEqual(len(conflicts), 1)
         sides = {(side["drawing"], side["value"]) for side in conflicts[0]["values"]}
@@ -1760,22 +1814,25 @@ class SlabQueryTests(SyntheticCase):
         self.assertEqual(other["data"]["missing_refs"], [{"fact_ref": column_ref, "reason": "not_this_tool"}])
 
     def test_paging(self) -> None:
-        first = self.h.slabs(result_kind="panels", limit=2)
+        first = self.h.slabs(result_kind="panels", limit=2, drawing_id="04/07")
         self.assertEqual((first["status"], first["counts"]["returned"], first["counts"]["total"]), ("truncated", 2, 3))
         (nxt,) = hint_args(first, SLAB_EXTRACTOR_ID)
-        self.assertEqual((nxt["result_kind"], nxt["page"], nxt["limit"]), ("panels", 2, 2))
+        self.assertEqual((nxt["result_kind"], nxt["page"], nxt["limit"], nxt["drawing_ids"]), ("panels", 2, 2, ["04/07"]))
         second = self.h.slabs(**nxt)
         self.assertEqual([card["bay"] for card in items(second)], ["3~4/A~B"])
-        clamped = self.h.slabs(result_kind="panels", limit=41)
+        clamped = self.h.slabs(result_kind="panels", limit=41, drawing_id="04/07")
         self.assertEqual(clamped["page"]["limit"], PAGE_LIMIT_MAX)
         self.assertEqual(len([text for text in clamped["warnings"] if "41" in text]), 1)
-        shaped = self.h.slabs(result_kind="panels", include_geometry=True, limit=PAGE_LIMIT_MAX)
+        shaped = self.h.slabs(result_kind="panels", include_geometry=True, limit=PAGE_LIMIT_MAX, drawing_id="04/07")
         self.assertEqual(shaped["page"]["limit"], tools.PANEL_GEOMETRY_LIMIT_MAX)
         self.assertTrue(warned(shaped, f"limit {PAGE_LIMIT_MAX} 超过每页上限 {tools.PANEL_GEOMETRY_LIMIT_MAX}"))
         self.assertTrue(warned(shaped, "带 include_geometry 的板区格每页最多"))
         self.assertEqual(self.h.slabs(result_kind="panels", include_geometry=True, limit=30)["warnings"],
                          self.h.slabs(result_kind="panels", include_geometry=True)["warnings"])
-        self.assertEqual(self.h.slabs(result_kind="instances", include_geometry=True, limit=PAGE_LIMIT_MAX)["page"]["limit"], PAGE_LIMIT_MAX)
+        self.assertEqual(
+            self.h.slabs(result_kind="instances", include_geometry=True, limit=PAGE_LIMIT_MAX, drawing_id="05/07")["page"]["limit"],
+            PAGE_LIMIT_MAX,
+        )
 
     def test_pending_clause_elevations(self) -> None:
         def top(raw: str, reason: str = "scope_unlocated") -> dict:
@@ -1834,7 +1891,7 @@ class SlabKeyTests(SyntheticCase):
             return dataclasses.replace(reading, views=tuple(views))
 
         with mock.patch.object(tools, "read_slab_sheet", repeated):
-            envelope = self.h.slabs(result_kind="panels")
+            envelope = self.h.slabs(result_kind="panels", drawing_id="04/07")
         (warning,) = warned(envelope, "panel_key_repeated：")
         self.assertIn("04/07", warning)
         panels = self.h.of_kind(SLAB_PANEL_KIND)
@@ -1942,12 +1999,13 @@ class CatalogueTests(unittest.TestCase):
         return self.root / "presenter-view" / "sheets" / drawing_id
 
     def test_a_listed_sheet_whose_folder_is_gone_keeps_its_facts(self) -> None:
-        self.h.slabs()
+        slab_sheets = ["04/07", "05/07", "06/07"]
+        self.h.slabs(drawing_ids=slab_sheets)
         on_sheet = {record["stable_key"]: record["record_id"] for record in self.h.latest().values() if record["scope"].get("drawing_ref") == "drawing:SP1"}
         self.assertEqual(len(on_sheet), 5)
         before = self.h.lines()
         shutil.rmtree(self.folder("SP1"))
-        envelope = self.h.slabs()
+        envelope = self.h.slabs(drawing_ids=slab_sheets)
         self.assertEqual(envelope["data"]["write"]["by_sheet"], {"04/07": {"not_refreshed": 5}})
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         self.assertEqual(self.h.lines(), before)
@@ -1958,13 +2016,14 @@ class CatalogueTests(unittest.TestCase):
                          {(ref, ("04/07",)) for key, ref in on_sheet.items() if key.startswith("ground.slab-panel:")})
         contexts = [json.loads(line) for line in (self.root / "documents" / "sheet_contexts.jsonl").read_text(encoding="utf-8").splitlines()]
         write_catalogue(self.root, [item for item in contexts if item["drawing_number"] != "SP1"])
-        deleted = self.h.slabs()
-        self.assertEqual(deleted["data"]["write"]["retracted"], 5)
+        deleted = self.h.slabs(drawing_ids=["05/07", "06/07"])
+        self.assertEqual(deleted["data"]["write"]["retracted"], 0)
         self.assertEqual({self.h.latest()[key]["value"].get("publication_status") for key in on_sheet}, {"withdrawn"})
+        self.assertEqual(self.h.slabs(drawing_id="04/07")["error"]["details"]["reason"], "unknown_drawing")
 
     def test_a_schedule_folder_away_on_an_empty_ground_writes_nothing_until_it_is_back(self) -> None:
         shutil.move(str(self.folder("CS1")), str(self.root / "CS1.away"))
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07", "03/07"])
         write = envelope["data"]["write"]
         self.assertEqual((write["written"], write["by_sheet"]), (0, {"03/07": {"not_written": 12}}))
         self.assertEqual(self.h.records(), [])
@@ -2160,7 +2219,7 @@ class AssistOverlayTests(unittest.TestCase):
         self.assertTrue(all("assisted_levels" not in card for card in items(column)))
         self.assertEqual({card["unresolved_levels"] for card in items(column)}, {"基础顶面"})
         self.assertEqual(slab["data"]["assist"]["status"], "not_run")
-        self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "04/07"}])
+        self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_ids": ["04/07"]}])
         self.assertIn((LEVEL_ALIAS_TASK, {"project_ref": PROJECT}), overlay.reads)
         self.assertIn(SLAB_NOTE_CLAUSE_TASK, [task for task, _ in overlay.reads])
 
@@ -2198,7 +2257,7 @@ class AssistOverlayTests(unittest.TestCase):
         self.assertEqual(warned(column, "本项目未开启"), ["本项目未开启名称标高的模型辅助，这些名称保持未解。"])
         self.assertNotIn(LEVEL_ALIAS_TASK, [task for task, _ in overlay.reads])
         self.assertEqual(slab["data"]["assist"]["status"], "not_run")
-        self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "04/07"}])
+        self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_ids": ["04/07"]}])
         self.assertFalse(warned(slab, "本项目未开启"))
 
     def test_a_reader_that_cannot_tell_whether_a_task_is_off_reads_as_before(self) -> None:
@@ -2209,7 +2268,7 @@ class AssistOverlayTests(unittest.TestCase):
                 _, column, slab = self.run_with(overlay)
                 self.assertEqual((column["data"]["assist"]["status"], slab["data"]["assist"]["status"]), ("not_run", "not_run"))
                 self.assertEqual(hint_args(column, ASSIST_TOOL), [{"task": LEVEL_ALIAS_TASK}])
-                self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "04/07"}])
+                self.assertEqual(hint_args(slab, ASSIST_TOOL), [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_ids": ["04/07"]}])
                 self.assertFalse(warned(column, "本项目未开启") or warned(slab, "本项目未开启"))
 
     def test_a_schedule_row_proposal_reaches_its_row_its_type_and_the_columns_it_bounds(self) -> None:
@@ -2233,10 +2292,10 @@ class AssistOverlayTests(unittest.TestCase):
         self.assertTrue(warned(rows, "contains_llm_assisted_items"))
         self.assertEqual(hint_args(rows, ASSIST_TOOL), [])
 
-        types = {card["elevation"]: card for card in items(harness.columns(result_kind="types", mark="KZ-1"))}
+        types = {card["elevation"]: card for card in items(harness.columns(result_kind="types", mark="KZ-1", drawing_id="03/07"))}
         self.assertEqual(types["基础顶面 - (-0.050)"]["assisted_levels"], [expected])
         self.assertNotIn("assisted_levels", types["(-0.050)-7.750"])
-        kz10 = harness.columns(result_kind="types", mark="KZ-10")
+        kz10 = harness.columns(result_kind="types", mark="KZ-10", drawing_id="03/07")
         self.assertNotIn("assisted_levels", items(kz10)[0])
         self.assertEqual(kz10["data"]["assist"], {"status": "not_applicable", "used_for": [], "proposal_refs": []})
 
@@ -2329,7 +2388,7 @@ class AssistOverlayTests(unittest.TestCase):
                 for key in ("KZ-1@1/A", "KZ-1@1/B"):
                     self.assertNotIn("assisted_levels", cards[key])
                     self.assertEqual(cards[key]["assist_ambiguous"][0]["schedule_row"], f"03/07:{self.made['schedule']['a1_detail']}")
-                types = items(harness.columns(result_kind="types", mark="KZ-1"))
+                types = items(harness.columns(result_kind="types", mark="KZ-1", drawing_id="03/07"))
                 self.assertTrue(all("assisted_levels" not in card for card in types))
                 self.assertEqual(sum(bool(card.get("assist_ambiguous")) for card in types), 1)
 
@@ -2411,7 +2470,7 @@ class AssistOverlayTests(unittest.TestCase):
                          {"status": "applied", "used_for": ["schedule_row_level"], "proposal_refs": [ROW_REF, second]})
         self.assertFalse(warned(rows, "有名称标高的模型辅助提案在数值或性质"))
         self.assertIn("其中 1 条有模型辅助提案给出数值", warned(rows, "named_level_unresolved：")[0])
-        types = harness.columns(result_kind="types", mark="KZ-1")
+        types = harness.columns(result_kind="types", mark="KZ-1", drawing_id="03/07")
         (typed,) = [card for card in items(types) if card.get("assisted_levels")]
         self.assertEqual([(level["axes"], level["value_m"]) for level in typed["assisted_levels"]], [("1-1", -1.5), ("2-3", -1.45)])
         self.assertEqual(types["data"]["assist"]["used_for"], ["column_type_level"])
@@ -2456,7 +2515,7 @@ class AssistOverlayTests(unittest.TestCase):
         other, _ = slab_plan()
         port = FakeSheetPort({"SP1": (first.rows, "01/02", SLAB_TITLE), "SP2": (other.rows, "02/02", SLAB_TITLE)})
         for jobs, hints in (
-            ({}, [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_id": "01/02"}]),
+            ({}, [{"task": SLAB_NOTE_CLAUSE_TASK, "drawing_ids": ["01/02"]}, {"task": SLAB_NOTE_CLAUSE_TASK, "drawing_ids": ["02/02"]}]),
             ({SLAB_NOTE_CLAUSE_TASK: {"SP1": RUNNING_JOB}}, []),
         ):
             with self.subTest(jobs=jobs):
@@ -2464,10 +2523,10 @@ class AssistOverlayTests(unittest.TestCase):
                 clear_sheet_cache()
                 harness = Harness(port, overlay=StaticOverlay(jobs=jobs))
                 self.addCleanup(harness.close)
-                slab = harness.slabs()
+                slab = harness.slabs(drawing_ids=["01/02", "02/02"])
                 self.assertEqual({card["drawing"] for card in items(slab)}, {"01/02", "02/02"})
                 self.assertEqual(hint_args(slab, ASSIST_TOOL), hints)
-                self.assertEqual(slab["data"]["assist"]["status"], "running" if jobs else "not_run")
+                self.assertEqual([group["assist"]["status"] for group in slab["data"]["groups"]], ["running" if jobs else "not_run", "not_run"])
 
     def test_level_bindings_hold_where_their_unit_says(self) -> None:
         made = self.made
@@ -2552,7 +2611,7 @@ class AssistOverlayTests(unittest.TestCase):
 
     def test_assisted_values_do_not_change_filtering(self) -> None:
         harness = self.harness(row_level(self.made), title_level(self.made))
-        envelope = harness.columns(elevation_m=3.0)
+        envelope = harness.columns(elevation_m=3.0, drawing_id="01/07")
         self.assertEqual(items(envelope), [])
         block = envelope["data"]["elevation_undetermined"]
         self.assertEqual(block["total"], 5)
@@ -2608,12 +2667,13 @@ class RuntimeTests(SyntheticCase):
         return runtime.execute(action, context).output
 
     def test_both_tools_run_through_the_runtime(self) -> None:
+        columns, slabs = {"drawing_ids": ["01/07", "02/07", "03/07"]}, {"drawing_ids": ["04/07", "05/07", "06/07"]}
         for capability_id, parameters in (
-            (COLUMN_EXTRACTOR_ID, {}), (COLUMN_EXTRACTOR_ID, {"limit": 500, "include_geometry": True}),
-            (COLUMN_EXTRACTOR_ID, {"result_kind": "schedule_rows", "mark": "KZ-1"}),
-            (SLAB_EXTRACTOR_ID, {}), (SLAB_EXTRACTOR_ID, {"result_kind": "panels", "limit": 500}),
-            (SLAB_EXTRACTOR_ID, {"result_kind": "instances", "include_geometry": True}),
-            (COLUMN_EXTRACTOR_ID, {"drawing_id": "99/99"}),
+            (COLUMN_EXTRACTOR_ID, columns), (COLUMN_EXTRACTOR_ID, {**columns, "limit": 500, "include_geometry": True}),
+            (COLUMN_EXTRACTOR_ID, {"drawing_ids": ["03/07"], "result_kind": "schedule_rows", "mark": "KZ-1"}),
+            (SLAB_EXTRACTOR_ID, slabs), (SLAB_EXTRACTOR_ID, {**slabs, "result_kind": "panels", "limit": 500}),
+            (SLAB_EXTRACTOR_ID, {**slabs, "result_kind": "instances", "include_geometry": True}),
+            (COLUMN_EXTRACTOR_ID, {"drawing_ids": ["99/99"]}),
         ):
             with self.subTest(capability=capability_id, parameters=parameters):
                 output = self.run_tool(capability_id, parameters)
@@ -2680,7 +2740,7 @@ class DensePageTests(unittest.TestCase):
         with mock.patch.object(tools, "_cross_sheet", lambda *args, **kwargs: paused):
             for geometry in (False, True):
                 with self.subTest(include_geometry=geometry):
-                    envelope = self.h.slabs(result_kind="instances", limit=40, include_geometry=geometry)
+                    envelope = self.h.slabs(result_kind="instances", limit=40, include_geometry=geometry, drawing_id="01/02")
                     self.assertEqual((envelope["counts"]["total"], envelope["counts"]["returned"]), (40, 40))
                     self.assertLessEqual(host_rendered_bytes(envelope), INLINE_BUDGET)
                     self.assertFalse(warned(envelope, "result_size_fit"))
@@ -2695,25 +2755,26 @@ class DensePageTests(unittest.TestCase):
 
     def test_with_their_cross_sheet_values_a_full_page_shrinks_once_and_keeps_every_statement(self) -> None:
         """The notes' concrete grade and the two drawings' impermeability grades of all forty are
-        listed once each; the page leaves out cards, not statements."""
+        listed once each; a page that does not fit (with geometry) leaves out cards, not statements."""
 
-        for geometry in (False, True):
+        for geometry, returned in ((False, 40), (True, 30)):
             with self.subTest(include_geometry=geometry):
-                envelope = self.h.slabs(result_kind="instances", limit=40, include_geometry=geometry)
+                envelope = self.h.slabs(result_kind="instances", limit=40, include_geometry=geometry, drawing_id="01/02")
                 self.assertLessEqual(host_rendered_bytes(envelope), INLINE_BUDGET)
-                self.assertEqual((envelope["counts"]["total"], envelope["counts"]["returned"]), (40, 30))
-                self.assertTrue(warned(envelope, "result_size_fit：limit 40 的这一页"))
+                self.assertEqual((envelope["counts"]["total"], envelope["counts"]["returned"]), (40, returned))
+                self.assertEqual(bool(warned(envelope, "result_size_fit：limit 40 的这一页")), returned < 40)
+                span = f"第 1–{returned} 条"
                 conflict, value = envelope["data"]["cross_sheet_values"]
                 self.assertEqual((conflict["status"], conflict["value"], conflict["applies_to"], conflict["fact_count"]),
-                                 ("conflict", None, "第 1–30 条", 30))
+                                 ("conflict", None, span, returned))
                 self.assertEqual([(said["drawing"], said["value"]) for said in conflict["statements"]], [("01/02", "P6"), ("02/02", "P8")])
-                self.assertEqual((value["value"], value["source_formal_number"], value["applies_to"]), ("C35", "01/02", "第 1–30 条"))
+                self.assertEqual((value["value"], value["source_formal_number"], value["applies_to"]), ("C35", "01/02", span))
                 gaps = envelope["data"]["gaps"]
-                self.assertEqual({gap["applies_to"] for gap in gaps}, {"第 1–30 条"})
+                self.assertEqual({gap["applies_to"] for gap in gaps}, {span})
                 self.assertEqual(sorted(gap["attribute"] for gap in gaps), ["垫层厚度", "垫层混凝土强度等级", "板面标高"])
 
     def test_conflicts_of_other_items_are_pointed_to(self) -> None:
-        envelope = self.h.slabs()
+        envelope = self.h.slabs(drawing_id="01/02")
         self.assertEqual(envelope["data"]["conflicts"], [])
         (text,) = warned(envelope, "conflicts_elsewhere：")
         self.assertRegex(text, r"另有 (\d+) 处")
@@ -2746,7 +2807,7 @@ class CrossSheetTests(SyntheticCase):
         return next(row["handle"] for row in self.port.sheets[drawing_id][0] if fragment in str(row.get("text") or ""))
 
     def test_a_value_from_the_notes_is_written_and_listed_once_with_its_source(self) -> None:
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_id="01/07")
         grades = self.values("material.concrete.grade")
         self.assertEqual(len(grades), 8)
         for record in grades:
@@ -2759,16 +2820,19 @@ class CrossSheetTests(SyntheticCase):
             ("混凝土 C40（07/07）", "C40", "NT1", "07/07", [self.note]),
         )
         self.assertEqual((entry["provenance"], entry["basis"], entry["applies_to"], entry["fact_count"]),
-                         ("cross_sheet", "R1.concrete_grade_by_level", "第 1–10 条", 4))
+                         ("cross_sheet", "R1.concrete_grade_by_level", "第 1–5 条", 2))
         self.assertEqual(self.h.fact(entry["value_ref"])["value"]["value"], "C40")
         self.assertIn(entry["value_ref"], envelope["refs"]["facts"])
         self.assertEqual(sum(ref.startswith("ground.cross-sheet-value:") for ref in envelope["refs"]["facts"]), 1)
         self.assertTrue(warned(envelope, "contains_cross_sheet_items：data.cross_sheet_values 的混凝土强度等级是按规则从其他图取的"))
         self.assertIn("跨图取值 1 条", envelope["summary"])
         self.assertFalse([card for card in items(envelope) if any(key.startswith("_") or "cross" in key for key in card)])
-        rows = self.h.columns(result_kind="schedule_rows")
+        rows = self.h.columns(result_kind="schedule_rows", drawing_id="03/07")
         (entry,) = rows["data"]["cross_sheet_values"]
         self.assertEqual((entry["value"], entry["applies_to"]), ("C40", "第 1–5 条"))
+        both = self.h.columns(drawing_ids=["01/07", "02/07"])
+        self.assertEqual([[(entry["value"], entry["applies_to"]) for entry in group["cross_sheet_values"]] for group in both["data"]["groups"]],
+                         [[("C40", "第 1–5 条")], [("C40", "第 1–5 条")]])
 
     def test_the_members_facts_are_the_same_bytes_with_completion_or_without(self) -> None:
         self.h.columns()
@@ -2778,7 +2842,7 @@ class CrossSheetTests(SyntheticCase):
         clear_column_slab_memo()
         paused = tools._CrossSheet(paused="failed:off")
         with mock.patch.object(tools, "_cross_sheet", lambda *args, **kwargs: paused):
-            columns = other.columns()
+            columns = other.columns(drawing_id="01/07")
             other.slabs()
         self.assertTrue(warned(columns, "cross_sheet_paused：跨图补全本次没有完成"))
         self.assertNotIn("cross_sheet_values", columns["data"])
@@ -2799,7 +2863,8 @@ class CrossSheetTests(SyntheticCase):
         self.assertEqual(changed["data"]["write"], {"written": 8, "reused": 20, "retracted": 0})
         self.assertEqual({(record["revision"], record["value"]["value"]) for record in self.values("material.concrete.grade")}, {(2, "C35")})
         self.assertEqual({record["fact_kind"] for record in self.h.latest().values() if record["revision"] > 1}, {CROSS_SHEET_VALUE_KIND})
-        self.assertEqual(changed["data"]["cross_sheet_values"][0]["text"], "混凝土 C35（07/07）")
+        self.assertEqual({group["cross_sheet_values"][0]["text"] for group in changed["data"]["groups"] if "cross_sheet_values" in group},
+                         {"混凝土 C35（07/07）"})
         again = self.h.lines()
         self.assertEqual(self.h.columns()["data"]["write"]["written"], 0)
         self.assertEqual(self.h.lines(), again)
@@ -2812,14 +2877,15 @@ class CrossSheetTests(SyntheticCase):
         withdrawn = [record for record in self.values() if record["value"].get("publication_status") == "withdrawn"]
         self.assertEqual({record["revision"] for record in withdrawn}, {2})
         self.assertEqual(len(withdrawn), 8)
-        self.assertNotIn("cross_sheet_values", envelope["data"])
-        grade = [gap for gap in envelope["data"]["gaps"] if gap["attribute"] == "混凝土强度等级"]
+        groups = envelope["data"]["groups"]
+        self.assertFalse([group for group in groups if "cross_sheet_values" in group])
+        grade = [gap for group in groups for gap in group.get("gaps", ()) if gap["attribute"] == "混凝土强度等级"]
         self.assertTrue(grade)
         self.assertEqual({(gap["status"], gap["status_text"]) for gap in grade}, {("not_stated", "按已登记的规则查过本套图，没有写明")})
         self.assertEqual(self.h.columns()["data"]["write"], {"written": 0, "reused": 20, "retracted": 0})
 
     def test_a_conflict_lists_every_statement_and_gives_no_value(self) -> None:
-        envelope = self.h.slabs(result_kind="instances")
+        envelope = self.h.slabs(result_kind="instances", drawing_id="05/07")
         conflict, value = envelope["data"]["cross_sheet_values"]
         self.assertEqual((conflict["property"], conflict["status"], conflict["value"]), ("durability.impermeability_grade", "conflict", None))
         self.assertEqual(
@@ -2849,8 +2915,10 @@ class CrossSheetTests(SyntheticCase):
                     self.assertEqual((value["value"], value["segments"]), (None, []))
                 else:
                     self.assertTrue(value["value"] or value["segments"])
-        for envelope in (columns, slabs):
-            for gap in envelope["data"]["gaps"]:
+        gaps = [gap for envelope in (columns, slabs) for group in envelope["data"]["groups"] for gap in group.get("gaps", ())]
+        self.assertTrue(gaps)
+        for gap in gaps:
+            with self.subTest(attribute=gap["attribute"]):
                 self.assertNotIn("value", gap)
                 self.assertNotIn(gap["status"], ("resolved_by_rule", "conflict"))
 
@@ -2859,14 +2927,14 @@ class CrossSheetTests(SyntheticCase):
         before = {record["stable_key"]: record["revision"] for record in self.values()}
         self.notes()
         self.port.corrupt_sheet("NT1")
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_id="01/07")
         self.assertTrue(warned(envelope, "cross_sheet_paused：有图读取失败"))
         self.assertEqual(envelope["data"]["write"]["retracted"], 0)
         self.assertNotIn("cross_sheet_values", envelope["data"])
         self.assertEqual({record["stable_key"]: record["revision"] for record in self.values()}, before)
 
     def test_a_mark_conflict_the_readers_found_stays_in_the_page_conflicts(self) -> None:
-        envelope = self.h.columns()
+        envelope = self.h.columns(drawing_id="01/07")
         marks = self.values("mark")
         self.assertEqual({(record["value"]["status"], record["value"]["rule"]) for record in marks}, {("conflict", "R2.local_conflict")})
         self.assertEqual([entry["property"] for entry in envelope["data"]["cross_sheet_values"]], ["material.concrete.grade"])
@@ -2874,26 +2942,26 @@ class CrossSheetTests(SyntheticCase):
         self.assertFalse(warned(envelope, "contains_conflicts"))
 
     def test_unresolved_gaps_are_listed_once_in_words(self) -> None:
-        envelope = self.h.columns()
-        gaps = envelope["data"]["gaps"]
-        text = json.dumps(gaps, ensure_ascii=False)
+        envelope = self.h.columns(drawing_ids=["01/07", "02/07"])
+        groups = envelope["data"]["groups"]
+        text = json.dumps([group["gaps"] for group in groups], ensure_ascii=False)
         for token in ("ground.", "gap:", "st:", "R1.", "R2.", "R3.", "R4.", "_id", "column_schedule"):
             self.assertNotIn(token, text)
-        for gap in gaps:
+        for gap in (gap for group in groups for gap in group["gaps"]):
             self.assertRegex(gap["applies_to"], r"^第 [\d–、]+ 条$")
             self.assertTrue(gap["status_text"])
             self.assertNotIn("subject", gap)
         self.assertEqual(
-            [(gap["attribute"], gap["need"], gap["status"], gap["applies_to"]) for gap in gaps],
-            [("标高段下端", "标高名称「基础顶面」", "not_stated", "第 1–5 条"),
-             ("配筋", "柱表中对应的行", "unresolved", "第 6–10 条"),
-             ("截面", "柱表中对应的行", "unresolved", "第 6–10 条")],
+            [[(gap["attribute"], gap["need"], gap["status"], gap["applies_to"]) for gap in group["gaps"]] for group in groups],
+            [[("标高段下端", "标高名称「基础顶面」", "not_stated", "第 1–5 条")],
+             [("配筋", "柱表中对应的行", "unresolved", "第 1–5 条"), ("截面", "柱表中对应的行", "unresolved", "第 1–5 条")]],
         )
-        self.assertIn("未解缺口", envelope["summary"])
+        for group in groups:
+            self.assertIn("未解缺口", group["summary"])
 
     def test_a_value_ref_expands_to_its_member_and_statements(self) -> None:
-        listed = self.h.slabs(result_kind="instances")["data"]["cross_sheet_values"]
-        expanded = self.h.slabs(fact_refs=[entry["value_ref"] for entry in listed])
+        listed = self.h.slabs(result_kind="instances", drawing_id="05/07")["data"]["cross_sheet_values"]
+        expanded = self.h.slabs(fact_refs=[entry["value_ref"] for entry in listed], drawing_id="04/07")
         cards = items(expanded)
         self.assertEqual([card["fact_ref"] for card in cards], [entry["value_ref"] for entry in listed])
         self.assertEqual([card["text"] for card in cards], [entry["text"] for entry in listed])
@@ -2923,6 +2991,10 @@ def close_box(test: unittest.TestCase, got, want, places: int = 1) -> None:
         test.assertAlmostEqual(left, right, places=places)
 
 
+REAL_COLUMN_BATCHES = (("08/33", "09/33", "10/33", "11/33", "33/33"), ("07/33", "12/33", "13/33"))
+REAL_SLAB_BATCHES = (("05/33", "06/33", "14/33", "16/33", "19/33"), ("21/33", "23/33", "25/33", "27/33", "29/33"), ("30/33", "33/33"))
+
+
 @unittest.skipUnless(REAL_PRESENT, "official structure outputs are not present")
 class RealProjectTests(unittest.TestCase):
     """Both tools on the 33 official drawings, into an empty temporary Ground."""
@@ -2933,10 +3005,10 @@ class RealProjectTests(unittest.TestCase):
         cls.port = CompilerSheetEntityPort(REAL_OUTPUTS)
         cls.h = Harness(cls.port, project_ref=REAL_PROJECT)
         start = time.perf_counter()
-        cls.columns_first = cls.h.columns()
+        cls.columns_first = cls.h.columns(drawing_ids=list(REAL_COLUMN_BATCHES[0]))
         cls.column_seconds = time.perf_counter() - start
         start = time.perf_counter()
-        cls.slabs_first = cls.h.slabs()
+        cls.slabs_first = cls.h.slabs(drawing_ids=list(REAL_SLAB_BATCHES[0]))
         cls.slab_seconds = time.perf_counter() - start
         cls.latest = cls.h.latest()
         cls.by_ref = {record["record_id"]: record for record in cls.latest.values()}
@@ -2954,6 +3026,12 @@ class RealProjectTests(unittest.TestCase):
     def value(self, ref: str) -> dict:
         return self.by_ref[ref]["value"]
 
+    def groups(self, first: dict, executor, batches) -> list[dict]:
+        """Every drawing's page: the first call's, then one call per further batch."""
+
+        return [group for envelope in (first, *(executor(drawing_ids=list(batch)) for batch in batches[1:]))
+                for group in envelope["data"]["groups"]]
+
     # ----------------------------------------------------------------- Ground
 
     def test_fact_counts(self) -> None:
@@ -2968,8 +3046,13 @@ class RealProjectTests(unittest.TestCase):
         fields = [record["value"] for record in self.latest.values() if record["fact_kind"] == SLAB_FIELD_KIND]
         self.assertEqual(panels, sum((value["panel_counts"] or {}).get("total", 0) for value in fields))
         self.assertGreaterEqual(panels, 1041)
-        self.assertEqual(self.columns_first["data"]["write"], {"written": 481 + 65, "reused": 0, "retracted": 0})
-        self.assertEqual(self.slabs_first["data"]["write"], {"written": 24 + panels + 15, "reused": 0, "retracted": 0})
+        self.assertEqual(Counter(record["producer"] for record in self.latest.values()),
+                         Counter({COLUMN_EXTRACTOR_ID: 481 + 65, SLAB_EXTRACTOR_ID: 24 + panels + 15}))
+        # the whole set is written on the first call; its counts are those of the drawings named
+        for envelope, whole in ((self.columns_first, 481 + 65), (self.slabs_first, 24 + panels + 15)):
+            write = envelope["data"]["write"]
+            self.assertEqual((write["reused"], write["retracted"]), (0, 0))
+            self.assertTrue(0 < write["written"] < whole, write)
 
     def test_second_calls_add_nothing(self) -> None:
         before = len(self.h.lines())
@@ -2977,23 +3060,30 @@ class RealProjectTests(unittest.TestCase):
         columns = self.h.columns(drawing_id="08/33")
         slabs = self.h.slabs(drawing_id="19/33", result_kind="panels")
         seconds = time.perf_counter() - start
-        self.assertEqual(columns["data"]["write"], {"written": 0, "reused": 481 + 65, "retracted": 0})
-        self.assertEqual(slabs["data"]["write"], {"written": 0, "reused": self.slabs_first["data"]["write"]["written"], "retracted": 0})
+        for envelope in (columns, slabs):
+            write = envelope["data"]["write"]
+            self.assertEqual((write["written"], write["retracted"]), (0, 0))
+            self.assertGreater(write["reused"], 0)
         self.assertEqual(len(self.h.lines()), before)
         self.assertLess(self.column_seconds, 30.0)
         self.assertLess(self.slab_seconds, 30.0)
         self.assertLess(seconds, 10.0)
 
     def test_column_counts(self) -> None:
-        counts = self.columns_first["data"]["counts"]
-        self.assertEqual((counts["outlines"], counts["bound"], counts["schedule_rows"]), (262, 262, 211))
-        self.assertEqual(counts["agreement"], {"agree": 243, "mark_alias_conflict": 10, "not_compared": 9})
+        groups = self.groups(self.columns_first, self.h.columns, REAL_COLUMN_BATCHES)
+        self.assertEqual([group["drawing"] for group in groups], [number for batch in REAL_COLUMN_BATCHES for number in batch])
+        totals, agreement = Counter(), Counter()
+        for group in groups:
+            totals.update({key: group["counts"][key] for key in ("outlines", "bound", "schedule_rows")})
+            agreement.update(group["counts"]["agreement"])
+        self.assertEqual((totals["outlines"], totals["bound"], totals["schedule_rows"]), (262, 262, 211))
+        self.assertEqual(agreement, Counter({"agree": 243, "mark_alias_conflict": 10, "not_compared": 9}))
         per_sheet = Counter(record["value"]["formal_number"] for record in self.latest.values() if record["fact_kind"] == COLUMN_INSTANCE_KIND)
         self.assertEqual(per_sheet, Counter({"08/33": 66, "09/33": 66, "10/33": 66, "11/33": 46, "33/33": 18}))
         rows = Counter(record["value"]["formal_number"] for record in self.latest.values() if record["fact_kind"] == SCHEDULE_ROW_KIND)
         self.assertEqual(rows, Counter({"12/33": 98, "13/33": 95, "11/33": 18}))
         self.assertEqual(len({record["value"]["mark_key"] for record in self.latest.values() if record["fact_kind"] == SCHEDULE_ROW_KIND}), 36)
-        coverage = self.columns_first["data"]["coverage"]
+        coverage = {number: entry for group in groups for number, entry in group["coverage"].items()}
         self.assertEqual(coverage["07/33"]["status"], "no_column_marks")
         self.assertEqual((coverage["09/33"]["status"], coverage["10/33"]["status"]), ("complete", "complete"))
         empty = self.h.columns(drawing_id="07/33")
@@ -3024,7 +3114,7 @@ class RealProjectTests(unittest.TestCase):
             direct[number] = {**dict(reading.faces.counts), "total": len(reading.faces.panels)}
         self.assertEqual(measured, direct)
         self.assertEqual({number: (counts["slab"], counts["void"]) for number, counts in measured.items()}, baseline)
-        self.assertEqual(set(self.slabs_first["data"]["coverage"]),
+        self.assertEqual({number for group in self.groups(self.slabs_first, self.h.slabs, REAL_SLAB_BATCHES) for number in group["coverage"]},
                          {"05/33", "06/33", "14/33", "16/33", "19/33", "21/33", "23/33", "25/33", "27/33", "29/33", "30/33", "33/33"})
 
     # ----------------------------------------------------------------- column goldens (design §9.1)
@@ -3063,7 +3153,7 @@ class RealProjectTests(unittest.TestCase):
         self.assertEqual(self.by_ref[conflict["schedule"]["row_ref"]]["value"]["detail_handle"], "5A9F0")
 
     def test_gc5(self) -> None:
-        cards = items(self.h.columns(result_kind="schedule_rows", mark="KZ-1"))
+        cards = items(self.h.columns(result_kind="schedule_rows", mark="KZ-1", drawing_id="12/33"))
         self.assertEqual([card["detail_handle"] for card in cards], ["4DDBC", "4DE05", "4DE46", "4DE87"])
         got = []
         for card in cards:
@@ -3083,14 +3173,14 @@ class RealProjectTests(unittest.TestCase):
         self.assertIn("4DDC2", first["handles"])
 
     def test_gc6(self) -> None:
-        cards = items(self.h.columns(result_kind="schedule_rows", mark="KZ-4"))
+        cards = items(self.h.columns(result_kind="schedule_rows", mark="KZ-4", drawing_id="12/33"))
         self.assertEqual([card["detail_handle"] for card in cards], ["5B051", "5B013", "5AFD9", "4E265", "4E2A4", "4E2E2"])
         ends = [self.value(card["fact_ref"])["elevation"] for card in cards]
         for lower, upper in zip(ends, ends[1:]):
             self.assertEqual(lower["upper"]["value_m"], upper["lower"]["value_m"])
 
     def test_gc7(self) -> None:
-        card = self.card(self.h.columns(result_kind="schedule_rows", mark="KZ-24"), detail_handle="505BB")
+        card = self.card(self.h.columns(result_kind="schedule_rows", mark="KZ-24", drawing_id="13/33"), detail_handle="505BB")
         self.assertEqual((card["section_mm"], card["elevation"]), ("500x500", "30.400~33.700"))
         self.assertEqual(self.value(card["fact_ref"])["elevation"]["handles"], ["505F2"])
 
@@ -3110,7 +3200,7 @@ class RealProjectTests(unittest.TestCase):
 
     def panel_with_text(self, drawing: str, handle: str) -> dict:
         owners = []
-        for envelope in every_page(tools._SLAB_TOOL, *self.slab_state(), {"drawing_id": drawing, "result_kind": "panels", "limit": 40}):
+        for envelope in every_page(tools._SLAB_TOOL, *self.slab_state(), {"drawing_ids": [drawing], "result_kind": "panels", "limit": 40}):
             for card in items(envelope):
                 value = self.value(card["fact_ref"])
                 if any(text["handle"] == handle for text in value["local_texts"]):
@@ -3174,7 +3264,7 @@ class RealProjectTests(unittest.TestCase):
         self.assertEqual(card["panel_counts"], {"slab": 40, "void": 40, "unresolved": 0, "total": 80})
 
     def test_gs8(self) -> None:
-        envelope = self.h.slabs(result_kind="instances", mark="BPB01")
+        envelope = self.h.slabs(result_kind="instances", mark="BPB01", drawing_id="05/33")
         card = self.card(envelope, mark="BPB01")
         self.assertEqual((card["drawing"], card["thickness_mm"], card["grid"]), ("05/33", 600.0, "3~8/C~E"))
         self.assertEqual((card["bottom_elevation_m"], card["top_elevation_m"], card["concrete"]), (-3.1, -2.5, "C35"))
@@ -3208,7 +3298,7 @@ class RealProjectTests(unittest.TestCase):
         return {
             "hall": self.card(self.h.slabs(drawing_id="16/33", result_kind="panels", classification="void"),
                               bbox=[39467.2, 144824.1, 40255.0, 145382.9])["fact_ref"],
-            "raft": self.card(self.h.slabs(result_kind="instances"), mark="BPB01")["fact_ref"],
+            "raft": self.card(self.h.slabs(result_kind="instances", drawing_id="05/33"), mark="BPB01")["fact_ref"],
             "column": self.card(self.h.columns(drawing_id="08/33", mark="KZ-2", limit=40), outline_handle="4B497")["fact_ref"],
         }
 
@@ -3289,8 +3379,8 @@ class RealProjectTests(unittest.TestCase):
         block = unknown["data"]["elevation_undetermined"]
         self.assertEqual((block["total"], len(block["items"]) + block["not_listed"]), (66, 66))
         self.assertEqual({entry["unresolved_levels"] for entry in block["items"]}, {"基础顶面"})
-        first = self.h.columns(result_kind="schedule_rows", elevation_m=24.0, limit=5)
-        second = self.h.columns(result_kind="schedule_rows", elevation_m=24.0, limit=5, page=2)
+        first = self.h.columns(result_kind="schedule_rows", elevation_m=24.0, limit=2, drawing_id="13/33")
+        second = self.h.columns(result_kind="schedule_rows", elevation_m=24.0, limit=2, page=2, drawing_id="13/33")
         listed = first["data"]["elevation_undetermined"]
         self.assertTrue(listed["items"])
         self.assertEqual(second["data"]["elevation_undetermined"],
@@ -3305,35 +3395,37 @@ class RealProjectTests(unittest.TestCase):
         top, count = next(iter(block["by_mark"].items()))
         self.assertEqual(count, max(block["by_mark"].values()))
         (hint,) = [args for args in hint_args(on_sheet, COLUMN_EXTRACTOR_ID) if "mark" in args]
-        self.assertEqual((hint["drawing_id"], hint["elevation_m"], hint["mark"]), ("08/33", 7.7, top))
+        self.assertEqual((hint["drawing_ids"], hint["elevation_m"], hint["mark"]), (["08/33"], 7.7, top))
         self.assertEqual(self.h.columns(**hint)["data"]["elevation_undetermined"]["total"], count)
         marks = {record["value"]["mark"]["value"] for record in self.latest.values()
                  if record["fact_kind"] == COLUMN_INSTANCE_KIND and record["value"]["formal_number"] == "08/33" and record["value"]["mark"]["value"]}
         self.assertEqual(block["marks_not_listed"], len(marks) - 20)
         self.assertIn(f"另有 {len(marks) - 20} 个编号的条目请去掉 elevation_m 按页逐条核对", warned(on_sheet, "elevation_undetermined：无法")[0])
         (whole,) = [args for args in hint_args(on_sheet, COLUMN_EXTRACTOR_ID) if "elevation_m" not in args]
-        self.assertEqual((whole["drawing_id"], self.h.columns(**whole)["counts"]["total"]), ("08/33", 66))
-        everywhere = self.h.columns(elevation_m=7.7)
-        whole = everywhere["data"]["elevation_undetermined"]
-        self.assertEqual(sum(whole["by_drawing"].values()), whole["total"])
-        self.assertEqual(whole["by_drawing"]["08/33"], 66)
-        self.assertTrue([args for args in hint_args(everywhere, COLUMN_EXTRACTOR_ID) if args.get("drawing_id") in whole["by_drawing"]])
+        self.assertEqual((whole["drawing_ids"], self.h.columns(**whole)["counts"]["total"]), (["08/33"], 66))
+        everywhere = self.h.columns(elevation_m=7.7, drawing_ids=list(REAL_COLUMN_BATCHES[0]))
+        by_drawing = {group["drawing"]: group["elevation_undetermined"]["total"]
+                      for group in everywhere["data"]["groups"] if group.get("elevation_undetermined")}
+        self.assertEqual(by_drawing["08/33"], 66)
+        self.assertTrue([args for args in hint_args(everywhere, COLUMN_EXTRACTOR_ID) if set(args.get("drawing_ids") or ()) & set(by_drawing)])
         for envelope in (on_sheet, everywhere):
             self.assertLessEqual(host_rendered_bytes(envelope), INLINE_BUDGET)
 
     def test_level_names_are_compared_exactly_and_an_unknown_one_lists_the_known(self) -> None:
-        rows = self.h.columns(result_kind="schedule_rows", level="楼梯屋面", limit=40)
+        rows = self.h.columns(result_kind="schedule_rows", level="楼梯屋面", limit=40, drawing_ids=["11/33", "12/33", "13/33"])
         self.assertEqual(rows["counts"]["total"], 21)
         self.assertEqual({card["drawing"] for card in items(rows)}, {"11/33", "12/33", "13/33"})
-        (unresolved,) = warned(rows, "named_level_unresolved：")
-        self.assertIn("（楼梯屋面），规则未能确定这些名称对应的标高，保持未解；不能据此说图纸没有给出数值", unresolved)
-        instances = self.h.columns(level="楼梯屋面")
+        unresolved = warned(rows, "named_level_unresolved：")
+        self.assertEqual(len(unresolved), 3)
+        for text in unresolved:
+            self.assertIn("（楼梯屋面），规则未能确定这些名称对应的标高，保持未解；不能据此说图纸没有给出数值", text)
+        instances = self.h.columns(level="楼梯屋面", drawing_ids=list(REAL_COLUMN_BATCHES[0]))
         self.assertEqual(instances["status"], "empty")
-        (unknown,) = warned(instances, "level_unknown：")
-        self.assertIn("已有的名称：主屋面、基础顶面、楼电梯屋面", unknown)
+        known = {name for text in warned(instances, "level_unknown：") for name in text.split("已有的名称：")[1].rstrip("。").split("、")}
+        self.assertEqual(known - {"（无）"}, {"主屋面", "基础顶面", "楼电梯屋面"})
         (elsewhere,) = warned(instances, "level_elsewhere：")
         self.assertIn("柱表行（result_kind=schedule_rows）", elsewhere)
-        self.assertEqual(self.h.columns(level="楼电梯屋面", limit=40)["counts"]["total"], 46)
+        self.assertEqual(self.h.columns(level="楼电梯屋面", limit=40, drawing_ids=list(REAL_COLUMN_BATCHES[0]))["counts"]["total"], 46)
 
     def test_pending_exceptions_keep_their_panels_in_an_elevation_query(self) -> None:
         envelope = self.h.slabs(drawing_id="19/33", result_kind="panels", elevation_m=7.7, limit=40)
@@ -3354,26 +3446,33 @@ class RealProjectTests(unittest.TestCase):
         self.assertEqual(self.h.slabs(drawing_id="19/33", result_kind="panels", elevation_m=11.5)["status"], "empty")
 
     def test_panels_without_a_top_elevation_are_listed_apart_never_matched(self) -> None:
-        first = self.h.slabs(result_kind="panels", elevation_m=7.7, limit=40)
-        block = first["data"]["elevation_undetermined"]
-        listed = {entry["fact_ref"] for entry in block["items"]}
-        self.assertTrue(listed)
-        self.assertEqual(len(listed) + block.get("not_listed", 0), block["total"])
-        self.assertTrue(warned(first, f"elevation_undetermined：{block['total']} "))
         by_ref = {record["record_id"]: record["value"] for record in self.latest.values()}
-        for ref in listed:
-            top = by_ref[ref]["top_elevation_m"]
-            low = top["low"] if top["low"] is not None else top["value"]
-            high = top["high"] if top["high"] is not None else top["value"]
-            self.assertTrue(low is None or high is None, ref)
-        matched, page = set(), 1
-        while page:
-            envelope = self.h.slabs(result_kind="panels", elevation_m=7.7, limit=40, page=page)
-            matched |= {card["fact_ref"] for card in items(envelope)}
-            self.assertFalse([card for card in items(envelope) if card.get("elevation_match") == "undetermined"])
-            page = envelope["page"]["next"]
-        self.assertEqual(len(matched), first["counts"]["total"])
-        self.assertFalse(listed & matched)
+        listed_anywhere = matched_anywhere = 0
+        for number in ("16/33", "19/33", "21/33", "25/33", "29/33", "30/33"):
+            with self.subTest(drawing=number):
+                first = self.h.slabs(drawing_id=number, result_kind="panels", elevation_m=7.7, limit=40)
+                block = first["data"].get("elevation_undetermined") or {"items": [], "total": 0}
+                listed = {entry["fact_ref"] for entry in block["items"]}
+                self.assertEqual(len(listed) + block.get("not_listed", 0), block["total"])
+                if listed:
+                    self.assertTrue(warned(first, f"elevation_undetermined：{block['total']} "))
+                for ref in listed:
+                    top = by_ref[ref]["top_elevation_m"]
+                    low = top["low"] if top["low"] is not None else top["value"]
+                    high = top["high"] if top["high"] is not None else top["value"]
+                    self.assertTrue(low is None or high is None, ref)
+                matched, page = set(), 1
+                while page:
+                    envelope = self.h.slabs(drawing_id=number, result_kind="panels", elevation_m=7.7, limit=40, page=page)
+                    matched |= {card["fact_ref"] for card in items(envelope)}
+                    self.assertFalse([card for card in items(envelope) if card.get("elevation_match") == "undetermined"])
+                    page = envelope["page"]["next"]
+                self.assertEqual(len(matched), first["counts"]["total"])
+                self.assertFalse(listed & matched)
+                listed_anywhere += len(listed)
+                matched_anywhere += len(matched)
+        self.assertGreater(listed_anywhere, 0)
+        self.assertGreater(matched_anywhere, 0)
 
     def test_schedule_row_boxes_cover_their_texts(self) -> None:
         from cdm_ir.disciplines.structure.extractors.readers import load_sheet
@@ -3409,7 +3508,7 @@ class RealProjectTests(unittest.TestCase):
     def test_a_truncated_schedule_sheet_writes_no_new_revision_elsewhere(self) -> None:
         harness = self.ground_copy(CutShortPort(self.port, self.port.resolve_drawing_id("12/33")))
         before = harness.lines()
-        envelope = harness.columns()
+        envelope = harness.columns(drawing_ids=list(REAL_COLUMN_BATCHES[0]))
         write = envelope["data"]["write"]
         self.assertEqual((write["written"], write["retracted"], write["not_written"]), (0, 0, 0))
         self.assertEqual(harness.lines(), before)
@@ -3430,10 +3529,10 @@ class RealProjectTests(unittest.TestCase):
         self.assertEqual({tuple(card["not_refreshed"]) for card in items(listed)}, {("12/33",)})
 
     def test_a_truncated_raft_sheet_still_answers_bpb01(self) -> None:
-        original = self.card(self.h.slabs(result_kind="instances"), mark="BPB01")
+        original = self.card(self.h.slabs(result_kind="instances", drawing_id="05/33"), mark="BPB01")
         harness = self.ground_copy(CutShortPort(self.port, self.port.resolve_drawing_id("05/33")))
         before = harness.lines()
-        envelope = harness.slabs(result_kind="instances", mark="BPB01")
+        envelope = harness.slabs(result_kind="instances", mark="BPB01", drawing_id="05/33")
         write = envelope["data"]["write"]
         self.assertEqual((write["written"], write["retracted"]), (0, 0))
         self.assertEqual(harness.lines(), before)
@@ -3450,7 +3549,7 @@ class RealProjectTests(unittest.TestCase):
             with self.subTest(sheet=number):
                 damaged = Harness(CutShortPort(self.port, self.port.resolve_drawing_id(number)), project_ref=REAL_PROJECT)
                 self.addCleanup(damaged.close)
-                envelopes = (damaged.columns(), damaged.slabs())
+                envelopes = (damaged.columns(drawing_ids=list(REAL_COLUMN_BATCHES[0])), damaged.slabs(drawing_ids=list(REAL_SLAB_BATCHES[0])))
                 written = damaged.latest()
                 self.assertEqual({key: canonical_hash(record["value"]) for key, record in written.items()}, {key: clean[key] for key in written})
                 self.assertNotIn(bpb01, written)
@@ -3459,15 +3558,16 @@ class RealProjectTests(unittest.TestCase):
                 for envelope in envelopes:
                     write = envelope["data"]["write"]
                     (warning,) = warned(envelope, f"sheet_unreadable：{number}")
-                    if write["not_written"]:
+                    if write.get("not_written"):
                         self.assertEqual(write["by_sheet"], {number: {"not_written": write["not_written"]}})
                         self.assertIn("Ground 里还没有，本次不写入、不列出（计入 write.not_written）", warning)
                         self.assertNotIn("不依赖它", warning)
                 restored = self.ground_copy(self.port, damaged)
-                restored.columns()
-                restored.slabs()
+                columns, slabs = {"drawing_ids": list(REAL_COLUMN_BATCHES[0])}, {"drawing_ids": list(REAL_SLAB_BATCHES[0])}
+                restored.columns(**columns)
+                restored.slabs(**slabs)
                 self.assertEqual(ground_digest(restored.latest().values()), digest)
-                self.assertEqual([restored.columns()["data"]["write"]["written"], restored.slabs()["data"]["write"]["written"]], [0, 0])
+                self.assertEqual([restored.columns(**columns)["data"]["write"]["written"], restored.slabs(**slabs)["data"]["write"]["written"]], [0, 0])
 
     def test_bpb01_stays_at_its_revision_while_a_sheet_it_may_depend_on_is_unreadable(self) -> None:
         original = self.latest[stable_id("ground.slab-instance", REAL_PROJECT, "BPB01")]
@@ -3479,7 +3579,7 @@ class RealProjectTests(unittest.TestCase):
             with self.subTest(sheet=number):
                 harness = self.ground_copy(CutShortPort(self.port, self.port.resolve_drawing_id(number)))
                 before = harness.lines()
-                envelope = harness.slabs(result_kind="instances", mark="BPB01")
+                envelope = harness.slabs(result_kind="instances", mark="BPB01", drawing_id="05/33")
                 write = envelope["data"]["write"]
                 self.assertEqual((write["written"], write["retracted"]), (0, 0))
                 self.assertEqual(harness.lines(), before)
@@ -3505,15 +3605,15 @@ class RealProjectTests(unittest.TestCase):
         harness = self.ground_copy(AddedRowsPort(self.port, drawing, beam))
         self.assertGreater(harness.slabs(drawing_id="19/33")["data"]["write"]["written"], 0)
         moved, kept, split = (old[f"g:2-3/D-E#{n}"]["record_id"] for n in (8, 2, 1))
-        expanded = harness.slabs(fact_refs=[moved, kept, moved.replace("@1", "@99")])
+        expanded = harness.slabs(fact_refs=[moved, kept, moved.replace("@1", "@99")], drawing_id="19/33")
         self.assertEqual([card["fact_ref"] for card in items(expanded)], [kept])
         missing = expanded["data"]["missing_refs"]
         self.assertEqual([(entry["fact_ref"], entry["reason"]) for entry in missing],
                          [(moved, "superseded_moved"), (moved.replace("@1", "@99"), "revision_not_found")])
         self.assertEqual((missing[0]["drawing"], missing[0]["bay"], len(missing[0]["bbox"])), ("19/33", "2~3/D~E", 4))
         self.assertTrue(warned(expanded, "superseded_moved："))
-        self.assertTrue([args for args in hint_args(expanded, SLAB_EXTRACTOR_ID) if args == {"drawing_id": "19/33", "result_kind": "panels"}])
-        (card,) = items(harness.slabs(fact_refs=[split]))
+        self.assertTrue([args for args in hint_args(expanded, SLAB_EXTRACTOR_ID) if args == {"drawing_ids": ["19/33"], "result_kind": "panels"}])
+        (card,) = items(harness.slabs(fact_refs=[split], drawing_id="19/33"))
         self.assertEqual((card["requested_ref"], card["fact_ref"]), (split, split.replace("@1", "@2")))
 
     def test_panels_stay_when_a_sheet_scale_can_no_longer_be_proven(self) -> None:
@@ -3553,7 +3653,7 @@ class RealProjectTests(unittest.TestCase):
                     for elevation in elevations:
                         arguments = {"result_kind": kind, "limit": PAGE_LIMIT_MAX, "include_geometry": geometry}
                         if drawing:
-                            arguments["drawing_id"] = drawing
+                            arguments["drawing_ids"] = [drawing]
                         if elevation is not None:
                             arguments["elevation_m"] = elevation
                         full = tools.PANEL_GEOMETRY_LIMIT_MAX if kind == "panels" and geometry else PAGE_LIMIT_MAX
@@ -3583,8 +3683,8 @@ class RealProjectTests(unittest.TestCase):
     def test_full_fact_ref_expansions_fit(self) -> None:
         panels = [card["fact_ref"] for card in items(self.h.slabs(drawing_id="19/33", result_kind="panels", limit=40))]
         columns = [card["fact_ref"] for card in items(self.h.columns(drawing_id="33/33", limit=40))]
-        for executor, refs in ((self.h.slabs, panels), (self.h.columns, columns)):
-            envelope = executor(fact_refs=refs, include_geometry=True)
+        for executor, refs, drawing in ((self.h.slabs, panels, "19/33"), (self.h.columns, columns, "33/33")):
+            envelope = executor(fact_refs=refs, include_geometry=True, drawing_id=drawing)
             self.assertEqual(len(items(envelope)), len(refs))
             self.assertLessEqual(host_rendered_bytes(envelope), INLINE_BUDGET)
 

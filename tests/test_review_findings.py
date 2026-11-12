@@ -56,6 +56,7 @@ FACT_P6 = "ground.structure-extraction-candidate:" + "3" * 32 + "@1"
 FACT_COLUMN = "ground.structure-extraction-candidate:" + "4" * 32 + "@1"
 FACT_WITHDRAWN = "ground.structure-extraction-candidate:" + "5" * 32 + "@1"
 FACT_OUTSIDE = "ground.structure-extraction-candidate:" + "6" * 32 + "@1"
+FIXTURE_DRAWINGS = ["84944", "6D8D4"]
 FACT_PLAN_DOC = "ground.plan-doc:" + "7" * 32 + "@1"
 SPEC_COMMAND_KEYS = {
     "action", "request_id", "session_ref", "turn_id", "call_id", "project_id",
@@ -744,7 +745,9 @@ class DocumentsAndLocateTests(ReviewFixture):
         )
         parsed = parse_inbox_document_cached(self.document)
         paragraph = next(p for p in parsed.paragraphs if p.text.startswith("基础筏板"))
-        result = locate({"inbox_entry_id": ENTRY_ID, "paragraph_id": paragraph.paragraph_id}, tool_context())
+        result = locate(
+            {"inbox_entry_id": ENTRY_ID, "paragraph_id": paragraph.paragraph_id, "drawing_ids": FIXTURE_DRAWINGS}, tool_context(),
+        )
         self.assertEqual(result["status"], "ok", result)
         plan = result["data"]["plan"]
         self.assertEqual(plan["paragraph_id"], paragraph.paragraph_id)
@@ -766,40 +769,40 @@ class DocumentsAndLocateTests(ReviewFixture):
             "inbox_entry_id": ENTRY_ID, "paragraph_id": paragraph.paragraph_id, "drawing_ids": ["84944"],
         }, tool_context())
         self.assertTrue(all(item["drawing_id"] == "84944" for item in only["data"]["candidates"]))
-        self.assertEqual(only["warnings"], [])
+        (outside,) = only["warnings"]
+        self.assertTrue(outside.startswith("另有") and "06/33" in outside and "需要时把这些图传进来" in outside, outside)
 
-    def test_locate_warns_on_drawing_ids_it_cannot_resolve(self) -> None:
+    def test_locate_turns_away_drawing_ids_it_cannot_resolve(self) -> None:
         def locate(outputs, *drawing_ids: str) -> dict:
             executor = make_plan_locate_executor(
                 plan_inbox=self.inbox, compiler_outputs_dir=outputs, bound_index=self.index,
             )
             return executor({"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "drawing_ids": list(drawing_ids)}, tool_context())
 
-        mixed = locate(self.outputs, "99/33", "06/33")
-        self.assertEqual(mixed["status"], "ok")
-        self.assertEqual({item["drawing_id"] for item in mixed["data"]["candidates"]}, {"6D8D4"})
-        self.assertEqual(mixed["warnings"], [
-            "drawing_ids 里的 99/33 不是本项目已知的图纸，没有按它筛到候选；请用正式图号（如 03/12）或候选卡片的 drawing_id。",
-        ])
-        only_unknown = locate(self.outputs, "7A1B2")
-        self.assertEqual(only_unknown["status"], "empty")
-        self.assertIn("drawing_ids 里的 7A1B2 不是本项目已知的图纸", only_unknown["warnings"][0])
+        for tokens in (["99/33", "06/33"], ["7A1B2"]):
+            with self.subTest(tokens):
+                error = locate(self.outputs, *tokens)["error"]
+                self.assertEqual((error["code"], error["details"]["reason"]), ("invalid_args", "unknown_drawing"))
+                self.assertIn(tokens[0], error["message"])
         for tokens in (["06/33"], ["6/33"], ["6d8d4"], ["drawing:6D8D4"]):
             with self.subTest(tokens):
-                self.assertEqual(locate(self.outputs, *tokens)["warnings"], [])
-        # Without compiler outputs a candidate's own drawing id still filters; a formal number cannot.
+                found = locate(self.outputs, *tokens)
+                self.assertEqual({item["drawing_id"] for item in found["data"]["candidates"]}, {"6D8D4"})
+                self.assertEqual(found["warnings"], [])
+        # Without compiler outputs a candidate's own drawing id still filters; a formal number cannot,
+        # and the candidates it missed are pointed to.
         self.assertEqual(locate(None, "6D8D4")["warnings"], [])
-        self.assertIn("06/33", locate(None, "06/33")["warnings"][0])
+        self.assertIn("6D8D4", locate(None, "06/33")["warnings"][0])
 
     def test_locate_query_term_and_generic_only(self) -> None:
         locate = make_plan_locate_executor(
             plan_inbox=self.inbox, compiler_outputs_dir=self.outputs, bound_index=self.index,
         )
-        marked = locate({"inbox_entry_id": ENTRY_ID, "query": "BPB01 筏板"}, tool_context())
+        marked = locate({"inbox_entry_id": ENTRY_ID, "query": "BPB01 筏板", "drawing_ids": FIXTURE_DRAWINGS}, tool_context())
         first = marked["data"]["candidates"][0]
         self.assertEqual((first["fact_ref"], first["match"]), (FACT_SLAB_MARK, "term"))
         self.assertIsNone(marked["data"]["plan"]["paragraph_id"])
-        generic = locate({"inbox_entry_id": ENTRY_ID, "query": "混凝土"}, tool_context())
+        generic = locate({"inbox_entry_id": ENTRY_ID, "query": "混凝土", "drawing_ids": FIXTURE_DRAWINGS}, tool_context())
         self.assertEqual(generic["status"], "empty")
 
     def test_locate_prefers_handles_drops_blobs_and_merges_lines(self) -> None:
@@ -818,7 +821,9 @@ class DocumentsAndLocateTests(ReviewFixture):
         )
         parsed = parse_inbox_document_cached(self.document)
         paragraph = next(p for p in parsed.paragraphs if p.text.startswith("基础筏板"))
-        result = locate({"inbox_entry_id": ENTRY_ID, "paragraph_id": paragraph.paragraph_id}, tool_context())
+        result = locate(
+            {"inbox_entry_id": ENTRY_ID, "paragraph_id": paragraph.paragraph_id, "drawing_ids": FIXTURE_DRAWINGS}, tool_context(),
+        )
         candidates = result["data"]["candidates"]
         refs = [item["fact_ref"] for item in candidates]
         self.assertTrue(candidates)
@@ -832,13 +837,13 @@ class DocumentsAndLocateTests(ReviewFixture):
         self.assertEqual(len(lines), len(set(lines)))
         self.assertEqual(candidates[0]["match"], "term")
 
-        only_literal = locate({"inbox_entry_id": ENTRY_ID, "query": "C30"}, tool_context())
+        only_literal = locate({"inbox_entry_id": ENTRY_ID, "query": "C30", "drawing_ids": FIXTURE_DRAWINGS}, tool_context())
         self.assertEqual(
             [(item["fact_ref"], item["handles"], item["match"]) for item in only_literal["data"]["candidates"]],
             [(blob, [], "literal")],
         )
-        self.assertEqual(locate({"inbox_entry_id": ENTRY_ID, "query": "300 2017"}, tool_context())["status"], "empty")
-        self.assertEqual(locate({"inbox_entry_id": ENTRY_ID, "query": "粉煤灰掺量20%"}, tool_context())["status"], "empty")
+        for query in ("300 2017", "粉煤灰掺量20%"):
+            self.assertEqual(locate({"inbox_entry_id": ENTRY_ID, "query": query, "drawing_ids": FIXTURE_DRAWINGS}, tool_context())["status"], "empty")
 
     def test_cad_control_codes_read_as_symbols(self) -> None:
         from cdm_ir.capabilities.plan_documents_tools import cad_plain_text, match_tokens
@@ -856,16 +861,16 @@ class DocumentsAndLocateTests(ReviewFixture):
         )
         self.assertEqual(locate({"inbox_entry_id": ENTRY_ID}, tool_context())["error"]["code"], "invalid_args")
         self.assertEqual(
-            locate({"inbox_entry_id": ENTRY_ID, "paragraph_id": "nope"}, tool_context())["error"]["code"],
+            locate({"inbox_entry_id": ENTRY_ID, "paragraph_id": "nope", "drawing_ids": FIXTURE_DRAWINGS}, tool_context())["error"]["code"],
             "not_found",
         )
         self.assertEqual(
-            locate({"inbox_entry_id": "inbox:reference:none", "query": "C35"}, tool_context())["error"]["code"],
+            locate({"inbox_entry_id": "inbox:reference:none", "query": "C35", "drawing_ids": FIXTURE_DRAWINGS}, tool_context())["error"]["code"],
             "not_found",
         )
         no_index = make_plan_locate_executor(plan_inbox=self.inbox, compiler_outputs_dir=self.outputs)
         self.assertEqual(
-            no_index({"inbox_entry_id": ENTRY_ID, "query": "C35"}, tool_context())["error"]["code"],
+            no_index({"inbox_entry_id": ENTRY_ID, "query": "C35", "drawing_ids": FIXTURE_DRAWINGS}, tool_context())["error"]["code"],
             "precondition_missing",
         )
 
@@ -964,10 +969,10 @@ class RegistryAndRuntimeTests(ReviewFixture):
         self.assertEqual(sorted(steps), steps)
         for phrase in (
             "【审查流程】", "按属性分组翻页（filters.properties）", "next_offset 为空再换下一组",
-            "filters.drawing_numbers 翻总说明类图纸", "不要改用 ground_*",
+            "drawing_ids 给总说明类图纸翻它们的通则", "不要改用 ground_*",
             "每条先确认两处说的是同一对象、同一适用小节", "某类构件或某种基础形式小节下的条款只管该小节的对象",
             "方案没写的图纸要求记为缺项", "点名构件", "extract.slab_extractor / extract.column_extractor",
-            "drawing_id 先给它的配筋图或详图", "写明“方案未写”", "上图时每张都要框到", "含 4) 的点名构件核对",
+            "drawing_ids 先给它的配筋图或详图", "写明“方案未写”", "上图时每张都要框到", "含 4) 的点名构件核对",
             "有 plan.consistency_scan 时先用它取候选", "没有这个工具或它没覆盖的，照样逐类查",
             "每张图各写一项", "同一参数（温度、时间、厚度、比例、人数）在各节取值不同", "表格分项与合计复算",
             "占位名称", "模板残留", "“全面审查”", "按主题逐个核对", "已翻过的页不要重翻",
@@ -1071,7 +1076,7 @@ class RegistryAndRuntimeTests(ReviewFixture):
             "review.findings.list": {},
             "ui.reveal_findings": {"drawing_id": "6D8D4"},
             "ui.catalog.documents": {},
-            "plan.locate": {"inbox_entry_id": ENTRY_ID, "query": "C35"},
+            "plan.locate": {"inbox_entry_id": ENTRY_ID, "query": "C35", "drawing_ids": FIXTURE_DRAWINGS},
         }
         for capability_id, parameters in calls.items():
             output = self._run(registry, capability_id, parameters)
@@ -1100,7 +1105,7 @@ class RegistryAndRuntimeTests(ReviewFixture):
         revealed = self._run(registry, "ui.reveal_findings", {"finding_ids": [finding_id]})
         self.assertEqual(revealed["data"]["display_state"], "accepted")
         self.assertEqual(commands.get_nowait()["items"][0]["finding_id"], finding_id)
-        located = self._run(registry, "plan.locate", {"inbox_entry_id": ENTRY_ID, "query": "C35 筏板"})
+        located = self._run(registry, "plan.locate", {"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "drawing_ids": ["6D8D4"]})
         self.assertIn(located["status"], {"ok", "truncated"})
         documents = self._run(registry, "ui.catalog.documents", {})
         self.assertEqual(documents["data"]["counts"]["plans"], 1)
@@ -1125,14 +1130,17 @@ class RegistryAndRuntimeTests(ReviewFixture):
         # capability_id: (registry, arguments, field, cap, takes a page / offset)
         calls = {
             "review.drawing_evidence_for_plan": (
-                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 20, True,
+                plan_only, {"inbox_entry_id": ENTRY_ID, "drawing_ids": FIXTURE_DRAWINGS, "filters": {"limit": 60}},
+                "filters.limit", 20, True,
             ),
             "review.full_plan_against_drawings": (
-                plan_only, {"inbox_entry_id": ENTRY_ID, "filters": {"limit": 60}}, "filters.limit", 20, True,
+                plan_only, {"inbox_entry_id": ENTRY_ID, "drawing_ids": FIXTURE_DRAWINGS, "filters": {"limit": 60}},
+                "filters.limit", 20, True,
             ),
             "review.findings.list": (registry, {"limit": 60}, "limit", 50, False),
             "plan.locate": (
-                registry, {"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "limit": 60}, "limit", 20, False,
+                registry, {"inbox_entry_id": ENTRY_ID, "query": "C35 筏板", "drawing_ids": FIXTURE_DRAWINGS, "limit": 60},
+                "limit", 20, False,
             ),
             "plan.search": (registry, {"text": "C35", "limit": 60}, "limit", 20, False),
             "plan.list": (registry, {"limit": 60}, "limit", 20, False),
@@ -1148,12 +1156,12 @@ class RegistryAndRuntimeTests(ReviewFixture):
             spec, _executor = target.resolve(capability_id, "1.0.0")
             self.assertIn(f"最多 {cap}", spec.purpose, capability_id)
         within = self._run(plan_only, "review.drawing_evidence_for_plan", {
-            "inbox_entry_id": ENTRY_ID, "filters": {"limit": 20},
+            "inbox_entry_id": ENTRY_ID, "drawing_ids": FIXTURE_DRAWINGS, "filters": {"limit": 20},
         })
         self.assertFalse([item for item in within["warnings"] if "已调整为" in item])
         with self.assertRaises(ToolRuntimeDenied):
             self._run(plan_only, "review.drawing_evidence_for_plan", {
-                "inbox_entry_id": ENTRY_ID, "filters": {"limit": 0},
+                "inbox_entry_id": ENTRY_ID, "drawing_ids": FIXTURE_DRAWINGS, "filters": {"limit": 0},
             })
 
     def test_record_size_errors_name_field_length_and_limit(self) -> None:
@@ -1245,7 +1253,7 @@ class PlanReadAndEvidenceFixTests(ReviewFixture):
 
         index = FakeGroundIndex([row for row in ground_records() if row["fact_kind"] == "plan_doc"])
         evidence = review_executors(index)["review.drawing_evidence_for_plan"]
-        result = evidence({"inbox_entry_id": ENTRY_ID}, tool_context(index))
+        result = evidence({"inbox_entry_id": ENTRY_ID, "drawing_ids": FIXTURE_DRAWINGS}, tool_context(index))
         self.assertEqual(result["status"], "empty", result)
 
     def test_drawing_evidence_filters_by_formal_number_or_drawing_id(self) -> None:
@@ -1280,30 +1288,33 @@ class PlanReadAndEvidenceFixTests(ReviewFixture):
         def sheets(outputs, *tokens: str) -> tuple[dict, list[tuple[str, str]]]:
             evidence = review_executors(index, compiler_outputs_dir=outputs)["review.drawing_evidence_for_plan"]
             result = evidence(
-                {"inbox_entry_id": ENTRY_ID, "filters": {"drawing_numbers": list(tokens)}}, tool_context(index),
+                {"inbox_entry_id": ENTRY_ID, "drawing_ids": list(tokens)}, tool_context(index),
             )
             return result, sorted(
                 (card["source"]["drawing_number"], card["source"].get("formal_drawing_number", ""))
-                for card in result["data"]["drawing_evidence"]
+                for card in (result["data"] or {}).get("drawing_evidence", ())
             )
 
         for tokens in (["06/33"], ["6/33"], ["6D8D4"], ["6d8d4"], ["drawing:6D8D4"]):
             with self.subTest(tokens):
                 result, found = sheets(self.outputs, *tokens)
                 self.assertEqual(found, [("6D8D4", "06/33"), ("6D8D4", "06/33")])
-                self.assertEqual(result["warnings"], [])
+                self.assertEqual(result["warnings"], [
+                    "另有 4 条图纸证据因不在所给图纸上未列出（在 01/33《结构设计总说明》、07/33、08/33），"
+                    "需要时把这些图传进来再查（每次最多 5 张）。",
+                ])
         self.assertEqual(sheets(self.outputs, "01/33", "07/33")[1], [
             ("7A1B2", ""), ("7A1B2", "07/33"), ("84944", "01/33"),
         ])
         # Without compiler outputs only ids and title-block numbers on the candidates are known.
         self.assertEqual(sheets(None, "7/33")[1], [("7A1B2", ""), ("7A1B2", "07/33")])
-        self.assertEqual(sheets(None, "8/33")[1], [("08/33", "")])
+        self.assertEqual(sheets(None, "08/33")[1], [("08/33", "")])
         self.assertEqual(sheets(None, "6D8D4")[1], [("6D8D4", ""), ("6D8D4", "")])
-        unknown, found = sheets(None, "06/33")
-        self.assertEqual((unknown["status"], found), ("empty", []))
-        self.assertEqual(unknown["warnings"], [
-            "filters.drawing_numbers 里的 06/33 不是本项目已知的图纸；请用正式图号（如 06/33）或卡片 source.drawing_number。",
-        ])
+        for token in ("06/33", "8/33"):
+            with self.subTest(token):
+                error = sheets(None, token)[0]["error"]
+                self.assertEqual((error["code"], error["details"]["reason"]), ("invalid_args", "unknown_drawing"))
+                self.assertIn("本项目图纸：7A1B2=07/33；08/33；6D8D4；84944。", error["message"])
 
     def test_full_review_drawing_fact_takes_the_catalog_number(self) -> None:
         from cdm_ir.capabilities.review_tools import review_executors
@@ -1346,7 +1357,7 @@ class PlanReadAndEvidenceFixTests(ReviewFixture):
 
         def numbers(outputs) -> dict[str, str]:
             review = review_executors(index, compiler_outputs_dir=outputs)["review.full_plan_against_drawings"]
-            result = review({"inbox_entry_id": ENTRY_ID}, tool_context(index))
+            result = review({"inbox_entry_id": ENTRY_ID, "drawing_ids": ["6D8D4", "7/33"]}, tool_context(index))
             self.assertEqual(result["status"], "ok", result)
             sources = [card["drawing_fact"]["source"] for card in result["data"]["findings"] if card.get("drawing_fact")]
             return {source["drawing_number"]: source.get("formal_drawing_number", "") for source in sources}
@@ -1391,10 +1402,13 @@ class PlanReadAndEvidenceFixTests(ReviewFixture):
             cross(4, slab, "mark", None, [("6D8D4", "06/33", "A8257", "BPB01", "BPB01")], rule="R2.local_conflict"),
             withdrawn,
         ])
-        evidence = review_executors(index, compiler_outputs_dir=self.outputs)["review.drawing_evidence_for_plan"]
+        # The members' sheets 57C41 and 5A0B1 are not in the fixture's two-sheet catalog.
+        evidence = review_executors(index)["review.drawing_evidence_for_plan"]
 
-        def cross_cards(**filters) -> tuple[dict, list[dict]]:
-            result = evidence({"inbox_entry_id": ENTRY_ID, "filters": filters}, tool_context(index))
+        def cross_cards(drawing_ids=("57C41", "5A0B1", "6D8D4"), **filters) -> tuple[dict, list[dict]]:
+            result = evidence(
+                {"inbox_entry_id": ENTRY_ID, "drawing_ids": list(drawing_ids), "filters": filters}, tool_context(index),
+            )
             return result, [card for card in result["data"]["drawing_evidence"] if card.get("kind") == "cross_sheet_value"]
 
         result, (card,) = cross_cards(properties=["material.concrete.grade"])
@@ -1417,9 +1431,9 @@ class PlanReadAndEvidenceFixTests(ReviewFixture):
         self.assertEqual((conflict["status"], conflict["value"]), ("conflict", None))
         self.assertEqual([(item["drawing"], item["value"]) for item in conflict["statements"]], [("01/33", "P6"), ("06/33", "P8")])
         self.assertEqual(conflict["subjects"], ["06/33 编号板 BPB01"])
-        # A drawing's page is what that drawing says: values taken from it or for its members are not listed.
-        for drawing in ("01/33", "06/33"):
-            self.assertEqual(cross_cards(drawing_numbers=[drawing])[1], [], drawing)
+        # A value is listed with the drawing of its members, not with the drawing it was taken from.
+        self.assertEqual(cross_cards(drawing_ids=["84944"])[1], [])
+        self.assertEqual({tuple(card["subjects"]) for card in cross_cards(drawing_ids=["6D8D4"])[1]}, {("06/33 编号板 BPB01",)})
         self.assertEqual([item["value"] for item in cross_cards(object_classes=["column"])[1]], ["C40"])
         self.assertEqual(cross_cards(review_routes=["deterministic_match"])[1], [])
 
