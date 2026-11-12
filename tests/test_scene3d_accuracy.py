@@ -166,7 +166,20 @@ class IssueKindTest(unittest.TestCase):
         card.add_issue("one_edge_drawn", "one_edge_drawn")
         shown = display(card, ASSEMBLY, {"T1": "01/09"})
         self.assertEqual(shown["issues"], ["beam_end_unsupported: start 端缝隙 100 mm 到column"])
-        self.assertEqual(shown["diagnostics"], ["note_level_contradicts_title: 梁顶标高为4.150", "one_edge_drawn: one_edge_drawn"])
+        self.assertEqual(shown["diagnostics"], ["note_level_contradicts_title: 梁顶标高为4.150", "one_edge_drawn: 梁端只有一条边线画到支座面，补到支座面"])
+
+    def test_a_reader_flag_reads_as_text_and_an_unknown_one_as_its_code(self) -> None:
+        card = beam("b", (0, 0), (6000, 0), 4.15)
+        card.add_issue("drawn_width_differs_from_section", "drawn_width_differs_from_section")
+        card.add_issue("some_new_flag", "")
+        self.assertEqual(display(card, ASSEMBLY, {})["issues"],
+                         ["drawn_width_differs_from_section: 平面上两条梁边线的间距与原位标注的截面宽不一致", "some_new_flag: some_new_flag"])
+        flights = [beam(name, (0, y), (6000, y), 4.15) for name, y in (("f1", 0), ("f2", 3000))]
+        for card in flights:
+            card.add_issue("flight_width_not_written", "flight_width_not_written")
+        assembly = SimpleNamespace(instances={card.component_id: card for card in flights}, issues=[])
+        out = assembly_issues(assembly, {"T1": "32/33"}, {card.component_id for card in flights})
+        self.assertEqual(out[0]["detail"], "32/33 2 件：梯段宽度图上没有注写（只有剖面，没有楼梯平面），按楼梯间宽的一半示意")
 
     def test_a_level_a_rule_has_solved_is_a_record(self) -> None:
         solved = column("solved", 0, 0, -2.5, 4.15)

@@ -74,6 +74,24 @@ ISSUE_KINDS = {
     "landing_drawn_thickness_differs": "record",
 }
 
+ISSUE_TEXT = {
+    "beam_top_unresolved": "梁顶标高未解出",
+    "drawn_width_differs_from_section": "平面上两条梁边线的间距与原位标注的截面宽不一致",
+    "end_gap_closed": "梁端两条边线都停在支座面前，缺口在限值内，补到支座面",
+    "fewer_spans_than_written": "画出的跨数少于集中标注写的跨数",
+    "first_drawn_tread_on_landing_dropped": "剖面上第一级踏步线落在平台上，不计入梯段",
+    "last_drawn_tread_on_landing_dropped": "剖面上最后一级踏步线落在平台上，不计入梯段",
+    "flight_side_unresolved": "梯段在楼梯间里的左右位置图上没有（只有剖面，没有楼梯平面），按上下行各占一半示意",
+    "flight_width_not_written": "梯段宽度图上没有注写（只有剖面，没有楼梯平面），按楼梯间宽的一半示意",
+    "leader_end_not_on_paired_beam_lines": "集中标注的引线端不在成对的梁边线上，定不出是哪根梁",
+    "mark_detail_steps_differ": "梯板编号详图的踏步与剖面上画的不一致，按剖面画",
+    "mark_not_written_on_flight": "梯段上没有写梯板编号，取就近的编号",
+    "one_edge_drawn": "梁端只有一条边线画到支座面，补到支座面",
+    "span_count_not_written": "集中标注没有写跨数，按画出的跨取",
+    "span_extent_ambiguous": "集中标注管到哪几跨读不确定，只取标注所在的一跨",
+    "view_axis_labels_differ_from_frame": "视图的轴号与项目轴网对不上，按轴距唯一匹配配准（图上轴号不改）",
+}
+
 
 def issue_kind(card: InstanceCard, issue: Mapping[str, Any]) -> str:
     """``member`` | ``drawing`` | ``record`` (``ISSUE_KINDS``), with two settled by the card's
@@ -87,6 +105,14 @@ def issue_kind(card: InstanceCard, issue: Mapping[str, Any]) -> str:
     if code == "floating" and issue.get("root") is False:
         return "record"
     return ISSUE_KINDS.get(code, "member")
+
+
+def issue_detail(issue: Mapping[str, Any]) -> str:
+    """The issue's detail; a reader flag carries only its code, which reads from ``ISSUE_TEXT``."""
+
+    code = str(issue.get("code") or "")
+    detail = str(issue.get("detail") or "")
+    return ISSUE_TEXT.get(code, code) if not detail or detail == code else detail
 
 
 def assembly_issues(assembly: Assembly, formal_numbers: Mapping[str, str], drawn: set[str]) -> list[dict[str, Any]]:
@@ -104,8 +130,8 @@ def assembly_issues(assembly: Assembly, formal_numbers: Mapping[str, str], drawn
             entry = groups.setdefault((str(issue.get("code")), drawing), {
                 "kind": "drawing", "code": issue.get("code"), "drawing_id": drawing,
                 "formal_number": formal_numbers.get(drawing, drawing), "details": [], "component_ids": []})
-            detail = str(issue.get("detail") or "")
-            if detail and detail != entry["code"] and detail not in entry["details"] and len(entry["details"]) < 3:
+            detail = issue_detail(issue)
+            if detail != entry["code"] and detail not in entry["details"] and len(entry["details"]) < 3:
                 entry["details"].append(detail)
             if card.component_id not in entry["component_ids"]:
                 entry["component_ids"].append(card.component_id)
@@ -331,8 +357,8 @@ def display(card: InstanceCard, assembly: Assembly, formal_numbers: Mapping[str,
             "corroborated_by": [dict(item) for item in card.source.corroborated_by],
         },
         "relations": {kind: list(targets) for kind, targets in card.relations.items() if targets},
-        "issues": [f"{item.get('code')}: {item.get('detail')}" for item in card.issues if issue_kind(card, item) == "member"],
-        "diagnostics": [f"{item.get('code')}: {item.get('detail')}" for item in card.issues if issue_kind(card, item) != "member"],
+        "issues": [f"{item.get('code')}: {issue_detail(item)}" for item in card.issues if issue_kind(card, item) == "member"],
+        "diagnostics": [f"{item.get('code')}: {issue_detail(item)}" for item in card.issues if issue_kind(card, item) != "member"],
         "review_findings": [],
         **({"layer_group": LAYER_GROUPS[card.family]} if card.family in LAYER_GROUPS else {}),
         **({"indicative": dict(card.params["indicative"])} if isinstance(card.params.get("indicative"), Mapping) else {}),
