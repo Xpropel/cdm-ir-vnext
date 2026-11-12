@@ -58,8 +58,10 @@ def scene_objects(assembly: Assembly, vertical: Any, project_ref: str, *, formal
             continue
         z = card.z_range
         if z is None:
+            names = [end.symbol.split(":", 1)[1] for end in (card.bottom, card.top) if end.drawable_m is None]
+            detail = " / ".join(dict.fromkeys(names)) or f"{card.bottom.symbol.split(':', 1)[1]} 至 {card.top.symbol.split(':', 1)[1]} 区间为空"
             left_out.append({"component_id": card.component_id, "family": card.family, "reason": "vertical_unresolved",
-                             "detail": f"{card.bottom.symbol} / {card.top.symbol}"})
+                             "detail": detail})
             continue
         missing = tuple(name for name, end in (("bottom_elevation", card.bottom), ("top_elevation", card.top)) if not end.resolved)
         status = "degraded" if missing else "evidenced"

@@ -395,7 +395,10 @@ class SceneTest(unittest.TestCase):
             project_scene = json.loads(shards["project"].read_text(encoding="utf-8"))
             self.assertEqual(sorted(item["reason"] for item in project_scene["omissions"]),
                              ["column:plan_unplaced", "slab:plan_unplaced", "slab:vertical_unresolved"])
-            self.assertIn("视图未配准", next(item["detail"] for item in project_scene["omissions"] if item["reason"] == "column:plan_unplaced"))
+            details = {item["reason"]: item["detail"] for item in project_scene["omissions"]}
+            self.assertIn("视图未配准", details["column:plan_unplaced"])
+            self.assertIn("标高未定：机房屋面", details["slab:vertical_unresolved"])
+            self.assertNotIn("level:", details["slab:vertical_unresolved"])
             self.assertFalse(project_scene["complete"])
             storey_scene = json.loads(shards["storey:el4.150"].read_text(encoding="utf-8"))
             self.assertFalse([item for item in storey_scene["omissions"] if ":" in item["reason"]])
