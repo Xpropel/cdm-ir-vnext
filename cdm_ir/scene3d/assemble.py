@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterable, Sequence
 from . import junctions
 from .context import DETACHED_NOTE
 from .registry import SOURCES, collect
-from .scene import scene_objects
+from .scene import assembly_issues, issue_kind, scene_objects
 
 FOUNDATION_TOP_SOURCE = "cdm_ir.scene3d.sources.foundations"
 
@@ -43,6 +43,7 @@ def assemble(
         "vertical": ctx.vertical.to_dict(),
         "junctions": records,
         "left_out": left_out,
+        "assembly_issues": assembly_issues(assembly, formal, {item.scene_object_id for item in objects}),
         "summary": summary,
         "seconds": round(time.monotonic() - began, 2),
     }
@@ -89,13 +90,19 @@ def _detached_payload(frames: dict[str, Any], assembly: Any, objects: Sequence[A
 def summarise(assembly: Any, objects: Sequence[Any], left_out: Sequence[dict[str, Any]], records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     drawn = {item.scene_object_id: item for item in objects}
     families: dict[str, dict[str, int]] = {}
+    shown: dict[str, dict[str, int]] = {"member": {}, "drawing": {}, "record": {}}
     for card in assembly.instances.values():
-        row = families.setdefault(card.family, {"cards": 0, "placed": 0, "drawn": 0, "fully_resolved": 0, "partial": 0, "with_issues": 0})
+        row = families.setdefault(card.family, {"cards": 0, "placed": 0, "drawn": 0, "fully_resolved": 0, "partial": 0, "with_issues": 0,
+                                                 "with_member_issues": 0})
         row["cards"] += 1
         row["placed"] += int(card.plan is not None)
         if card.component_id in drawn:
             row["drawn"] += 1
             row["fully_resolved" if card.fully_resolved else "partial"] += 1
+            kinds = [(issue_kind(card, issue), str(issue.get("code"))) for issue in card.issues]
+            row["with_member_issues"] += int(any(kind == "member" for kind, _ in kinds))
+            for kind, code in kinds:
+                shown[kind][code] = shown[kind].get(code, 0) + 1
         row["with_issues"] += int(bool(card.issues))
     rules: dict[str, dict[str, int]] = {}
     for record in records:
@@ -108,4 +115,5 @@ def summarise(assembly: Any, objects: Sequence[Any], left_out: Sequence[dict[str
     for item in left_out:
         key = f"{item['family']}:{item['reason']}:{item['detail']}"
         reasons[key] = reasons.get(key, 0) + 1
-    return {"families": families, "junctions": rules, "left_out": reasons, "sources": [run.to_dict() for run in assembly.sources]}
+    return {"families": families, "junctions": rules, "left_out": reasons, "issues_by_kind": shown,
+            "sources": [run.to_dict() for run in assembly.sources]}

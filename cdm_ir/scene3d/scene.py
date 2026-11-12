@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -52,6 +53,70 @@ VERIFICATION_LABELS = {"rule": "规则读取", "model_verified": "模型识别·
 THIN_FAMILIES = ("slab", "raft")
 HANDLES_SHOWN = 12
 FOOTING_STEP_MM = 200
+# How a card issue is shown (docs/scene3d-assembly.md §2.6). ``member``: a problem of this member,
+# an assembly issue on it (``display.issues``); ``drawing``: one fact of a drawing or a level that
+# all its members share, listed once in ``scene.assembly_issues`` and kept on each member as a
+# diagnostic; ``record``: what a reader or a rule did, a diagnostic only (``display.diagnostics``).
+# Codes not listed are member problems.
+ISSUE_KINDS = {
+    "note_level_contradicts_title": "drawing",
+    "level_indicative": "drawing",
+    "flight_width_not_written": "drawing",
+    "flight_side_unresolved": "drawing",
+    "beam_top_unresolved": "record",
+    "view_axis_labels_differ_from_frame": "record",
+    "mark_not_written_on_flight": "record",
+    "first_drawn_tread_on_landing_dropped": "record",
+    "last_drawn_tread_on_landing_dropped": "record",
+    "one_edge_drawn": "record",
+    "end_gap_closed": "record",
+    "span_count_not_written": "record",
+    "landing_drawn_thickness_differs": "record",
+}
+
+
+def issue_kind(card: InstanceCard, issue: Mapping[str, Any]) -> str:
+    """``member`` | ``drawing`` | ``record`` (``ISSUE_KINDS``), with two settled by the card's
+    state after the junction rules: an unresolved level whose end a rule has since solved is a
+    record, and so is ``floating`` on a member that is not where its group's chain breaks
+    (``root`` False, ``junctions._floating_roots``: the break shows on another member)."""
+
+    code = str(issue.get("code") or "")
+    if code == "level_unresolved" and issue.get("end") in ("bottom", "top") and getattr(card, str(issue["end"])).resolved:
+        return "record"
+    if code == "floating" and issue.get("root") is False:
+        return "record"
+    return ISSUE_KINDS.get(code, "member")
+
+
+def assembly_issues(assembly: Assembly, formal_numbers: Mapping[str, str], drawn: set[str]) -> list[dict[str, Any]]:
+    """``scene.assembly_issues``: the ``drawing`` issues of the drawn members, one entry per code and
+    drawing (members, count, distinct details), then the run's own issues (``assembly.issues``)."""
+
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for card in assembly.instances.values():
+        if card.component_id not in drawn:
+            continue
+        for issue in card.issues:
+            if issue_kind(card, issue) != "drawing":
+                continue
+            drawing = card.source.drawing_ids[0]
+            entry = groups.setdefault((str(issue.get("code")), drawing), {
+                "kind": "drawing", "code": issue.get("code"), "drawing_id": drawing,
+                "formal_number": formal_numbers.get(drawing, drawing), "details": [], "component_ids": []})
+            detail = str(issue.get("detail") or "")
+            if detail and detail != entry["code"] and detail not in entry["details"] and len(entry["details"]) < 3:
+                entry["details"].append(detail)
+            if card.component_id not in entry["component_ids"]:
+                entry["component_ids"].append(card.component_id)
+    out = []
+    for (_, _), entry in sorted(groups.items()):
+        entry["count"] = len(entry["component_ids"])
+        entry["detail"] = f"{entry['formal_number']} {entry['count']} 件：" + ("；".join(entry["details"]) or entry["code"])
+        out.append(entry)
+    for issue in assembly.issues:
+        out.append({"kind": "assembly", **dict(issue)})
+    return out
 
 
 def scene_objects(
@@ -148,8 +213,11 @@ def _flight_steps(card: InstanceCard, m: Any) -> dict[str, Any] | None:
     top are the two end levels) as one block per tread: tread ``k`` (from 0) spans ``[k, k + 1] /
     treads`` of the axis, the flight's width across, and reaches from ``k - 1`` risers (not below the
     low level) to ``k + 1`` risers above the low level — a stepped band along the slope, one riser
-    deep under each tread (the waist is not drawn). These are the scene's ``opening_assembly``
-    parts, each with its own height range."""
+    deep under each tread (the waist is not drawn). A flat end (``section_mm.flat_low`` /
+    ``flat_high``, mm along the axis) is one block at that end's level, one riser deep, and the
+    treads share the rest; the geometry's ``axis`` is then the stepped run and
+    ``stair_flight.low_end`` / ``high_end`` the slab's ends. These are the scene's
+    ``opening_assembly`` parts, each with its own height range."""
 
     plan, z = card.plan, card.z_range
     section = card.params.get("section_mm") if isinstance(card.params.get("section_mm"), Mapping) else {}
@@ -159,19 +227,37 @@ def _flight_steps(card: InstanceCard, m: Any) -> dict[str, Any] | None:
         return None
     risers = section.get("risers") if isinstance(section.get("risers"), int) and section["risers"] >= treads else treads + 1
     (x0, y0), (x1, y1) = plan.start_mm, plan.end_mm
+    length = math.hypot(x1 - x0, y1 - y0)
+    flat_low, flat_high = (float(section.get(key) or 0.0) for key in ("flat_low", "flat_high"))
+    if length <= 0.0 or flat_low < 0.0 or flat_high < 0.0 or flat_low + flat_high >= length:
+        flat_low = flat_high = 0.0
+    ux, uy = ((x1 - x0) / length, (y1 - y0) / length) if length > 0.0 else (0.0, 0.0)
+    s0 = (x0 + ux * flat_low, y0 + uy * flat_low)
+    s1 = (x1 - ux * flat_high, y1 - uy * flat_high)
     rise = (z[1] - z[0]) / risers
     width = round(float(plan.width_mm) / 1000.0, 4)
     parts = []
+    if flat_low:
+        parts.append({"role": "stair_flat", "length_unit": "m", "axis": {"start": m(plan.start_mm), "end": m(s0)}, "depth_m": width,
+                      "z_bottom_m": round(z[0] - rise, 4), "z_top_m": round(z[0], 4)})
     for k in range(treads):
-        a = (x0 + (x1 - x0) * k / treads, y0 + (y1 - y0) * k / treads)
-        b = (x0 + (x1 - x0) * (k + 1) / treads, y0 + (y1 - y0) * (k + 1) / treads)
+        a = (s0[0] + (s1[0] - s0[0]) * k / treads, s0[1] + (s1[1] - s0[1]) * k / treads)
+        b = (s0[0] + (s1[0] - s0[0]) * (k + 1) / treads, s0[1] + (s1[1] - s0[1]) * (k + 1) / treads)
         parts.append({"role": "stair_step", "length_unit": "m", "axis": {"start": m(a), "end": m(b)}, "depth_m": width,
                       "z_bottom_m": round(z[0] + max(0, k - 1) * rise, 4), "z_top_m": round(z[0] + (k + 1) * rise, 4)})
-    return {"kind": "opening_assembly", "axis": {"start": m(plan.start_mm), "end": m(plan.end_mm)}, "thickness_m": width,
+    if flat_high:
+        parts.append({"role": "stair_flat", "length_unit": "m", "axis": {"start": m(s1), "end": m(plan.end_mm)}, "depth_m": width,
+                      "z_bottom_m": round(z[1] - rise, 4), "z_top_m": round(z[1], 4)})
+    note = "斜板按踏步分段近似：每级一块，踏面在该级标高，块底低两级踢面（梯板腰厚图上未写，不画）"
+    if flat_low or flat_high:
+        note += "；端部平段按剖面尺寸画成与该端同标高、厚一级踢面的一块"
+    return {"kind": "opening_assembly", "axis": {"start": m(s0), "end": m(s1)}, "thickness_m": width,
             "representations": parts,
             "stair_flight": {"approximation": "steps", "treads": treads, "risers": risers, "rise_m": round(rise, 4),
                              "low_end": m(plan.start_mm), "high_end": m(plan.end_mm), "low_m": round(z[0], 4), "high_m": round(z[1], 4),
-                             "note": "斜板按踏步分段近似：每级一块，踏面在该级标高，块底低两级踢面（梯板腰厚图上未写，不画）"}}
+                             **({"flat_low_m": round(flat_low / 1000.0, 4)} if flat_low else {}),
+                             **({"flat_high_m": round(flat_high / 1000.0, 4)} if flat_high else {}),
+                             "note": note}}
 
 
 def _sloped_footing(card: InstanceCard, m: Any) -> dict[str, Any] | None:
@@ -245,10 +331,12 @@ def display(card: InstanceCard, assembly: Assembly, formal_numbers: Mapping[str,
             "corroborated_by": [dict(item) for item in card.source.corroborated_by],
         },
         "relations": {kind: list(targets) for kind, targets in card.relations.items() if targets},
-        "issues": [f"{item.get('code')}: {item.get('detail')}" for item in card.issues],
+        "issues": [f"{item.get('code')}: {item.get('detail')}" for item in card.issues if issue_kind(card, item) == "member"],
+        "diagnostics": [f"{item.get('code')}: {item.get('detail')}" for item in card.issues if issue_kind(card, item) != "member"],
         "review_findings": [],
         **({"layer_group": LAYER_GROUPS[card.family]} if card.family in LAYER_GROUPS else {}),
         **({"indicative": dict(card.params["indicative"])} if isinstance(card.params.get("indicative"), Mapping) else {}),
+        **({"plan_indicative": dict(card.params["plan_indicative"])} if isinstance(card.params.get("plan_indicative"), Mapping) else {}),
     }
 
 
@@ -268,9 +356,32 @@ def _end_text(end: Any) -> dict[str, Any]:
     return out
 
 
-def _put_scene_findings(scene_path: Path, data_js_path: Path, findings: Sequence[Mapping[str, Any]]) -> None:
+def _scoped_issues(issues: Sequence[Mapping[str, Any]] | None, objects: Sequence[Any]) -> list[dict[str, Any]] | None:
+    """The scene-level assembly issues of one shard: drawing issues cut down to the shard's members
+    (left out when none is in it), the run's own issues kept whole."""
+
+    if issues is None:
+        return None
+    ids = {item.scene_object_id for item in objects}
+    out = []
+    for issue in issues:
+        members = issue.get("component_ids")
+        if members is None:
+            out.append(dict(issue))
+            continue
+        inside = [cid for cid in members if cid in ids]
+        if inside:
+            out.append({**dict(issue), "component_ids": inside, "count_in_scene": len(inside)})
+    return out
+
+
+def _put_scene_fields(scene_path: Path, data_js_path: Path, findings: Sequence[Mapping[str, Any]] | None,
+                      issues: Sequence[Mapping[str, Any]] | None) -> None:
     payload = json.loads(scene_path.read_text(encoding="utf-8"))
-    payload["review_findings"] = [dict(item) for item in findings]
+    if findings is not None:
+        payload["review_findings"] = [dict(item) for item in findings]
+    if issues is not None:
+        payload["assembly_issues"] = [dict(item) for item in issues]
     scene_path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     data_js_path.write_text("window.CDM_IR_3D_SCENE = " + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + ";\n",
                             encoding="utf-8")
@@ -333,6 +444,7 @@ def write_package(
     from cdm_ir.preview.shower3d_web import build_shower3d_web
 
     left_out = left_out_records(cards_payload, project_ref)
+    issues = cards_payload.get("assembly_issues")
     parsed = parse_scene_scope(scope_token)
     storeys = vertical.storeys()
     order = [f"storey:{storey.storey_id}" for storey in storeys]
@@ -355,8 +467,8 @@ def write_package(
         if not bundle.objects and token != parsed.token:
             continue
         package = write_scene_package(bundle, shower_root, input_stamps={project_ref: {"scene3d_input": stamp}}, generated_at=generated_at)
-        if review_findings is not None:
-            _put_scene_findings(package.scene_path, package.data_js_path, review_findings)
+        if review_findings is not None or issues is not None:
+            _put_scene_fields(package.scene_path, package.data_js_path, review_findings, _scoped_issues(issues, bundle.objects))
         if token == parsed.token:
             wanted = bundle
     if wanted is None:
@@ -379,6 +491,7 @@ LEFT_OUT_TEXT = {
     "plan_view_unknown": "找不到所在视图",
     "plan_spans_patches": "跨断开线",
     "plan_outside_patches": "不在已配准视图内",
+    "plan_strip_over_opening": "后浇带落在本层洞口区内（同图标为洞口），带下没有板，不画",
 }
 
 

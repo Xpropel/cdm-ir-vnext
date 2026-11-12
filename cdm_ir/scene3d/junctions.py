@@ -70,6 +70,28 @@ Junction rules for the foundation and detail members (work package F1):
     the tolerance) is ``supported_by`` it.
 13. A post-pour strip is ``part_of`` the slabs of its floor it lies in (top equal within
     ``ELEVATION_TOL_M``, outlines overlapping); a strip in no slab is reported.
+
+Members standing on beams (work package H3), for any vertical member (column, wall column, wall):
+
+5a. A resolved bottom stands on a beam whose top equals it when its footprint overlaps the beam or
+    lies within ``JUNCTION_TOL_MM`` of it (spans are drawn between the faces of the member, the
+    beam runs on under it): ``supported_by`` names every such beam (``立在梁上``).
+6a. A column top at a view's cut, with a column at the same place starting there (within
+    ``ELEVATION_TOL_M``), is continuous (``column_top_capped`` ok, ``continuous``): no beam or slab
+    is needed there.
+7a. A vertical member standing on a beam end is a load on it, not its support. The beam end under
+    it is a joint: it is carried when another beam meets under the same member at the same top
+    (``support = "joint"``, ``partners``, ``frames_into`` them), else ``beam_end_unsupported``. In
+    the support chain the joint is carried as soon as one of its beams has all its other ends
+    carried.
+9a. A slab edge is also carried by a beam or wall whose height spans the slab top (a raised edge
+    beam), and, with no beam or wall there, by the face of a vertical member it runs along (a
+    notch round a column, an edge against a wall: midpoint within the tolerance of the
+    footprint, the edge no longer than the footprint along it).
+10a. Floating members are grouped through their relations; ``root`` on the issue marks where a
+    group's chain breaks (a member with no support relation, else when no member of the group
+    reports a missing support itself, its lowest members); the others carry ``root: False``.
+Distances compare with ``GEOMETRY_EPS_MM`` over the tolerance (float noise of the registration).
 """
 
 from __future__ import annotations
@@ -82,6 +104,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from .cards import END_RESOLVED, InstanceCard, VerticalEnd, symbol_elevation, symbol_ref
 
 JUNCTION_TOL_MM = 50.0
+GEOMETRY_EPS_MM = 0.5
 LEVEL_TOL_M = 0.0005
 ELEVATION_TOL_M = 0.020
 SLAB_EDGE_MIN_MM = 300.0
@@ -90,6 +113,7 @@ NEAREST_MM = 2000.0
 OVERLAP_SHARE = 0.25
 CELL_MM = 4000.0
 BEARING = ("column", "wall_column", "wall", "beam", "foundation_beam")
+VERTICAL = ("column", "wall_column", "wall")
 ROOTS = ("raft", "footing")
 STAIR_FLOORS = ("slab", "raft")
 FoundationTop = Callable[[float, float], "Mapping[str, Any] | None"]
@@ -432,11 +456,11 @@ def _column_bottoms(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard]
             out.append(_record("column_bottom_on_support", column, None, False, f"柱底 {bottom.symbol} 未解"))
             continue
         hosts = [other for other in bearers if other is not column and other.family != "column" and other.top.resolved
-                 and abs(other.top.value_m - bottom.value_m) <= ELEVATION_TOL_M and _touch(ring, other.plan.footprint(), 0.0)]
+                 and abs(other.top.value_m - bottom.value_m) <= ELEVATION_TOL_M and _reaches(ring, other)]
         if hosts:
             for host in hosts:
                 column.relate("supported_by", host.component_id)
-            out.append(_record("column_bottom_on_support", column, hosts[0].component_id, True, f"立在{hosts[0].family}上", support=hosts[0].family))
+            out.append(_record("column_bottom_on_support", column, hosts[0].component_id, True, _standing_detail(hosts), support=hosts[0].family))
             continue
         near = [other for other in columns if other is not column and other.top.resolved and _same_place(column, other)
                 and abs(other.top.value_m - bottom.value_m) <= 1.0]
@@ -450,12 +474,28 @@ def _column_bottoms(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard]
     for wall in (card for card in cards if card.family == "wall" and not card.relations.get("supported_by") and card.bottom.resolved):
         ring = wall.plan.footprint()
         hosts = [other for other in bearers if other is not wall and other.top.resolved
-                 and abs(other.top.value_m - wall.bottom.value_m) <= ELEVATION_TOL_M and _touch(ring, other.plan.footprint(), 0.0)]
+                 and abs(other.top.value_m - wall.bottom.value_m) <= ELEVATION_TOL_M and _reaches(ring, other)]
         for host in hosts:
             wall.relate("supported_by", host.component_id)
         out.append(_record("wall_bottom_on_support", wall, hosts[0].component_id if hosts else None, bool(hosts),
-                           f"立在{hosts[0].family}上" if hosts else "墙底下没有墙、梁、柱或基础"))
+                           _standing_detail(hosts) if hosts else "墙底下没有墙、梁、柱或基础"))
     return out
+
+
+def _reaches(ring: Sequence[Point], bearer: InstanceCard) -> bool:
+    """A vertical member's footprint stands on ``bearer``: overlapping it, or for a beam within
+    ``JUNCTION_TOL_MM`` (spans are drawn between column faces; the beam runs on under the member)."""
+
+    tol = JUNCTION_TOL_MM + GEOMETRY_EPS_MM if bearer.family in ("beam", "foundation_beam") else 0.0
+    return _touch(ring, bearer.plan.footprint(), tol)
+
+
+def _standing_detail(hosts: Sequence[InstanceCard]) -> str:
+    beams = [host for host in hosts if host.family == "beam"]
+    if beams and len(beams) == len(hosts):
+        marks = "、".join(sorted({str(host.mark or "梁") for host in beams}))
+        return f"立在梁上（{len(beams)} 根梁：{marks}，梁顶 = 底）"
+    return f"立在{hosts[0].family}上"
 
 
 def _same_place(a: InstanceCard, b: InstanceCard) -> bool:
@@ -556,6 +596,9 @@ def _stairs(cards: Sequence[InstanceCard]) -> list[dict[str, Any]]:
                 target = card.component_id
             else:
                 detail, target = f"{word} {level:+.3f} 在 {NEAREST_MM / 1000:.0f} m 内没有平台或楼面", None
+            beam = (flight.params.get("end_beams") or {}).get(which) if isinstance(flight.params.get("end_beams"), Mapping) else None
+            if beam:
+                detail += f"；剖面上这一端写着梯梁 {beam}（梯梁只有剖面与截面详图，没有平面位置，未建模）"
             flight.add_issue("stair_flight_end_unsupported", detail, end=which)
             out.append(_record("stair_flight_end", flight, target, False, detail, end=which, support=""))
     return out
@@ -625,15 +668,19 @@ def _column_tops(items: Sequence[_Item], index: _Index) -> list[dict[str, Any]]:
             else:
                 out.append(_record("column_top_capped", item.card, cap.cid, True, f"柱顶接{cap.family}"))
             continue
-        above = [other for other in index.near(item.box, JUNCTION_TOL_MM) if other.family == item.family and other is not item
+        above = [other for other in index.near(item.box, JUNCTION_TOL_MM) if other.family in ("column", "wall_column") and other is not item
                  and other.z is not None and other.z[0] > item.z[0] and _same_place(item.card, other.card) and abs(other.z[0] - top) <= 1.0]
         detail = "柱顶没有同标高的梁或板"
         if above:
-            gap = min((other.z[0] - top for other in above), key=abs)
-            if abs(gap) > ELEVATION_TOL_M:
-                word = "缝隙" if gap > 0 else "穿插"
-                item.card.add_issue("column_continuity", f"与上柱底有{word} {abs(gap) * 1000:.0f} mm")
-                out.append(_record("column_continuity", item.card, above[0].cid, False, f"{word} {abs(gap) * 1000:.0f} mm"))
+            nearest = min(above, key=lambda other: abs(other.z[0] - top))
+            gap = nearest.z[0] - top
+            if abs(gap) <= ELEVATION_TOL_M:
+                out.append(_record("column_top_capped", item.card, nearest.cid, True, f"柱顶在视图分段处，上接 {nearest.card.mark or '柱'}（连续）",
+                                   continuous=True))
+                continue
+            word = "缝隙" if gap > 0 else "穿插"
+            item.card.add_issue("column_continuity", f"与上柱底有{word} {abs(gap) * 1000:.0f} mm")
+            out.append(_record("column_continuity", item.card, nearest.cid, False, f"{word} {abs(gap) * 1000:.0f} mm"))
         item.card.add_issue("column_top_free", detail)
         out.append(_record("column_top_capped", item.card, None, False, detail))
     return out
@@ -662,13 +709,13 @@ def _beam_ends(items: Sequence[_Item], index: _Index) -> list[tuple[tuple[str, s
             hosts: list[tuple[tuple[int, int, int, float], float, _Item]] = []
             nearest: tuple[float, _Item] | None = None
             for other in index.near((point[0], point[1], point[0], point[1]), NEAREST_MM):
-                if other is beam or other.family not in BEARING or other.z is None:
+                if other is beam or other.family not in BEARING or other.z is None or (beam.family == "beam" and _carried_by(other, beam)):
                     continue
                 overlap = _z_overlap(beam.z, other.z)
                 if overlap <= -tol / 1000.0:
                     continue
                 d = _signed_distance(point, other.ring)
-                if d <= tol:
+                if d <= tol + GEOMETRY_EPS_MM:
                     rank = (0 if other.cid in preferred else 1, 0 if other.family in _KIND_FAMILIES.get(kind, ()) else 1,
                             0 if overlap > tol / 1000.0 else 1, abs(d))
                     hosts.append((rank, d, other))
@@ -677,7 +724,7 @@ def _beam_ends(items: Sequence[_Item], index: _Index) -> list[tuple[tuple[str, s
             if hosts:
                 rank, d, host = min(hosts, key=lambda entry: entry[0])
                 beam.card.relate("supported_by", host.cid)
-                ok = d >= -tol
+                ok = d >= -(tol + GEOMETRY_EPS_MM)
                 detail = f"落在{host.family}上" + ("" if ok else f"，穿插 {-d:.0f} mm")
                 if not ok:
                     beam.card.add_issue("beam_end_penetrates", f"{which} 端伸进{host.family} {-d:.0f} mm", end=which)
@@ -687,6 +734,22 @@ def _beam_ends(items: Sequence[_Item], index: _Index) -> list[tuple[tuple[str, s
             if cantilever and kind in (None, "free"):
                 out.append(((beam.cid, which, None), _record("beam_end_on_support", beam.card, None, True, "悬挑端", end=which, support="free")))
                 continue
+            joint = _joint(beam, point, index) if beam.family == "beam" else None
+            if joint is not None:
+                member, partners = joint
+                label = member.card.mark or member.family
+                if partners:
+                    for partner in partners:
+                        beam.card.relate("frames_into", partner.cid)
+                    detail = f"梁上柱节点：在 {label} 下与 {len(partners)} 根梁相接（{'、'.join(sorted({str(p.card.mark or '梁') for p in partners}))}）"
+                    out.append(((beam.cid, which, {f"joint:{member.cid}"}),
+                                _record("beam_end_on_support", beam.card, partners[0].cid, True, detail, end=which, support="joint",
+                                        joint=member.cid, partners=[p.cid for p in partners])))
+                    continue
+                detail = f"端部在 {label}（立在梁上）下，没有其它梁相接"
+                beam.card.add_issue("beam_end_unsupported", f"{which} 端{detail}", end=which)
+                out.append(((beam.cid, which, set()), _record("beam_end_on_support", beam.card, member.cid, False, detail, end=which, support="joint")))
+                continue
             if nearest is not None:
                 detail = f"缝隙 {nearest[0]:.0f} mm 到{nearest[1].family}"
                 target = nearest[1].cid
@@ -695,6 +758,30 @@ def _beam_ends(items: Sequence[_Item], index: _Index) -> list[tuple[tuple[str, s
             beam.card.add_issue("beam_end_unsupported", f"{which} 端{detail}（读取器支座：{kind or '—'}）", end=which)
             out.append(((beam.cid, which, set()), _record("beam_end_on_support", beam.card, target, False, detail, end=which, support=kind or "")))
     return out
+
+
+def _carried_by(member: _Item, beam: _Item) -> bool:
+    """``member`` is a vertical member starting at ``beam``'s top (standing on it): a load on the
+    beam, not a support for it."""
+
+    return member.family in VERTICAL and member.z is not None and beam.z is not None and member.z[0] >= beam.z[1] - ELEVATION_TOL_M
+
+
+def _joint(beam: _Item, point: Point, index: _Index) -> tuple[_Item, list[_Item]] | None:
+    """The vertical member standing on this beam end (bottom at the beam top, the end within
+    ``JUNCTION_TOL_MM`` of its footprint) and the other beams meeting under it at the same top."""
+
+    tol = JUNCTION_TOL_MM + GEOMETRY_EPS_MM
+    members = [other for other in index.near((point[0], point[1], point[0], point[1]), tol)
+               if other.family in VERTICAL and other.z is not None and abs(other.z[0] - beam.z[1]) <= ELEVATION_TOL_M
+               and _signed_distance(point, other.ring) <= tol]
+    if not members:
+        return None
+    member = min(members, key=lambda other: _signed_distance(point, other.ring))
+    partners = [other for other in index.near(member.box, tol) if other is not beam and other.family == beam.family
+                and other.axis is not None and other.z is not None and abs(other.z[1] - beam.z[1]) <= ELEVATION_TOL_M
+                and _touch(member.ring, other.ring, tol)]
+    return member, partners
 
 
 def _beam_tops(items: Sequence[_Item], index: _Index) -> list[dict[str, Any]]:
@@ -737,7 +824,10 @@ def _slab_edges(items: Sequence[_Item], index: _Index) -> list[tuple[tuple[str, 
         if slab.family != "slab" or slab.z is None:
             continue
         near = [other for other in index.near(slab.box, 1000.0)
-                if other.family in ("beam", "wall") and other.axis is not None and other.z is not None and abs(other.z[1] - slab.z[1]) <= tol_m]
+                if other.family in ("beam", "wall") and other.axis is not None and other.z is not None
+                and (abs(other.z[1] - slab.z[1]) <= tol_m or other.z[0] < slab.z[1] - tol_m <= other.z[1])]
+        faces = [other for other in index.near(slab.box, JUNCTION_TOL_MM)
+                 if other.family in VERTICAL and other.z is not None and other.z[0] < slab.z[1] - tol_m <= other.z[1]]
         groups: list[set[str]] = []
         missing: list[str] = []
         for a, b in _edges(slab.ring):
@@ -745,6 +835,8 @@ def _slab_edges(items: Sequence[_Item], index: _Index) -> list[tuple[tuple[str, 
                 continue
             mid = _mid(a, b)
             hosts = {other.cid for other in near if _point_segment(mid, *other.axis) <= other.width / 2.0 + JUNCTION_TOL_MM}
+            if not hosts:
+                hosts = {other.cid for other in faces if _along_face(a, b, other.ring)}
             groups.append(hosts)
             if not hosts:
                 missing.append(f"({mid[0]:.0f}, {mid[1]:.0f})")
@@ -761,6 +853,20 @@ def _slab_edges(items: Sequence[_Item], index: _Index) -> list[tuple[tuple[str, 
     return out
 
 
+def _along_face(a: Point, b: Point, ring: Sequence[Point]) -> bool:
+    """The slab edge ``a``–``b`` runs along a face of the vertical member ``ring`` (a notch round a
+    column, an edge against a wall): its midpoint within ``JUNCTION_TOL_MM`` of the footprint and
+    the edge no longer than the footprint's extent along it plus the tolerance at both ends."""
+
+    tol = JUNCTION_TOL_MM + GEOMETRY_EPS_MM
+    if _distance_to_ring(_mid(a, b), ring) > tol:
+        return False
+    length = math.dist(a, b)
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    along = [p[0] * ux + p[1] * uy for p in ring]
+    return length <= max(along) - min(along) + 2 * tol
+
+
 # ---------------------------------------------------------------------------- v2: support chain and overlaps
 
 
@@ -771,9 +877,12 @@ def _support_chain(items: Sequence[_Item], by_id: Mapping[str, _Item], ends: Seq
     grounded = {item.cid for item in drawn if item.family in ROOTS and item.card.bottom.resolved}
     needs: dict[str, tuple[str, list[set[str]]]] = {}
     beam_ends: dict[str, list[set[str]]] = defaultdict(list)
-    for (cid, _which, hosts), _record_ in ends:
+    joints: dict[str, set[str]] = defaultdict(set)
+    for (cid, _which, hosts), record in ends:
         if hosts is not None:
             beam_ends[cid].append(hosts)
+        if record.get("joint") and record["status"] == "ok":
+            joints[f"joint:{record['joint']}"].update({cid, *record.get("partners", ())})
     landed: dict[str, set[str]] = defaultdict(set)
     for item in drawn:
         if item.family == "stair" and _part(item.card) == "flight":
@@ -796,6 +905,15 @@ def _support_chain(items: Sequence[_Item], by_id: Mapping[str, _Item], ends: Seq
     changed = True
     while changed:
         changed = False
+        for joint, beams in joints.items():
+            if joint in grounded:
+                continue
+            for cid in beams:
+                others = [group for group in beam_ends.get(cid, []) if joint not in group]
+                if others and all(group & grounded for group in others):
+                    grounded.add(joint)
+                    changed = True
+                    break
         for cid, (rule, groups) in needs.items():
             if cid in grounded or not groups:
                 continue
@@ -803,12 +921,58 @@ def _support_chain(items: Sequence[_Item], by_id: Mapping[str, _Item], ends: Seq
             if (rule == "half" and sum(carried) * 2 >= len(carried)) or (rule != "half" and all(carried)):
                 grounded.add(cid)
                 changed = True
+    floating = [item for item in drawn if item.cid not in grounded]
+    roots = _floating_roots(floating)
     out = []
     for item in drawn:
         ok = item.cid in grounded
         if not ok:
-            item.card.add_issue("floating", "支承链没有落到基础（筏板、独立基础）")
+            size = roots[item.cid]
+            root = size > 0
+            detail = "支承链没有落到基础（筏板、独立基础）" + (f"；同组 {size} 件浮空，这里是组内最低处" if size > 1 else "")
+            item.card.add_issue("floating", detail if root else "支承链没有落到基础：支承它的构件浮空（断点在组内另有问题或最低处）", root=root)
         out.append(_record("support_chain", item.card, None, ok, "落到基础" if ok else "浮空"))
+    return out
+
+
+SUPPORT_ISSUES = frozenset({
+    "beam_end_unsupported", "column_bottom_unsupported", "slab_edge_unsupported", "stair_flight_end_unsupported",
+    "foundation_top_pending", "wall_column_no_wall", "strip_no_slab", "column_continuity", "top_below_foundation_top",
+    "top_below_raft_top", "foundation_top_varies", "landing_unsupported",
+})
+
+
+def _floating_roots(floating: Sequence[_Item]) -> dict[str, int]:
+    """Floating member id → the size of its floating group where the chain breaks there, else 0.
+    Groups join floating members through their relations. A member with no support relation is
+    where the chain breaks; so are the lowest members of a group none of whose members reports a
+    missing support itself (a support issue, ``SUPPORT_ISSUES``) — a closed group such as columns
+    on ground beams that stand on nothing drawn."""
+
+    ids = {item.cid for item in floating}
+    parent = {cid: cid for cid in ids}
+
+    def find(cid: str) -> str:
+        while parent[cid] != cid:
+            parent[cid] = parent[parent[cid]]
+            cid = parent[cid]
+        return cid
+
+    for item in floating:
+        for targets in item.card.relations.values():
+            for target in targets:
+                if target in ids:
+                    parent[find(item.cid)] = find(target)
+    groups: dict[str, list[_Item]] = defaultdict(list)
+    for item in floating:
+        groups[find(item.cid)].append(item)
+    out = {}
+    for members in groups.values():
+        explained = any(issue.get("code") in SUPPORT_ISSUES for item in members for issue in item.card.issues)
+        lowest = min(item.z[0] for item in members)
+        for item in members:
+            alone = not any(item.card.relations.get(kind) for kind in ("supported_by", "part_of", "hosted_by", "frames_into"))
+            out[item.cid] = len(members) if alone or (not explained and item.z[0] <= lowest + ELEVATION_TOL_M) else 0
     return out
 
 

@@ -12,11 +12,17 @@ landing (``part = "landing"``), all ``part_of`` the stair ``stair-assembly:<draw
   a differing detail is an issue on the card and counted on the type card.
 * Plan region: every registered plan's stairwell (``楼梯N`` in a crossed box), mapped to the frame;
   the most frequent box per stair. Landings span it across; a flight's side within it and its
-  width are not in the structural drawings: ``side`` and ``width_mm`` stay unresolved
-  (``flight_side_unresolved``, ``flight_width_not_written``) and the flight's outline is the full
-  region across, flagged.
+  width are not in the structural drawings (sections and details only, no stair plan):
+  ``side`` and ``width_mm`` stay unresolved (``flight_side_unresolved``,
+  ``flight_width_not_written``). The flights are drawn indicatively (``plan_indicative``, basis
+  ``indicative:double_run_halves``): flights rising one way along the stairwell take its lower half
+  across, flights rising the other way the upper half (the two runs of a double-run stair lie side
+  by side; which side is which is not drawn), no stair well.
+* Along: the section's run, extended by a flat end the section dimensions (``flat_low_mm`` /
+  ``flat_high_mm``, e.g. TB2's 540 from the stair beam to its first riser).
 * Vertical: levels from the section's level scale (``elevation:<value>``); a landing's bottom is its
-  top less the drawn slab thickness when drawn.
+  top less its slab thickness: written in the landing's detail (by its mark in the section), else
+  drawn.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from cdm_ir.disciplines.structure.extractors.readers import SheetNotFound, load_sheet, split_sheet
@@ -33,8 +39,11 @@ from cdm_ir.disciplines.structure.extractors.readers.stair_section import (
     Flight,
     FlightDetail,
     Landing,
+    LandingDetail,
     StairSection,
+    mark_landings,
     read_flight_details,
+    read_landing_details,
     read_stair_regions,
     read_stair_section,
     stairs_in_title,
@@ -43,7 +52,12 @@ from cdm_ir.disciplines.structure.extractors.readers.stair_section import (
 from cdm_ir.scene3d.sources import foundations
 from cdm_ir.scene3d.sources.foundations import MAIN_FRAME
 
-SOURCE_VERSION = "scene3d.stairs/1"
+SOURCE_VERSION = "scene3d.stairs/2"
+PLAN_INDICATIVE = {
+    "label": "梯段宽与左右位置图上没写（结构图只有楼梯剖面与详图，没有楼梯平面），按双跑楼梯示意：上行方向相反的两跑各占梯间一半，"
+             "哪一跑在哪一侧、梯井宽待确认",
+    "basis": "indicative:double_run_halves",
+}
 FAMILY = "stair"
 VERIFICATION = "rule"
 SECTION_STATUSES = frozenset({"proven"})
@@ -105,10 +119,12 @@ def read(ctx: Any) -> StairCards:
         views = split_sheet(sheet).views
         sections_here = [view for view in views if stairs_in_title(view_title(view))]
         details = read_flight_details(views) if sections_here else {}
+        landing_details = read_landing_details(views) if sections_here else {}
         for view in sections_here:
             along, section = "x", read_stair_section(view, frame_axes=axes["x"], details=details)
             if len(section.axes) < 2:
                 along, section = "y", read_stair_section(view, frame_axes=axes["y"], details=details)
+            section = mark_landings(section, view, landing_details)
             row = {"drawing_id": sheet.drawing_id, "formal_number": sheet.formal_number, "view_key": view.key,
                    "status": section.status, "mm_per_unit": section.mm_per_unit, "scale_basis": list(section.scale_basis),
                    "stairs": list(section.stairs), "along": along, "flights": len(section.flights), "landings": len(section.landings),
@@ -192,6 +208,7 @@ def _flight_card(
     block: dict[str, Any] = {"kind": "flight", "along": along, "ascending": flight.ascending.replace("x", along),
                              "run_mm": flight.run_mm, "width_mm": None, "width_status": "not_written", "side": "unresolved",
                              "drawing_units": {"x_range": list(flight.x_range), "y_range": list(flight.y_range)}}
+    indicative = None
     if flight.frame_range_mm is None:
         block.update({"status": "unlocated", "reason": "section_axes_not_in_frame"})
     elif region is None:
@@ -199,14 +216,22 @@ def _flight_card(
                       "along_range_mm": list(flight.frame_range_mm)})
         issues.append("stair_region_not_found")
     else:
-        across = _across(along, region)
-        middle = (across[0] + across[1]) / 2.0
-        low, high = sorted(flight.frame_range_mm)
-        block.update({"status": "located", "frame_id": frame_id, "along_range_mm": list(flight.frame_range_mm),
-                      "across_range_mm": across, "start_mm": _point(along, flight.frame_range_mm[0], middle),
-                      "end_mm": _point(along, flight.frame_range_mm[1], middle), "outline_mm": _rect(along, low, high, across),
-                      "outline_basis": "flight_run_x_full_stair_region_across"})
+        well = _across(along, region)
+        middle = (well[0] + well[1]) / 2.0
+        rising = 1.0 if flight.frame_range_mm[1] >= flight.frame_range_mm[0] else -1.0
+        across = [well[0], middle] if rising > 0 else [middle, well[1]]
+        centre = (across[0] + across[1]) / 2.0
+        start = flight.frame_range_mm[0] - rising * (flight.flat_low_mm or 0.0)
+        end = flight.frame_range_mm[1] + rising * (flight.flat_high_mm or 0.0)
+        low, high = sorted((start, end))
+        block.update({"status": "located", "frame_id": frame_id, "along_range_mm": [round(start, 1), round(end, 1)],
+                      "across_range_mm": [round(across[0], 1), round(across[1], 1)], "start_mm": _point(along, start, centre),
+                      "end_mm": _point(along, end, centre), "outline_mm": _rect(along, low, high, across),
+                      "outline_basis": "flight_run_with_flat_ends_indicative_half_of_stair_region"})
         issues.append("flight_side_unresolved")
+        indicative = {**PLAN_INDICATIVE, "side": "lower" if rising > 0 else "upper", "width_mm": round(across[1] - across[0], 1),
+                      "stairwell_across_mm": list(well), "evidence": [{"drawing_id": section.drawing_id,
+                                                                       "handles": list(flight.handles[:4])}]}
         outside = low < region["box_mm"][0 if along == "x" else 1] - foundations.EDGE_TOL_MM or \
             high > region["box_mm"][2 if along == "x" else 3] + foundations.EDGE_TOL_MM
         if outside:
@@ -224,8 +249,12 @@ def _flight_card(
             "bottom": _level_end(flight.bottom_m), "top": _level_end(flight.top_m),
         },
         "section_mm": {"treads": flight.treads, "tread": flight.tread_mm, "risers": flight.risers, "riser": flight.riser_mm,
-                       "run": flight.run_mm, "rise": flight.rise_mm, "width": None},
+                       "run": flight.run_mm, "rise": flight.rise_mm, "width": None,
+                       **({"flat_low": flight.flat_low_mm} if flight.flat_low_mm else {}),
+                       **({"flat_high": flight.flat_high_mm} if flight.flat_high_mm else {})},
         "representation": FLIGHT_REPRESENTATION,
+        **({"plan_indicative": indicative} if indicative else {}),
+        **({"end_beams": {"low": flight.low_beam, "high": flight.high_beam}} if flight.low_beam or flight.high_beam else {}),
         "relations": {"supported_by": [], "frames_into": [], "hosted_by": [], "part_of": [assembly]},
         "source": {
             "drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
@@ -233,6 +262,7 @@ def _flight_card(
             "annotation_text": _written(flight.written_risers), "anchor_basis": "section_axes",
             "handles": {"steps": list(flight.handles), "risers_text": _handle(flight.written_risers),
                         "treads_text": _handle(flight.written_treads), "mark": flight.mark_handle,
+                        "flat_dimensions": list(flight.flat_handles),
                         "region": [item["label"] for item in (region or {}).get("sources", [])][:1]},
             "verified": list(flight.verified), "facts": [], "tool": STAIR_SECTION_VERSION, "card_version": SOURCE_VERSION,
             "verification": VERIFICATION,
@@ -250,17 +280,21 @@ def _merged_landings(landings: Sequence[Landing]) -> list[Landing]:
             same_level = kept.level_m is not None and landing.level_m is not None and abs(kept.level_m - landing.level_m) <= 0.02
             if same_level and min(kept.x_range[1], landing.x_range[1]) - max(kept.x_range[0], landing.x_range[0]) > 0.0:
                 frames = [item for item in (kept.frame_range_mm, landing.frame_range_mm) if item]
-                merged[index] = Landing(
-                    kept.index, (min(kept.x_range[0], landing.x_range[0]), max(kept.x_range[1], landing.x_range[1])), kept.y,
-                    kept.level_m, kept.thickness_mm if kept.thickness_mm is not None else landing.thickness_mm,
-                    (min(min(item) for item in frames), max(max(item) for item in frames)) if frames else None,
-                    tuple(sorted(set(kept.flights + landing.flights))), tuple(dict.fromkeys(kept.handles + landing.handles)),
-                    () if (kept.thickness_mm is not None or landing.thickness_mm is not None) else kept.issues,
+                first = kept if kept.thickness_mm is not None or landing.thickness_mm is None else landing
+                drawn = kept.drawn_thickness_mm if kept.drawn_thickness_mm is not None else landing.drawn_thickness_mm
+                merged[index] = replace(
+                    first, index=kept.index, x_range=(min(kept.x_range[0], landing.x_range[0]), max(kept.x_range[1], landing.x_range[1])),
+                    y=kept.y, level_m=kept.level_m, drawn_thickness_mm=drawn,
+                    frame_range_mm=(min(min(item) for item in frames), max(max(item) for item in frames)) if frames else None,
+                    flights=tuple(sorted(set(kept.flights + landing.flights))), handles=tuple(dict.fromkeys(kept.handles + landing.handles)),
+                    mark=kept.mark or landing.mark, mark_handle=kept.mark_handle or landing.mark_handle,
+                    issues=tuple(dict.fromkeys(issue for issue in first.issues
+                                               if issue != "landing_thickness_not_drawn" or first.thickness_mm is None)),
                 )
                 break
         else:
             merged.append(landing)
-    return [Landing(index + 1, *[getattr(item, name) for name in Landing.__slots__[1:]]) for index, item in enumerate(merged)]
+    return [replace(item, index=index + 1) for index, item in enumerate(merged)]
 
 
 def _landing_card(
@@ -285,31 +319,52 @@ def _landing_card(
     thickness = landing.thickness_mm
     top = landing.level_m
     bottom_m = round(top - thickness / 1000.0, 4) if top is not None and thickness else None
+    basis = {"written_detail": "written_landing_detail", "drawn": "drawn_slab_thickness"}.get(str(landing.thickness_basis), "drawn_slab_thickness")
     vertical = {"status": "resolved" if top is not None and thickness is not None else "partial" if top is not None else "unresolved",
                 "top": _level_end(top),
                 "bottom": {"symbolic": "top-t", "offset_mm": -thickness if thickness else None, "value_m": bottom_m,
                            "status": "resolved" if bottom_m is not None else "unresolved",
-                           "basis": "drawn_slab_thickness" if thickness else "landing_thickness_not_drawn"},
+                           "basis": basis if thickness else "landing_thickness_not_drawn"},
                 "thickness_mm": thickness}
+    if thickness is None and landing.mark:
+        issues.append(f"landing_mark_without_detail:平台 {landing.mark} 没有平台板详图，剖面也没画板底线，板厚未定")
+    elif thickness is None:
+        issues = [issue for issue in issues if issue != "landing_thickness_not_drawn"]
+        issues.append("landing_thickness_not_drawn:剖面没画板底线，旁边也没写平台编号，板厚未定")
+    if "landing_drawn_thickness_differs" in issues:
+        issues.remove("landing_drawn_thickness_differs")
+        issues.append(f"landing_drawn_thickness_differs:剖面画厚 {landing.drawn_thickness_mm:.0f} mm，"
+                      f"平台板详图 {landing.mark} 写 {thickness:.0f} mm；按详图")
     return {
         "component_id": "stair:" + _sha(f"{section.drawing_id}|{section.view_key}|{number}|landing|{landing.level_m}|{landing.x_range[0]:.2f}"),
         "family": FAMILY,
         "part": "landing",
         "stair": f"楼梯{number}",
-        "mark": None,
-        "type_id": f"stair-landing-type:{section.drawing_id}:{_sha(section.view_key)[:6]}:{thickness or 'unknown'}",
+        "mark": landing.mark,
+        "type_id": f"stair-landing-type:{section.drawing_id}:{_sha(section.view_key)[:6]}:{landing.mark or thickness or 'unknown'}",
         "plan": block,
         "vertical": vertical,
-        "section_mm": {"thickness": thickness},
+        "section_mm": {"thickness": thickness, "thickness_basis": landing.thickness_basis,
+                       **({"drawn_thickness": landing.drawn_thickness_mm} if landing.drawn_thickness_mm is not None else {})},
         "relations": {"supported_by": [], "frames_into": [], "hosted_by": [], "part_of": [assembly]},
         "source": {
             "drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
-            "mark_handle": None, "annotation_text": None, "anchor_basis": "section_axes",
-            "handles": {"lines": list(landing.handles), "flights": list(landing.flights)},
+            "mark_handle": landing.mark_handle, "annotation_text": None, "anchor_basis": "section_axes",
+            "detail": _landing_detail(landing.detail),
+            "handles": {"lines": list(landing.handles), "flights": list(landing.flights),
+                        "mark": [landing.mark_handle] if landing.mark_handle else [],
+                        "detail": list(landing.detail.handles) if landing.detail else []},
             "facts": [], "tool": STAIR_SECTION_VERSION, "card_version": SOURCE_VERSION, "verification": VERIFICATION,
         },
         "issues": sorted(set(issues)),
     }
+
+
+def _landing_detail(detail: LandingDetail | None) -> dict[str, Any] | None:
+    if detail is None:
+        return None
+    return {"view_key": detail.view_key, "marks": list(detail.marks), "thickness_mm": detail.thickness_mm,
+            "length_mm": detail.length_mm, "handles": list(detail.handles)}
 
 
 def _types(section: StairSection, formal_number: str) -> list[dict[str, Any]]:

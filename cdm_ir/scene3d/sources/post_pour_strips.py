@@ -35,6 +35,7 @@ SOURCE_VERSION = "scene3d.post_pour_strips/1"
 FAMILY = "post_pour_strip"
 VERIFICATION = "rule"
 PLAN_VIEW_TYPES = frozenset({"slab_plan", "beam_plan", "foundation_plan", "slab_beam_plan"})
+OPENING_SHARE = 0.5
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,49 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
     if ctx.port is None:
         return []
     built = ctx.memo("post_pour_strips.read", lambda: read(reader_context(ctx)))
-    return convert(built.instances, built.types, ctx, external=foundations.raft_references(ctx))
+    return over_openings(convert(built.instances, built.types, ctx, external=foundations.raft_references(ctx)), ctx)
+
+
+def over_openings(cards: list[dict[str, Any]], ctx: Any) -> list[dict[str, Any]]:
+    """A strip whose band lies for ``OPENING_SHARE`` or more in openings of its own drawing (panels
+    the slab reader classifies ``void``: a hole outline, ``h=0``, …) has no slab to cut on that
+    floor: it is not drawn (plan None, issue ``plan_strip_over_opening`` naming the opening)."""
+
+    from ..context import Unplaced
+    from ..junctions import _area, _overlap_area
+
+    strips = [card for card in cards if card.get("card") == "instance" and card.get("family") == FAMILY
+              and (card.get("plan") or {}).get("kind") == "polygon"]
+    if not strips or not hasattr(ctx, "slabs"):
+        return cards
+    drawings = {card["source"]["drawing_ids"][0] for card in strips}
+    voids: dict[str, list[tuple[list[tuple[float, float]], Mapping[str, Any]]]] = {}
+    for fact in ctx.slabs().panels:
+        value = fact.value
+        drawing = str(value.get("drawing_id") or fact.drawing_id)
+        if drawing not in drawings or (value.get("classification") or {}).get("value") != "void":
+            continue
+        outline = [(float(x), float(y)) for x, y in (value.get("geometry") or {}).get("outline") or ()]
+        try:
+            ring, _located = ctx.locate_ring(drawing, value.get("view_key"), outline)
+        except Unplaced:
+            continue
+        voids.setdefault(drawing, []).append(([(float(x), float(y)) for x, y in ring], value))
+    for card in strips:
+        ring = [(float(x), float(y)) for x, y in card["plan"]["points_mm"]]
+        area = abs(_area(ring))
+        hits = [(share, value) for void, value in voids.get(card["source"]["drawing_ids"][0], ())
+                if (share := _overlap_area(void, ring)) > 0]
+        covered = sum(share for share, _ in hits)
+        if area <= 0 or covered < OPENING_SHARE * area:
+            continue
+        main = max(hits, key=lambda hit: hit[0])[1]
+        classification = main.get("classification") or {}
+        cues = "、".join(classification.get("void_reasons") or classification.get("cues") or ()) or "void"
+        card["plan"] = None
+        card["issues"].append({"code": "plan_strip_over_opening",
+                               "detail": f"带的 {min(covered / area, 1.0):.0%} 落在本图洞口区 {main.get('panel_key')}（{cues}）内，该层此处没有板"})
+    return cards
 
 
 def type_cards(ctx: Any) -> list[dict[str, Any]]:

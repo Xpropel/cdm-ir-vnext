@@ -1,4 +1,4 @@
-# 3D 组装：设计约定与验收（v1，2026-11-12；工作包 E 增补同日；工作包 G1 增补 2026-11-13）
+# 3D 组装：设计约定与验收（v1，2026-11-12；工作包 E 增补同日；工作包 G1、H3 增补 2026-11-13）
 
 现状实测见 `.runtime/recon/scene3d_audit_report.md`：产品 3D 一件真构件都没有（编译期梁带因图纸单位未解出而全是假梁、整楼缩到 1/100、竖向体系为空），按下面的口径得 0。只用运行时已核对的数据拼出的原型（无梁）得 0.62。
 
@@ -24,6 +24,11 @@
 7. **图纸没给相对位置的子结构单独成模**（2026-11-12 主控决定，例：33/33 厂廊自成一套无轴号小轴网，33 张结构图都没写它与主楼的相对位置）：按它自己的轴网和竖向体系组装成独立子模型，内部照常做交接，与主楼之间不做任何交接；场景里整体平移到主楼右侧、留出 10 m 间距显示，对象与分组都标“未定位：结构图未给出与主楼的相对位置”，平移量只作显示用偏移写明（`offset_basis: display_only`），不当作定位；质检对它单独计分，不计入主楼。
 8. **已核对的标高别名按其轴线范围生效**：图名或柱表只写名称（“屋面”“楼梯屋面”）、标高表解不出的端点，取辅助任务 `structure.level_alias` 已存且代码核对通过的绑定，只作用于绑定写明的视图与轴线范围（端点 `basis = level_alias_verified`，证据带辅助记录与图元句柄）；没核对通过的保持未定，不借别处的值。
 9. **示意端点不算按图准确**（业主 2026-11-12 决定，跨图补全设计 10.1 决定 4；工作包 G1）：图名端点只写名称、标高表和已核对别名都解不出，而该图自己的说明在构件所在分区写了建筑标高（如 29/33、30/33 “建筑找坡标高 26.200 / 31.600”）、另一张柱平面图的图名在同一分区写了同一数值、同一角色的结构标高（11/33 “主屋面至楼电梯屋面(标高26.20m)柱平面定位图”），且两边相交只有一个数值时，按这个数值“示意”画出：端点仍是 `unresolved`、不写 `value_m`，`bound_m` 写示意值，`basis = indicative:architectural_note_vs_column_plan_title`（由它定义的另一端 `basis` 以同一前缀开头、`bound_m` 随之推出），证据带说明与图名两处句柄；卡片 `params.indicative`、场景 `display.indicative` 写 `{label: "板图写的是建筑找坡标高，按柱图图名示意，待确认", basis, value_m, evidence: [{drawing_id, handles}]}`。审查侧照旧是待确认候选（不改）。按问题类型通用，不写死图号；不在 `cards.py` 增加状态。质检把示意构件计入完整性，不计入“按图准确”的标高合格；柱顶由示意构件托住的结点单列为“示意”。
+10. **梯段平面示意**（工作包 H3）：结构图只有楼梯剖面、梯板详图、平台板详图和梯梁截面，没有楼梯平面，梯段宽、左右位置和梯井都没写（各层板图上楼梯间只画打叉方框）。梯段仍记 `flight_width_not_written`、`flight_side_unresolved`（未定，写明原因），平面按双跑楼梯示意：上行方向相反的两跑各占梯间一半（沿梯段方向上行的占横向坐标小的一半，反向的占另一半），不画梯井；卡片 `params.plan_indicative`、场景 `display.plan_indicative` 写 `{label, basis: "indicative:double_run_halves", side: lower|upper, width_mm, stairwell_across_mm, evidence}`。沿梯段方向（踏步数 × 踏步宽、端部平段、两端标高）按剖面准确。质检只查沿梯段方向的两端与“落在梯间横向范围内”。
+11. **组装问题只代表真问题**（工作包 H3）：卡片 `issues` 照旧全留；场景按问题代码分三类显示（`scene.ISSUE_KINDS`、`scene.issue_kind`）：
+    - 构件问题（未列出的代码都是）：这一件对不上（缝隙、穿插、缺支承、浮空的断点等），进 `display.issues`，查看器画橙色点；
+    - 图纸问题（`note_level_contradicts_title`、`level_indicative`、`flight_width_not_written`、`flight_side_unresolved`）：同一张图、同一事实，所有构件共有的，按“代码 × 图”在场景顶层 `assembly_issues` 列一次（件数、构件 ID、至多 3 条不同说明），构件上只作诊断；
+    - 诊断记录（`beam_top_unresolved`、`view_axis_labels_differ_from_frame`、`mark_not_written_on_flight`、`first/last_drawn_tread_on_landing_dropped`、`one_edge_drawn`、`end_gap_closed`、`span_count_not_written`、`landing_drawn_thickness_differs`；另有两种按状态定：端点已由交接规则解出的 `level_unresolved`，以及浮空组里不是断点的 `floating`（`root: false`））：读取器或规则做了什么，进 `display.diagnostics`，不画点。
 
 ## 3. 构件参数卡（v1）
 
@@ -53,6 +58,14 @@ issues         解算或交接中发现的问题（缺标高、配准失败、�
 - 四块的量法：场景对象按类别、平面距离、顶标高与真值一对一匹配。完整性 = 按类加权的匹配覆盖率；搭接 = 0.5 × 按类加权的逐件合格率（平面、标高、截面都在容差内；图上未定的端点，场景也标未定才算合格）+ 0.3 × 五类结点合格率的平均（没有可查对象的结点类记 0）+ 0.2 ×（1 − 浮空比例）×（1 − 同类重叠比例）；协调 = 点选命中、信息卡完整、二维互跳、楼层/类别筛选、截图签字五项平均；负载 = 0.5 × 加载/帧时间/内存 + 0.5 × 材质边线光照。人工签字的部分在总分里记 0，另报“只计已测部分”。只认匹配上真值的对象：假构件不得分。
 - 查看器部分（G1 起）：`--viewer` 跑 `harness/qa3d_viewer.mjs`，读它的 `viewer.json`（`cadh.qa3d_viewer/2`）。点选命中 = `blocks.coordination.parts` 的 `pick_hit` 与 `pick_geometry_truth` 的平均；信息卡 = 命中点选的四个 `card.parts`（参数、来源图与句柄、核对状态、审查问题），场景带 `review_findings` 列表时，包没给它挂意见的构件，审查问题一项算齐，挂了的要卡片显示出来；场景没有这个列表（没接意见）时，卡片上要有意见才算；二维互跳 = `jump_2d.rate`；楼层/类别筛选 = `storey_filter` 与 `category_filter` 两项检查的平均；加载、帧时间、JS 堆取 `blocks.performance`（帧时间取“按原样显示”的中位数，没有时取 1000 / 环绕帧率）；材质边线光照按画法记：WebGL（硬件或软件）有分色材质、光照和边线通道记 1，Canvas 2D 退路只有平涂加轮廓记 0.5。经旧查看器钩子测的，旧查看器没有的项记 0。没跑查看器时，信息卡与筛选按场景数据算（`display.layer_group` 也算类别分组），点选、互跳、负载记 0。
 - 示意构件（第 2 节原则 9）：计入完整性；逐件检查里它的示意端点一律不算标高合格（`indicative: true`），即便真值也记未定；示意梁的梁端、示意板的板边、只由示意构件托住的柱顶，单列“示意”（`junctions.*.indicative`），不进结点合格率。
+- 结点口径（工作包 H3，自检 `qa3d_selftest.py` 的 `h3` 一组）：
+  - 柱顶在视图分段处、同位置向上还接着另一段柱（上柱底 = 本柱顶，50 mm 内，平面重叠）的算“连续”，合格，不要求梁板（`junctions.column_top_vs_beam_slab.continuous` 计数）；
+  - 柱底：立在梁上的柱（梁顶 = 柱底，柱轮廓与梁 50 mm 内相接，梁画到柱面为止）合格；
+  - 梁端：端部只碰到立在本梁顶上的竖向构件（它是荷载，不是支座）时是“梁上柱节点”：同一构件下另有同顶标高的梁相接即合格（支承链里节点随相接梁的另一端落地），没有就不合格；
+  - 板边：梁、墙的高度跨过板顶（如高出板面的边梁）也算承托；没有梁墙时，沿竖向构件侧面（柱边缺口、贴墙）且不长于该面的边算承托；
+  - 楼梯梯段平面（第 2 节原则 10）：真值 `plan.across_mm` 给梯间横向范围，查沿梯段方向两端（50 mm）与两端是否落在横向范围内；
+  - 所有距离比较带 0.5 mm 浮点余量（与组装规则同）。
+  这些口径改变前后的分数并列报告（`cadh_eval/experiments/scene3d_h3/tools/harness_before/` 是改前的 qa3d 与真值）。
 
 ## 5. 工作包
 
@@ -63,6 +76,7 @@ issues         解算或交接中发现的问题（缺标高、配准失败、�
 | C 基础与细部 | 独立基础、集水坑、基础梁，解出“基础顶面”；楼梯、后浇带；33/33 自有轴网 | A |
 | D 查看器 | 点选与信息卡、二维互跳、楼层/类别筛选、剖切、审查问题在 3D 上标注、材质光照、性能（实例化、合并几何） | 场景包格式 |
 | E 交接 v2 | 梁端到柱面或墙面、梁顶与板顶、板边、柱跨层连续、墙柱并入墙、柱底落基础 | A、B |
+| H3 准确度与细节 | 梁上柱与梁上柱节点、柱顶连续、板边落高边梁与构件侧面、浮空断点；楼梯平台板厚、端部平段、梯段示意半宽；基础梁过柱；洞口上的后浇带；组装问题分三类 | E、G1 |
 
 ## 6. 组装上下文（ctx）与来源接口（工作包 A 落地）
 
@@ -130,6 +144,18 @@ def cards(ctx):
 6. 墙柱 `part_of` 所在的墙（v1）。墙与墙柱的底（工作包 G1，总监裁定）：与柱同一规则——底为“基础顶面”的墙、墙柱先问 `foundation_top`（墙柱取中心一点，墙取中线 10%/30%/50%/70%/90% 五点，五点须落在同一个顶面上），有值 → 底 = 其下基础构件顶面（`ref:<基础>.top`，`basis = junction_on_foundation_top:<依据>`，`supported_by` 该构件，记录 `wall_bottom_on_support` / `wall_column_bottom_on_support`）；例：④ C/D/E 的墙柱落 JL2 顶 −2.0，不再穿入 JL2。五点顶面不一或没有钩子 → 仍按 v1 筏板规则，不一的记 `foundation_top_varies`。
 7. 支承链：从筏板、独立基础、集水坑、基础梁往上推（柱经其支承，墙与墙柱经底部或所属墙，梁两端都要落在已落地构件上，板一半以上的边），推不到的记 `floating`；同类构件平面重叠 > 较小者 25% 且竖向重叠 > 50 mm 的记 `overlap_same_family`。
 
+工作包 H3 的增补（通用，适用于任一类“站在梁上的竖向构件”：柱、墙柱、墙）：
+
+1a. 柱底、墙底：底已解且等于某梁顶，构件轮廓与梁重叠或在 50 mm 内（梁跨画到构件面为止，梁在构件下面连续）→ `supported_by` 这些梁，记录说明“立在梁上（N 根梁：编号，梁顶 = 底）”。例：+22.5 起的 LZ-36。
+2a. 柱顶在视图分段处、同位置上柱底 = 本柱顶（20 mm 内）→ `column_top_capped` 合格，记录带 `continuous: true`，说明“柱顶在视图分段处，上接 …（连续）”，不记 `column_top_free`。
+3a. 梁端：立在本梁顶上的竖向构件（底 ≥ 梁顶 − 20 mm）不算这根梁的支座。端部落在这样的构件下（50 mm 内）是梁上柱节点：同一构件下另有同顶标高的梁相接 → 合格，`support = "joint"`，记录带 `joint`（该构件）与 `partners`（相接的梁），`frames_into` 这些梁；没有 → `beam_end_unsupported`（“端部在 … 下，没有其它梁相接”）。
+5a. 板边：梁、墙的高度跨过板顶（底 < 板顶 − 50 mm ≤ 顶，如高出板面的边梁）也承托；没有梁墙的边，沿竖向构件侧面（中点到轮廓 ≤ 50 mm，边长不超过轮廓沿该方向的长度加两端容差）的也承托（柱边缺口、贴墙）。
+7a. 支承链：节点在它的任一根梁其余各端都已落地时落地，组内各梁随之落地。浮空构件按 relations 连成组，`floating` 问题带 `root`：没有任何支承关系的构件是断点；组内都没有报缺支承（`SUPPORT_ISSUES`）时，组内最低的构件也是断点（说明写“同组 N 件浮空，这里是组内最低处”）；其余 `root: false`，只作诊断。
+- 比较带 0.5 mm 浮点余量（`GEOMETRY_EPS_MM`，配准换算的误差，如 50.03 mm）。
+- 基础梁过柱（C 包读取器把一条基础梁在柱面断成跨）：同一条梁相邻两跨在同一根柱处断开（两跨支座同为该柱的句柄），补一张“节点”卡画柱下这一段（`params.part = "joint"`、`joint_of` 两跨、`joint_column_handles`），例：JL2 在 ④/D 柱下的 0.5 m 空档。
+- 后浇带：带有一半以上落在本图板读取判为洞口的区域内（`h=0` 等），该层此处没有板，不画（`plan = None`，`plan_strip_over_opening` 写洞口编号与依据，进“未展示记录”）。
+- 楼梯（`sources/stairs.py` v2，读取器 `stair_section/2`）：剖面尺寸链在梯段第一级（最后一级）踢面处接出的、短于三级踏步的一段为端部平段（`flat_low_mm` / `flat_high_mm`，例：TB2 低端 540），梯段沿长随之加长；剖面上离梯段端 1.5 m 内的 `TL…` 记为该端梯梁（`end_beams`，梯梁只有剖面与截面，没有平面位置，不建模，端部缺支承时写进说明）；平台按剖面上离它最近、不属于梯段的 `TB…` 编号取平台板详图（详图中竖写的一个板厚、横写的一个长度）的板厚（`thickness_basis = written_detail`），剖面画厚不同的记 `landing_drawn_thickness_differs`；没有详图又没画板底线的平台板厚未定，报 `landing_mark_without_detail` 或 `landing_thickness_not_drawn`。
+
 `assemble(..., foundation_top=None, junction_version=2)`：不传时用 `foundation_top_hook(ctx)` 试取 `cdm_ir.scene3d.sources.foundations.foundation_top(ctx)`（C 包合并后生效，失败记 `foundation_top_failed`）；传进去的 `ctx` 就是 `AssemblyContext`，读取器式来源要的 `sheet_port`、`skeleton`、`frame_id` 都在。
 
 ### 6.3 交接 v1（`junctions.py`）
@@ -146,4 +172,11 @@ def cards(ctx):
   - `display.indicative`（第 2 节第 9 条）；示意端点的 `display.vertical.<端>` 另加 `indicative: true`，`note` 写“示意：按柱图图名画到 …（板图写的是建筑找坡标高，待确认）”。
   - `display.layer_group`：独基、集水坑、基础梁 `"基础"`，楼梯 `"楼梯"`，后浇带 `"后浇带"`；其它类别不设。
   - 审查问题（`findings.py`）：读项目 `review/findings.jsonl` 与 `review/archive/findings-*.jsonl`，每条取最新修订；在写场景包时挂到构件，规则不猜：问题的某条证据与构件同图（构件的 `source.drawing_ids` 或 `corroborated_by` 的图），且（问题的标题、理由、标签、建议或该条证据说明里按整词写了构件编号——编号须含字母和数字，`KL1` 不匹配 `KL10`；或该条证据的标注框与构件在该图的来源图元框重叠）。每个分片的 `scene.json` / `scene.data.js` 顶层加 `review_findings = [{finding_id, title, severity, status, drawing_id, component_ids, evidence: [{drawing_id, handles}], archived, matched_by}]`（挂不上的 `component_ids` 为空、只带图号；撤回的照列并带 `status`，由查看器区分），场景 ID 与内容哈希仍只取对象；挂上的构件 `display.review_findings` 列 `{finding_id, title, severity, status, drawing_id, archived}`。项目目录取渲染目标 `<项目>/artifacts/render3d/<名>` 的 `artifacts` 上一级（`RuntimeSceneService(findings_root=)` 可改）；包的输入哈希加审查问题摘要（`+review:<摘要>`），组装缓存不受影响。
+- 工作包 H3 的增补（只加不改）：
+  - `display.diagnostics`：诊断与图纸问题（第 2 节原则 11），格式同 `display.issues`（`"<code>: <说明>"`）；`display.issues` 只留构件问题。
+  - 每个分片的 `scene.json` / `scene.data.js` 顶层加 `assembly_issues = [{kind: "drawing", code, drawing_id, formal_number, details, component_ids, count, detail, count_in_scene} | {kind: "assembly", code, detail, drawing_id, count}]`：图纸问题按“代码 × 图”一条（分片只留有构件在内的条目，`component_ids` 截到分片内，`count_in_scene` 为分片内件数），`assembly` 为组装本身的问题；`scene3d_cards.json` 加同名全量列表，`summary.issues_by_kind`（三类各代码的条数），`summary.families.*.with_member_issues`。
+  - `display.plan_indicative`（第 2 节原则 10）。
+  - 交接记录：`continuous`（柱顶连续）、`support: "joint"` 与 `joint`、`partners`（梁上柱节点）；`floating` 问题加 `root`。
+  - 楼梯卡 `params`：`plan_indicative`、`end_beams: {low, high}`、`section_mm.flat_low` / `flat_high`（mm）；平台 `mark`、`section_mm.thickness_basis`（`written_detail` | `drawn`）、`section_mm.drawn_thickness`、`source.detail`（平台板详图：视图、编号、板厚、长度、句柄）、`source.handles.mark/detail`；梯段 `source.handles.flat_dimensions`。场景几何：梯段端部平段是 `representations` 里 `role: "stair_flat"` 的一块（该端标高，厚一级踢面），`stair_flight.flat_low_m` / `flat_high_m`，`geometry.axis` 为踏步段，`stair_flight.low_end` / `high_end` 仍是整块梯板的两端。
+  - 基础梁节点卡 `params.part = "joint"`、`joint_of`、`joint_column_handles`；未展示记录新原因 `post_pour_strip:plan_unplaced`（`plan_strip_over_opening`）。
 - `view.render.scene` 先问 `service.RuntimeSceneService`：输入哈希（本包代码、来源模块、提取器与骨架的图纸令牌、已存墙识别行）命中且清单有该范围 → `completed`（`cache_reuse`）；否则后台组装，等待 15 秒内完成 → `completed`，否则 `queued`（同一范围再取即得）。无编译图纸、组装为空或 `CDM_IR_SCENE3D=0` 时回到原编译期路径。不写编译期正式产物。

@@ -27,6 +27,17 @@ own scale and places it, then reads flights and landings.
 6. Flight details (``read_flight_details``): another view of the sheet with flight marks and one
    written tread run and one riser run gives those marks' steps; a flight whose mark's detail
    has other steps keeps its drawn steps and the issue ``mark_detail_steps_differ``.
+7. Flat ends: a flight's slab runs on flat past its first or last riser where the section's
+   dimension chain has a piece starting at that riser and running away from the flight, at least
+   half a tread and shorter than a landing (``MIN_LANDING_TREADS`` treads), its written length
+   agreeing with the drawn one within ``FLAT_TEXT_TOL_MM``, within ``FLAT_DIM_REACH_MM`` above the
+   end's level (``flat_low_mm`` / ``flat_high_mm``). The stair beam written by an end
+   (``TL…`` within ``MARK_REACH_MM``) is kept as ``low_beam`` / ``high_beam``.
+8. Landing details (``read_landing_details``): a view with ``TB…`` marks, no step runs and one
+   written thickness (a vertical dimension number between ``MIN_LANDING_THICKNESS_MM`` and
+   ``MAX_LANDING_THICKNESS_MM``) gives those marks' thickness. ``mark_landings`` names each landing
+   by the nearest ``TB…`` mark within ``MARK_REACH_MM`` that no flight carries; the thickness
+   written in that mark's detail wins over the drawn one (``landing_drawn_thickness_differs``).
 
 Plan width of a flight and the side it lies on are not in a section; callers take the stair's
 region from the plans and keep side and width unresolved unless written.
@@ -34,6 +45,7 @@ region from the plans and keep side and width unresolved unless written.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -44,10 +56,12 @@ from .entities import Entity, Point
 from .slab_notes import to_plain
 from .subviews import SubView
 
-STAIR_SECTION_VERSION = "stair_section/1"
+STAIR_SECTION_VERSION = "stair_section/2"
 LEVEL_TEXT_RE = re.compile(r"^\s*(?P<value>[-+]?\d{1,3}\.\d{3})\s*$")
 RISER_TEXT_RE = re.compile(r"^\s*(?P<each>\d{2,3}(?:\.\d+)?)\s*[xX×*]\s*(?P<count>\d{1,2})\s*=\s*(?P<total>\d{3,5})\s*$")
 FLIGHT_MARK_RE = re.compile(r"^\s*(?P<mark>A?T[B][-]?\d{1,2}[A-Za-z]?)\s*$")
+BEAM_MARK_RE = re.compile(r"^\s*(?P<mark>A?TL[-]?\d{1,2}[A-Za-z]?)\s*$")
+NUMBER_TEXT_RE = re.compile(r"^\s*(?P<value>\d{2,5})\s*$")
 TITLE_STAIRS_RE = re.compile(r"楼梯\s*(?P<numbers>\d+(?:\s*[、,，和及~～-]\s*\d+)*)")
 STAIR_ROLES = frozenset({"stair"})
 MIN_TREADS = 3
@@ -63,6 +77,11 @@ JOIN_TOL = 0.02
 TREAD_TOL = 0.02
 DETAIL_TREAD_TOL_MM = 2.0
 DETAIL_RISER_TOL_MM = 0.5
+FLAT_DIM_REACH_MM = 800.0
+FLAT_TEXT_TOL_MM = 10.0
+FLAT_JOIN_MM = 10.0
+MARK_REACH_MM = 1500.0
+THICKNESS_TOL_MM = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +117,11 @@ class Flight:
     issues: tuple[str, ...] = ()
     mark_basis: str | None = None  # label_on_flight | nearest_label_matching_detail | nearest_label
     detail: FlightDetail | None = None
+    flat_low_mm: float | None = None
+    flat_high_mm: float | None = None
+    flat_handles: tuple[str, ...] = ()
+    low_beam: str | None = None
+    high_beam: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +143,18 @@ class FlightDetail:
 
 
 @dataclass(frozen=True, slots=True)
+class LandingDetail:
+    """A landing type's slab as written in its own detail (平台板详图): ``thickness_mm`` (and the
+    written length when there is one) for every mark written in it."""
+
+    marks: tuple[str, ...]
+    view_key: str
+    thickness_mm: float
+    length_mm: float | None
+    handles: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Landing:
     index: int
     x_range: tuple[float, float]
@@ -129,6 +165,11 @@ class Landing:
     flights: tuple[int, ...]
     handles: tuple[str, ...]
     issues: tuple[str, ...] = ()
+    mark: str | None = None
+    mark_handle: str | None = None
+    drawn_thickness_mm: float | None = None
+    thickness_basis: str | None = None  # drawn | written_detail
+    detail: LandingDetail | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +239,91 @@ def read_flight_details(views: Sequence[SubView]) -> dict[str, FlightDetail]:
     return {mark: detail for mark, detail in found.items() if mark not in conflicting}
 
 
+def read_landing_details(views: Sequence[SubView]) -> dict[str, LandingDetail]:
+    """Landing-slab details: a view that is no stair section, with ``TB…`` marks, no written step run
+    and one written thickness (a vertical dimension number between ``MIN_LANDING_THICKNESS_MM`` and
+    ``MAX_LANDING_THICKNESS_MM``); its one horizontal number of a landing's length or more is the
+    written length. A mark detailed twice with different thickness is left out."""
+
+    found: dict[str, LandingDetail] = {}
+    conflicting: set[str] = set()
+    for view in views:
+        if stairs_in_title(view_title(view)):
+            continue
+        marks, handles, thickness, lengths = [], [], {}, {}
+        steps = False
+        for entity in view.texts():
+            value = str(entity.text.value or "") if entity.text is not None else ""
+            mark = FLIGHT_MARK_RE.match(value)
+            number = NUMBER_TEXT_RE.match(value)
+            if RISER_TEXT_RE.match(value):
+                steps = True
+            elif mark is not None:
+                marks.append(mark.group("mark"))
+                handles.append(entity.handle)
+            elif number is not None:
+                rotated = abs(abs(float(entity.text.rotation_deg or 0.0)) - 90.0) <= 1.0
+                size = float(number.group("value"))
+                if rotated and MIN_LANDING_THICKNESS_MM <= size <= MAX_LANDING_THICKNESS_MM:
+                    thickness.setdefault(size, entity.handle)
+                elif not rotated and size >= MIN_LANDING_TREADS * MIN_TREAD_MM:
+                    lengths.setdefault(size, entity.handle)
+        if steps or not marks or len(thickness) != 1:
+            continue
+        (size, size_handle), = thickness.items()
+        length = next(iter(lengths.items())) if len(lengths) == 1 else None
+        detail = LandingDetail(tuple(dict.fromkeys(marks)), view.key, size, length[0] if length else None,
+                               tuple(handles) + (size_handle,) + ((length[1],) if length else ()))
+        for mark in detail.marks:
+            other = found.get(mark)
+            if other is not None and abs(other.thickness_mm - detail.thickness_mm) > THICKNESS_TOL_MM:
+                conflicting.add(mark)
+            found.setdefault(mark, detail)
+    return {mark: detail for mark, detail in found.items() if mark not in conflicting}
+
+
+def mark_landings(section: StairSection, view: SubView, details: Mapping[str, LandingDetail] | None = None) -> StairSection:
+    """``section`` with each landing named by the nearest ``TB…`` mark of ``view`` within
+    ``MARK_REACH_MM`` of its top line that no flight of the section carries, and its thickness from
+    that mark's landing detail when there is one (``thickness_basis = written_detail``; a drawn
+    thickness that differs by more than ``THICKNESS_TOL_MM`` stays as ``drawn_thickness_mm`` with the
+    issue ``landing_drawn_thickness_differs``). Unscaled sections come back unchanged."""
+
+    if not section.landings or not section.mm_per_unit:
+        return section
+    mpu = section.mm_per_unit
+    details = details or {}
+    carried = {flight.mark for flight in section.flights if flight.mark}
+    marks = []
+    for entity in view.texts():
+        match = FLIGHT_MARK_RE.match(str(entity.text.value or "")) if entity.text is not None else None
+        if match is not None and match.group("mark") not in carried:
+            marks.append((entity, match.group("mark")))
+    landings = []
+    for landing in section.landings:
+        low, high = landing.x_range
+        best = None
+        for entity, mark in marks:
+            cx, cy = (entity.bbox[0] + entity.bbox[2]) / 2.0, (entity.bbox[1] + entity.bbox[3]) / 2.0
+            gap = math.hypot(max(low - cx, 0.0, cx - high), cy - landing.y) * mpu
+            if gap <= MARK_REACH_MM and (best is None or (gap, entity.handle) < best[:2]):
+                best = (gap, entity.handle, mark)
+        if best is None:
+            landings.append(landing)
+            continue
+        mark = best[2]
+        detail = details.get(mark)
+        issues = [issue for issue in landing.issues if detail is None or issue != "landing_thickness_not_drawn"]
+        thickness, basis = landing.thickness_mm, landing.thickness_basis
+        if detail is not None:
+            if landing.drawn_thickness_mm is not None and abs(landing.drawn_thickness_mm - detail.thickness_mm) > THICKNESS_TOL_MM:
+                issues.append("landing_drawn_thickness_differs")
+            thickness, basis = detail.thickness_mm, "written_detail"
+        landings.append(dataclasses.replace(landing, mark=mark, mark_handle=best[1], detail=detail, thickness_mm=thickness,
+                                            thickness_basis=basis, issues=tuple(dict.fromkeys(issues))))
+    return dataclasses.replace(section, landings=tuple(landings))
+
+
 def read_stair_section(
     view: SubView, *, frame_axes: Mapping[str, float] | None = None, details: Mapping[str, FlightDetail] | None = None,
 ) -> StairSection:
@@ -241,6 +367,8 @@ def read_stair_section(
 
     segments = _stair_segments(view)
     flights = _flights(segments, texts, mpu, level_at, frame_x, [mark.value_m for mark in levels], details)
+    flights = _flat_ends(view, flights, texts, mpu)
+    flights = _end_beams(flights, texts, mpu)
     landings = _landings(view, segments, flights, mpu, level_at, frame_x)
     if not flights:
         issues.append("no_flights")
@@ -509,6 +637,81 @@ def _reindex(flight: Flight, index: int) -> Flight:
     return Flight(**values)
 
 
+def _dimension_spans(view: SubView, texts: Sequence[Entity]) -> list[tuple[float, float, float, float, tuple[str, ...]]]:
+    """Horizontal dimensions of the view as ``(x_low, x_high, y, written value, handles)``: dimension
+    entities by their measurement, exploded ones (a dimension-role line) by the one plain number
+    written over the line (within four text heights above it, overlapping it along x)."""
+
+    numbers = []
+    for entity in texts:
+        match = NUMBER_TEXT_RE.match(str(entity.text.value or ""))
+        if match is not None and abs(float(entity.text.rotation_deg or 0.0)) <= 1.0:
+            numbers.append((entity, float(match.group("value")), max(float(entity.text.height or 0.0), 1e-6)))
+    found = []
+    for entity in view.entities:
+        info = entity.dimension
+        if entity.kind == "dimension" and info is not None and info.ext_point1 and info.ext_point2 and info.measurement:
+            (x1, _), (x2, _) = info.ext_point1, info.ext_point2
+            if abs(x2 - x1) > 1e-9 and info.def_point:
+                found.append((min(x1, x2), max(x1, x2), float(info.def_point[1]), float(info.measurement), (entity.handle,)))
+            continue
+        if entity.role != "dimension" or entity.kind == "text":
+            continue
+        for a, b in entity.segments():
+            if abs(a[1] - b[1]) > 1e-6 or abs(a[0] - b[0]) <= 1e-9:
+                continue
+            low, high = sorted((a[0], b[0]))
+            over = [(text, value) for text, value, height in numbers
+                    if text.bbox[2] > low and text.bbox[0] < high and 0.0 <= text.bbox[1] - a[1] <= 4.0 * height]
+            if len(over) == 1:
+                found.append((low, high, a[1], over[0][1], (entity.owner_handle or entity.handle, over[0][0].handle)))
+    return found
+
+
+def _flat_ends(view: SubView, flights: Sequence[Flight], texts: Sequence[Entity], mpu: float) -> list[Flight]:
+    spans = _dimension_spans(view, texts) if flights else []
+    out = []
+    for flight in flights:
+        direction = 1.0 if flight.x_range[1] >= flight.x_range[0] else -1.0
+        flats, handles = {}, []
+        for end, x, y, away in (("low", flight.x_range[0], flight.y_range[0], -direction),
+                                ("high", flight.x_range[1], flight.y_range[1], direction)):
+            found = set()
+            for low, high, y_dim, value, span_handles in spans:
+                near, far = (low, high) if away > 0 else (high, low)
+                length = abs(far - near) * mpu
+                if 0.0 <= (y_dim - y) * mpu <= FLAT_DIM_REACH_MM and abs(near - x) * mpu <= FLAT_JOIN_MM \
+                        and 0.5 * flight.tread_mm <= length < MIN_LANDING_TREADS * flight.tread_mm \
+                        and abs(value - length) <= FLAT_TEXT_TOL_MM:
+                    found.add((value, span_handles))
+            if len({value for value, _ in found}) == 1:
+                value, span_handles = sorted(found)[0]
+                flats[end] = value
+                handles.extend(span_handles)
+        if flats:
+            flight = dataclasses.replace(flight, flat_low_mm=flats.get("low"), flat_high_mm=flats.get("high"),
+                                         flat_handles=tuple(dict.fromkeys(handles)))
+        out.append(flight)
+    return out
+
+
+def _end_beams(flights: Sequence[Flight], texts: Sequence[Entity], mpu: float) -> list[Flight]:
+    """The stair beam (``TL…``) written nearest each end of a flight, within ``MARK_REACH_MM``."""
+
+    beams = [(entity, match.group("mark")) for entity in texts
+             for match in (BEAM_MARK_RE.match(str(entity.text.value or "")),) if match is not None]
+    out = []
+    for flight in flights:
+        named = {}
+        for end, x, y in (("low", flight.x_range[0], flight.y_range[0]), ("high", flight.x_range[1], flight.y_range[1])):
+            near = [(math.dist(((entity.bbox[0] + entity.bbox[2]) / 2.0, (entity.bbox[1] + entity.bbox[3]) / 2.0), (x, y)) * mpu,
+                     entity.handle, mark) for entity, mark in beams]
+            near = [item for item in near if item[0] <= MARK_REACH_MM]
+            named[end] = min(near)[2] if near else None
+        out.append(dataclasses.replace(flight, low_beam=named["low"], high_beam=named["high"]) if any(named.values()) else flight)
+    return out
+
+
 def _flight_mark(
     marks: Sequence[tuple[Entity, str]], details: Mapping[str, FlightDetail], box: tuple[float, float, float, float],
     shape: tuple[int, float, int, float],
@@ -567,7 +770,8 @@ def _landings(view: SubView, segments: Sequence[_Seg], flights: Sequence[Flight]
         issues = () if thickness is not None else ("landing_thickness_not_drawn",)
         frame = (frame_x(low), frame_x(high)) if frame_x(low) is not None else None
         found.append(Landing(len(found) + 1, (low, high), y, level_at(y), thickness, frame, touching,
-                             (top.handle,) + ((max(below, key=lambda item: item.a[1]).handle,) if below else ()), issues))
+                             (top.handle,) + ((max(below, key=lambda item: item.a[1]).handle,) if below else ()), issues,
+                             drawn_thickness_mm=thickness, thickness_basis="drawn" if thickness is not None else None))
     return found
 
 
@@ -630,6 +834,7 @@ def _segments_cross(a1: Point, b1: Point, a2: Point, b2: Point) -> bool:
 
 
 __all__ = [
-    "Flight", "FlightDetail", "Landing", "LevelMark", "STAIR_SECTION_VERSION", "StairRegion", "StairSection",
-    "read_flight_details", "read_stair_regions", "read_stair_section", "stairs_in_title", "view_title",
+    "Flight", "FlightDetail", "Landing", "LandingDetail", "LevelMark", "STAIR_SECTION_VERSION", "StairRegion", "StairSection",
+    "mark_landings", "read_flight_details", "read_landing_details", "read_stair_regions", "read_stair_section", "stairs_in_title",
+    "view_title",
 ]

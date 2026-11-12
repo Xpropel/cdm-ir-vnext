@@ -514,7 +514,42 @@ def _beam_cards(
             "source": source,
             "issues": sorted(set(issues)),
         })
+    for left, right in zip(beam.spans, beam.spans[1:]):
+        if left.end_support.kind == "column" and left.end_support.handles == right.start_support.handles:
+            built.append(_joint_card(beam, left, right, drawing_id, view_key, type_id, run_id, source, place, reason, rafts))
     return built
+
+
+def _joint_card(
+    beam: FoundationBeam, left: Any, right: Any, drawing_id: str, view_key: str, type_id: str, run_id: str,
+    source: Mapping[str, Any], place: Placement | None, reason: str | None, rafts: Sequence[RaftFact],
+) -> dict[str, Any]:
+    """The beam through the column between two spans of one run (the reader splits the run at the
+    column faces; the column stands on the beam, so the joint under it is the beam's)."""
+
+    issues = list(beam.issues)
+    block: dict[str, Any] = {"kind": "centerline", "drawing_units": {"start": list(left.end), "end": list(right.start)},
+                             "width_mm": beam.b_mm, "ends": {"start": "beam", "end": "beam"}}
+    host = None
+    start = end = None
+    if place is not None:
+        start, end = place.point(*left.end), place.point(*right.start)
+    if place is None or start is None or end is None or start[2] != end[2] or math.dist(start[:2], end[:2]) < 1.0:
+        block.update({"status": "unlocated", "reason": reason if place is None else "end_outside_registered_patch"})
+    else:
+        middle = ((start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0)
+        block.update({"status": "located", "frame_id": place.frame_id, "start_mm": [round(start[0], 1), round(start[1], 1)],
+                      "end_mm": [round(end[0], 1), round(end[1], 1)], "anchor": place.anchor(*middle), "patch_index": start[2]})
+        host = _host_raft(rafts, *middle)
+    spans = [_component_id("foundation_beam", drawing_id, view_key, beam.key, item.index) for item in (left, right)]
+    return {
+        "component_id": _component_id("foundation_beam", drawing_id, view_key, f"{beam.key}:joint", left.index),
+        "family": "foundation_beam", "mark": beam.mark, "type_id": type_id,
+        "part": "joint", "joint_of": spans, "joint_column_handles": list(left.end_support.handles),
+        "plan": block, "vertical": _beam_vertical(beam, host, issues), "section_mm": [beam.b_mm, beam.h_mm],
+        "relations": {"supported_by": [], "frames_into": spans, "hosted_by": [host.component_id] if host else [], "part_of": [run_id]},
+        "source": source, "issues": sorted(set(issues)),
+    }
 
 
 def _beam_vertical(beam: FoundationBeam, host: RaftFact | None, issues: list[str]) -> dict[str, Any]:
