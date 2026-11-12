@@ -3268,7 +3268,8 @@ class RealProjectTests(unittest.TestCase):
         card = self.card(envelope, mark="BPB01")
         self.assertEqual((card["drawing"], card["thickness_mm"], card["grid"]), ("05/33", 600.0, "3~8/C~E"))
         self.assertEqual((card["bottom_elevation_m"], card["top_elevation_m"], card["concrete"]), (-3.1, -2.5, "C35"))
-        self.assertTrue([line for line in card["evidence"] if line.startswith("抗渗等级 冲突：") and "P6" in line and "P8" in line])
+        self.assertEqual((card["impermeability"], card["confidence"]), ("P6", "high"))
+        self.assertIn("抗渗等级 P6：06/33 外墙(外围柱)等与土壤接触处混凝土抗渗等级P6", card["evidence"])
         self.assertEqual([occurrence(text)[:2] for text in card["occurrences"]],
                          [("05/33", "mark_leader"), ("06/33", "same_axis_relative_outline")])
         value = self.value(card["fact_ref"])
@@ -3280,8 +3281,9 @@ class RealProjectTests(unittest.TestCase):
         first, second = value["occurrences"]
         self.assertEqual((first["drawing_id"], set(first["outline_handles"])), ("6DC25", {"80B46", "80B47", "80B48", "80B49"}))
         self.assertEqual((second["drawing_id"], set(second["outline_handles"])), ("6D8D4", {"81432", "81433", "81434", "81435"}))
-        impermeability = [item for item in envelope["data"]["conflicts"] if item["quantity"] == "impermeability"]
-        self.assertEqual({(side["drawing"], side["value"]) for item in impermeability for side in item["values"]}, {("06/33", "P6"), ("06/33", "P8")})
+        # P8 (6C5AF) is the elevator-pit detail's on 06/33, not the raft's
+        self.assertEqual((value["impermeability"]["value"], value["impermeability"]["handles"]), ("P6", ["6B8DE"]))
+        self.assertEqual([item for item in envelope["data"]["conflicts"] if item["quantity"] == "impermeability"], [])
 
     # ----------------------------------------------------------------- evidence boxes
 
