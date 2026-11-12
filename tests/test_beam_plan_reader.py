@@ -345,6 +345,18 @@ class DrawingFormTests(unittest.TestCase):
         self.assertEqual(span.end_support.kind, "free")
         self.assertNotIn("one_edge_drawn", span.flags)
 
+    def test_short_drafting_gap_to_the_face_is_closed(self) -> None:
+        span = self.l1_span((47.5, 47.5))
+        self.assertAlmostEqual(span.end[1], OY + 48.5)
+        self.assertEqual(span.end_support.kind, "beam")
+        self.assertIn("end_gap_closed", span.flags)
+
+    def test_wider_gap_stays_a_free_end(self) -> None:
+        span = self.l1_span((46.5, 46.5))
+        self.assertAlmostEqual(span.end[1], OY + 46.5)
+        self.assertEqual(span.end_support.kind, "free")
+        self.assertEqual(span.flags, ())
+
     def test_leader_ending_where_a_framing_beam_breaks_the_edge(self) -> None:
         kl2, made = self.kl2("junction")
         self.assertEqual(kl2.status, "resolved")

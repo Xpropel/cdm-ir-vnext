@@ -15,10 +15,11 @@ Everything is measured in the view's drawing units and converted through the vie
 3. Lines: strips on one centre line (within half the wider strip) join across a gap no longer than
    ``BRIDGE_MAX_MM`` when one of their edges runs on through it (a member frames in from one
    side) or when columns, wall strips (wall line work paired like beams) or a crossing beam cover
-   it. A line ends where nothing bridges. A line ending on nothing while one edge of its end strip
-   runs on alone (the other edge left off or drawn on another layer) to the face of the first
-   member across it is extended along that edge to the face, at most ``BRIDGE_MAX_MM`` (span flag
-   ``one_edge_drawn``).
+   it. A line ends where nothing bridges. A line ending on nothing runs on to the face of the first
+   member across it along one edge of its end strip that runs on alone to that face (the other
+   edge left off or drawn on another layer; at most ``BRIDGE_MAX_MM``, span flag
+   ``one_edge_drawn``), or across a gap of at most ``END_GAP_MM`` where both edges stop short of
+   it (``end_gap_closed``).
 4. Supports along a line: column outlines (roles ``column`` / ``column_hatch``) and wall strips
    (strong) and crossing beam strips (weak) that the centre line passes through; a member that
    only touches the line's side frames into it and is no support. The ends rest on what their
@@ -81,6 +82,7 @@ BRIDGE_MAX_MM = 1500.0
 NOISE_GAP_MM = 30.0
 SUPPORT_TOL_MM = 30.0
 END_TOL_MM = 60.0
+END_GAP_MM = 150.0
 ANCHOR_TOL_MM = 60.0
 TEXT_ANGLE_TOL_DEG = 1.0
 STACK_ALIGN_HEIGHTS = 1.5
@@ -276,7 +278,7 @@ class _Strip:
     t0: float
     t1: float
     handles: set[str] = field(default_factory=set)
-    one_edge: list[tuple[float, float]] = field(default_factory=list)
+    run_on: list[tuple[float, float, str]] = field(default_factory=list)
 
     @property
     def centre(self) -> float:
@@ -973,11 +975,12 @@ def _run_on(
     lines: Sequence[_Line], edges_index: Mapping[tuple[int, float], Sequence[_Edge]], members: Sequence[_Support],
     directions: Sequence[_Dir], mm: Any,
 ) -> set[int]:
-    """Lines that end on nothing while one edge of their end strip runs on alone (the other edge
-    left off or drawn on another layer) and stops at the face of the first member across the line,
-    at most ``BRIDGE_MAX_MM`` on, through no other strip on the line's centre: the end strip is
-    extended along that edge to the face, the stretch kept in ``one_edge``. Returns the ids of the
-    strips extended."""
+    """Lines that end on nothing, up to the face of the first member across the line when no other
+    strip on the line's centre lies between: along one edge of the end strip that runs on alone to
+    the face (the other edge left off or drawn on another layer; at most ``BRIDGE_MAX_MM``,
+    ``one_edge_drawn``), or across a gap of at most ``END_GAP_MM`` where both edges stop short
+    (``end_gap_closed``). The stretch and its reason are kept in the strip's ``run_on``. Returns
+    the ids of the strips extended."""
 
     tol = mm(SUPPORT_TOL_MM)
     reach = mm(END_TOL_MM + SUPPORT_TOL_MM)
@@ -1003,6 +1006,12 @@ def _run_on(
             end = strip.t1 if forward else strip.t0
             if any(low - reach <= end <= high + reach for low, high in faces):
                 continue
+            ahead = [low if forward else high for low, high in faces if (low > end if forward else high < end)]
+            if not ahead:
+                continue
+            face = min(ahead) if forward else max(ahead)
+            if any(low < max(end, face) and high > min(end, face) for low, high in collinear):
+                continue
             stops = []
             for offset in (strip.s_lo, strip.s_hi):
                 for edge in edges_index.get((strip.direction, offset), ()):
@@ -1010,20 +1019,18 @@ def _run_on(
                         stop = edge.t1 if forward else edge.t0
                         if abs(stop - end) > mm(MIN_STRIP_MM):
                             stops.append((stop, edge.handle))
-            if len(stops) != 1 or abs(stops[0][0] - end) > mm(BRIDGE_MAX_MM):
-                continue
-            stop, handle = stops[0]
-            ahead = [low if forward else high for low, high in faces if (low > end if forward else high < end)]
-            if not ahead or abs((min(ahead) if forward else max(ahead)) - stop) > tol:
-                continue
-            if any(low < max(end, stop) and high > min(end, stop) for low, high in collinear):
-                continue
-            strip.one_edge.append((end, stop) if forward else (stop, end))
-            strip.handles.add(handle)
-            if forward:
-                strip.t1 = stop
+            if len(stops) == 1 and abs(stops[0][0] - face) <= tol and abs(stops[0][0] - end) <= mm(BRIDGE_MAX_MM):
+                target, reason = stops[0][0], "one_edge_drawn"
+                strip.handles.add(stops[0][1])
+            elif not stops and abs(face - end) <= mm(END_GAP_MM):
+                target, reason = face, "end_gap_closed"
             else:
-                strip.t0 = stop
+                continue
+            strip.run_on.append((min(end, target), max(end, target), reason))
+            if forward:
+                strip.t1 = target
+            else:
+                strip.t0 = target
             extended.add(strip.sid)
     return extended
 
@@ -1300,8 +1307,7 @@ def _spans(
         flags: list[str] = []
         if pieces and max(abs(strip.width - main.width) for strip in pieces) > mm(OFFSET_TOL_MM):
             flags.append("width_varies_in_span")
-        if any(low < t1 and high > t0 for strip in pieces for low, high in strip.one_edge):
-            flags.append("one_edge_drawn")
+        flags.extend(dict.fromkeys(reason for strip in pieces for low, high, reason in strip.run_on if low < t1 and high > t0))
         span_section, span_basis, span_handles = section, section_basis, section_handles
         level_diff, level_basis, level_handles = 0.0, "none_written", ()
         level_abs: tuple[float, str, tuple[str, ...]] | None = None
