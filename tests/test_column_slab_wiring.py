@@ -509,7 +509,13 @@ class RealProjectBridgeTests(unittest.TestCase):
         self.assertEqual(self.ground_lines(), lines)
 
         rows = self.call(COLUMN_EXTRACTOR_ID, {"result_kind": "schedule_rows", "mark": "KZ-1"})
-        self.assertGreater(self.ground_lines(), lines)
+        write = rows["data"]["write"]
+        self.assertGreater(write["written"] + write["reused"], 0)
+        # A runtime whose Ground the extractors already wrote is copied with those facts and reuses them.
+        if write["written"]:
+            self.assertGreater(self.ground_lines(), lines)
+        else:
+            self.assertEqual(self.ground_lines(), lines)
         row = next(item for item in rows["data"]["items"] if item.get("fact_ref"))
         column = next(
             item for item in self.call(COLUMN_EXTRACTOR_ID, {"mark": "KZ-1", "limit": 5})["data"]["items"]
