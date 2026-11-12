@@ -1764,6 +1764,41 @@ class MarkedSlabTests(unittest.TestCase):
                     self.assertEqual(slab.impermeability.status, "conflict")
                     self.assertIn(made["detail_text"], slab.handles)
 
+    def test_features_drawn_in_the_raft(self) -> None:
+        """A pit label with a shelf-and-drop leader, a foundation beam label beside its two
+        lines (300 mm apart, on axis 2), a strip label without leader; a note-like text, a
+        pit outside the raft and a beam label without lines are not placed on lines."""
+
+        def features(rows: Rows, xs, ys) -> dict:
+            made = {"pit": rows.text("600x600x500(h)集水坑", 280.0, 352.0, 2.5, "SM")}
+            made["shelf"] = rows.line(279.0, 351.5, 300.0, 351.5)
+            made["drop"] = rows.line(300.0, 351.5, 300.0, 345.0)
+            made["beam"] = rows.text("JL1(1)300x800", 255.0, 315.0, 2.5, "BASE-JCL-BH", rotation=90.0)
+            made["beam_lines"] = (rows.line(258.5, 295.0, 258.5, 365.0, "BASE-DJL"), rows.line(261.5, 295.0, 261.5, 365.0, "BASE-DJL"))
+            made["strip"] = rows.text("后浇带", 300.0, 310.0, 2.5, "SM")
+            made["lone_beam"] = rows.text("JCL2(2)250x500", 300.0, 330.0, 2.5, "BASE-JCL-BH")
+            rows.text("集水坑做法见图集", 210.0, 310.0, 2.5, "SM")
+            rows.text("600x600x500(h)集水坑", 400.0, 352.0, 2.5, "SM")
+            return made
+
+        sheet, made = raft_sheet("FEAT1", "基础平面布置图", extra=features)
+        (slab,) = read_marked_slabs(sheet, units=units_for(sheet))
+        found = {item.handle: item for item in slab.features}
+        self.assertEqual(set(found), {made["pit"], made["beam"], made["strip"], made["lone_beam"]})
+        pit = found[made["pit"]]
+        self.assertEqual((pit.kind, pit.name, pit.dims_mm, pit.depth_mm), ("pit", "集水坑", (600, 600, 500), 500))
+        self.assertEqual((pit.anchor, pit.anchor_basis, pit.leader_handles), ((300.0, 345.0), "leader_end", (made["shelf"], made["drop"])))
+        self.assertEqual((pit.bay, pit.offset_mm), ((("2", "3"), ("A", "B")), (4000.0, 4500.0)))
+        beam = found[made["beam"]]
+        self.assertEqual((beam.kind, beam.name, beam.dims_mm, beam.spans), ("foundation_beam", "JL1", (300, 800), 1))
+        self.assertEqual((beam.anchor_basis, beam.axis, beam.axis_range), ("beam_lines", "2", ("A", "B")))
+        self.assertEqual(set(beam.line_handles), set(made["beam_lines"]))
+        lone = found[made["lone_beam"]]
+        self.assertEqual((lone.name, lone.anchor_basis, lone.axis, lone.axis_range, lone.line_handles), ("JCL2", "label", None, None, ()))
+        strip = found[made["strip"]]
+        self.assertEqual((strip.kind, strip.anchor_basis, strip.bay), ("post_cast_strip", "label", (("2", "3"), ("A", "B"))))
+        self.assertEqual((slab.thickness.value, slab.size_mm), (600.0, (13900.0, 7900.0)))
+
     def test_sheets_without_marks(self) -> None:
         self.assertEqual(read_marked_slabs(self.rebar_plan, related=(self.plan,), units=self.units), ())
         sheet, _, _ = slab_view(drawing_id="NOMARK")

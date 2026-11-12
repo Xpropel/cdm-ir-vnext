@@ -2571,6 +2571,27 @@ _QUANTITY_LABELS = {
 }
 
 
+def _feature_value(item: Any) -> dict[str, Any]:
+    return {
+        "kind": item.kind,
+        "name": item.name,
+        "drawing_id": item.drawing_id,
+        "handle": item.handle,
+        "raw": item.raw,
+        "dims_mm": list(item.dims_mm),
+        "depth_mm": item.depth_mm,
+        "spans": item.spans,
+        "axis": item.axis,
+        "axis_range": list(item.axis_range) if item.axis_range else None,
+        "bay": {"x": list(item.bay[0]), "y": list(item.bay[1])},
+        "offset_mm": {"x": item.offset_mm[0], "y": item.offset_mm[1]},
+        "anchor": _point(item.anchor),
+        "anchor_basis": item.anchor_basis,
+        "leader_handles": list(item.leader_handles),
+        "line_handles": list(item.line_handles),
+    }
+
+
 def _slab_instance_value(slab: Any, survey: _Survey) -> dict[str, Any]:
     """A marked slab; ``handles`` are those on its own drawing, ``handles_by_drawing`` every cited one."""
 
@@ -2597,6 +2618,7 @@ def _slab_instance_value(slab: Any, survey: _Survey) -> dict[str, Any]:
             {"drawing_id": item.drawing_id, "handle": item.handle, **_rebar_spec_text(item.value)} for item in slab.rebar_texts
         ],
         "rebar_labels": [{"drawing_id": item.drawing_id, "handle": item.handle, "raw": item.raw} for item in slab.rebar_labels],
+        "features": [_feature_value(item) for item in getattr(slab, "features", ())],
         "conflicts": [
             {"quantity": name, "values": [_statement(item) for item in getattr(slab, attribute).conflicts]}
             for name, attribute in _MARKED_QUANTITIES
@@ -5653,6 +5675,30 @@ def _marked_evidence(run: _Run, value: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _features_text(run: _Run, features: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Beams one by one (axis and range); pits and strips grouped by label, with their bays.
+    Only what is labelled inside the outline: no strip label, no strip line."""
+
+    lines: list[str] = []
+    groups: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for item in features:
+        if item["kind"] != "foundation_beam":
+            groups.setdefault((item["raw"], item["drawing_id"]), []).append(item)
+            continue
+        where = f"{item['axis']} 轴" if item["axis"] else "不在标注轴线上"
+        if item["axis_range"] and all(item["axis_range"]):
+            where += f" {item['axis_range'][0]}~{item['axis_range'][1]}"
+        lines.append(f"基础梁 {item['raw']}：{where}（{run.number(item['drawing_id'])} {item['handle']}）")
+    for (raw, drawing), items in groups.items():
+        bays = "、".join(dict.fromkeys(_feature_bay_text(item["bay"]) for item in items))
+        lines.append(f"{raw} ×{len(items)}：{bays}（{run.number(drawing)}）")
+    return lines
+
+
+def _feature_bay_text(bay: Mapping[str, Sequence[str | None]]) -> str:
+    return "/".join("~".join(label or "?" for label in bay[axis]) for axis in ("x", "y"))
+
+
 def _slab_card(run: _Run, fact: _Fact, ref: str) -> dict[str, Any]:
     value = fact.value
     grid = _extent_text(value["grid"])
@@ -5676,6 +5722,7 @@ def _slab_card(run: _Run, fact: _Fact, ref: str) -> dict[str, Any]:
         "occurrences": occurrences,
         "also_marked_on": _numbers(run, value.get("also_marked_on") or ()),
         "rebar": "、".join(dict.fromkeys(item["raw"] for item in value["rebar_texts"] if item["raw"])) or None,
+        "features": _features_text(run, value.get("features") or []) or None,
         "outline_status": None if value["outline_status"] == "outline_found" else value["outline_status"],
         "warnings": value["warnings"],
         "confidence": value["confidence_class"],

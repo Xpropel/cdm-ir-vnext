@@ -31,6 +31,13 @@
 7. Top elevation = bottom + thickness (``basis = derived_bottom_plus_thickness``).
 8. Rebar inside the outline: spec texts and category labels (``板顶筋``…) listed raw with
    handles; first phase does not bind them to bars.
+9. Features: labels inside an occurrence's outline naming a pit (``800x800x800(h)集水坑``,
+   ``电梯基坑``), a 22G101-3 foundation beam (``JL2(2)400x1100``) or a post-cast strip
+   (``后浇带``). A pit is placed at its leader's far end (a line from the label, or a shelf
+   under it and the line on from the shelf's end), else at the label; a beam on the
+   midline of the two parallel foundation lines its width apart nearest the label, with
+   the labelled axis on that midline and the axes at the lines' ends. Only what is drawn
+   is reported: no strip label means none is listed.
 
 Handles: a slab spans sheets, so every value and occurrence carries ``refs`` —
 ``(drawing_id, handle)`` pairs. ``MarkedSlab.handles`` lists only handles on the slab's own
@@ -85,6 +92,19 @@ IMPERMEABILITY_RE = re.compile(r"抗渗等级\s*(?:为|:)?\s*(?P<grade>P\d{1,2})
 EXCLUDE_CLAUSE_RE = re.compile(r"保护层|垫层")
 REBAR_SPEC_RE = re.compile(r"^(?:\d{1,3})?(?:φ|Φ|Ф|%%1[3][0-9])\d{1,2}(?:@\d{2,3})?$")
 REBAR_LABEL_RE = re.compile(r"^板[顶底面](?:通长|附加|分布|贯通|非贯通)?筋$")
+PIT_LABEL_RE = re.compile(
+    r"^(?:(?P<dims>\d{3,4}(?:\s*[xX×*]\s*\d{3,4}){1,2})\s*(?P<depth>\((?:h|H|深)\))?\s*)?"
+    r"(?P<name>集水坑|集水井|电梯基坑|基坑|排水沟)$"
+)
+FOUNDATION_BEAM_RE = re.compile(
+    r"^(?P<mark>(?:JL|JCL)\d+[A-Za-z]?)\s*(?:\((?P<spans>\d+)(?P<ends>[AB]{0,2})\))?\s*"
+    r"(?P<b>\d{3,4})\s*[xX×*]\s*(?P<h>\d{3,4})"
+)
+POST_CAST_STRIP_RE = re.compile(r"^(?:沉降|温度|施工)?后浇带")
+BEAM_LINE_ROLES = frozenset({"foundation", "beam"})
+BEAM_LABEL_REACH_MM = 3000.0
+BEAM_WIDTH_TOL = 0.15
+ON_AXIS_TOL_MM = 100.0
 MATCH_TOL_MM = 50.0
 ADJACENT_HEIGHTS = 3.0
 AXIS_INSIDE_TOL_MM = 50.0
@@ -183,6 +203,36 @@ class RawText:
 
 
 @dataclass(frozen=True, slots=True)
+class SlabFeature:
+    """Something drawn in the slab, from its label: ``kind`` ``pit`` | ``foundation_beam`` |
+    ``post_cast_strip``; ``name`` the label's noun or the beam mark.
+
+    ``dims_mm`` as written (pit ``800x800x800``; beam ``b``, ``h``); ``depth_mm`` only when the
+    label marks the depth (``(h)``). ``anchor`` is where the label points (drawing units),
+    ``anchor_basis`` ``leader_end`` | ``label`` | ``beam_lines``. ``bay`` holds the labelled
+    axes either side of the anchor (x, then y) and ``offset_mm`` its distance from the first
+    of each. A beam has ``axis`` (the labelled axis on its midline, None when off-axis),
+    ``axis_range`` (the axes at its lines' ends) and ``line_handles``."""
+
+    kind: str
+    name: str
+    drawing_id: str
+    handle: str
+    raw: str
+    anchor: Point
+    anchor_basis: str
+    bay: tuple[tuple[str | None, str | None], tuple[str | None, str | None]]
+    offset_mm: tuple[float | None, float | None]
+    dims_mm: tuple[int, ...] = ()
+    depth_mm: int | None = None
+    spans: int | None = None
+    axis: str | None = None
+    axis_range: tuple[str | None, str | None] | None = None
+    leader_handles: tuple[str, ...] = ()
+    line_handles: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class MarkedSlab:
     """A slab with a mark. ``mark_key`` is the stable key (mark without separators).
 
@@ -217,6 +267,7 @@ class MarkedSlab:
     warnings: tuple[str, ...] = ()
     handles_by_drawing: Mapping[str, tuple[str, ...]] = dataclass_field(default_factory=FrozenMap)
     refs: tuple[HandleRef, ...] = ()
+    features: tuple[SlabFeature, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return to_plain(self)
@@ -747,6 +798,7 @@ def _marked_slab(
         warnings=tuple(dict.fromkeys(warnings)),
         handles_by_drawing=FrozenMap({drawing: tuple(handles) for drawing, handles in by_drawing.items()}),
         refs=tuple(refs),
+        features=_features(occurrences, occurrence_sheets, units, peers),
     )
 
 
@@ -834,6 +886,191 @@ def _rebar_texts(
     return tuple(texts), tuple(labels)
 
 
+def _features(
+    occurrences: Sequence[SlabOccurrence],
+    occurrence_sheets: Sequence[tuple[Sheet, Sequence[SubView]]],
+    units: Mapping[tuple[str, str], UnitFactor] | None,
+    peers: Sequence[SubView],
+) -> tuple[SlabFeature, ...]:
+    views = {(sheet.drawing_id, view.key): view for sheet, sheet_views in occurrence_sheets for view in sheet_views}
+    found: list[SlabFeature] = []
+    for occurrence in occurrences:
+        view = views.get((occurrence.drawing_id, occurrence.view_key))
+        if view is None:
+            continue
+        factor = _factor(view, units, peers)
+        mpu = float(factor.mm_per_unit) if factor.proven else None
+        noted = _note_handles(view)
+        for entity in view.texts():
+            center = entity.text.center
+            if owner_handle(entity) in noted or not point_in_box(center, occurrence.bbox):
+                continue
+            if not point_in_polygon(center, occurrence.outline):
+                continue
+            feature = _feature(view, entity, entity.text.value.replace("\n", "").strip(), mpu)
+            if feature is not None:
+                found.append(feature)
+    return tuple(found)
+
+
+def _feature(view: SubView, label: Entity, value: str, mpu: float | None) -> SlabFeature | None:
+    common: dict[str, Any] = {"drawing_id": view.sheet.drawing_id, "handle": owner_handle(label), "raw": label.text.raw.strip()}
+    pit = PIT_LABEL_RE.match(value)
+    beam = FOUNDATION_BEAM_RE.match(value) if pit is None else None
+    if pit is None and beam is None and not POST_CAST_STRIP_RE.match(value):
+        return None
+    if beam is not None:
+        placed = _beam_lines(view, label, int(beam.group("b")), mpu)
+        if placed is None:
+            anchor, basis, axis, axis_range, lines = label.text.center, "label", None, None, ()
+        else:
+            anchor, axis, axis_range, lines = placed
+            basis = "beam_lines"
+        bay, offset = _bay(view, anchor, mpu)
+        return SlabFeature(
+            kind="foundation_beam", name=beam.group("mark"), anchor=anchor, anchor_basis=basis, bay=bay, offset_mm=offset,
+            dims_mm=(int(beam.group("b")), int(beam.group("h"))),
+            spans=int(beam.group("spans")) if beam.group("spans") else None,
+            axis=axis, axis_range=axis_range, line_handles=lines, **common,
+        )
+    point, leader = _pointed_at(view, label)
+    anchor = point if point is not None else label.text.center
+    bay, offset = _bay(view, anchor, mpu)
+    placed = {"anchor": anchor, "anchor_basis": "leader_end" if leader else "label", "bay": bay, "offset_mm": offset,
+              "leader_handles": leader}
+    if pit is None:
+        return SlabFeature(kind="post_cast_strip", name="后浇带", **placed, **common)
+    dims = tuple(int(part) for part in re.findall(r"\d{3,4}", pit.group("dims") or ""))
+    return SlabFeature(
+        kind="pit", name=pit.group("name"), dims_mm=dims,
+        depth_mm=dims[-1] if pit.group("depth") and len(dims) == 3 else None, **placed, **common,
+    )
+
+
+def _feature_leader_line(entity: Entity, label: Entity) -> bool:
+    if entity is label or entity.kind not in {"segment", "polyline"} or entity.dimension is not None or len(entity.points) < 2:
+        return False
+    role = entity.role
+    if role is None or entity.layer == label.layer:
+        return role not in OUTLINE_ROLES and role not in NOT_LEADER_ROLES
+    return role.endswith("_text") or role in LEADER_ROLES
+
+
+def _pointed_at(view: SubView, label: Entity) -> tuple[Point | None, tuple[str, ...]]:
+    """Far end of the label's leader: a line from the label, or a shelf under it and the line
+    on from the shelf's end. ``(None, ())`` without one."""
+
+    tol = max(float(label.text.height or 0.0), 1.0)
+    box = label.text.box
+    lines = [entity for entity in view.entities if _feature_leader_line(entity, label)]
+
+    def gap(point: Point) -> float:
+        return box_gap((point[0], point[1], point[0], point[1]), box)
+
+    best: tuple[float, Point, tuple[str, ...]] | None = None
+    for line in lines:
+        if box_gap(line.bbox, box) > tol:
+            continue
+        ends = (line.points[0], line.points[-1])
+        for start, end in (ends, ends[::-1]):
+            if gap(start) > tol:
+                continue
+            chain: tuple[Point, tuple[str, ...]] | None = (end, (owner_handle(line),)) if gap(end) > tol else None
+            if chain is None:
+                for onward in lines:
+                    if onward is line:
+                        continue
+                    far = _far_end(onward, end, 0.25 * tol)
+                    if far is not None and gap(far) > tol:
+                        chain = (far, (owner_handle(line), owner_handle(onward)))
+                        break
+            if chain is not None and (best is None or -gap(chain[0]) < best[0]):
+                best = (-gap(chain[0]), chain[0], chain[1])
+    return (best[1], best[2]) if best else (None, ())
+
+
+def _far_end(line: Entity, point: Point, tol: float) -> Point | None:
+    first, last = line.points[0], line.points[-1]
+    if abs(first[0] - point[0]) <= tol and abs(first[1] - point[1]) <= tol:
+        return last
+    if abs(last[0] - point[0]) <= tol and abs(last[1] - point[1]) <= tol:
+        return first
+    return None
+
+
+def _beam_lines(
+    view: SubView, label: Entity, width_mm: int, mpu: float | None
+) -> tuple[Point, str | None, tuple[str | None, str | None] | None, tuple[str, ...]] | None:
+    """(anchor on the midline, labelled axis on the midline, axes at the lines' ends, line handles)
+    for the two parallel foundation lines ``width_mm`` apart nearest the label; None without them."""
+
+    if mpu is None:
+        return None
+    angle = label.text.rotation_deg % 180.0
+    if abs(angle - 90.0) <= 2.0:
+        across, along, orientation, crossing = 0, 1, "vertical", "horizontal"
+    elif min(angle, 180.0 - angle) <= 2.0:
+        across, along, orientation, crossing = 1, 0, "horizontal", "vertical"
+    else:
+        return None
+    width = width_mm / mpu
+    center = label.text.center
+    pieces: list[tuple[float, float, float, str]] = []
+    for entity in view.entities:
+        if entity.role not in BEAM_LINE_ROLES or entity.kind not in {"segment", "polyline"}:
+            continue
+        for start, end in entity.segments():
+            length = abs(end[along] - start[along])
+            if length >= width and abs(end[across] - start[across]) <= 0.01 * length:
+                low, high = sorted((start[along], end[along]))
+                pieces.append(((start[across] + end[across]) / 2.0, low, high, owner_handle(entity)))
+    best: tuple[float, float] | None = None
+    for first in pieces:
+        for second in pieces:
+            spacing = second[0] - first[0]
+            if not (1.0 - BEAM_WIDTH_TOL) * width <= spacing <= (1.0 + BEAM_WIDTH_TOL) * width:
+                continue
+            middle = (first[0] + second[0]) / 2.0
+            distance = abs(center[across] - middle)
+            low, high = max(first[1], second[1]), min(first[2], second[2])
+            if distance * mpu > BEAM_LABEL_REACH_MM or not low - width <= center[along] <= high + width:
+                continue
+            if best is None or distance < best[0]:
+                best = (distance, middle)
+    if best is None:
+        return None
+    middle = best[1]
+    edges = [piece for piece in pieces if abs(abs(piece[0] - middle) - width / 2.0) <= BEAM_WIDTH_TOL * width]
+    low, high = min(piece[1] for piece in edges), max(piece[2] for piece in edges)
+    axis = _nearest_axis(view, orientation, middle, ON_AXIS_TOL_MM / mpu)
+    reach = PIT_MAX_SIDE_MM / mpu
+    ends = (_nearest_axis(view, crossing, low, reach), _nearest_axis(view, crossing, high, reach))
+    anchor = (middle, center[1]) if across == 0 else (center[0], middle)
+    return anchor, axis, ends, tuple(sorted({piece[3] for piece in edges}))
+
+
+def _nearest_axis(view: SubView, orientation: str, coord: float, reach: float) -> str | None:
+    near = [(abs(axis.coord - coord), axis.label) for axis in view.axes if axis.orientation == orientation and axis.label]
+    near = [item for item in near if item[0] <= reach]
+    return min(near)[1] if near else None
+
+
+def _bay(
+    view: SubView, point: Point, mpu: float | None
+) -> tuple[tuple[tuple[str | None, str | None], tuple[str | None, str | None]], tuple[float | None, float | None]]:
+    """The labelled axes either side of ``point`` (x, then y) and its distance in mm from the first."""
+
+    bays: list[tuple[str | None, str | None]] = []
+    offsets: list[float | None] = []
+    for orientation, coord in (("vertical", point[0]), ("horizontal", point[1])):
+        axes = sorted((axis.coord, axis.label) for axis in view.axes if axis.orientation == orientation and axis.label)
+        low = max((item for item in axes if item[0] <= coord), default=None)
+        high = min((item for item in axes if item[0] > coord), default=None)
+        bays.append((low[1] if low else None, high[1] if high else None))
+        offsets.append(round((coord - low[0]) * mpu, 1) if low is not None and mpu else None)
+    return (bays[0], bays[1]), (offsets[0], offsets[1])
+
+
 def _confidence(
     outline: bool,
     factor: UnitFactor,
@@ -863,6 +1100,7 @@ __all__ = [
     "MarkedSlab",
     "MarkedValue",
     "RawText",
+    "SlabFeature",
     "SlabOccurrence",
     "Statement",
     "read_marked_slabs",
