@@ -254,15 +254,15 @@ PENDING_INPUT: dict[str, Any] = {
     "$schema": _JSON_SCHEMA,
     "type": "object",
     "additionalProperties": False,
-    "required": ["inbox_entry_id", DRAWING_IDS_FIELD],
+    "required": ["inbox_entry_id"],
     "properties": {
         "inbox_entry_id": {
             "type": "string", "minLength": 1, "maxLength": 200, "description": "被审方案的 inbox_entry_id",
         },
         DRAWING_IDS_FIELD: drawing_ids_property(
-            f"本次审查查过的图，必填，1～{DRAWING_IDS_MAX} 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）："
-            "图纸要求类的待记项只从这几张图汇总，传前面 review.requirements_against_plan 用过的那几张；"
-            f"查过的图超过 {DRAWING_IDS_MAX} 张就分批调用，每批的待记项照 key 去重记录。方案内部候选与问题库引用的构件不受影响"
+            "上图前的这一遍不传：图纸要求类的待记项按整份方案汇总，前面没查过的图上的也列出。"
+            f"只看某几张图时才传，1～{DRAWING_IDS_MAX} 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）。"
+            "方案内部候选与问题库引用的构件不受影响"
         ),
         "topics": {
             "type": "array",
@@ -1618,7 +1618,7 @@ def make_findings_pending_executor(
         findings = [_finding(record, catalog) for record in records]
         index = _resolve_index(context, bound_index)
         drawings = None
-        if index is not None:
+        if index is not None and parameters.get(DRAWING_IDS_FIELD):
             try:
                 drawings = topic_drawings(index, _context_scope(context), parameters.get(DRAWING_IDS_FIELD), compiler_outputs_dir)
             except DrawingScopeError as error:

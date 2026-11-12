@@ -317,6 +317,16 @@ class FindingsPendingTests(unittest.TestCase):
                             category="missing_in_plan"))
         self.assertNotIn(merged["ref"], self.listed(self.run_tool(every, records=notes)))  # the requirement itself
 
+    def test_without_drawing_ids_every_drawing_is_listed(self) -> None:
+        notes = [note(5, "迎水面钢筋保护层厚度不应小于50mm。"), note(6, "地下室外墙迎水面钢筋保护层厚度不应小于50mm。", "D2"),
+                 note(7, "底板、外墙迎水面钢筋保护层厚度不应小于50mm。", "D3")]
+        whole = self.run_tool({"drawing_ids": None}, records=notes)
+        [merged] = [item for ref, item in self.listed(whole).items() if ref.startswith("concrete_cover")]
+        self.assertEqual([entry["drawing_id"] for entry in merged["evidence"]], ["01/20", "02/20", "03/20"])
+        self.assertFalse([line for line in whole["warnings"] if "不在所给图纸上" in line])
+        named = self.run_tool({"drawing_ids": ["D1"]}, records=notes)
+        self.assertTrue([line for line in named["warnings"] if "不在所给图纸上" in line])
+
     def test_one_requirement_on_several_drawings_is_recorded_on_a_place_of_each(self) -> None:
         notes = [note(5, "迎水面钢筋保护层厚度不应小于50mm。"), note(6, "地下室外墙迎水面钢筋保护层厚度不应小于50mm。", "D2"),
                  note(7, "底板、外墙迎水面钢筋保护层厚度不应小于50mm。", "D3")]
@@ -485,7 +495,8 @@ class FindingsPendingTests(unittest.TestCase):
         no_store = make_findings_pending_executor(plan_inbox=MemoryPlanInbox([inbox_document(plan_docx(*PLAN))]))
         self.assertEqual(no_store({"inbox_entry_id": ENTRY_ID, **NAMED}, None)["error"]["code"], "precondition_missing")
         unnamed = self.run_tool({"drawing_ids": None})
-        self.assertEqual((unnamed["error"]["code"], unnamed["error"]["details"]["reason"]), ("invalid_args", "drawing_ids_missing"))
+        self.assertEqual(unnamed["status"], "ok")
+        self.assertEqual(self.run_tool({"drawing_ids": ["D9"]})["error"]["details"]["reason"], "unknown_drawing")
         no_index = make_findings_pending_executor(
             findings_store=self.store, plan_inbox=MemoryPlanInbox([inbox_document(plan_docx(*PLAN))]),
         )({"inbox_entry_id": ENTRY_ID, **NAMED}, SimpleNamespace(scope=SCOPE, index=None))
