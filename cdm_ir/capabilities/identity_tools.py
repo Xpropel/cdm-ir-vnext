@@ -87,7 +87,7 @@ def _normalize_drawing_id(value: Any) -> str:
     ):
         return ""
     return raw
-MARK_HEAD_RE = re.compile(r"(WKL|KZL|JZL|JLL|KL|LL|XL|L)(\d+)", re.IGNORECASE)
+MARK_HEAD_RE = re.compile(r"(WKL|KZL|JZL|JLL|KL|LL|XL|L)(\d+)([a-wyz](?![a-z\d]))?", re.IGNORECASE)
 SECTION_RE = re.compile(r"(\d{2,4})\s*[xX×]\s*(\d{2,4})")
 IN_SITU_RE = re.compile(r"^[TB][:：]")
 CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -224,6 +224,12 @@ def make_pingfa_beam_mark_executor(intake_port: Any):
             raise RuntimeError("Ground writer is absent for extract.pingfa_beam_mark")
         drawing_filter = _normalize_drawing_id(parameters.get("drawing_id"))
         candidates = collect_beam_mark_candidates(intake_port, drawing_id=drawing_filter)
+        table_rows = collect_beam_table_rows(intake_port, drawing_id=drawing_filter)
+        in_tables = {
+            (row["drawing_id"], handle)
+            for row in table_rows
+            for handle in (row["mark_handle"], *(cell[1] for cell in row["cells"].values()))
+        }
         scope = _context_scope(context)
         revision_hash = _port_revision_hash(intake_port)
         pending: list[dict[str, Any]] = []
@@ -231,8 +237,15 @@ def make_pingfa_beam_mark_executor(intake_port: Any):
         reasons: Counter[str] = Counter()
         parsed = 0
         unresolved = 0
+        for row in table_rows:
+            candidates.append(_table_candidate(row))
         for candidate in candidates:
+            if "table_row" not in candidate and (candidate["sheet"], _entity_handle(candidate.get("cad_entity"))) in in_tables:
+                reasons["read_as_table_row"] += 1
+                continue
             record = parse_pingfa_beam_mark(candidate["lines"])
+            if "table_row" in candidate:
+                record = _table_record(candidate["table_row"], record)
             reasons[str(record.get("reason") or record.get("state") or "parsed")] += 1
             if record.get("state") == "parsed":
                 parsed += 1
@@ -246,6 +259,8 @@ def make_pingfa_beam_mark_executor(intake_port: Any):
                 "placement": record.get("placement"),
                 "cad_entity": candidate.get("cad_entity"),
             }
+            if "table_row" in candidate:
+                value["table"] = _table_value(candidate["table_row"])
             pending.append({
                 "stable_key": stable_id(
                     "ground.pingfa-mark",
@@ -269,6 +284,8 @@ def make_pingfa_beam_mark_executor(intake_port: Any):
                 "state": record.get("state"),
                 "reason": record.get("reason"),
                 "cad_entity": candidate.get("cad_entity"),
+                **({"cells": {name: cell for name, (cell, _) in candidate["table_row"]["cells"].items()}}
+                   if "table_row" in candidate else {}),
                 "unit": "mm",
             })
         written = _append_facts(writer, context, pending)
@@ -406,6 +423,61 @@ def collect_beam_mark_candidates(
     return candidates
 
 
+def collect_beam_table_rows(port: Any, *, drawing_id: str = "") -> list[dict[str, Any]]:
+    """Rows of beam tables (梁配筋补充表) on ``drawing_id``, read from the sheet itself; none
+    without a drawing or a compiler root."""
+
+    root = getattr(port, "root", None)
+    if not drawing_id or root is None:
+        return []
+    from cdm_ir.capabilities.sheet_entities import CompilerSheetEntityPort
+    from cdm_ir.disciplines.structure.extractors.readers import SheetNotFound, load_sheet
+    from cdm_ir.disciplines.structure.extractors.readers.beam_table import read_beam_tables
+
+    try:
+        sheet = load_sheet(CompilerSheetEntityPort(root), drawing_id)
+    except SheetNotFound:
+        return []
+    return [
+        {"drawing_id": row.drawing_id, "mark": row.mark, "mark_handle": row.mark_handle, "cells": dict(row.cells),
+         "section_mm": row.section_mm, "title": row.title, "title_handle": row.title_handle}
+        for row in read_beam_tables(sheet)
+    ]
+
+
+def _entity_handle(cad_entity: Any) -> str:
+    return str(cad_entity or "").rsplit(":", 1)[-1].rsplit("/", 1)[-1].upper()
+
+
+def _table_candidate(row: Mapping[str, Any]) -> dict[str, Any]:
+    texts = [row["mark"], *(value for value, _ in row["cells"].values())]
+    return {
+        "candidate_id": f"pingfa-table:{row['drawing_id']}:{row['mark_handle']}",
+        "sheet": row["drawing_id"],
+        "lines": [row["mark"]],
+        "source_text": " | ".join(texts),
+        "evidence_refs": [],
+        "cad_entity": cad_entity_key(row["drawing_id"], row["mark_handle"]),
+        "table_row": row,
+    }
+
+
+def _table_record(row: Mapping[str, Any], record: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        **record,
+        "section_mm": list(row["section_mm"]) if row["section_mm"] else None,
+        "placement": "supplementary_table",
+    }
+
+
+def _table_value(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "title": row["title"],
+        "title_handle": row["title_handle"],
+        "cells": {name: {"value": value, "handle": handle} for name, (value, handle) in row["cells"].items()},
+    }
+
+
 def _candidates_from_rebar_rows(
     rows: Sequence[Mapping[str, Any]], *, drawing_id: str = ""
 ) -> list[dict[str, Any]]:
@@ -505,7 +577,7 @@ def parse_pingfa_beam_mark(lines: Sequence[str]) -> dict[str, Any]:
         matched = MARK_HEAD_RE.search(joined)
         if matched:
             member_kind = matched.group(1).upper()
-            mark = f"{member_kind}{matched.group(2)}"
+            mark = f"{member_kind}{matched.group(2)}{matched.group(3) or ''}"
     section = None
     found_section = SECTION_RE.search(joined)
     if found_section:

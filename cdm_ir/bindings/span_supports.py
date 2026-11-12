@@ -2,6 +2,8 @@
 
 ``KL1(3)`` is 3 spans with no cantilever. ``(3A)`` is one-end cantilever;
 ``(3B)`` is both-end cantilever. The cantilever is not an extra span.
+A letter right after the number is part of the mark (``KL8a (2)`` is ``KL8a``),
+never ``x`` (``L100x10`` is an angle section, not a beam).
 """
 
 from __future__ import annotations
@@ -11,14 +13,15 @@ import unicodedata
 from typing import Any
 
 
+MARK_SUFFIX = r"(?P<suffix>[a-wyz](?![a-z\d]))?"
 MARK_SPAN_RE = re.compile(
-    r"(?P<family>WKL|KZL|JZL|JLL|KL|LL|XL|L)(?P<number>\d+)"
-    r"[\(（](?P<span>\d+)(?P<cantilever>AB|BA|[AB]?)[\)）]",
+    r"(?P<family>WKL|KZL|JZL|JLL|KL|LL|XL|L)(?P<number>\d+)" + MARK_SUFFIX
+    + r"\s*[\(（](?P<span>\d+)(?P<cantilever>AB|BA|[AB]?)[\)）]",
     re.IGNORECASE,
 )
 MARK_SPAN_ONLY_RE = re.compile(
-    r"^(?P<family>WKL|KZL|JZL|JLL|KL|LL|XL|L)(?P<number>\d+)"
-    r"[\(（](?P<span>\d+)(?P<cantilever>AB|BA|[AB]?)[\)）]\s*$",
+    r"^(?P<family>WKL|KZL|JZL|JLL|KL|LL|XL|L)(?P<number>\d+)" + MARK_SUFFIX
+    + r"\s*[\(（](?P<span>\d+)(?P<cantilever>AB|BA|[AB]?)[\)）]\s*$",
     re.IGNORECASE,
 )
 
@@ -67,7 +70,7 @@ def parse_mark_span_text(
     suffix = str(match.group("cantilever") or "").upper()
     return {
         "annotation_role": "mark_only",
-        "mark": f"{family}{match.group('number')}",
+        "mark": f"{family}{match.group('number')}{match.group('suffix') or ''}",
         "member_kind": family,
         "span_count": int(match.group("span")),
         "cantilever": normalize_cantilever(suffix),
