@@ -5,6 +5,7 @@ Self-built geometry only (an A0 sheet at 1 drawing unit = 1 paper mm, plans at 1
 
 from __future__ import annotations
 
+import hashlib
 import json
 import unittest
 from types import SimpleNamespace
@@ -197,7 +198,10 @@ class Port:
         return {}
 
     def cache_token(self, drawing_id: str):
-        return ("sheet-members-test", drawing_id) if drawing_id in self.sheets else None
+        if drawing_id not in self.sheets:
+            return None
+        rows = json.dumps(self.sheets[drawing_id], sort_keys=True, default=str, ensure_ascii=False)
+        return ("sheet-members-test", drawing_id, hashlib.sha256(rows.encode("utf-8")).hexdigest())
 
 
 def alias_of(pack, handle: str) -> str:
@@ -244,9 +248,9 @@ class SheetPackTests(unittest.TestCase):
         self.assertIn("比例未证实", unproven.text)
 
     def test_unlabelled_axes_are_listed_apart(self) -> None:
-        line = next(l for l in self.pack.lines if l.startswith("无轴号辅助线（不作定位基准）"))
+        line = next(text for text in self.pack.lines if text.startswith("无轴号辅助线（不作定位基准）"))
         self.assertIn("x=23000", line)
-        labelled = next(l for l in self.pack.lines if l.startswith("竖向轴线"))
+        labelled = next(text for text in self.pack.lines if text.startswith("竖向轴线"))
         self.assertNotIn("23000", labelled)
         self.assertTrue(all(a.label for a in self.pack.labelled_axes(None, "x")))
 
@@ -360,13 +364,13 @@ class SheetPackV2Tests(unittest.TestCase):
         self.assertEqual(dashed.meta["linetype"], "虚线(300,-200)")
         self.assertIn("[WCOL-DASH 虚线(300,-200)] 1 个", self.pack.text)
         self.assertEqual(dashed.meta["fill_pattern"], "SOLID")
-        line = next(l for l in self.pack.lines if l.strip().startswith(dashed.alias + " "))
+        line = next(text for text in self.pack.lines if text.strip().startswith(dashed.alias + " "))
         self.assertIn("已填充(SOLID，", line)
 
     def test_dash_longer_than_the_outline_is_reported_as_plotting_continuous(self) -> None:
         from pathlib import Path
 
-        note = next(l for l in self.pack.head if l.startswith("## 线型出图"))
+        note = next(text for text in self.pack.head if text.startswith("## 线型出图"))
         self.assertIn("LTSCALE 未给出，按 1", note)
         self.assertIn("虚线(300,-200) 的 1 个图元都不长于一段划线 300 图面单位", note)
         (Path(self.tmp.name) / "presenter-view").mkdir()
@@ -375,7 +379,7 @@ class SheetPackV2Tests(unittest.TestCase):
         port = Port({"SMV2": self.rows})
         port.root = self.tmp.name
         rebuilt = build_sheet_pack(port, "SMV2")
-        self.assertFalse(any(l.startswith("## 线型出图") for l in rebuilt.head))
+        self.assertFalse(any(text.startswith("## 线型出图") for text in rebuilt.head))
 
     def test_circles_arcs_and_bulges_are_kept(self) -> None:
         pile = self.pack.aliases[alias_of(self.pack, self.made["pile"])]
@@ -390,7 +394,7 @@ class SheetPackV2Tests(unittest.TestCase):
     def test_inserts_carry_transform_and_attributes(self) -> None:
         item = self.pack.aliases[alias_of(self.pack, self.made["insert"])]
         self.assertEqual((item.kind, item.text, item.meta["attributes"]), ("insert", "NORTH", ["N"]))
-        line = next(l for l in self.pack.lines if l.strip().startswith(item.alias + " "))
+        line = next(text for text in self.pack.lines if text.strip().startswith(item.alias + " "))
         self.assertIn("插入点 15500,24500 旋转90° 比例 2×2", line)
         self.assertIn("属性：N", line)
         self.assertIn("图块「NORTH」插入 1 次", self.pack.text)

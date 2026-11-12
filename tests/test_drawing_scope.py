@@ -142,6 +142,24 @@ class SharedPageTests(unittest.TestCase):
         self.assertTrue(any(text.startswith("drawing_page_cut：07/07 ") for text in envelope["warnings"]))
         self.assertEqual(envelope["status"], "truncated")
 
+    def test_each_drawing_keeps_its_next_hints_and_is_named_once(self) -> None:
+        numbers = {"CP1": "01/07", "CP2": "02/07"}
+
+        def executor(parameters, _context):
+            drawing = parameters["drawing_id"]
+            ref = f"ground:{drawing}:0"
+            hint = {"tool": "extract.column_extractor", "why": "核对同图柱", "args": {"drawing_ids": [numbers[drawing]]}}
+            summary = f"{numbers[drawing]} 柱 1 条" if drawing == "CP1" else "柱 1 条"
+            return wrap_ok(ID, summary, {"items": [{"fact_ref": ref}]}, counts={"total": 1, "returned": 1},
+                           refs={**empty_refs(), "facts": [ref]}, next_hints=[hint])
+
+        envelope = per_drawing(ID, executor, lambda: CATALOG)({"drawing_ids": ["CP1", "CP2"]}, None)
+        first, second = envelope["data"]["groups"]
+        self.assertEqual(first["next_hints"][0]["args"], {"drawing_ids": ["01/07"]})
+        self.assertEqual(second["next_hints"][0]["args"], {"drawing_ids": ["02/07"]})
+        self.assertEqual([hint["args"] for hint in envelope["next_hints"]], [{"drawing_ids": ["01/07"]}, {"drawing_ids": ["02/07"]}])
+        self.assertEqual(envelope["summary"], "2 张图分组返回：01/07 柱 1 条；02/07 柱 1 条")
+
 
 if __name__ == "__main__":
     unittest.main()

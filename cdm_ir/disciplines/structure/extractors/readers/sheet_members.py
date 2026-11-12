@@ -43,11 +43,20 @@ from cdm_ir.llm.assist import (
 )
 
 from .marks import mark_key
-from .sheet_pack import PACK_VERSION, PackAlias, PackCell, PackView, SheetPack, point_segment_distance, polygon_distance
+from .sheet_pack import (
+    PACK_VERSION,
+    PackAlias,
+    PackCell,
+    PackDimension,
+    PackView,
+    SheetPack,
+    point_segment_distance,
+    polygon_distance,
+)
 
 TASK_ID = "structure.sheet_members"
 PROMPT_VERSION = "sm-2"
-RULES_VERSION = "sm-rules-2"
+RULES_VERSION = "sm-rules-3"
 THINKING = "max"
 FACTS_SCHEMA = "cdm.sheet_member_facts/1"
 CONTEXT_KEY = "sheet_members"
@@ -93,6 +102,7 @@ ADJACENT_TEXT_HEIGHTS = 1.0
 WALL_LABEL_TEXT_HEIGHTS = 4.0
 WALL_THICKNESS_RANGE_MM = (80, 1500)
 SIZE_TOL_MM = 1
+DETAIL_TOL_MM = 5  # detail spans are scaled from the drawing and rounded
 RECT_ASPECT_LINEAR = 2.0
 
 # reason codes (snake case, beyond ReasonCode)
@@ -619,11 +629,29 @@ def _judge_body(ctx, tables, item_id, entry, base, checks, text, leader) -> _Jud
             else:
                 payload["table_size"] = f"{b}×{hh}"
                 return _reject(item_id, "member", SIZE_CONFLICTS_TABLE, payload, checks)
+        else:
+            detail = tables.detail_of(text.text)
+            if detail is not None and _detail_shows(w, h, detail[1]):
+                checks.append("size_matches_detail")
     judged = _Judged(item_id, "member", verdict, reason, payload, [], checks)
     judged.claims = {("body", _geometry_key(b)) for b in body}
     judged.signature = (payload["category"], norm_mark(base["mark"]), text.alias if text else None,
                         frozenset(_geometry_key(b) for b in body))
     return judged
+
+
+def _detail_shows(w: float, h: float, dimensions: Sequence[PackDimension]) -> bool:
+    """The outline's width and depth each match a dimension of the section detail, or the distance
+    between two dimension ends, along one axis each; either way round (one detail serves turned copies)."""
+
+    def along(size: float, axis: str) -> bool:
+        mine = [d for d in dimensions if d.axis == axis]
+        ends = sorted({d.lo for d in mine} | {d.hi for d in mine})
+        return any(abs(d.value - size) <= DETAIL_TOL_MM for d in mine) or any(
+            abs(far - near - size) <= DETAIL_TOL_MM for i, near in enumerate(ends) for far in ends[i + 1:]
+        )
+
+    return (along(w, "x") and along(h, "y")) or (along(w, "y") and along(h, "x"))
 
 
 def _mm_per_paper_mm(pack: SheetPack) -> float:
@@ -839,6 +867,24 @@ class _TableIndex:
             return None
         return int(match.group(1)), int(match.group(2))
 
+    def detail_of(self, mark: str) -> tuple[str, tuple[PackDimension, ...]] | None:
+        """The detail sketch drawn as the mark's section (the nearest sketch cell under a section
+        header, in the mark's row or column) with its dimensions; None unless exactly one."""
+
+        found: set[str] = set()
+        for mark_cell in self.mark_cells(mark):
+            near: list[tuple[int, str]] = []
+            for cell in self.by_table[mark_cell.table]:
+                relation = None if cell is mark_cell else self.related(mark_cell, cell)
+                if relation is None or cell.alias not in self.pack.detail_dimensions or not self.header_says(mark_cell, cell, "截面"):
+                    continue
+                near.append((abs(cell.row - mark_cell.row) if relation == "column" else abs(cell.col - mark_cell.col), cell.alias))
+            found.update(alias for distance, alias in near if distance == min(near)[0])
+        if len(found) != 1:
+            return None
+        alias = found.pop()
+        return alias, self.pack.detail_dimensions[alias]
+
     def thickness_of(self, mark: str) -> int | None:
         match = _INT_RE.match(self.value(mark, "墙厚") or "")
         return int(match.group(1)) if match else None
@@ -931,7 +977,7 @@ def member_facts(outcome: Any, pack: SheetPack, task: SheetMembersTask, *, model
 
 SHEAR_WALL_TASK_ID = "structure.shear_wall_members"
 SHEAR_WALL_PROMPT_VERSION = "sw-2"
-SHEAR_WALL_RULES_VERSION = "sw-rules-2"
+SHEAR_WALL_RULES_VERSION = "sw-rules-3"
 SHEAR_WALL_CATEGORIES = ("wall", "wall_column", "wall_beam")
 ACCOUNT_ITEM = "sheet:account"
 ACCOUNT_CATEGORY = "sheet_account"
@@ -1015,16 +1061,18 @@ class ShearWallTask(SheetMembersTask):
     """The shear-wall tool's recognition task (``extract.structure_wall_band_extractor``): 墙身,
     墙柱 and 墙梁 of one sheet with the rows of its wall, wall-column and wall-beam tables, on
     the shared pack and checks (``verify_sheet_members``: a wall's thickness against the wall
-    table, a wall column's size against the wall-column table when that table writes one, a
-    wall beam's width against the wall-beam table).
+    table, a wall column's size against the wall-column table when that table writes one or
+    against the dimensions of the section detail it draws, a wall beam's width against the
+    wall-beam table).
 
     Beyond the shared checks: a table row is the task's when its table's title names a wall
     member or its mark is one of the answer's members, else it is a hint
     (``row_outside_wall_tables``); a member drawn inside a table or a detail and in no plan
     is a hint (``not_in_plan_view``). Accepted items get their first evidence ref as subject.
     Every usable run ends with one accepted ``sheet:account`` item: what was read (counts,
-    pack hash) and the hints and rejection reasons, so a stored run tells "read, nothing
-    found" from "not read", and the hints stay listed as clues."""
+    pack hash, the plan views and labelled axes positions are measured on) and the hints and
+    rejection reasons, so a stored run tells "read, nothing found" from "not read", and the
+    hints stay listed as clues."""
 
     task_id = SHEAR_WALL_TASK_ID
     prompt_version = SHEAR_WALL_PROMPT_VERSION
@@ -1086,6 +1134,16 @@ def _hint_entry(item: AssistItemResult) -> dict[str, Any]:
     return {"item_id": item.item_id, **payload, "reason": reason, "checks": list(item.checks), "evidence_refs": list(item.evidence_refs)}
 
 
+def _sheet_grid(pack: SheetPack) -> dict[str, Any]:
+    """The sheet's plan views and labelled axes (real mm, pack origin) the run's positions are
+    measured on, so readings of two sheets can be laid over each other by their shared axes."""
+
+    return {
+        "plan_views": [[view.key, *view.box] for view in pack.views if view.kind == "plan"],
+        "axes": [[axis.label, axis.orientation, axis.coord, axis.view] for axis in pack.axes if axis.label],
+    }
+
+
 def _anchor_ref(pack: SheetPack) -> str:
     for alias in sorted(pack.aliases):
         item = pack.aliases[alias]
@@ -1144,6 +1202,7 @@ def finish_recognition(results: Sequence[AssistItemResult], pack: SheetPack) -> 
         "rejected": dict(sorted(rejected.items())),
         "hints": hints[:HINTS_KEPT],
         "hints_more": max(0, len(hints) - HINTS_KEPT),
+        "grid": _sheet_grid(pack),
     }
     out.append(AssistItemResult.accepted(ACCOUNT_ITEM, account, [anchor], checks=("drawing_echo",), subject_ref=anchor))
     return out

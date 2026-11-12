@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import {
+  BASIS_LABELS,
   CATEGORY_LABELS,
   CHIP_MAX_WIDTH,
   SEVERITY_LABELS,
   SHOWN_IDS_MAX,
   applyRevealMode,
+  basisMemberText,
+  basisSummary,
   boxInsideView,
   categoryLabel,
   clipBoxToView,
@@ -264,6 +267,38 @@ const otherMark = findingMarkFrom({ finding_id: "rf-222222222222", title: "乙",
   assert.deepEqual(first.evidence[0].handles, ["6B8DC", "A8257"], "stored evidence survives the merge");
   assert.equal(first.plan_quote, "筏板采用C30", "fields the reveal lacks are kept");
   assert.equal(first.inbox_entry_id, "inbox:reference:abcdef0123456789");
+}
+
+// ── Model recognitions behind the cited handles (assist_basis) ──────────────
+{
+  const stamped = findingMarkFrom(
+    {
+      ...STORED_ROW,
+      assist_basis: [
+        { status: "unverified", label: "模型识别·待核对", category: "wall", drawing_id: "6D8D4" },
+        { status: "verified", label: "模型识别·已核对", category: "wall_column", mark: "YBZ-1", drawing_id: "6D8D4" },
+        { status: "verified", label: "模型识别·已核对", category: "wall_column", mark: "YBZ-1", drawing_id: "6D8D4" },
+        { status: "odd", category: "slab_part", mark: "B1" },
+        "junk",
+      ],
+    },
+    "6D8D4",
+  );
+  assert.deepEqual(
+    stamped.assist_basis.map((entry) => [entry.verified, entry.label, basisMemberText(entry)]),
+    [
+      [true, "模型识别·已核对", "墙柱 YBZ-1"],
+      [false, "模型识别·待核对", "墙身"],
+      [false, BASIS_LABELS.clue, "slab_part B1"],
+    ],
+    "verified first, repeats folded, anything else is a clue",
+  );
+  assert.deepEqual(storedMark.assist_basis, [], "no stamp, no basis");
+  assert.equal(basisSummary(stamped.assist_basis), "含模型识别线索");
+  assert.equal(basisSummary(stamped.assist_basis.slice(0, 1)), "模型识别·已核对");
+  assert.equal(basisSummary([]), null);
+  const [merged] = mergeMarks([stamped], [revealedMark]);
+  assert.equal(merged.assist_basis.length, 3, "a reveal (no basis) keeps the stored basis");
 }
 
 {

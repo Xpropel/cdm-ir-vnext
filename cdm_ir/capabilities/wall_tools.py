@@ -12,7 +12,9 @@ Two readings of the same sheet data pack (``sheet_pack``):
 
 Every model item says whether code verified it: ``verified`` (mark text, leader, outline or
 wall lines and the sizes against this sheet's tables agree; drawing evidence through the
-handles it cites) or ``unverified`` (a clue, with its reason). A wall or wall beam that a rule
+handles it cites), ``cross_checked`` (an unmarked wall a verified wall of another sheet checks
+through the labelled axes both share, ``wall_cross_check``; it cites both sheets' handles) or
+``unverified`` (a clue, with its reason). A wall or wall beam that a rule
 band shares a wall line with is 一致, one only the model names 仅模型; a rule band no model
 segment covers stays as 仅规则 (no mark). Every item gives the drawing, the CAD handles it
 stands on and its provenance. A drawing not read yet is asked for in the background: the call
@@ -48,18 +50,20 @@ from .envelope import (
     wrap_ok,
     wrap_truncated,
 )
-from .member_recognition import Recognition, handles_of, item_card, mark_of, read_recognition
+from .member_recognition import CROSS_CHECKED, Recognition, handles_of, item_card, mark_of, read_recognition, task_rows
 from .models import SCOPE_FIELDS, CapabilitySpec
 from .paging import ENVELOPE_ITEM_LIMIT, INLINE_BUDGET, page_policy
+from .wall_cross_check import clue_key, cross_checks
 
 WALL_EXTRACTOR_ID = "extract.structure_wall_band_extractor"
 WALL_MEMBERS_TASK = SHEAR_WALL_TASK_ID
-CAPABILITY_VERSION = "1.1.0"
+CAPABILITY_VERSION = "1.2.0"
 PAGE_LIMIT_DEFAULT = 30
 PAGE_LIMIT_MAX = ENVELOPE_ITEM_LIMIT
 RULE_PROVENANCE = "deterministic"
 RULE_LABEL = "规则读出·无编号"
 MEMBER_ORDER = {"wall": 0, "wall_column": 1, "wall_beam": 2}
+VERIFICATION_ORDER = {VERIFIED: 0, CROSS_CHECKED: 1, UNVERIFIED: 2}
 ROW_CLUES_LISTED = 12
 RESPONSE_BUDGET = INLINE_BUDGET - 2_000  # room for the runtime's own warnings
 WALL_FAILURE_MODES = ("invalid_input", "precondition_missing", "unknown_drawing")
@@ -69,7 +73,7 @@ WALL_EXTRACTOR_PURPOSE = (
     "read the shear walls of the drawings named: wall segments (墙身, mark, thickness, centre line and run with the "
     "nearest intersection of labelled axes and offsets), wall columns (墙柱, mark, shape, size, position) and wall beams "
     "(墙梁), each with the drawing, the CAD handles it consists of, its provenance and whether code verified it "
-    "(verification verified / unverified); wall segments merged with the rules' unmarked parallel-line wall bands "
+    "(verification verified / cross_checked / unverified); wall segments merged with the rules' unmarked parallel-line wall bands "
     "(一致 / 仅模型 / 仅规则); plus the rows of the drawing's wall, wall-column and wall-beam tables. A drawing not read "
     "yet is read in the background (data.model_reading.poll_after_s). Read-only; "
     f"page with page/limit (default {PAGE_LIMIT_DEFAULT}, at most {PAGE_LIMIT_MAX})"
@@ -189,32 +193,44 @@ def _member_key(entry: tuple[Mapping[str, Any], str]) -> tuple[Any, ...]:
     row, verification = entry
     start = row.get("run_start") or row.get("grid") or {}
     return (
-        verification != VERIFIED, MEMBER_ORDER.get(str(row.get("category")), len(MEMBER_ORDER)),
+        VERIFICATION_ORDER.get(verification, len(VERIFICATION_ORDER)), MEMBER_ORDER.get(str(row.get("category")), len(MEMBER_ORDER)),
         not mark_of(row), _natural(mark_of(row)), str(start.get("grid") if isinstance(start, Mapping) else start),
     )
 
 
 def merge_walls(
     bands: list[dict[str, Any]], recognition: Recognition, drawing_id: str, number: str | None,
+    crossed: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """The model's members (verified, then its clues), each an item card; a wall or wall beam
-    is 一致 when a rule band shares one of its lines, else 仅模型; then the rule bands no
-    member took (仅规则)."""
+    """The model's members (verified, then the clues ``crossed`` checks against another sheet's
+    verified walls — ``wall_cross_check.cross_checks`` — then the other clues), each an item
+    card; a wall or wall beam is 一致 when a rule band shares one of its lines, else 仅模型;
+    then the rule bands no member took (仅规则)."""
 
+    crossed = crossed or {}
     by_handle: dict[str, list[int]] = {}
     for position, band in enumerate(bands):
         for handle in band["handles"]:
             by_handle.setdefault(str(handle).upper(), []).append(position)
     members = [(row, VERIFIED) for row in recognition.members]
-    members += [(row, UNVERIFIED) for row in recognition.clues() if row.get("category") in MEMBER_ORDER]
+    for row in recognition.clues():
+        if row.get("category") in MEMBER_ORDER:
+            source = crossed.get(clue_key(row))
+            members.append(({**row, "mark": source["mark"]}, CROSS_CHECKED) if source else (row, UNVERIFIED))
     items: list[dict[str, Any]] = []
     taken: set[int] = set()
     counts = {f"{state}_{category}": 0 for state in (VERIFIED, UNVERIFIED) for category in MEMBER_ORDER}
-    counts.update({"agree": 0, "model_only": 0, "rule_only": 0})
+    counts.update({f"{CROSS_CHECKED}_wall": 0, "agree": 0, "model_only": 0, "rule_only": 0})
     for row, verification in sorted(members, key=_member_key):
         category = str(row.get("category"))
         counts[f"{verification}_{category}"] = counts.get(f"{verification}_{category}", 0) + 1
         card = item_card(row, number=number, drawing_id=drawing_id, verification=verification)
+        if verification == CROSS_CHECKED:
+            source = crossed[clue_key(row)]
+            if source.get("table_thickness_mm") is not None:
+                card["table_thickness_mm"] = source["table_thickness_mm"]
+            card["cross_check"] = {key: source[key] for key in ("drawing", "drawing_id", "mark", "assist_ref") if source.get(key)}
+            card["evidence_refs"] = list(dict.fromkeys([*card["evidence_refs"], *source["evidence_refs"]]))
         if category in LINEAR_CATEGORIES:
             hits = sorted({position for handle in handles_of(row.get("evidence_refs") or (), drawing_id) for position in by_handle.get(handle, ())})
             taken.update(hits)
@@ -287,8 +303,9 @@ def _reading_summary(recognition: Recognition, counts: Mapping[str, int]) -> str
         return f"模型识图{state}"
     verified = (f"墙身 {counts[f'{VERIFIED}_wall']}、墙柱 {counts[f'{VERIFIED}_wall_column']}、"
                 f"墙梁 {counts[f'{VERIFIED}_wall_beam']}、表格行 {counts[f'{VERIFIED}_table_row']}")
+    crossed = f"；跨图已核对 墙身 {counts[f'{CROSS_CHECKED}_wall']}" if counts.get(f"{CROSS_CHECKED}_wall") else ""
     clues = sum(counts[f"{UNVERIFIED}_{category}"] for category in MEMBER_ORDER)
-    return f"模型识图{state}：已核对 {verified}；待核对线索 {clues} 条"
+    return f"模型识图{state}：已核对 {verified}{crossed}；待核对线索 {clues} 条"
 
 
 def make_wall_extractor_executor(
@@ -331,8 +348,14 @@ def make_wall_extractor_executor(
         except Exception as error:  # noqa: BLE001 - an unreadable sheet still shows what the model read
             bands = []
             warnings.append(f"rule_unreadable：{number} 的墙线没有读成（{type(error).__name__}），本页没有规则读法的墙厚带。")
-        recognition = read_recognition(assist_overlay, WALL_MEMBERS_TASK, _project_ref(context) or "", drawing)
-        items, counts = merge_walls(bands, recognition, drawing, number)
+        project_ref = _project_ref(context) or ""
+        recognition = read_recognition(assist_overlay, WALL_MEMBERS_TASK, project_ref, drawing)
+        crossed: dict[Any, dict[str, Any]] = {}
+        if recognition.state == "ready" and any(row.get("category") == "wall" for row in recognition.clues()):
+            crossed = cross_checks(task_rows(assist_overlay, WALL_MEMBERS_TASK, project_ref), drawing)
+            for source in crossed.values():
+                source["drawing"] = str((port.drawing_info(source["drawing_id"]) or {}).get("number") or source["drawing"])
+        items, counts = merge_walls(bands, recognition, drawing, number, crossed)
         rows, row_clues = table_rows(recognition, number)
         counts.update({f"{VERIFIED}_table_row": len(rows), f"{UNVERIFIED}_table_row": len(row_clues)})
         if mark is not None:
@@ -383,6 +406,13 @@ def make_wall_extractor_executor(
                 page_warnings.append(
                     f"contains_unverified_model_items：本页有 {unverified} 条“模型识别·待核对”（verification=unverified，见 reason），"
                     "只是线索，不能当图纸证据；“模型识别·已核对”的条目可凭所引 CAD 句柄当图纸证据。"
+                )
+            sources = sorted({item["cross_check"]["drawing"] for item in chunk if item.get("verification") == CROSS_CHECKED})
+            if sources:
+                page_warnings.append(
+                    f"cross_checked_walls：本页有 {sum(1 for item in chunk if item.get('verification') == CROSS_CHECKED)} 条"
+                    f"“模型识别·跨图已核对”：本图墙线按两图共有的带号轴线与 {'、'.join(sources)} 已核对的墙对上"
+                    "（中线、走向、墙厚一致，起止在其范围内），编号取自该图（cross_check）；可凭所引两张图的句柄当图纸证据。"
                 )
             page_hints = list(hints)
             if more:

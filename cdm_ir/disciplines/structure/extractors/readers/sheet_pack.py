@@ -274,6 +274,16 @@ class PackCell:
 
 
 @dataclass(frozen=True, slots=True)
+class PackDimension:
+    """A drawn dimension of a detail sketch: its value and span along ``axis`` in the detail's own mm."""
+
+    value: float
+    axis: str  # "x" | "y"
+    lo: int
+    hi: int
+
+
+@dataclass(frozen=True, slots=True)
 class LedgerEntry:
     treatment: str
     category: str
@@ -304,6 +314,8 @@ class SheetPack:
     excluded: Mapping[str, int]
     flags: tuple[str, ...] = ()
     source_revision: str = ""
+    # cell alias -> dimensions of the detail sketch in it, when its scale is proven (not in the text)
+    detail_dimensions: Mapping[str, tuple[PackDimension, ...]] = field(default_factory=dict)
 
     @property
     def lines(self) -> tuple[str, ...]:
@@ -727,7 +739,8 @@ def _beside_dimensions(rows: Sequence[_Row], measured: Mapping[str, DimensionChe
 
     lines: dict[str, list[tuple[float, float, float, str]]] = {"horizontal": [], "vertical": []}
     for r in rows:
-        if r.nested or not r.visible or r.entity is None or r.view not in plan_keys or not _is_dimension_role(r.role) or r.kind != "segment":
+        if r.nested or not r.visible or r.entity is None or r.view not in plan_keys or not _is_dimension_role(r.role) or r.kind != "segment" \
+                or not r.entity.points:
             continue
         (ax, ay), (bx, by) = r.entity.points[0], r.entity.points[-1]
         if abs(ay - by) <= 1e-6 * max(1.0, abs(ax - bx)) and ax != bx:
@@ -843,7 +856,6 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
         flags.append("origin_from_content")
     fr = _Frame((origin_box[0], origin_box[1]), mm_per_unit or 1.0)
     paper_mm_per_unit = 1.0 / sheet.paper_scale if sheet.paper_scale else 1.0
-    mm_per_paper_mm = (mm_per_unit or 1.0) / paper_mm_per_unit
 
     # every row of the sheet, matched to its reader entity
     by_occ = {e.occurrence_id: e for e in sheet.entities}
@@ -1007,7 +1019,6 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
         return None
 
     cells: list[PackCell] = []
-    cell_lines: dict[int, list[str]] = defaultdict(list)
     cell_of_handle: dict[str, str] = {}
     rule_handles: set[str] = set()
     cell_boxes: dict[int, list[tuple[Sequence[float], str]]] = defaultdict(list)
@@ -1074,7 +1085,6 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
         dim_line_grid.add(r.entity.bbox, r)
 
     # frame / title block / outside
-    frame_lines: list[str] = []
     for r in rows:
         if not r.visible or r.done or r.nested or r.excluded is None:
             continue
@@ -1507,6 +1517,7 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
     # detail sketches inside table cells
     sketch_out: dict[int, list[str]] = defaultdict(list)
     sketch_count = 0
+    detail_dimensions: dict[str, tuple[PackDimension, ...]] = {}
     for alias in sorted(sketch, key=lambda a: [int(x) if x.isdigit() else x for x in re.split(r"[G-]", a) if x]):
         parts = sketch[alias]
         ti = int(alias[1:].split("-")[0])
@@ -1527,6 +1538,11 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
                 k_detail = statistics.median(agree)
                 local = _Frame((ox, oy), k_detail)
                 unit_note = f"本大样实际毫米（由 {len(agree)} 处尺寸文字推得，约 1:{k_detail / paper_mm_per_unit:.0f}）"
+                detail_dimensions[alias] = tuple(
+                    PackDimension(c.value, "x", local.x(c.start), local.x(c.end)) if c.orientation == "horizontal"
+                    else PackDimension(c.value, "y", local.y(c.start), local.y(c.end))
+                    for c in (dim_of_text[t.handle] for t in cell_texts if t.handle in dim_of_text)
+                )
             else:
                 local = _Frame((ox, oy), paper_mm_per_unit)
                 unit_note = "纸面毫米（大样比例未能由尺寸文字证实）"
@@ -1561,7 +1577,8 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
                 spans = []
                 for b in bars:
                     pts = [local.pt(p) for p in b.entity.points]
-                    spans.append(f"{pts[0][0]},{pts[0][1]}→{pts[-1][0]},{pts[-1][1]}")
+                    if pts:
+                        spans.append(f"{pts[0][0]},{pts[0][1]}→{pts[-1][0]},{pts[-1][1]}")
                     ledger.put(b, SUMMARISED, "大样拉筋/钢筋线（未闭合）", "按大样写根数、范围和每根的两端点")
                 lines_here.append(f"    拉筋/钢筋线 {len(bars)} 根 [{', '.join(f'{k} {v}' for k, v in Counter(x.layer for x in bars).items())}] 范围 {rng[0]},{rng[1]}~{rng[2]},{rng[3]}："
                                   + " ".join(spans))
@@ -1570,7 +1587,7 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
                 pieces_l = []
                 other_desc = []
                 for o in outline:
-                    if o.entity is not None and o.kind == "segment":
+                    if o.entity is not None and o.kind == "segment" and o.entity.points:
                         a, b = local.pt(o.entity.points[0]), local.pt(o.entity.points[-1])
                         if abs(a[1] - b[1]) <= AXIS_PARALLEL_TOL_MM:
                             pieces_l.append(("H", round((a[1] + b[1]) / 2), a[0], b[0], o.group, o.handle))
@@ -1796,7 +1813,7 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
         sections_out.append((v.key, tuple(out)))
     tables_in_views = {ti for v in views for ti, g in enumerate(grids, start=1)
                        if _inside(v.box, fr.pt(((g.bbox[0] + g.bbox[2]) / 2, (g.bbox[1] + g.bbox[3]) / 2)))}
-    rest = [f"\n## 未归入任何视图的内容"]
+    rest = ["\n## 未归入任何视图的内容"]
     emit("_unassigned", rest)
     for ti, grid in enumerate(grids, start=1):
         if ti in tables_in_views:
@@ -1882,6 +1899,7 @@ def build_sheet_pack(port: Any, drawing_id: str, *, sheet: Sheet | None = None, 
         excluded=MappingProxyType(dict(Counter(item.reason for item in split.excluded if not item.entity.nested))),
         flags=tuple(dict.fromkeys(flags)),
         source_revision=sheet.source_revision,
+        detail_dimensions=MappingProxyType(detail_dimensions),
     )
 
 
@@ -1892,6 +1910,7 @@ __all__ = [
     "PACK_VERSION",
     "PackAlias",
     "PackCell",
+    "PackDimension",
     "PackView",
     "SPLIT_TOKENS",
     "SheetPack",

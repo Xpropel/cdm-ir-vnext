@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { categoryLabel, severityLabel, sheetHeading, type FindingMark } from "./findingMarks";
+import { basisSummary, categoryLabel, severityLabel, sheetHeading, type FindingMark } from "./findingMarks";
 import {
   focusFindingInPlan,
   loadFindingIndex,
@@ -10,6 +10,7 @@ import {
 } from "../state/store";
 
 function FindingRow({ mark, active, onOpen }: { mark: FindingMark; active: boolean; onOpen: () => void }) {
+  const basis = basisSummary(mark.assist_basis);
   return (
     <button
       type="button"
@@ -26,6 +27,7 @@ function FindingRow({ mark, active, onOpen }: { mark: FindingMark; active: boole
         <small>
           {categoryLabel(mark.category)}
           {mark.boxes.length ? "" : " · 图上无框"}
+          {basis ? ` · ${basis}` : ""}
         </small>
       </span>
     </button>

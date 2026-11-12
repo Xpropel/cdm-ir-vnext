@@ -9,6 +9,7 @@ row, the general-notes clause a value was taken from).
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -346,9 +347,10 @@ def grouped_pages(
     capability_id: str, scope: DrawingScope, pages: Sequence[Mapping[str, Any]], *, items_key: str = "items",
 ) -> dict[str, Any]:
     """One envelope for several drawings' pages: ``data.groups`` holds each page's data with its
-    drawing, status and summary in the order the drawings were named; ``data[items_key]`` all
-    items in that order. A warning every page gives is listed once as it is; one only some pages
-    give names their drawing numbers."""
+    drawing, status, summary and next hints in the order the drawings were named;
+    ``data[items_key]`` all items in that order. A warning every page gives is listed once as it
+    is; one only some pages give names their drawing numbers. The envelope's next hints are the
+    pages' own, those that do not turn a page first."""
 
     if all(page.get("status") == "error" for page in pages):
         return dict(pages[0])
@@ -356,11 +358,13 @@ def grouped_pages(
     items: list[Any] = []
     warned: dict[str, list[str]] = {}
     facts: list[str] = []
+    hinted: dict[str, dict[str, Any]] = {}
     total = returned = 0
     more = False
     for drawing, page in zip(scope.ids, pages):
         data = dict(page.get("data") or {}) if isinstance(page.get("data"), Mapping) else {}
         page_items = data.pop(items_key, None)
+        page_hints = [dict(hint) for hint in page.get("next_hints") or () if isinstance(hint, Mapping)]
         group: dict[str, Any] = {
             "drawing_id": drawing, "drawing_number": scope.number(drawing), "title": scope.title(drawing),
             "status": page.get("status"), "summary": page.get("summary"), **data,
@@ -370,6 +374,10 @@ def grouped_pages(
             group["returned"] = len(page_items)
         if isinstance(page.get("error"), Mapping):
             group["error"] = page["error"].get("message")
+        if page_hints:
+            group["next_hints"] = page_hints
+        for hint in page_hints:
+            hinted.setdefault(json.dumps(hint, ensure_ascii=False, sort_keys=True, default=str), hint)
         groups.append({key: value for key, value in group.items() if value not in (None, "")})
         for text in page.get("warnings") or ():
             if scope.label(drawing) not in warned.setdefault(text, []):
@@ -381,21 +389,33 @@ def grouped_pages(
         more = more or page.get("status") == "truncated"
     warnings = merged_warnings(warned, len(pages))
     summary = clip_summary(f"{len(groups)} 张图分组返回：" + "；".join(
-        f"{scope.label(drawing)} {page.get('summary') or ''}" for drawing, page in zip(scope.ids, pages)
+        _group_summary(scope, drawing, page.get("summary")) for drawing, page in zip(scope.ids, pages)
     ))
     data = {DRAWING_IDS_FIELD: list(scope.ids), "groups": groups, items_key: items}
     refs = empty_refs()
     refs["facts"] = list(dict.fromkeys(facts))
+    hints = sorted(hinted.values(), key=lambda hint: isinstance(hint.get("args"), Mapping) and "page" in hint["args"]) or None
     if not items and not returned:
-        return wrap_empty(capability_id, summary, data, total=total, refs=refs, warnings=warnings)
+        return wrap_empty(capability_id, summary, data, total=total, refs=refs, warnings=warnings, next_hints=hints)
     if more:
         return wrap_truncated(
             capability_id, summary, data, counts={"total": total, "returned": returned}, refs=refs, warnings=warnings,
+            next_hints=hints,
         )
     return wrap_ok(
         capability_id, summary, data, counts={"total": total, "returned": returned, "truncated": False},
-        refs=refs, warnings=warnings,
+        refs=refs, warnings=warnings, next_hints=hints,
     )
+
+
+def _group_summary(scope: DrawingScope, drawing: str, summary: Any) -> str:
+    """A page's summary after its drawing's label, unless the summary already opens with the drawing."""
+
+    text = str(summary or "").strip()
+    label = scope.label(drawing)
+    if any(token and text.upper().startswith(token.upper()) for token in (label, drawing)):
+        return text
+    return f"{label} {text}".strip()
 
 
 def shared_page(

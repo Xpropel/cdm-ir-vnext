@@ -455,10 +455,19 @@ def finding_http_row(
 
     ``drawing_numbers`` maps drawing_id → formal sheet number ("06/33"); evidence
     items carry ``drawing_number`` = None when the sheet number is unknown.
+    ``assist_basis`` (when stamped) is the model recognitions behind the cited
+    handles, verified or clue, for the finding card.
     """
 
     numbers = drawing_numbers or {}
     row = finding_display_item(record, drawing_id=drawing_id)
+    basis = [
+        {key: entry[key] for key in ("status", "label", "category", "mark", "drawing_id") if entry.get(key) is not None}
+        for entry in record.get("assist_basis") or ()
+        if isinstance(entry, Mapping) and (drawing_id is None or str(entry.get("drawing_id") or "") == drawing_id)
+    ]
+    if basis:
+        row["assist_basis"] = basis
     row["inbox_entry_id"] = record.get("inbox_entry_id")
     row["recorded_at"] = record.get("recorded_at")
     row["status"] = record.get("status")

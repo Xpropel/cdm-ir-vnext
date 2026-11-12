@@ -483,9 +483,19 @@ export type ReviewFindingEvidence = {
   boxes?: WorldBox[];
 };
 
+/** A model recognition behind a finding's cited handles: code-verified ("verified") or a clue ("unverified"). */
+export type ReviewFindingAssistBasis = {
+  status: "verified" | "unverified" | string;
+  label?: string | null;
+  category?: string | null;
+  mark?: string | null;
+  drawing_id?: string | null;
+};
+
 /**
  * A review finding as reveal_findings carries it. The findings route returns
- * the same fields plus inbox_entry_id, recorded_at, status and evidence.
+ * the same fields plus inbox_entry_id, recorded_at, status, evidence and,
+ * when stamped, assist_basis.
  */
 export type ReviewFindingItem = {
   finding_id: string;
@@ -503,6 +513,7 @@ export type ReviewFindingItem = {
   recorded_at?: string | null;
   status?: "open" | "withdrawn" | string;
   evidence?: ReviewFindingEvidence[];
+  assist_basis?: ReviewFindingAssistBasis[];
 };
 
 export type ReviewFindingsResult = {

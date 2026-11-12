@@ -1,4 +1,5 @@
 import {
+  basisMemberText,
   categoryLabel,
   componentText,
   severityLabel,
@@ -105,6 +106,24 @@ export function FindingPopover({
                 </li>
               );
             })}
+          </ul>
+        </section>
+      ) : null}
+      {mark.assist_basis.length ? (
+        <section>
+          <h4>模型识别</h4>
+          <ul className="cdm-finding-basis">
+            {mark.assist_basis.map((entry, index) => (
+              <li key={`${entry.drawing_id ?? ""}:${index}`}>
+                <span className="cdm-finding-basis-tag" data-verified={entry.verified}>
+                  {entry.label}
+                </span>
+                <span>{basisMemberText(entry)}</span>
+                {entry.drawing_id && entry.drawing_id !== mark.drawing_id ? (
+                  <small>{numberFor?.(entry.drawing_id) ?? entry.drawing_id}</small>
+                ) : null}
+              </li>
+            ))}
           </ul>
         </section>
       ) : null}

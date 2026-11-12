@@ -47,6 +47,26 @@ export type FindingEvidence = {
   components: ComponentCount[];
 };
 
+/**
+ * A model recognition the finding's cited handles belong to: `verified` when code
+ * checked it against the drawing, otherwise a clue to confirm by hand.
+ */
+export type FindingBasis = {
+  verified: boolean;
+  label: string;
+  category: string | null;
+  mark: string | null;
+  drawing_id: string | null;
+};
+
+export const BASIS_LABELS = { verified: "模型识别·已核对", clue: "模型识别·待核对" } as const;
+
+export const BASIS_MEMBER_LABELS: Readonly<Record<string, string>> = {
+  wall: "墙身",
+  wall_column: "墙柱",
+  wall_beam: "墙梁",
+};
+
 /** One finding as drawn on one drawing; `boxes` only ever holds that drawing's boxes. */
 export type FindingMark = {
   finding_id: string;
@@ -64,6 +84,7 @@ export type FindingMark = {
   recorded_at: string | null;
   boxes: WorldBox[];
   evidence: FindingEvidence[];
+  assist_basis: FindingBasis[];
   revealed: boolean;
 };
 
@@ -232,6 +253,42 @@ export function componentText(item: ComponentCount): string {
   return item.count > 1 ? `${item.label} ×${item.count}` : item.label;
 }
 
+/** The finding's `assist_basis` rows, verified ones first; anything not "verified" counts as a clue. */
+export function normalizeAssistBasis(raw: unknown): FindingBasis[] {
+  if (!Array.isArray(raw)) return [];
+  const basis: FindingBasis[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const row = record(item);
+    if (!row) continue;
+    const verified = text(row.status) === "verified";
+    const entry: FindingBasis = {
+      verified,
+      label: text(row.label) ?? (verified ? BASIS_LABELS.verified : BASIS_LABELS.clue),
+      category: text(row.category),
+      mark: text(row.mark),
+      drawing_id: text(row.drawing_id),
+    };
+    const key = JSON.stringify(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    basis.push(entry);
+  }
+  return [...basis.filter((entry) => entry.verified), ...basis.filter((entry) => !entry.verified)];
+}
+
+/** The list row's note: whether the model recognitions behind the finding are all verified. */
+export function basisSummary(basis: readonly FindingBasis[]): string | null {
+  if (!basis.length) return null;
+  return basis.every((entry) => entry.verified) ? BASIS_LABELS.verified : "含模型识别线索";
+}
+
+/** "墙身 Q-1"; the bare member kind for an unmarked one. */
+export function basisMemberText(entry: FindingBasis): string {
+  const kind = entry.category ? own(BASIS_MEMBER_LABELS, entry.category) ?? entry.category : "构件";
+  return entry.mark ? `${kind} ${entry.mark}` : kind;
+}
+
 /**
  * Normalizes one finding for one drawing. Boxes come from that drawing's
  * evidence; the top-level `boxes` is only trusted when the payload was already
@@ -269,6 +326,7 @@ export function findingMarkFrom(
     recorded_at: text(row.recorded_at),
     boxes: onDrawing.length ? onDrawing : options.boxesAreForDrawing ? normalizeBoxes(row.boxes) : [],
     evidence,
+    assist_basis: normalizeAssistBasis(row.assist_basis),
     revealed: Boolean(options.revealed),
   };
 }
@@ -415,6 +473,7 @@ function mergeOne(prior: FindingMark, next: FindingMark): FindingMark {
     recorded_at: next.recorded_at ?? prior.recorded_at,
     boxes: next.boxes.length ? next.boxes : prior.boxes,
     evidence: next.evidence.length ? next.evidence : prior.evidence,
+    assist_basis: next.assist_basis.length ? next.assist_basis : prior.assist_basis,
     revealed: prior.revealed || next.revealed,
   };
 }

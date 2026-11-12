@@ -17,7 +17,9 @@ says where the reading stands:
   ``not_run`` (no background here to ask).
 
 Verified items are drawing evidence through the CAD handles they cite (§4.2): ``verification``
-is ``verified``; clues are ``unverified`` and never instances.
+is ``verified``; clues are ``unverified`` and never instances. A wall clue a verified wall of
+another sheet checks (``wall_cross_check``) is ``cross_checked``: evidence through its own wall
+lines and the other sheet's mark and table row.
 """
 
 from __future__ import annotations
@@ -34,11 +36,16 @@ from cdm_ir.disciplines.structure.extractors.readers.sheet_members import (
     norm_mark,
 )
 
+from .wall_cross_check import clue_key, cross_checks
+
 POLL_MIN_S = 15  # assist_tools.POLL_MIN_S
 POLL_MAX_S = 300  # assist_tools.POLL_MAX_S
 DEMAND_WAIT_S = 0.5
+CROSS_CHECKED = "cross_checked"
 VERIFIED_LABEL = "模型识别·已核对"
+CROSS_CHECKED_LABEL = "模型识别·跨图已核对"
 UNVERIFIED_LABEL = "模型识别·待核对"
+LABELS = {VERIFIED: VERIFIED_LABEL, CROSS_CHECKED: CROSS_CHECKED_LABEL, UNVERIFIED: UNVERIFIED_LABEL}
 CLUES_LISTED = 12
 CATEGORY_LABELS = {"column": "柱", "wall_column": "墙柱", "wall": "墙身", "wall_beam": "墙梁", "table_row": "表格行"}
 
@@ -169,23 +176,31 @@ def read_recognition(overlay: Any, task_id: str, project_ref: str, drawing_id: s
     return found
 
 
+def task_rows(overlay: Any, task_id: str, project_ref: str) -> list[dict[str, Any]]:
+    """The stored rows of every drawing of ``task_id`` (stored proposals only); [] on any failure."""
+
+    if overlay is None or getattr(overlay, "enabled", True) is False:
+        return []
+    try:
+        return [dict(row) for row in overlay.read(task_id, {"project_ref": project_ref}) or () if isinstance(row, Mapping)]
+    except Exception:  # noqa: BLE001 - the caller goes on without the other drawings
+        return []
+
+
 def recognised_handles(overlay: Any, task_id: str, project_ref: str, drawing_id: str) -> dict[str, list[dict[str, Any]]]:
     """Handle → the stored recognition items of ``drawing_id`` that cite it, verified items and
     the clues of the run's account alike, each ``{"status", "assist_ref", "category", "mark",
-    "handles"}``. Reads stored proposals only, never asks for a reading; {} on any failure."""
+    "handles"}``; a clue another drawing's verified wall checks (``cross_checks``) counts as
+    verified, with that wall's mark and a ``cross_check`` naming it. Reads stored proposals
+    only, never asks for a reading; {} on any failure."""
 
-    if overlay is None or getattr(overlay, "enabled", True) is False:
-        return {}
-    try:
-        rows = [dict(row) for row in overlay.read(task_id, {"project_ref": project_ref, "drawing_id": drawing_id}) or ()
-                if isinstance(row, Mapping)]
-    except Exception:  # noqa: BLE001 - the caller goes on without the stamp
-        return {}
+    rows = task_rows(overlay, task_id, project_ref)
+    crossed = cross_checks(rows, drawing_id)
     found: dict[str, list[dict[str, Any]]] = {}
 
-    def add(row: Mapping[str, Any], status: str, assist_ref: Any) -> None:
+    def add(row: Mapping[str, Any], status: str, assist_ref: Any, **extra: Any) -> None:
         handles = sorted(handles_of(row.get("evidence_refs") or (), drawing_id))
-        entry = {"status": status, "assist_ref": assist_ref, "category": row.get("category"), "mark": row.get("mark"), "handles": handles}
+        entry = {"status": status, "assist_ref": assist_ref, "category": row.get("category"), "mark": row.get("mark"), "handles": handles, **extra}
         for handle in handles:
             found.setdefault(handle, []).append(entry)
 
@@ -194,8 +209,14 @@ def recognised_handles(overlay: Any, task_id: str, project_ref: str, drawing_id:
             continue
         if row.get("category") == ACCOUNT_CATEGORY:
             for hint in row.get("hints") or ():
-                if isinstance(hint, Mapping):
+                if not isinstance(hint, Mapping):
+                    continue
+                source = crossed.get(clue_key(hint))
+                if source is None:
                     add(hint, UNVERIFIED, row.get("assist_ref"))
+                else:
+                    add({**hint, "mark": source["mark"]}, VERIFIED, row.get("assist_ref"),
+                        cross_check={key: source[key] for key in ("drawing_id", "mark", "assist_ref")})
         elif row.get("category"):
             add(row, VERIFIED, row.get("assist_ref"))
     return found
@@ -224,7 +245,7 @@ def item_card(
     card.update({
         "provenance": "llm_assisted",
         "verification": verification,
-        "verification_label": VERIFIED_LABEL if verification == VERIFIED else UNVERIFIED_LABEL,
+        "verification_label": LABELS.get(verification, UNVERIFIED_LABEL),
         "evidence_refs": list(row.get("evidence_refs") or ()),
     })
     if row.get("assist_ref"):
@@ -242,7 +263,10 @@ def mark_of(row: Mapping[str, Any]) -> str:
 
 __all__ = [
     "CATEGORY_LABELS",
+    "CROSS_CHECKED",
+    "CROSS_CHECKED_LABEL",
     "DEMAND_WAIT_S",
+    "LABELS",
     "Recognition",
     "STATE_TEXT",
     "UNVERIFIED_LABEL",
@@ -255,4 +279,5 @@ __all__ = [
     "poll_after",
     "read_recognition",
     "recognised_handles",
+    "task_rows",
 ]

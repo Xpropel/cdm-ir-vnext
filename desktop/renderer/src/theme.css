@@ -1872,6 +1872,40 @@ html {
   color: var(--cdm-text-muted);
 }
 
+.cdm-finding-basis {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cdm-finding-basis li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.cdm-finding-basis-tag {
+  padding: 0 6px;
+  border: 1px solid var(--cdm-accent);
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--cdm-accent);
+}
+
+.cdm-finding-basis-tag[data-verified="false"] {
+  border-style: dashed;
+  border-color: var(--cdm-text-muted);
+  color: var(--cdm-text-muted);
+}
+
+.cdm-finding-basis small {
+  font-size: 11px;
+  color: var(--cdm-text-muted);
+}
+
 .cdm-finding-popover-foot {
   display: flex;
   justify-content: flex-end;

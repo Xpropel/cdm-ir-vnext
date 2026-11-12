@@ -18,6 +18,7 @@ from cdm_ir.capabilities.assist_support import AssistServices
 from cdm_ir.capabilities.envelope import host_rendered_bytes
 from cdm_ir.capabilities.member_recognition import Recognition, recognised_handles
 from cdm_ir.capabilities.review_findings_tools import _assist_basis
+from cdm_ir.capabilities.wall_cross_check import cross_checks
 from cdm_ir.capabilities.wall_tools import make_wall_extractor_executor, merge_walls, rule_bands, table_rows
 from cdm_ir.disciplines.structure.extractors.readers import clear_sheet_cache
 from cdm_ir.disciplines.structure.extractors.readers.sheet_members import (
@@ -31,7 +32,7 @@ from cdm_ir.disciplines.structure.extractors.readers.sheet_pack import build_she
 from cdm_ir.disciplines.structure.recognition import assist_tasks
 from cdm_ir.llm.assist import AssistRegistry, ItemState, ScriptedProvider
 from cdm_ir.llm.assist.runner import build_assist_prompt
-from cdm_ir.review.findings_store import normalize_finding_record
+from cdm_ir.review.findings_store import finding_http_row, normalize_finding_record
 from tests.test_assist_capability import FakeIndex
 from tests.test_sheet_members_assist import Port, Rows, alias_of, axes, cell_of
 
@@ -39,12 +40,45 @@ PROJECT = "project:shear-wall-test"
 WALL_SHEET = "SW001"
 
 
-def wall_sheet(title: str = "基础顶面~-0.050墙柱平面定位图", *, drawn_as: str | None = None) -> tuple[list[dict], dict]:
+def section_detail_table(rows: Rows, leg_mm: int) -> None:
+    """A wall-column table drawn as a detail: 截面 over 编号 YBZ-1, the section an L of two
+    ``leg_mm`` legs 300 thick at 1:40 with three exploded dimensions (two legs, one thickness)."""
+
+    x0, top = 620.0, 760.0
+    xs, ys = [x0, x0 + 20, x0 + 80], [top, top - 30, top - 40]
+    for y in ys:
+        rows.line(xs[0], y, xs[-1], y, "TAB")
+    for x in xs:
+        rows.line(x, ys[0], x, ys[-1], "TAB")
+    for value, cx, cy in (("截面", x0 + 10, top - 15), ("编号", x0 + 10, top - 35), ("YBZ-1", x0 + 50, top - 35)):
+        w = 2.5 * 0.8 * len(value)
+        rows.text(value, cx - w / 2, cy - 1.25, 2.5, "TAB-TEXT", bbox=(cx - w / 2, cy - 1.25, cx + w / 2, cy + 1.25))
+    leg, t, ox, oy = leg_mm / 40, 7.5, x0 + 38, top - 24
+    corners = [(ox, oy), (ox + leg, oy), (ox + leg, oy + t), (ox + t, oy + t), (ox + t, oy + leg), (ox, oy + leg)]
+    for (ax, ay), (bx, by) in zip(corners, corners[1:] + corners[:1]):
+        rows.line(ax, ay, bx, by, "WCOL")
+    for value, a, b, at in ((str(leg_mm), ox, ox + leg, oy - 3), ("300", ox, ox + t, oy + leg + 2)):
+        rows.line(a, at, b, at, "DIM")
+        rows.tick(a, at, "DIM")
+        rows.tick(b, at, "DIM")
+        w = 2.5 * 0.8 * len(value)
+        rows.text(value, (a + b) / 2 - w / 2, at + 0.5, 2.5, "DIM", bbox=((a + b) / 2 - w / 2, at + 0.5, (a + b) / 2 + w / 2, at + 3))
+    vx = ox - 3
+    rows.line(vx, oy, vx, oy + leg, "DIM")
+    rows.tick(vx, oy, "DIM")
+    rows.tick(vx, oy + leg, "DIM")
+    m = oy + leg / 2
+    rows.text(str(leg_mm), vx - 0.5, m, 2.5, "DIM", rotation=90.0, bbox=(vx - 3, m - 3, vx - 0.5, m + 3))
+
+
+def wall_sheet(title: str = "基础顶面~-0.050墙柱平面定位图", *, drawn_otherwise: bool = False,
+               detail_leg_mm: int | None = None) -> tuple[list[dict], dict]:
     """1:100 plan on axes 1-3 / A-B: wall Q-1 and an unmarked wall, wall column YBZ-1 (L-shaped,
     leader), wall beams LL1 and LL2 (both drawn 300 wide), a wall table, a wall-beam table
-    (LL2 written 250 wide) and a column table. ``drawn_as`` adds an unmarked wall drawn another
-    way: ``polylines`` (two two-point polylines on the wall layer) or ``rectangle`` (one thin
-    closed rectangle)."""
+    (LL2 written 250 wide) and a column table. ``drawn_otherwise`` adds two unmarked walls drawn
+    the other ways: two two-point polylines on the wall layer, one thin closed rectangle;
+    ``detail_leg_mm`` a wall-column table drawing YBZ-1's section as a detail
+    (``section_detail_table``)."""
 
     rows = Rows()
     rows.frame()
@@ -63,17 +97,44 @@ def wall_sheet(title: str = "基础顶面~-0.050墙柱平面定位图", *, drawn
     made["markLL1"] = rows.text("LL1", 268, 323, 3.5, "LL-TEXT")
     made["ll2"] = [rows.line(263, 343.5, 283, 343.5, "LL"), rows.line(263, 346.5, 283, 346.5, "LL")]
     made["markLL2"] = rows.text("LL2", 268, 348, 3.5, "LL-TEXT")
-    if drawn_as == "polylines":
+    if drawn_otherwise:
         made["wallP"] = [rows.polyline([(238.5, 303), (238.5, 327)], "WALL"), rows.polyline([(241.5, 303), (241.5, 327)], "WALL")]
-    elif drawn_as == "rectangle":
         made["wallR"] = rows.polyline([(203, 338.5), (230, 338.5), (230, 341.5), (203, 341.5)], "WALL", closed=True)
     rows.table(500, 560, (40, 40, 40), 10, [("名称", "墙厚", "拉筋"), ("Q-1", "300", "\x846@600")])
     rows.table(500, 470, (40, 40), 10, [("编号", "截面"), ("LL1", "300×600"), ("LL2", "250×600")])
     rows.table(500, 380, (40, 40), 10, [("柱号", "截面"), ("KZ-1", "600×600")])
+    if detail_leg_mm is not None:
+        section_detail_table(rows, detail_leg_mm)
     rows.text(title, 200, 240, 8)
     rows.polyline([(198, 236), (335, 236)], "图名底线")
     rows.text("1:100", 318, 240, 8)
     return rows.rows, made
+
+
+def unmarked_sheet(*, shift: tuple[float, float] = (40.0, 20.0), xs: tuple[float, ...] = (200.0, 260.0, 320.0)) -> tuple[list[dict], dict]:
+    """Another 1:100 plan on axes 1-3 / A-B (axis 1-2-3 at ``xs``), drawn ``shift`` paper mm
+    further on its sheet, with three unmarked 300 walls: ``onQ1`` along part of ``wall_sheet``'s
+    Q-1, ``off`` 500 mm off that line, ``onB`` where ``wall_sheet``'s unmarked wall runs."""
+
+    rows = Rows()
+    rows.frame()
+    dx, dy = shift
+    axes(rows, [x + dx for x in xs], [300.0 + dy, 360.0 + dy], ("123", "AB"), "6000")
+
+    def wall(x0: float, x1: float, y: float) -> list[str]:
+        return [rows.line(x0 + dx, y - 1.5 + dy, x1 + dx, y - 1.5 + dy, "WALL"), rows.line(x0 + dx, y + 1.5 + dy, x1 + dx, y + 1.5 + dy, "WALL")]
+
+    made = {"onQ1": wall(203, 230, 300), "off": wall(203, 257, 305), "onB": wall(203, 257, 360)}
+    rows.text("基础平面图", 200 + dx, 240, 8)
+    rows.polyline([(198 + dx, 236), (335 + dx, 236)], "图名底线")
+    rows.text("1:100", 318 + dx, 240, 8)
+    return rows.rows, made
+
+
+def unmarked_answer(pack, made) -> dict:
+    return {"drawing_id": pack.drawing_id, "table_rows": [], "notes": [], "members": [
+        member("墙身", None, None, faces=[alias_of(pack, handle) for handle in made[key]]) for key in ("onQ1", "off", "onB")
+    ]}
 
 
 def plain_sheet(title: str, labels: tuple[str, str]) -> list[dict]:
@@ -175,31 +236,47 @@ class ShearWallTaskTests(unittest.TestCase):
         self.assertTrue(all(ref.startswith(f"cad:{WALL_SHEET}:") for ref in unmarked_hint["evidence_refs"]))
 
     def test_walls_drawn_as_two_point_polylines_or_one_thin_rectangle(self) -> None:
-        def judged(drawn_as: str, key: str, faces: bool):
-            clear_sheet_cache()
-            rows, made = wall_sheet(drawn_as=drawn_as)
-            pack = build_sheet_pack(Port({WALL_SHEET: rows}), WALL_SHEET)
-            aliases = [alias_of(pack, handle) for handle in (made[key] if faces else [made[key]])]
-            answer = {"drawing_id": pack.drawing_id, "table_rows": [], "notes": [], "members": [
-                member("墙身", None, None, faces=aliases) if faces else member("墙身", None, None, body=aliases),
-                member("墙身", None, None, body=[alias_of(pack, made["ybz"])]),
-            ]}
-            results = {item.item_id: item for item in self.task.verify(answer, sheet_members_candidates(pack, self.task.categories))}
-            return pack, made, aliases, results["member:1"], results["member:2"]
-
-        pack, made, sides, lines, l_shape = judged("polylines", "wallP", True)
+        rows, made = wall_sheet(drawn_otherwise=True)
+        pack = build_sheet_pack(Port({WALL_SHEET: rows}), WALL_SHEET)
+        sides = [alias_of(pack, handle) for handle in made["wallP"]]
+        rectangle = alias_of(pack, made["wallR"])
         self.assertEqual([pack.aliases[alias].kind for alias in sides], ["polyline", "polyline"])
+        self.assertEqual(pack.aliases[rectangle].kind, "outline")
+        answer = {"drawing_id": pack.drawing_id, "table_rows": [], "notes": [], "members": [
+            member("墙身", None, None, faces=sides),
+            member("墙身", None, None, body=[rectangle]),
+            member("墙身", None, None, body=[alias_of(pack, made["ybz"])]),
+        ]}
+        results = {item.item_id: item for item in self.task.verify(answer, sheet_members_candidates(pack, self.task.categories))}
+        lines, outline, l_shape = (results[f"member:{n}"] for n in range(1, 4))
         self.assertEqual((lines.state, lines.drop_reason), (ItemState.ABSTAINED, "unlabelled_member"))
         self.assertEqual((lines.payload["orientation"], lines.payload["thickness_mm"], lines.payload["run_mm"][1] - lines.payload["run_mm"][0]),
                          ("V", 300, 2400))
-        self.assertEqual((l_shape.state, l_shape.drop_reason), (ItemState.DROPPED, "faces_invalid"))
-        handles = [handle for band in rule_bands(pack) for handle in band["handles"]]
-        self.assertTrue(set(made["wallP"]) <= set(handles))
-        pack, _made, (rectangle,), outline, _l_shape = judged("rectangle", "wallR", False)
-        self.assertEqual(pack.aliases[rectangle].kind, "outline")
         self.assertEqual((outline.state, outline.drop_reason), (ItemState.ABSTAINED, "unlabelled_member"))
         self.assertEqual((outline.payload["orientation"], outline.payload["thickness_mm"]), ("H", 300))
         self.assertEqual(outline.payload["run_mm"][1] - outline.payload["run_mm"][0], 2700)
+        self.assertEqual((l_shape.state, l_shape.drop_reason), (ItemState.DROPPED, "faces_invalid"))
+        handles = [handle for band in rule_bands(pack) for handle in band["handles"]]
+        self.assertTrue(set(made["wallP"]) <= set(handles))
+
+    def test_a_section_drawn_as_a_detail_checks_the_outline_size(self) -> None:
+        for leg, confirmed in ((600, True), (700, False)):
+            rows, made = wall_sheet(detail_leg_mm=leg)
+            pack = build_sheet_pack(Port({WALL_SHEET: rows}), WALL_SHEET)
+            (dimensions,) = pack.detail_dimensions.values()
+            self.assertEqual(sorted((d.value, d.axis, d.hi - d.lo) for d in dimensions), [(300.0, "x", 300), (leg, "x", leg), (leg, "y", leg)])
+            self.assertNotIn("detail_dimensions", pack.text)
+            results = self.task.verify(answer_for(pack, made), sheet_members_candidates(pack, self.task.categories))
+            ybz = next(item for item in results if item.payload.get("mark") == "YBZ-1")
+            self.assertEqual((ybz.state, "size_matches_detail" in ybz.checks), (ItemState.ACCEPTED, confirmed))
+
+    def test_lines_without_points_still_pack(self) -> None:
+        rows, _made = wall_sheet()
+        for handle, layer, box in (("FFF0", "TAB", (505, 545, 515, 545)), ("FFF1", "AXIS-DIM", (205, 395, 215, 395))):
+            rows.append({"handle": handle, "occurrence_id": f"occurrence:1F/{handle}", "dxf": "LINE", "graphic_kind": "segment",
+                         "layer_name": layer, "bbox": [float(v) for v in box], "nested": False, "geometry": {}})
+        pack = build_sheet_pack(Port({WALL_SHEET: rows}), WALL_SHEET)
+        self.assertIn("[TAB] LINE 外框", pack.text)
 
     def test_the_task_reads_wall_sheets_only(self) -> None:
         sheets = {
@@ -220,17 +297,23 @@ class ShearWallTaskTests(unittest.TestCase):
         self.assertEqual((entry.scope, entry.enabled_by_default), ("drawing", True))
 
 
-def stored_rows(pack, made) -> list[dict]:
-    """The overlay rows of a stored run of the task on ``wall_sheet`` (what ``AssistOverlay.read`` gives)."""
+def stored_run(pack, answer, assist_ref: str = "assist:test@1") -> list[dict]:
+    """The overlay rows of a stored run of the task answering ``answer`` (what ``AssistOverlay.read`` gives)."""
 
     task = shear_wall_task()
-    results = task.verify(answer_for(pack, made), sheet_members_candidates(pack, task.categories))
+    results = task.verify(answer, sheet_members_candidates(pack, task.categories))
     rows = []
     for item in results:
         if item.state == ItemState.ACCEPTED:
-            rows.append({**item.payload, "assist_ref": "assist:test@1", "task_id": SHEAR_WALL_TASK_ID, "drawing_id": pack.drawing_id,
+            rows.append({**item.payload, "assist_ref": assist_ref, "task_id": SHEAR_WALL_TASK_ID, "drawing_id": pack.drawing_id,
                          "provenance": "llm_assisted", "evidence_refs": list(item.evidence_refs)})
     return rows
+
+
+def stored_rows(pack, made) -> list[dict]:
+    """A stored run on ``wall_sheet``."""
+
+    return stored_run(pack, answer_for(pack, made))
 
 
 class FakeOverlay:
@@ -367,6 +450,70 @@ class WallToolTests(unittest.TestCase):
         self.assertEqual(clues, [])
 
 
+class CrossSheetTests(unittest.TestCase):
+    """Unmarked walls of one sheet checked against the verified walls of another (``wall_cross_check``)."""
+
+    def setUp(self) -> None:
+        clear_sheet_cache()
+        rows, made = wall_sheet()
+        sheets = {WALL_SHEET: rows}
+        self.made = {}
+        for drawing, xs in (("SW002", (200.0, 260.0, 320.0)), ("SW003", (200.0, 270.0, 340.0))):
+            sheets[drawing], self.made[drawing] = unmarked_sheet(xs=xs)
+        self.port = Port(sheets)
+        packs = {drawing: build_sheet_pack(self.port, drawing) for drawing in sheets}
+        self.rows = stored_run(packs[WALL_SHEET], answer_for(packs[WALL_SHEET], made))
+        for drawing in ("SW002", "SW003"):
+            self.rows += stored_run(packs[drawing], unmarked_answer(packs[drawing], self.made[drawing]), f"assist:{drawing}@1")
+        self.q1 = next(row for row in self.rows if row.get("mark") == "Q-1")
+
+    def tearDown(self) -> None:
+        clear_sheet_cache()
+
+    def handles(self, drawing: str, key: str) -> list[str]:
+        return [handle.upper() for handle in self.made[drawing][key]]
+
+    def test_a_wall_on_the_line_of_a_verified_wall_is_checked_by_it(self) -> None:
+        found = cross_checks(self.rows, "SW002")
+        (match,) = found.values()
+        self.assertEqual((match["drawing_id"], match["mark"], match["table_thickness_mm"]), (WALL_SHEET, "Q-1", 300))
+        q1_row = next(row for row in self.rows if row.get("category") == "table_row" and row.get("mark") == "Q-1")
+        self.assertEqual(match["evidence_refs"], [*self.q1["evidence_refs"], *q1_row["evidence_refs"]])
+        self.assertEqual(cross_checks(self.rows, "SW003"), {})
+        self.assertEqual(cross_checks(self.rows, WALL_SHEET), {})
+
+    def test_the_wall_tool_shows_it_with_both_sheets_handles(self) -> None:
+        execute = make_wall_extractor_executor(self.port, assist_overlay=FakeOverlay(self.rows))
+        envelope = execute({"drawing_id": "SW002"}, SimpleNamespace(scope={"project_ref": PROJECT}))
+        items = envelope["data"]["items"]
+        crossed = [item for item in items if item.get("verification") == "cross_checked"]
+        self.assertEqual(len(crossed), 1)
+        wall = crossed[0]
+        self.assertEqual((items[0], wall["mark"], wall["verification_label"]), (wall, "Q-1", "模型识别·跨图已核对"))
+        self.assertEqual(wall["cross_check"], {"drawing": "05/09", "drawing_id": WALL_SHEET, "mark": "Q-1", "assist_ref": "assist:test@1"})
+        self.assertEqual(wall["evidence_refs"][:2], [f"cad:SW002:{handle}" for handle in self.handles("SW002", "onQ1")])
+        self.assertLessEqual(set(self.q1["evidence_refs"]), set(wall["evidence_refs"]))
+        self.assertEqual({item.get("verification") for item in items if item is not wall and item.get("provenance") == "llm_assisted"}, {"unverified"})
+        self.assertEqual((envelope["data"]["counts"]["cross_checked_wall"], envelope["data"]["counts"]["unverified_wall"]), (1, 2))
+        self.assertIn("跨图已核对 墙身 1", envelope["summary"])
+        self.assertTrue(any(text.startswith("cross_checked_walls：本页有 1 条") for text in envelope["warnings"]))
+        only = execute({"drawing_id": "SW002", "mark": "Q-1"}, SimpleNamespace(scope={"project_ref": PROJECT}))
+        self.assertEqual([item["verification"] for item in only["data"]["items"]], ["cross_checked"])
+
+    def test_the_stamp_counts_it_as_verified(self) -> None:
+        overlay = FakeOverlay(self.rows)
+        found = recognised_handles(overlay, SHEAR_WALL_TASK_ID, PROJECT, "SW002")
+        on_q1, off = self.handles("SW002", "onQ1")[0], self.handles("SW002", "off")[0]
+        self.assertEqual([(entry["status"], entry["mark"], entry["cross_check"]["drawing_id"]) for entry in found[on_q1]],
+                         [("verified", "Q-1", WALL_SHEET)])
+        self.assertEqual([entry["status"] for entry in found[off]], ["unverified"])
+        finding = {"title": "墙厚不一致", "category": "drawing_conflict", "reason": "墙厚与方案不一致",
+                   "evidence": [{"drawing_id": "SW002", "handles": [on_q1]}]}
+        basis, note = _assist_basis(finding, overlay, PROJECT, {})
+        self.assertEqual([(entry["status"], entry["label"], entry["mark"]) for entry in basis], [("verified", "模型识别·已核对", "Q-1")])
+        self.assertIsNone(note)
+
+
 class BackgroundReadingTests(unittest.TestCase):
     """The wall tool asks the background for a sheet it has no reading of; the reading runs once."""
 
@@ -480,6 +627,22 @@ class AssistBasisTests(unittest.TestCase):
         record = {"finding_id": "rf-1", "severity": "high", "category": "drawing_conflict", "title": "t", "evidence": []}
         self.assertEqual(normalize_finding_record({**record, "assist_basis": stamp})["assist_basis"], stamp)
         self.assertNotIn("assist_basis", normalize_finding_record(record))
+
+    def test_the_findings_route_carries_the_stamp_for_the_card(self) -> None:
+        stamp = [
+            {"kind": "drawing_recognition", "status": "verified", "label": "模型识别·已核对", "task_id": SHEAR_WALL_TASK_ID,
+             "drawing_id": WALL_SHEET, "assist_ref": "assist:test@1", "category": "wall", "mark": "Q-1", "handles": ["A1"]},
+            {"kind": "drawing_recognition", "status": "unverified", "label": "模型识别·待核对", "drawing_id": "SW002",
+             "category": "wall", "mark": None, "handles": ["B1"]},
+        ]
+        record = {"finding_id": "rf-1", "severity": "high", "category": "drawing_conflict", "title": "t", "evidence": [],
+                  "assist_basis": stamp}
+        self.assertEqual(finding_http_row(record)["assist_basis"], [
+            {"status": "verified", "label": "模型识别·已核对", "category": "wall", "mark": "Q-1", "drawing_id": WALL_SHEET},
+            {"status": "unverified", "label": "模型识别·待核对", "category": "wall", "drawing_id": "SW002"},
+        ])
+        self.assertEqual([entry["drawing_id"] for entry in finding_http_row(record, drawing_id="SW002")["assist_basis"]], ["SW002"])
+        self.assertNotIn("assist_basis", finding_http_row({**record, "assist_basis": []}))
 
 
 if __name__ == "__main__":
