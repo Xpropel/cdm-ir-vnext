@@ -84,6 +84,7 @@ from .envelope import (
 )
 from .models import SCOPE_FIELDS, CapabilitySpec
 from .paging import ENVELOPE_ITEM_LIMIT, INLINE_BUDGET, limit_warnings, page_policy
+from .same_mark_definitions import SOURCE_IN_PLACE, SOURCE_TABLE, column_definitions, slab_definitions
 
 # --------------------------------------------------------------------------- constants
 
@@ -122,6 +123,7 @@ OVERLAPPING_REFS_LISTED = 3
 GAPS_LISTED = 20
 GAP_CANDIDATES_LISTED = 2
 CROSS_TEXT_MAX = 80
+DEFINITION_SEGMENTS_LISTED = 12
 # GroundFact requires a source revision; member facts carry this constant so that only a
 # change of their own value gives a new revision (the sheet revision is on coverage facts).
 MEMBER_SOURCE_REVISION = "sheet-revision-on-coverage-fact"
@@ -245,6 +247,7 @@ _SUBJECT_NOUNS = {
 _NEED_TARGETS = {"column_schedule": "柱表中对应的行"}
 # The ``text`` of a value names its attribute shorter; the full label is on its property.
 _CROSS_SHORT_LABELS = {"material.concrete.grade": "混凝土", "cushion.concrete.grade": "垫层混凝土"}
+_DEFINITION_SOURCE_TEXT = {"table": "柱表", "in_place": "原位标注"}
 _ROLE_TEXT = {"source": "取值来源", "conflicting": "不同说法", "overridden_default": "被覆盖的默认值", "related": "相关说法"}
 _APPLICABILITY_TEXT = {"applies": "适用", "restricted_elsewhere": "限定用于别处", "unknown": "适用范围未核实"}
 _CROSS_FLAG_TEXT = {
@@ -360,6 +363,7 @@ COLUMN_SLAB_DATA_PROPERTIES: dict[str, Any] = {
     "elevation_undetermined": {"type": "object"},
     "gaps": _OBJECT_LIST,
     "cross_sheet_values": _OBJECT_LIST,
+    "same_mark_definitions": _OBJECT_LIST,
     "write": {"type": "object"},
 }
 COLUMN_SLAB_OUTPUT_SCHEMA = envelope_output_schema(COLUMN_SLAB_DATA_PROPERTIES)
@@ -1760,6 +1764,7 @@ class _ColumnBuild:
     run_keys: dict[str, str] = field(default_factory=dict)
     view_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
     cross: _CrossSheet = field(default_factory=_CrossSheet)
+    same_mark: dict[str, dict[str, Any]] = field(default_factory=dict)
     by_key: dict[str, _Fact] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -1975,6 +1980,9 @@ def _build_columns(port: Any, project_ref: str) -> _ColumnBuild:
     types = _column_types(table_rows, in_place, crossed.bindings, row_keys, instance_facts, instances)
     conflicts = _alias_conflicts(crossed, table_rows, row_keys, survey)
     order = {drawing: index for index, drawing in enumerate(survey.ids)}
+    same_mark = column_definitions(
+        _definition_rows(table_rows, in_place, crossed.bindings, row_keys, instance_facts, instances), order,
+    )
     cross = _cross_sheet(
         port, survey, project_ref,
         lambda: column_gaps(
@@ -2006,6 +2014,7 @@ def _build_columns(port: Any, project_ref: str) -> _ColumnBuild:
         run_keys=run_keys,
         view_types=_view_types(survey),
         cross=cross,
+        same_mark=same_mark,
     )
 
 
@@ -2111,6 +2120,54 @@ def _column_types(
         ),
     )
     return ordered
+
+
+def _definition_rows(
+    table_rows: Sequence[Any],
+    in_place: Mapping[str, Sequence[Any]],
+    bindings: Sequence[Any],
+    row_keys: Mapping[int, str],
+    instance_facts: Sequence[_Fact],
+    instances: Sequence[Any],
+) -> list[dict[str, Any]]:
+    """Schedule and in-place rows as ``same_mark_definitions.column_definitions`` reads them; a
+    row's ``plans`` are the drawings of the instances bound to it that agree with it."""
+
+    key_of_instance = {id(item): fact.key for item, fact in zip(instances, instance_facts)}
+    bound: dict[int, list[str]] = {}
+    plans: dict[int, list[str]] = {}
+    for binding in bindings:
+        instance_key = key_of_instance.get(id(binding.instance))
+        for link in binding.rows:
+            if instance_key:
+                bound.setdefault(id(link.row), []).append(instance_key)
+            if binding.section_agreement == "agree":
+                plans.setdefault(id(link.row), []).append(binding.instance.drawing_id)
+    found = []
+    for row in [*table_rows, *(row for rows in in_place.values() for row in rows)]:
+        level = level_range_dict(row.elevation) or {}
+        lower, upper = level.get("lower") or {}, level.get("upper") or {}
+        table = row.style == "section_detail"
+        found.append({
+            "mark_key": row.mark_key,
+            "mark": row.mark,
+            "source": SOURCE_TABLE if table else SOURCE_IN_PLACE,
+            "drawing_id": row.drawing_id,
+            "segment": _segment_key(level),
+            "lower_m": lower.get("value_m"),
+            "upper_m": upper.get("value_m"),
+            "lower_text": lower.get("raw") or lower.get("name"),
+            "upper_text": upper.get("raw") or upper.get("name"),
+            "section_mm": list(row.section_mm) if row.section_mm else None,
+            "diameter_mm": row.section.diameter_mm if row.section.state == "found" else None,
+            "elevation": level.get("raw"),
+            "section": "x".join(_num(item) for item in row.section_mm) if row.section_mm else row.section.raw,
+            "longitudinal": _bar_text(row.longitudinal.as_dict()),
+            "stirrup": row.stirrup.raw,
+            "ref_keys": [row_keys[id(row)]] if table and id(row) in row_keys else bound.get(id(row), []),
+            "plans": plans.get(id(row), []) if table else [],
+        })
+    return found
 
 
 def _segment_order(level: Mapping[str, Any] | None) -> float:
@@ -2623,6 +2680,7 @@ class _SlabBuild:
     warnings: dict[str, tuple[str, ...]] = field(default_factory=dict)
     view_types: dict[str, tuple[str, ...]] = field(default_factory=dict)
     cross: _CrossSheet = field(default_factory=_CrossSheet)
+    same_mark: dict[str, dict[str, Any]] = field(default_factory=dict)
     by_key: dict[str, _Fact] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -2697,9 +2755,21 @@ def _build_slabs(port: Any, project_ref: str) -> _SlabBuild:
     instance_facts: list[_Fact] = []
     by_mark: dict[str, _Fact] = {}
     occurring: dict[str, list[str]] = {}
+    own_readings: list[dict[str, Any]] = []
     for drawing in slab_ids:
         for slab in readings[drawing].marked:
             value = _slab_instance_value(slab, survey)
+            own_readings.append({
+                "mark_key": slab.mark_key,
+                "mark": slab.mark,
+                "drawing_id": slab.drawing_id,
+                "values": {
+                    name: value[name]["value"] if value[name]["status"] not in ("conflict", "missing") else None
+                    for name, _ in _MARKED_QUANTITIES
+                },
+                "linked": [item["drawing_id"] for item in value["occurrences"]],
+                "mark_handle": slab.mark_handle,
+            })
             existing = by_mark.get(slab.mark_key)
             if existing is not None:
                 also = existing.value.setdefault("also_marked_on", [])
@@ -2756,6 +2826,8 @@ def _build_slabs(port: Any, project_ref: str) -> _SlabBuild:
         return [*panels, *([field_key] if field_key else [])]
 
     cross = _cross_sheet(port, survey, project_ref, lambda: slab_gaps(readings[drawing] for drawing in slab_ids), slab_members)
+    for item in own_readings:
+        item["ref_key"] = by_mark[item["mark_key"]].key if item["mark_key"] in by_mark else None
     return _SlabBuild(
         project_ref=project_ref,
         facts=[*field_facts, *panel_facts, *instance_facts, *coverage.values(), *cross.facts],
@@ -2773,6 +2845,7 @@ def _build_slabs(port: Any, project_ref: str) -> _SlabBuild:
         warnings={drawing: tuple(dict.fromkeys(texts)) for drawing, texts in warnings.items()},
         view_types=_view_types(survey),
         cross=cross,
+        same_mark=slab_definitions(own_readings, order),
     )
 
 
@@ -3341,6 +3414,7 @@ class _Args:
     limit: int = PAGE_LIMIT_DEFAULT
     requested_limit: int | None = None
     limit_cap: int = PAGE_LIMIT_MAX
+    definitions_brief: bool = False
 
     def query(self) -> dict[str, Any]:
         """This query's arguments, for a next-page hint."""
@@ -4595,6 +4669,87 @@ def _column_conflict_card(run: _Run, conflict: Mapping[str, Any]) -> dict[str, A
     }
 
 
+def _drawing_text(run: _Run, drawing: str) -> str:
+    title = run.build.drawings.get(drawing, {}).get("title")
+    return f"{run.number(drawing)}《{title}》" if title else str(run.number(drawing))
+
+
+def _same_mark_warning(run: _Run, noun: str, texts: Sequence[str], found: int, tail: str = "") -> None:
+    more = f"（另有 {found - len(texts)} 个编号同样如此）" if found > len(texts) else ""
+    run.warn(
+        f"same_mark_separate_definitions：同一{noun}在不同图上有两套及以上定义——{'。'.join(texts)}{more}。"
+        f"请按图名分别说明各套，不要合并，也不要只取一套；这不等于图纸冲突{tail}。按来源的对照见 data.same_mark_definitions。"
+    )
+
+
+def _same_mark_brief(run: _Run, noun: str, found: Sequence[Mapping[str, Any]]) -> None:
+    """The warning alone, naming each mark's drawings, for a page with no room for the comparison."""
+
+    listed = "、".join(
+        f"{item['mark']}（{'、'.join(dict.fromkeys(_numbers(run, [group['drawing_id'] for group in item['groups']])))}）"
+        for item in found[:LISTED_PER_WARNING]
+    )
+    more = f"（另有 {len(found) - LISTED_PER_WARNING} 个编号同样如此）" if len(found) > LISTED_PER_WARNING else ""
+    run.warn(
+        f"same_mark_separate_definitions：同一{noun}在不同图上有两套及以上定义——{listed}{more}。"
+        "这一页放不下按来源的对照，请用 mark 逐个查询；请按图名分别说明各套，不要合并，也不要只取一套；这不等于图纸冲突。"
+    )
+
+
+def _definition_segment(segment: Mapping[str, Any]) -> str:
+    """``基础顶面 - (-0.050)：700x700，纵筋 16%%13925（16 根 d25），箍筋 φ10@100``."""
+
+    parts = [str(segment["section"] or "截面未读出")]
+    parts += [f"{label} {segment[name]}" for name, label in (("longitudinal", "纵筋"), ("stirrup", "箍筋")) if segment[name]]
+    return f"{segment['elevation'] or '（无标高）'}：{'，'.join(parts)}"
+
+
+def _column_definitions(run: _Run, keys: Iterable[str]) -> list[dict[str, Any]]:
+    """``data.same_mark_definitions`` for the page's marks whose sources disagree, with its warning."""
+
+    found = [run.build.same_mark[key] for key in dict.fromkeys(keys) if key in run.build.same_mark]
+    if found and run.args.definitions_brief:
+        _same_mark_brief(run, "编号", found)
+        return []
+    detailed = run.args.mark_key is not None
+    entries, texts = [], []
+    for item in found[:LISTED_PER_WARNING]:
+        groups, parts = [], []
+        for group in item["groups"]:
+            plans = _numbers(run, group["plans"])
+            segments = group["segments"]
+            sections = list(dict.fromkeys(segment["section"] for segment in segments if segment["section"]))
+            groups.append(_slim({
+                "source": group["source"],
+                "drawing": run.number(group["drawing_id"]),
+                "title": run.build.drawings.get(group["drawing_id"], {}).get("title"),
+                "plans": plans,
+                "elevation_range": group["elevation_range"],
+                "sections": sections,
+                "segments": [_definition_segment(segment) for segment in segments[:DEFINITION_SEGMENTS_LISTED]] if detailed else None,
+                "segments_total": len(segments) if detailed and len(segments) > DEFINITION_SEGMENTS_LISTED else None,
+                "fact_ref": next((ref for ref in (run.ref(key) for key in group["ref_keys"]) if ref), None),
+            }))
+            agree = f"，{'、'.join(plans)} 平面上的 {item['mark']} 与它一致" if plans else ""
+            parts.append(
+                f"{_drawing_text(run, group['drawing_id'])}{_DEFINITION_SOURCE_TEXT[group['source']]}"
+                f" 截面 {'、'.join(sections) or '未读出'}{agree}"
+            )
+        differs = item["differs"]
+        entries.append({
+            "mark": item["mark"],
+            "groups": groups,
+            "differs_at": "；".join(
+                f"{run.number(drawing)} {elevation or '（无标高）'} 为 {section}"
+                for drawing, elevation, section in zip(differs["drawings"], differs["elevations"], differs["sections"])
+            ),
+        })
+        texts.append(f"{item['mark']} 有 {len(groups)} 套：{'；'.join(parts)}")
+    if entries:
+        _same_mark_warning(run, "编号", texts, len(found))
+    return entries
+
+
 # --------------------------------------------------------------------------- column responses
 
 
@@ -5073,6 +5228,13 @@ def _respond_columns(run: _Run, overlay: AssistOverlayReader | None) -> dict[str
     cross = _cross_page(run, keys, data, cards, shown_from)
     if cross:
         extra += f"{cross}；"
+    marks = [
+        item["mark_key"] if kind == "types" else item.value["mark"]["mark_key"] if kind == "instances" else item.value["mark_key"]
+        for item, _ in chunk
+    ]
+    definitions = _column_definitions(run, [*marks, *([args.mark_key] if args.mark_key else [])])
+    if definitions:
+        data["same_mark_definitions"] = definitions
     summary = (
         f"{noun} {total} {unit}（{scope}），本页第 {shown_from}–{shown_from + len(cards) - 1} 条；{extra}"
         f"Ground 新写 {run.written.written}、复用 {run.written.reused}。"
@@ -5432,6 +5594,39 @@ def _slab_conflict_card(run: _Run, conflict: Mapping[str, Any]) -> dict[str, Any
     })
 
 
+def _slab_definitions(run: _Run, keys: Iterable[str]) -> list[dict[str, Any]]:
+    """``data.same_mark_definitions`` for the page's marked slabs read with different values on
+    unlinked drawings, with its warning (the card keeps its own drawing's values)."""
+
+    found = [run.build.same_mark[key] for key in dict.fromkeys(keys) if key in run.build.same_mark]
+    if found and run.args.definitions_brief:
+        _same_mark_brief(run, "板号", found)
+        return []
+    entries, texts, shown_on = [], [], []
+    for item in found[:LISTED_PER_WARNING]:
+        groups, parts = [], []
+        for group in item["groups"]:
+            values = {name: group["values"][name] for name, _ in _MARKED_QUANTITIES if name in group["values"]}
+            groups.append(_slim({
+                "drawing": run.number(group["drawing_id"]),
+                "title": run.build.drawings.get(group["drawing_id"], {}).get("title"),
+                **values,
+                "mark_handle": group["mark_handle"],
+                "fact_ref": run.ref(group["ref_key"]),
+            }))
+            stated = "、".join(f"{_QUANTITY_LABELS[name]} {_num(value)}" for name, value in values.items())
+            parts.append(f"{_drawing_text(run, group['drawing_id'])} {stated or '未读出取值'}")
+        fact = run.build.by_key.get(item["groups"][0]["ref_key"])
+        if fact is not None:
+            shown_on.append(f"{item['mark']} 的卡片按 {run.number(fact.drawing_id)}")
+        entries.append({"mark": item["mark"], "groups": groups})
+        texts.append(f"{item['mark']} 有 {len(groups)} 套：{'；'.join(parts)}")
+    if entries:
+        tail = f"；{'、'.join(shown_on)} 那一套给值，其余图只记在 also_marked_on" if shown_on else ""
+        _same_mark_warning(run, "板号", texts, len(found), tail)
+    return entries
+
+
 # --------------------------------------------------------------------------- slab responses
 
 
@@ -5733,6 +5928,10 @@ def _respond_slabs(run: _Run, overlay: AssistOverlayReader | None) -> dict[str, 
     cross = _cross_page(run, [fact.key for fact, _ in chunk], data, cards, shown_from)
     if cross:
         extra += f"{cross}；"
+    if kind == "instances":
+        definitions = _slab_definitions(run, [*(fact.value["mark_key"] for fact, _ in chunk), *([args.mark_key] if args.mark_key else [])])
+        if definitions:
+            data["same_mark_definitions"] = definitions
     summary = (
         f"{noun} {total} {unit}（{scope}），本页第 {shown_from}–{shown_from + len(cards) - 1} 条；{extra}"
         f"Ground 新写 {run.written.written}、复用 {run.written.reused}。"
@@ -5893,6 +6092,11 @@ def _render(
     envelope = respond(args)
     if host_rendered_bytes(envelope) <= INLINE_BUDGET or int(envelope["counts"].get("returned") or 0) <= 1:
         return envelope
+    if "same_mark_definitions" in envelope["data"]:
+        args = _replace_args(args, definitions_brief=True)
+        envelope = respond(args)
+        if host_rendered_bytes(envelope) <= INLINE_BUDGET:
+            return envelope
     return _fit(envelope, args, respond)
 
 
