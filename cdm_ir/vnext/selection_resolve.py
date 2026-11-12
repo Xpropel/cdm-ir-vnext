@@ -2877,6 +2877,11 @@ def _compiler_not_committed_note(
         else:
             continue
         if _is_not_committed(compiler_type, mapped):
+            if compiler_type.startswith("Beam") or mapped == "beam":
+                return (
+                    f"点中的是编译期梁带（{compiler_type or mapped}），未入账，不能当梁的事实；"
+                    "梁号、截面、标高、位置用 extract.beam_extractor（drawing_ids 传这张图）。"
+                )
             return (
                 f"{compiler_type or mapped or 'object'} recognized in compiler "
                 "outputs but not committed this wave"

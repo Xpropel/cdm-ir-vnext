@@ -75,7 +75,7 @@ PROJECT = "project:wpf-test"
 # Scripted extractors read no drawing; the schema still asks for one.
 NAMED = {"drawing_ids": ["01/01"]}
 TOOLS = (COLUMN_EXTRACTOR_ID, SLAB_EXTRACTOR_ID)
-STILL_STUBS = ("extract.beam_extractor", "extract.structure_schedule_row_extractor")
+STILL_STUBS = ("extract.structure_schedule_row_extractor",)
 SCHEDULE_TABLE_ID = "extract.column_schedule_table"
 
 

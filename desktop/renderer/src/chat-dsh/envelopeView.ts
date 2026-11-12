@@ -1563,6 +1563,7 @@ const EXTRACT_NAMES: Readonly<Record<string, string>> = {
   "extract.dimension_extractor": "尺寸标注",
   "extract.door_extractor": "门",
   "extract.door_window_schedule_extractor": "门窗表",
+  "extract.foundation_extractor": "基础、楼梯与后浇带",
   "extract.index_bubble": "索引符号",
   "extract.index_crossref": "索引对照",
   "extract.legend": "图例",

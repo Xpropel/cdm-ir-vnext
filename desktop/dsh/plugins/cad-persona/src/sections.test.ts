@@ -154,7 +154,7 @@ describe('cad persona sections', () => {
     const hard = planRoute.text.slice(planRoute.text.indexOf('【方案问句硬规则】'), planRoute.text.indexOf('问答：'))
     const allowAt = hard.indexOf('plan_* 后可用 extract_column_extractor/extract_slab_extractor')
     assert.ok(allowAt > hard.indexOf('只许 plan_*/review_*'), 'the two extractors are allowed after the plan_* whitelist')
-    assert.match(hard, /取柱\/板\/墙图纸事实与 fact_ref（其提示要求时可调 assist_resolve）、extract_project_skeleton 取标高体系，仅作核对和证据/)
+    assert.match(hard, /extract_foundation_extractor 取构件图纸事实（其提示要求时可调 assist_resolve）、extract_project_skeleton 取标高体系，仅作核对和证据/)
     assert.ok(hard.indexOf('禁止其余 extract_*、ground_*、view_object_*') > allowAt, 'every other extractor stays banned')
     assert.doesNotMatch(planRoute.text, /BPB\d/, 'no project-specific slab marks in the persona')
   })
@@ -178,10 +178,24 @@ describe('cad persona sections', () => {
     const whitelist = hard.slice(hard.indexOf('只许'), hard.indexOf('；plan_* 后可用'))
     assert.match(whitelist, /ui_catalog_documents\/ui_catalog_sheets\//, 'review tools take drawing_ids from the sheet catalog')
     assert.doesNotMatch(whitelist, /extract_structure_wall_band_extractor/, 'not on the unconditional whitelist')
-    const wallAt = hard.indexOf('extract_slab_extractor/extract_structure_wall_band_extractor 取柱/板/墙图纸事实')
+    const wallAt = hard.indexOf('extract_slab_extractor/extract_structure_wall_band_extractor/')
     assert.ok(wallAt > hard.indexOf('；plan_* 后可用'), 'the wall tool is allowed only after plan_*')
     assert.ok(wallAt < hard.indexOf('仅作核对和证据'), 'only as checks and evidence')
     assert.ok(wallAt < hard.indexOf('禁止其余 extract_*'), 'named before every other extractor is banned')
+  })
+
+  it('lets plan turns take beam and foundation facts after plan_*, only as checks and evidence', () => {
+    const planRoute = CAD_PERSONA_SECTIONS.find((row) => row.name === 'cdm:plan-route')
+    assert.ok(planRoute, 'cdm:plan-route section missing')
+    const hard = planRoute.text.slice(planRoute.text.indexOf('【方案问句硬规则】'), planRoute.text.indexOf('问答：'))
+    const whitelist = hard.slice(hard.indexOf('只许'), hard.indexOf('；plan_* 后可用'))
+    for (const tool of ['extract_beam_extractor', 'extract_foundation_extractor']) {
+      assert.doesNotMatch(whitelist, new RegExp(tool), `${tool} is not on the unconditional whitelist`)
+      const at = hard.indexOf(`/${tool}`)
+      assert.ok(at > hard.indexOf('；plan_* 后可用'), `${tool} is allowed only after plan_*`)
+      assert.ok(at < hard.indexOf('仅作核对和证据'), 'only as checks and evidence')
+      assert.ok(at < hard.indexOf('禁止其余 extract_*'), 'named before every other extractor is banned')
+    }
   })
 
   it('lets plan turns call assist_resolve only when an extractor hint asks for it', () => {

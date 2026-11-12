@@ -238,7 +238,8 @@ D2 做完后，如果还有表头认不出，把它作为 U2 的一个闭集任�
 | `extract.slab_extractor` | **启用**，确定性，只读叠加 | U3。自己不调模型，只读已存的 A2 提案。 |
 | `extract.structure_wall_band_extractor` | **启用**：确定性墙厚带 + 只读叠加剪力墙识图 | 唯一接“按张读图”的工具。规则只认得成对的直墙线（墙线或墙层上的两点多段线，无编号），07/33 的 45 个墙柱、25 段墙、19 行墙表规则读出 0。识图任务 `structure.shear_wall_members`（每张图一次，sheet-pack/2 全量数据包，深度思考）在后台跑：开辅助的项目入库后按通用选图规则预热（标题含“墙”的平面或表，或含墙平面全部带号轴线、且标高在墙的范围内的平面），工具点到没读过的图时提交后台、本次返回规则结果和 `poll_after_s`。模型只给别名，尺寸、位置、核对全由代码做：编号文字、引线、轮廓或两条墙边线（整段画成闭合细长矩形的取其长边）、墙厚对墙身表、墙柱截面对墙柱表（表写了 b×h 时）、墙梁宽对墙梁表；核对通过的是“模型识别·已核对”，可凭所引句柄当图纸证据，其余是“待核对”线索；墙柱表画成截面大样（没有 b×h 文字）时，用大样里的尺寸标注（比例经两处以上标注互证）核对平面轮廓尺寸（`size_matches_detail`，只加核对、不剔除）。无编号的墙线由 `wall_cross_check` 跨图核对：取另一张图上已核对的墙（编号、墙厚、按带号轴线表达的中线与起止），按两图共有的带号轴线（至少两根，各轴线移位一致，在 5 mm 内）对位，走向、中线（10 mm）、墙厚（2 mm）都对上、且落在其起止范围内、只对上一个编号时标“模型识别·跨图已核对”（`cross_checked`），证据同时引本图墙线和来源图的编号/墙线/表行句柄；对不上的仍是线索，两图轴网不一致不对位，不读图层名。墙身与规则墙厚带合并为一致 / 仅模型 / 仅规则。 |
 | `extract.table_extractor`（桩） | 不启用为工具 | 问题在编译层，由 D2 修。 |
-| `extract.beam_extractor`（桩） | 不建 | 梁已由编译层产出。 |
+| `extract.beam_extractor` | **启用**，确定性，只读，不调模型 | H1。改用运行时梁读取器（`cdm_ir.scene3d.sources.beams`），按跨每条一项：梁号与第几跨、b×h 及出处、两端轴网位置、梁顶/梁底标高及出处、支座、句柄、3D `component_id`；`drawing_ids` 必填、分页。编译期的梁带（BeamInstance）不再给模型。 |
+| `extract.foundation_extractor` | **新建**，确定性，只读，不调模型 | H1。用运行时基础/楼梯/后浇带读取器：筏板（`read_marked_slabs`，含另一张图同轴位轮廓）、独立基础、集水坑、基础梁跨、柱下基础顶面（柱底为基础顶面的柱平面，柱逐根对基础顶面）、楼梯梯段与平台、后浇带；`kind` / `mark` 筛选、分页，句柄与 3D `component_id` 同上。楼梯、后浇带按提示词预算并入本工具。 |
 | `extract.level_elevation` `extract.storey_height` `extract.vertical_system`（桩） | 不建，看 E1 | — |
 | `extract.structure_schedule_row_extractor`（桩） | 不建 | 没有测到需求。 |
 | 其余 14 个桩：`annotation_extractor` `area_note_extractor` `axis_extractor` `block_census_extractor` `dimension_extractor` `door_extractor` `index_bubble` `index_crossref` `legend` `line_bucket_extractor` `opening_sill_height` `opening_symbol_extractor` `wall_leaf_extractor` `window_extractor`，以及管理用的 `parser_pack_ground` | 不建 | 不为对称而建。多数属建筑专业或已有等价能力。 |

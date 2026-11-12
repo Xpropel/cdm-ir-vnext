@@ -341,10 +341,6 @@ _STUB_RECOVERY: dict[str, str] = {
         "竖向体系用 extract.storey_elevation_system；认页用 extract.sheet_census。"
         "冲突只转述 discrepancy。不要重试本 stub。"
     ),
-    "extract.beam_extractor": (
-        "extract.beam_extractor 本波未启用，梁抽取尚未点亮。"
-        "梁网位置用 extract.axis_grid；所在区用 extract.region_extractor。"
-    ),
     "extract.structure_schedule_row_extractor": (
         "extract.structure_schedule_row_extractor 本波未启用。"
         "柱表身份行用 extract.column_schedule_table 或 extract.column_extractor"

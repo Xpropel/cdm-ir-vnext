@@ -6,6 +6,7 @@
 - stated_different：方案点到本构件或同类构件而取值不同；先用 plan.read 读原文、确认同一对象再记冲突。
 - needs_review：图纸本身有两种说法、方案对本构件有不同写法，或只有泛称、混写（某标高以下的取值只用于另一部位之类）的取值与图纸不同；按 note 读原文判断，不直接记冲突。
 derived 列出的推算值（如由板底标高加板厚推出的板面标高）不单独记缺项。只读，可同轮并行。
+本工具只核板和柱：独立基础、集水坑、基础梁、柱下基础顶面、楼梯、后浇带用 extract.foundation_extractor，梁截面与梁顶标高用 extract.beam_extractor 取图纸值，再与 plan.read 原文自行比对。
 
 # do_not
 不要编造 fact_ref，不要用 plan.cross_check 代替逐项核对；对象或标高段对不上的方案说法本工具已不计入，不要拿别的构件、别的标高段的取值硬比。转写内容写进 reason 并标“图片转写·待核对”和图片位置，plan_anchor.quote 仍抄方案正文（可用 plan_mentions 里点到该构件的原句）。复述时用中文说清参数与取值，不照抄 verdict、tie 等字段名或英文。

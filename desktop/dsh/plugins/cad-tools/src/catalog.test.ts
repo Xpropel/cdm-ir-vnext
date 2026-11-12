@@ -146,7 +146,7 @@ describe('selectLlmTools', () => {
         concurrency_safe: true,
       },
       {
-        capability_id: 'extract.beam_extractor',
+        capability_id: 'extract.structure_schedule_row_extractor',
         purpose: 'stub',
         enabled: false,
         disposition: 'llm',
@@ -160,14 +160,14 @@ describe('selectLlmTools', () => {
     ]
     const live = selectLlmTools(rows, { forceConstitution: false })
     assert.deepEqual(live.selected.map((row) => row.capability_id), [
-      'extract.beam_extractor',
+      'extract.structure_schedule_row_extractor',
       'ui.catalog.sheets',
     ])
-    assert.equal(live.selected.find((row) => row.capability_id === 'extract.beam_extractor')?.enabled, false)
+    assert.equal(live.selected.find((row) => row.capability_id === 'extract.structure_schedule_row_extractor')?.enabled, false)
 
     const forced = selectLlmTools(rows, { forceConstitution: true })
     assert.deepEqual(forced.selected.map((row) => row.capability_id), [
-      'extract.beam_extractor',
+      'extract.structure_schedule_row_extractor',
       'ui.catalog.sheets',
     ])
   })

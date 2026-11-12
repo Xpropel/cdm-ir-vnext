@@ -62,6 +62,8 @@ from cdm_ir.capabilities.review_tools import (
     review_executors,
 )
 from cdm_ir.capabilities.skeleton_tools import executors as skeleton_executors, project_skeleton_spec
+from cdm_ir.capabilities.beam_tools import beam_extractor_spec, executors as beam_executors
+from cdm_ir.capabilities.foundation_tools import executors as foundation_executors, foundation_extractor_spec
 from cdm_ir.capabilities.models import CapabilitySpec, ResultSizePolicy
 from cdm_ir.capabilities.registry import CapabilityRegistry
 from cdm_ir.capabilities.stubs import not_enabled_executor
@@ -487,6 +489,7 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "extract.vertical_system",
     "extract.slab_extractor",
     "extract.beam_extractor",
+    "extract.foundation_extractor",
     "extract.structure_wall_band_extractor",
     "extract.structure_schedule_row_extractor",
     "extract.wall_leaf_extractor",
@@ -565,7 +568,6 @@ _EXTRACT_STUBS: tuple[tuple[str, str, str], ...] = (
     ("extract.storey_height", "common", "extract storey heights"),
     ("extract.level_elevation", "common", "extract level elevations"),
     ("extract.vertical_system", "common", "extract vertical systems"),
-    ("extract.beam_extractor", "structure", "extract beams"),
     ("extract.structure_schedule_row_extractor", "structure", "extract structure schedule rows"),
     ("extract.wall_leaf_extractor", "architecture", "extract wall leaves"),
     ("extract.door_extractor", "architecture", "extract doors"),
@@ -653,6 +655,8 @@ def build_full_catalog(
         **assist_executors(assist),
         **plan_image_executors(assist, plan_inbox=plan_inbox),
         **skeleton_executors(compiler_outputs_dir=compiler_outputs_dir),
+        **beam_executors(compiler_outputs_dir=compiler_outputs_dir),
+        **foundation_executors(compiler_outputs_dir=compiler_outputs_dir),
         **dict(executors or {}),
     }
     for capability_id in PER_DRAWING_EXTRACTORS:
@@ -711,6 +715,8 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((wall_extractor_spec(), "llm", True))
     rows.append((slab_extractor_spec(), "llm", True))
     rows.append((project_skeleton_spec(), "llm", True))
+    rows.append((beam_extractor_spec(), "llm", True))
+    rows.append((foundation_extractor_spec(), "llm", True))
     for capability_id, discipline, purpose in _EXTRACT_STUBS:
         rows.append((
             _extract_spec(capability_id, discipline, purpose, extract_policy),

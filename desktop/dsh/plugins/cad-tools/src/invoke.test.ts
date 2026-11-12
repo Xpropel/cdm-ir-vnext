@@ -17,9 +17,9 @@ function catalogResponse(ids: string[]): Response {
 describe('cad-tools envelope contract', () => {
   it('does not throw on capability is_error; wraps an envelope', () => {
     const envelope = wrapTransportError(
-      'extract.beam_extractor',
+      'extract.structure_schedule_row_extractor',
       'not_enabled',
-      'capability is not enabled: extract.beam_extractor',
+      'capability is not enabled: extract.structure_schedule_row_extractor',
     )
     assert.equal(envelope.ok, false)
     assert.equal(envelope.status, 'error')
@@ -43,7 +43,7 @@ describe('cad-tools envelope contract', () => {
     assert.ok(shown.startsWith('ui_show_sheet 失败'))
     assert.ok(shown.includes('"capability_id": "ui_show_sheet"'))
     assert.equal(shown.includes('ui.show_sheet'), false)
-    const stub = renderEnvelope(wrapTransportError('extract.beam_extractor', 'not_enabled', 'stub'), rewrite)
+    const stub = renderEnvelope(wrapTransportError('extract.structure_schedule_row_extractor', 'not_enabled', 'stub'), rewrite)
     assert.ok(stub.includes('extract_sheet_census'))
     assert.equal(stub.includes('extract.sheet_census'), false)
     assert.equal(renderEnvelope({ tool: 'ui.show_sheet' }, rewrite), '{\n  "tool": "ui_show_sheet"\n}')

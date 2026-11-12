@@ -28,6 +28,7 @@ export const CONSTITUTION_CAPABILITY_IDS: readonly string[] = [
   'extract.vertical_system',
   'extract.slab_extractor',
   'extract.beam_extractor',
+  'extract.foundation_extractor',
   'extract.structure_wall_band_extractor',
   'extract.structure_schedule_row_extractor',
   'extract.wall_leaf_extractor',

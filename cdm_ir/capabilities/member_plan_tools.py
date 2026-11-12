@@ -45,6 +45,7 @@ from cdm_ir.capabilities.envelope import (
     wrap_ok,
     wrap_truncated,
 )
+from cdm_ir.capabilities.foundation_tools import CAPABILITY_ID as FOUNDATION_EXTRACTOR_ID
 from cdm_ir.capabilities.models import SCOPE_FIELDS, CapabilitySpec
 from cdm_ir.capabilities.paging import INLINE_BUDGET, page_policy
 from cdm_ir.capabilities.plan_tools import (
@@ -1504,7 +1505,8 @@ def make_member_against_plan_executor(
             )
         plan = _plan_text(parsed, image_reads)
         return _respond(
-            entry_id, members, plan, missing, notes, _drawing_numbers(catalog, members, candidates), hints=more_hints,
+            entry_id, members, plan, missing, notes, _drawing_numbers(catalog, members, candidates),
+            hints=[*more_hints, *_foundation_hint(members)],
         )
 
     execute_member_against_plan.capability_id = MEMBER_AGAINST_PLAN_ID  # type: ignore[attr-defined]
@@ -1539,6 +1541,20 @@ def _complete(member: _Member, candidates: Sequence[Mapping[str, Any]]) -> None:
         grade = _column_grade(member, candidates)
         if grade is not None:
             member.parameters.append(grade)
+
+
+def _foundation_hint(members: Sequence[_Member]) -> list[dict[str, Any]]:
+    """Where to read what this tool does not check on a foundation slab: the pits, foundation beams and
+    footings drawn with it and the foundation top under each column."""
+
+    drawings = list(dict.fromkeys(drawing for member in members if member.foundation for drawing in member.drawings))
+    if not drawings:
+        return []
+    return [{
+        "tool": FOUNDATION_EXTRACTOR_ID,
+        "why": "筏板上的集水坑、基础梁、独立基础和柱下基础顶面本工具不核；要对方案时用它取图纸值（尺寸、深度、截面、标高）",
+        "args": {DRAWING_IDS_FIELD: drawings[:DRAWING_IDS_MAX]},
+    }]
 
 
 def _location_parameter(member: _Member) -> _Parameter:
