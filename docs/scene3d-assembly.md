@@ -96,5 +96,6 @@ issues         解算或交接中发现的问题（缺标高、配准失败、�
 ### 6.4 场景包与服务
 
 - 每张已定位、竖向可画的实例卡一个场景对象，`scene_object_id = solid_id = building_object_id = component_id`；几何单位米。`solid_type`：柱、墙柱 `column`，墙 `wall_leaf`，板 `slab`，筏板 `raft`（查看器“其它”层），梁 `beam`。`display` 带 family、编号、截面、材料、params、符号式与解算后的竖向、来源图号与句柄、核对状态、relations、issues、`review_findings`（待接）。
-- 分片：`project`、`discipline:structure`、`storey:*` 及组合；整楼与结构范围首屏画整楼分片（manifest `shard_index.first_paint`）。包内另有 `scene3d_cards.json`（全部卡片、交接记录、未入场景原因、竖向体系）。
+- 分片：`project`、`discipline:structure`、`storey:*` 及组合；整楼与结构范围首屏画整楼分片（manifest `shard_index.first_paint`）。包内另有 `scene3d_cards.json`（全部卡片、交接记录、未入场景原因、竖向体系）和 `input_stamp.json`（输入哈希）。
+- 整楼与结构范围的分片把没画进场景的卡按类别、原因汇成查看器的“未展示记录”（`omissions`，`reason` 为 `<family>:plan_unplaced` 或 `<family>:vertical_unresolved`，`detail` 写件数、图号、原因和编号），分片 `complete=false`；楼层分片不带这些记录。
 - `view.render.scene` 先问 `service.RuntimeSceneService`：输入哈希（本包代码、来源模块、提取器与骨架的图纸令牌、已存墙识别行）命中且清单有该范围 → `completed`（`cache_reuse`）；否则后台组装，等待 15 秒内完成 → `completed`，否则 `queued`（同一范围再取即得）。无编译图纸、组装为空或 `CDM_IR_SCENE3D=0` 时回到原编译期路径。不写编译期正式产物。
