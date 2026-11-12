@@ -1,0 +1,337 @@
+"""Stair cards (``family = "stair"``): one card per flight per stair (``part = "flight"``) and one per
+landing (``part = "landing"``), all ``part_of`` the stair ``stair-assembly:<drawing_id>:<number>``.
+
+``cards(ctx) -> list[dict]``, ``type_cards(ctx) -> list[dict]`` (one per flight mark and section view),
+``read(ctx) -> StairCards``. ``ctx`` as for ``foundations.read`` (``sheet_port`` required;
+``skeleton``, ``frame_id``, ``drawing_ids`` optional — the latter limits the section sheets read).
+
+* Sections: views whose title names stairs (``楼梯1、3结构布置图``), read by
+  ``readers.stair_section`` (scale proven by level marks and by the section's labelled axes; flights
+  checked against the written ``r×n=H`` and ``t×m=L``). The axes give the position along the flights.
+* Plan region: every registered plan's stairwell (``楼梯N`` in a crossed box), mapped to the frame;
+  the most frequent box per stair. Landings span it across; a flight's side within it and its
+  width are not in the structural drawings: ``side`` and ``width_mm`` stay unresolved
+  (``flight_side_unresolved``, ``flight_width_not_written``) and the flight's outline is the full
+  region across, flagged.
+* Vertical: levels from the section's level scale (``elevation:<value>``); a landing's bottom is its
+  top less the drawn slab thickness when drawn.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from cdm_ir.disciplines.structure.extractors.readers import SheetNotFound, load_sheet, split_sheet
+from cdm_ir.disciplines.structure.extractors.readers.stair_section import (
+    STAIR_SECTION_VERSION,
+    Flight,
+    Landing,
+    StairSection,
+    read_stair_regions,
+    read_stair_section,
+    stairs_in_title,
+    view_title,
+)
+from cdm_ir.scene3d.sources import foundations
+from cdm_ir.scene3d.sources.foundations import MAIN_FRAME
+
+SOURCE_VERSION = "scene3d.stairs/1"
+FAMILY = "stair"
+VERIFICATION = "rule"
+SECTION_STATUSES = frozenset({"proven"})
+
+
+@dataclass(frozen=True)
+class StairCards:
+    instances: tuple[dict[str, Any], ...]
+    types: tuple[dict[str, Any], ...]
+    sections: tuple[dict[str, Any], ...]
+    regions: Mapping[str, Mapping[str, Any]]
+
+
+def cards(ctx: Any) -> list[dict[str, Any]]:
+    return list(read(ctx).instances)
+
+
+def type_cards(ctx: Any) -> list[dict[str, Any]]:
+    return list(read(ctx).types)
+
+
+def read(ctx: Any) -> StairCards:
+    port = foundations._get(ctx, "sheet_port")
+    if port is None:
+        raise ValueError("ctx.sheet_port is required")
+    skeleton = foundations._skeleton(ctx, port)
+    frame_id = foundations._get(ctx, "frame_id") or MAIN_FRAME
+    wanted = {str(item) for item in (foundations._get(ctx, "drawing_ids") or ())}
+    frame = skeleton.frame(frame_id)
+    axes = {"x": {axis.label: axis.coord_mm for axis in frame.axes_x if axis.label},
+            "y": {axis.label: axis.coord_mm for axis in frame.axes_y if axis.label}}
+    regions = stair_regions(port, skeleton, frame_id)
+    instances: list[dict[str, Any]] = []
+    types: dict[str, dict[str, Any]] = {}
+    sections: list[dict[str, Any]] = []
+    for drawing_id in foundations._drawing_ids(port):
+        try:
+            sheet = load_sheet(port, drawing_id)
+        except SheetNotFound:
+            continue
+        if wanted and sheet.drawing_id not in wanted and sheet.formal_number not in wanted:
+            continue
+        for view in split_sheet(sheet).views:
+            if not stairs_in_title(view_title(view)):
+                continue
+            along, section = "x", read_stair_section(view, frame_axes=axes["x"])
+            if len(section.axes) < 2:
+                along, section = "y", read_stair_section(view, frame_axes=axes["y"])
+            row = {"drawing_id": sheet.drawing_id, "formal_number": sheet.formal_number, "view_key": view.key,
+                   "status": section.status, "mm_per_unit": section.mm_per_unit, "scale_basis": list(section.scale_basis),
+                   "stairs": list(section.stairs), "along": along, "flights": len(section.flights), "landings": len(section.landings),
+                   "flights_verified": sum("risers_written" in flight.verified for flight in section.flights), "issues": list(section.issues)}
+            sections.append(row)
+            if section.status not in SECTION_STATUSES:
+                continue
+            for number in section.stairs:
+                built = _stair_cards(section, sheet.formal_number, number, along, regions.get(number), frame_id)
+                instances.extend(built)
+            for card in _types(section, sheet.formal_number):
+                types[card["type_id"]] = card
+    return StairCards(tuple(instances), tuple(types.values()), tuple(sections), regions)
+
+
+def stair_regions(port: Any, skeleton: Any, frame_id: str) -> dict[str, dict[str, Any]]:
+    """Per stair number: the most frequent stairwell box over the registered plans, in the frame."""
+
+    seen: dict[str, list[tuple[tuple[float, float, float, float], str, str, tuple[str, ...]]]] = {}
+    for registration in skeleton.registrations:
+        if not registration.registered:
+            continue
+        place, _ = foundations.placement(skeleton, registration, frame_id)
+        if place is None:
+            continue
+        try:
+            sheet = load_sheet(port, registration.drawing_id)
+        except SheetNotFound:
+            continue
+        view = next((item for item in split_sheet(sheet).views if item.key == registration.view_key), None)
+        if view is None:
+            continue
+        for region in read_stair_regions(view):
+            a, b = place.point(region.box[0], region.box[1]), place.point(region.box[2], region.box[3])
+            if a is None or b is None or a[2] != b[2]:
+                continue
+            box = (round(min(a[0], b[0]), -1), round(min(a[1], b[1]), -1), round(max(a[0], b[0]), -1), round(max(a[1], b[1]), -1))
+            seen.setdefault(region.number, []).append((box, sheet.formal_number, region.label_handle, region.diagonal_handles))
+    found = {}
+    for number, boxes in seen.items():
+        counts = Counter(item[0] for item in boxes)
+        box, count = counts.most_common(1)[0]
+        found[number] = {"box_mm": list(box), "plans": len(boxes), "agreeing": count,
+                         "sources": [{"formal_number": item[1], "label": item[2], "diagonals": list(item[3]), "box_mm": list(item[0])}
+                                     for item in boxes]}
+    return found
+
+
+def _stair_cards(
+    section: StairSection, formal_number: str, number: str, along: str, region: Mapping[str, Any] | None, frame_id: str,
+) -> list[dict[str, Any]]:
+    assembly = f"stair-assembly:{section.drawing_id}:{number}"
+    built = []
+    for flight in section.flights:
+        built.append(_flight_card(section, formal_number, number, along, region, frame_id, flight, assembly))
+    for landing in _merged_landings(section.landings):
+        built.append(_landing_card(section, formal_number, number, along, region, frame_id, landing, assembly))
+    return built
+
+
+def _rect(along: str, low: float, high: float, across: Sequence[float]) -> list[list[float]]:
+    if along == "x":
+        return [[low, across[0]], [high, across[0]], [high, across[1]], [low, across[1]]]
+    return [[across[0], low], [across[0], high], [across[1], high], [across[1], low]]
+
+
+def _across(along: str, region: Mapping[str, Any]) -> list[float]:
+    box = region["box_mm"]
+    return [box[1], box[3]] if along == "x" else [box[0], box[2]]
+
+
+def _point(along: str, value: float, across: float) -> list[float]:
+    return [round(value, 1), round(across, 1)] if along == "x" else [round(across, 1), round(value, 1)]
+
+
+def _flight_card(
+    section: StairSection, formal_number: str, number: str, along: str, region: Mapping[str, Any] | None, frame_id: str,
+    flight: Flight, assembly: str,
+) -> dict[str, Any]:
+    issues = list(flight.issues) + ["flight_width_not_written"]
+    block: dict[str, Any] = {"kind": "flight", "along": along, "ascending": flight.ascending.replace("x", along),
+                             "run_mm": flight.run_mm, "width_mm": None, "width_status": "not_written", "side": "unresolved",
+                             "drawing_units": {"x_range": list(flight.x_range), "y_range": list(flight.y_range)}}
+    if flight.frame_range_mm is None:
+        block.update({"status": "unlocated", "reason": "section_axes_not_in_frame"})
+    elif region is None:
+        block.update({"status": "partial", "reason": "stair_region_not_found", "frame_id": frame_id,
+                      "along_range_mm": list(flight.frame_range_mm)})
+        issues.append("stair_region_not_found")
+    else:
+        across = _across(along, region)
+        middle = (across[0] + across[1]) / 2.0
+        low, high = sorted(flight.frame_range_mm)
+        block.update({"status": "located", "frame_id": frame_id, "along_range_mm": list(flight.frame_range_mm),
+                      "across_range_mm": across, "start_mm": _point(along, flight.frame_range_mm[0], middle),
+                      "end_mm": _point(along, flight.frame_range_mm[1], middle), "outline_mm": _rect(along, low, high, across),
+                      "outline_basis": "flight_run_x_full_stair_region_across"})
+        issues.append("flight_side_unresolved")
+        outside = low < region["box_mm"][0 if along == "x" else 1] - foundations.EDGE_TOL_MM or \
+            high > region["box_mm"][2 if along == "x" else 3] + foundations.EDGE_TOL_MM
+        if outside:
+            issues.append("flight_outside_stair_region")
+    return {
+        "component_id": "stair:" + _sha(f"{section.drawing_id}|{section.view_key}|{number}|flight|{flight.index}"),
+        "family": FAMILY,
+        "part": "flight",
+        "stair": f"楼梯{number}",
+        "mark": flight.mark,
+        "type_id": _type_id(section, flight.mark or "unmarked"),
+        "plan": block,
+        "vertical": {
+            "status": "resolved" if flight.bottom_m is not None and flight.top_m is not None else "unresolved",
+            "bottom": {"symbolic": _elevation(flight.bottom_m), "value_m": flight.bottom_m, "basis": "section_level_scale"},
+            "top": {"symbolic": _elevation(flight.top_m), "value_m": flight.top_m, "basis": "section_level_scale"},
+        },
+        "section_mm": {"treads": flight.treads, "tread": flight.tread_mm, "risers": flight.risers, "riser": flight.riser_mm,
+                       "run": flight.run_mm, "rise": flight.rise_mm, "width": None},
+        "relations": {"supported_by": [], "frames_into": [], "hosted_by": [], "part_of": [assembly]},
+        "source": {
+            "drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
+            "mark_handle": flight.mark_handle, "annotation_text": _written(flight.written_risers),
+            "anchor_basis": "section_axes",
+            "handles": {"steps": list(flight.handles), "risers_text": _handle(flight.written_risers),
+                        "treads_text": _handle(flight.written_treads), "mark": flight.mark_handle,
+                        "region": [item["label"] for item in (region or {}).get("sources", [])][:1]},
+            "verified": list(flight.verified), "facts": [], "tool": STAIR_SECTION_VERSION, "card_version": SOURCE_VERSION,
+            "verification": VERIFICATION,
+        },
+        "issues": sorted(set(issues)),
+    }
+
+
+def _merged_landings(landings: Sequence[Landing]) -> list[Landing]:
+    """Lines of one landing drawn twice (front and back flights) become one landing per level and side."""
+
+    merged: list[Landing] = []
+    for landing in sorted(landings, key=lambda item: (item.level_m or 0.0, item.x_range[0])):
+        for index, kept in enumerate(merged):
+            same_level = kept.level_m is not None and landing.level_m is not None and abs(kept.level_m - landing.level_m) <= 0.02
+            if same_level and min(kept.x_range[1], landing.x_range[1]) - max(kept.x_range[0], landing.x_range[0]) > 0.0:
+                frames = [item for item in (kept.frame_range_mm, landing.frame_range_mm) if item]
+                merged[index] = Landing(
+                    kept.index, (min(kept.x_range[0], landing.x_range[0]), max(kept.x_range[1], landing.x_range[1])), kept.y,
+                    kept.level_m, kept.thickness_mm if kept.thickness_mm is not None else landing.thickness_mm,
+                    (min(min(item) for item in frames), max(max(item) for item in frames)) if frames else None,
+                    tuple(sorted(set(kept.flights + landing.flights))), tuple(dict.fromkeys(kept.handles + landing.handles)),
+                    () if (kept.thickness_mm is not None or landing.thickness_mm is not None) else kept.issues,
+                )
+                break
+        else:
+            merged.append(landing)
+    return [Landing(index + 1, *[getattr(item, name) for name in Landing.__slots__[1:]]) for index, item in enumerate(merged)]
+
+
+def _landing_card(
+    section: StairSection, formal_number: str, number: str, along: str, region: Mapping[str, Any] | None, frame_id: str,
+    landing: Landing, assembly: str,
+) -> dict[str, Any]:
+    issues = list(landing.issues)
+    block: dict[str, Any] = {"kind": "landing", "along": along, "drawing_units": {"x_range": list(landing.x_range), "y": landing.y}}
+    if landing.frame_range_mm is None:
+        block.update({"status": "unlocated", "reason": "section_axes_not_in_frame"})
+    elif region is None:
+        block.update({"status": "partial", "reason": "stair_region_not_found", "along_range_mm": list(landing.frame_range_mm)})
+        issues.append("stair_region_not_found")
+    else:
+        across = _across(along, region)
+        low, high = sorted(landing.frame_range_mm)
+        box = region["box_mm"]
+        low = max(low, box[0] if along == "x" else box[1])
+        high = min(high, box[2] if along == "x" else box[3])
+        block.update({"status": "located", "frame_id": frame_id, "along_range_mm": [low, high], "across_range_mm": across,
+                      "outline_mm": _rect(along, low, high, across), "outline_basis": "landing_x_clipped_to_stair_region"})
+    thickness = landing.thickness_mm
+    top = landing.level_m
+    vertical = {"status": "resolved" if top is not None and thickness is not None else "partial" if top is not None else "unresolved",
+                "top": {"symbolic": _elevation(top), "value_m": top, "basis": "section_level_scale"},
+                "bottom": {"symbolic": "top-t", "offset_mm": -thickness if thickness else None,
+                           "value_m": round(top - thickness / 1000.0, 4) if top is not None and thickness else None,
+                           "basis": "drawn_slab_thickness" if thickness else None},
+                "thickness_mm": thickness}
+    return {
+        "component_id": "stair:" + _sha(f"{section.drawing_id}|{section.view_key}|{number}|landing|{landing.level_m}|{landing.x_range[0]:.2f}"),
+        "family": FAMILY,
+        "part": "landing",
+        "stair": f"楼梯{number}",
+        "mark": None,
+        "type_id": f"stair-landing-type:{section.drawing_id}:{_sha(section.view_key)[:6]}:{thickness or 'unknown'}",
+        "plan": block,
+        "vertical": vertical,
+        "section_mm": {"thickness": thickness},
+        "relations": {"supported_by": [], "frames_into": [], "hosted_by": [], "part_of": [assembly]},
+        "source": {
+            "drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
+            "mark_handle": None, "annotation_text": None, "anchor_basis": "section_axes",
+            "handles": {"lines": list(landing.handles), "flights": list(landing.flights)},
+            "facts": [], "tool": STAIR_SECTION_VERSION, "card_version": SOURCE_VERSION, "verification": VERIFICATION,
+        },
+        "issues": sorted(set(issues)),
+    }
+
+
+def _types(section: StairSection, formal_number: str) -> list[dict[str, Any]]:
+    by_mark: dict[str, list[Flight]] = {}
+    for flight in section.flights:
+        by_mark.setdefault(flight.mark or "unmarked", []).append(flight)
+    found = []
+    for mark, flights in sorted(by_mark.items()):
+        shapes = sorted({(flight.treads, flight.tread_mm, flight.risers, flight.riser_mm) for flight in flights})
+        found.append({
+            "type_id": _type_id(section, mark),
+            "family": FAMILY,
+            "part": "flight",
+            "mark": mark,
+            "section": {"shapes": [{"treads": item[0], "tread_mm": item[1], "risers": item[2], "riser_mm": item[3]} for item in shapes],
+                        "width_mm": None},
+            "material": {"status": "unresolved", "reason": "grade_not_stated_for_stairs"},
+            "issues": ["shape_varies_by_flight"] if len(shapes) > 1 else [],
+            "instances_per_stair": len(flights),
+            "source": {"drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,
+                       "handles": sorted({flight.mark_handle for flight in flights if flight.mark_handle}),
+                       "tool": STAIR_SECTION_VERSION, "card_version": SOURCE_VERSION, "verification": VERIFICATION},
+        })
+    return found
+
+
+def _type_id(section: StairSection, mark: str) -> str:
+    return f"stair-flight-type:{section.drawing_id}:{_sha(section.view_key)[:6]}:{mark}"
+
+
+def _elevation(value: float | None) -> str | None:
+    return None if value is None else f"elevation:{value:+.3f}"
+
+
+def _handle(written: str | None) -> str | None:
+    return written.rsplit("@", 1)[-1] if written else None
+
+
+def _written(written: str | None) -> str | None:
+    return written.rsplit("@", 1)[0] if written else None
+
+
+def _sha(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+__all__ = ["FAMILY", "SOURCE_VERSION", "StairCards", "cards", "read", "stair_regions", "type_cards"]
