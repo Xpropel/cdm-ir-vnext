@@ -5,7 +5,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  const VERSION = "1.1.0";
+  const VERSION = "2.0.0";
   const EPS = 1e-9;
   const LAYER_BY_SOLID_TYPE = {
     wall_leaf: "walls",
@@ -525,6 +525,7 @@
     LOD_FACE_LIMIT,
     LOD_OBJECT_LIMIT,
     canonicalizeScope,
+    directGeometryParts,
     dimensionRenderStatus,
     dimensionPrimitives,
     disciplineFillAlpha,

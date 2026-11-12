@@ -2,7 +2,11 @@
   "use strict";
 
   const Core = window.CDMIR3D;
-  const LAYER_IDS = ["walls", "openings", "beams", "columns", "slabs", "other"];
+  const Engine = window.CDMIR3DEngine;
+  const Card = window.CDMIR3DCard;
+  const GL = window.CDMIR3DGL;
+  const VIEWER_VERSION = "2.0.0";
+  const BOOT_AT = performance.now();
   const DISCIPLINE_LABELS = {
     architecture: "建筑",
     structure: "结构",
@@ -15,9 +19,15 @@
     "cdm.shower3d_web_manifest/1.1.0": true
   };
   const ASSUMED_STOREY_HEIGHT_M = 3.0;
+  const NO_STOREY = "__none__";
+  const LIST_LIMIT = 200;
+  const PIN_LIMIT = 300;
+  const FLAG = { VISIBLE: 1, SELECTED: 2, HOVER: 4, REVIEW: 16, MULTI: 32, ASSEMBLY: 64 };
   const dom = {
     app: document.getElementById("app"),
+    workspace: document.getElementById("workspace"),
     canvas: document.getElementById("viewport"),
+    overlay: document.getElementById("overlay"),
     sceneSelect: document.getElementById("scene-select"),
     storeySelect: document.getElementById("storey-select"),
     sectionStorey: document.getElementById("section-storey"),
@@ -25,8 +35,23 @@
     disciplineFilters: document.getElementById("discipline-filters"),
     contextToggle: document.getElementById("context-toggle"),
     dimensionToggle: document.getElementById("dimension-toggle"),
+    edgeToggle: document.getElementById("edge-toggle"),
+    lightToggle: document.getElementById("light-toggle"),
+    findingToggle: document.getElementById("finding-toggle"),
     fitButton: document.getElementById("fit-button"),
+    viewPresets: document.getElementById("view-presets"),
+    leftToggle: document.getElementById("left-toggle"),
     search: document.getElementById("object-search"),
+    searchCount: document.getElementById("search-count"),
+    searchIsolate: document.getElementById("search-isolate"),
+    isolateClear: document.getElementById("isolate-clear"),
+    layerToggles: document.getElementById("layer-toggles"),
+    storeyToggles: document.getElementById("storey-toggles"),
+    sectionEnable: document.getElementById("section-enable"),
+    sectionControls: document.getElementById("section-controls"),
+    sectionReset: document.getElementById("section-reset"),
+    findingList: document.getElementById("finding-list"),
+    findingCount: document.getElementById("finding-count"),
     shardBanner: document.getElementById("shard-banner"),
     emptyScene: document.getElementById("empty-scene"),
     omissionsSection: document.getElementById("omissions-section"),
@@ -34,17 +59,22 @@
     summary: document.getElementById("scene-summary"),
     badges: document.getElementById("scene-badges"),
     objectList: document.getElementById("object-list"),
+    infoCard: document.getElementById("info-card"),
+    infoClose: document.getElementById("info-close"),
     selectionTitle: document.getElementById("selection-title"),
     selectionSubtitle: document.getElementById("selection-subtitle"),
     selectionCard: document.getElementById("selection-card"),
     omissionList: document.getElementById("omission-list"),
     loading: document.getElementById("loading"),
     error: document.getElementById("error"),
+    hud: document.getElementById("hud"),
+    hoverTip: document.getElementById("hover-tip"),
+    toast: document.getElementById("toast"),
     statusLeft: document.getElementById("status-left"),
     statusRight: document.getElementById("status-right")
   };
 
-  const ctx = dom.canvas.getContext("2d");
+  let ctx = null;
   const COLORS = {
     solidArchitecture: "#55b9d7",
     solidStructure: "#7f91e8",
@@ -52,8 +82,10 @@
     conflicted: "#ff5868",
     void: "#57dfcf",
     omitted: "#9a6477",
-    context: "#596777",
+    context: "#6e7d91",
     selected: "#fff19a",
+    review: "#ef4245",
+    assembly: "#f7a428",
     dimension: "#ecf5ff",
     dimensionDerived: "#8de2d1",
     dimensionUnresolved: "#f7b955"
@@ -65,9 +97,14 @@
     selectedId: null,
     focusedId: null,
     multiIds: null,
+    hoverId: null,
+    isolateIds: null,
     boxSelect: false,
     marquee: null,
     records: [],
+    allRecords: [],
+    byId: new Map(),
+    visible: [],
     hitRegions: [],
     camera: { azimuth: -0.78, elevation: 0.58, target: [0, 0, 0], zoom: 40, pan: [0, 0] },
     drag: null,
@@ -77,21 +114,47 @@
     loadedShards: [],
     wideScope: false,
     parentScope: "",
-    lod: null
+    lod: null,
+    mode: "canvas2d",
+    gl: null,
+    glError: "",
+    buffers: null,
+    stateBytes: null,
+    lastStates: null,
+    storeyModel: { kind: "none", storeys: [] },
+    section: { enabled: false, bounds: null, min: [0, 0, 0], max: [0, 0, 0] },
+    hostFindings: [],
+    pins: [],
+    raf: 0,
+    hoverRaf: 0,
+    hoverPoint: null,
+    tween: null,
+    infoDismissed: false,
+    timings: { boot_ms: null, scene_ms: null, build_ms: null, ready_ms: null, marks: [] },
+    outbox: [],
+    outboxTotal: 0,
+    frames: { last: 0, samples: [], fps: null },
+    quality: { scale: 1, level: 0, moving: false, pace: 0, slow: 0, fast: 0, check: 0, before: 0, failed: -1, frozen: false, camera: "", timer: 0, locked: false }
   };
+
+  // ------------------------------------------------------------------ boot and scene loading
 
   async function boot() {
     try {
-      if (!Core || Core.VERSION !== "1.1.0") throw new Error("3D_Shower 本地核心资产版本不匹配");
+      if (!Core || Core.VERSION !== VIEWER_VERSION || !Engine || !Card) throw new Error("3D_Shower 本地核心资产版本不匹配");
+      mark("script");
+      setupRenderer();
+      mark("renderer");
       state.manifest = window.CDM_IR_3D_MANIFEST || await fetchJson("manifest.json");
       validateManifest(state.manifest);
       renderSceneOptions();
       renderFacetControls();
       applyUrlControls();
       bindEvents();
+      state.timings.boot_ms = performance.now() - BOOT_AT;
       if (!state.manifest.scenes.length) {
         showEmptyViewer();
-        postToParent({ type: "cdm-shower3d-ready" });
+        postToParent({ type: "cdm-shower3d-ready", renderer: state.mode, viewer_version: VIEWER_VERSION });
         return;
       }
       const params = new URLSearchParams(location.search);
@@ -107,10 +170,69 @@
         await loadScene(initial.scene_id, { keepFacets: facetRequested });
       }
       if (facetRequested && !facetEntry && !state.wideScope) showShardBanner("无对应分片");
-      postToParent(Object.assign({ type: "cdm-shower3d-ready" }, updateRuntime()));
+      postToParent(Object.assign({ type: "cdm-shower3d-ready", renderer: state.mode, viewer_version: VIEWER_VERSION }, updateRuntime()));
     } catch (error) {
       showError(error);
     }
+  }
+
+  // Named points on the page clock (ms since navigation start) for the load-time breakdown.
+  function mark(name) {
+    state.timings.marks.push([name, Math.round(performance.now() * 10) / 10]);
+  }
+
+  function bindCanvasEvents() {
+    dom.canvas.addEventListener("pointerdown", pointerDown);
+    dom.canvas.addEventListener("pointermove", pointerMove);
+    dom.canvas.addEventListener("pointerup", pointerUp);
+    dom.canvas.addEventListener("pointercancel", pointerUp);
+    dom.canvas.addEventListener("pointerleave", () => setHover(null));
+    dom.canvas.addEventListener("dblclick", onDoubleClick);
+    dom.canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+    dom.canvas.addEventListener("wheel", wheel, { passive: false });
+  }
+
+  // A WebGL failure after start-up (a shader the driver rejects) drops to the Canvas 2D painter.
+  function degradeToCanvas2d(error) {
+    state.glError = String(error && error.message || error);
+    state.gl = null;
+    state.mode = "canvas2d";
+    const fresh = dom.canvas.cloneNode(false);
+    dom.canvas.replaceWith(fresh);
+    dom.canvas = fresh;
+    dom.overlay.hidden = true;
+    ctx = dom.canvas.getContext("2d");
+    dom.app.dataset.renderer = state.mode;
+    bindCanvasEvents();
+    resizeCanvas();
+  }
+
+  // WebGL2 when the browser has it; the Canvas 2D painter stays as the fallback.
+  function setupRenderer() {
+    const params = new URLSearchParams(location.search);
+    if (params.get("renderer") !== "canvas2d" && GL) {
+      try {
+        state.gl = GL.createRenderer(dom.canvas, {
+          antialias: params.get("msaa") !== "0",
+          onRestore: () => { state.lastStates = null; syncColors(); invalidate(); }
+        });
+      } catch (error) {
+        state.gl = null;
+        state.glError = String(error && error.message || error);
+        const fresh = dom.canvas.cloneNode(false);
+        dom.canvas.replaceWith(fresh);
+        dom.canvas = fresh;
+      }
+    }
+    if (state.gl) {
+      state.mode = "webgl2";
+      ctx = dom.overlay.getContext("2d");
+    } else {
+      state.mode = "canvas2d";
+      dom.overlay.hidden = true;
+      ctx = dom.canvas.getContext("2d");
+    }
+    dom.app.dataset.renderer = state.mode;
   }
 
   function validateManifest(manifest) {
@@ -179,6 +301,8 @@
       label.append(input, document.createTextNode(" " + (DISCIPLINE_LABELS[id] || id)));
       dom.disciplineFilters.appendChild(label);
     });
+    dom.disciplineFilters.hidden = disciplines.length < 2;
+    dom.storeySelect.parentElement.hidden = storeys.length === 0;
   }
 
   function selectedDisciplines() {
@@ -273,7 +397,7 @@
       state.wideScope = true;
       state.parentScope = "project";
     }
-    const layers = params.get("layers") || "";
+    state.urlLayers = (params.get("layers") || "").split(",").map((item) => item.trim()).filter(Boolean);
     if (storey && [...dom.storeySelect.options].some((option) => option.value === storey)) {
       dom.storeySelect.value = storey;
     }
@@ -282,13 +406,7 @@
         box.checked = box.value === discipline;
       });
     }
-    if (layers) {
-      const enabled = new Set(layers.split(",").map((item) => item.trim()).filter(Boolean));
-      LAYER_IDS.forEach((id) => {
-        const box = document.getElementById("layer-" + id);
-        if (box) box.checked = enabled.has(id);
-      });
-    }
+    if (params.get("panel") === "0") dom.workspace.classList.add("left-collapsed");
   }
 
   function showShardBanner(message) {
@@ -318,31 +436,18 @@
     dom.loading.hidden = false;
     dom.error.hidden = true;
     window.CDM_IR_3D_SCENE = undefined;
+    mark("fetch");
     const scene = await fetchScene(entry);
+    mark("fetched");
     if (token !== state.loadToken) return;
     if (scene.scene_id !== entry.scene_id || scene.content_hash !== entry.content_hash) throw new Error("scene.data.js 与根 manifest 不一致");
-    state.scene = scene;
-    state.sceneEntry = entry;
     state.wideScope = false;
     state.parentScope = "";
     state.loadedShards = [entry.scope || scene.request.scope].filter(Boolean);
-    state.focusedId = null;
-    state.multiIds = null;
-    state.marquee = null;
+    installScene(scene, entry, options);
     state.selectedId = isObjectScope(scene.request.scope) && scene.objects.length ? scene.objects[0].scene_object_id : null;
-    state.records = buildRecords(scene);
-    state.needsFit = true;
-    dom.sceneSelect.value = entry.scene_id;
     dom.dimensionToggle.checked = isObjectScope(scene.request.scope);
-    if (!(options && options.keepFacets)) syncFacetControls(entry);
-    applyLodBudget();
-    updateRuntime();
-    updateQuery(entry.scene_id);
-    renderSidebar();
-    resizeCanvas();
-    fitVisible();
-    dom.loading.hidden = true;
-    dom.app.setAttribute("aria-busy", "false");
+    finishSceneLoad(entry);
   }
 
   async function loadWideScope(scope, options) {
@@ -386,25 +491,56 @@
       if (token !== state.loadToken) return;
       parts.push({ entry: options.neighbor, scene: scene, context: true });
     }
-    state.scene = mergeScenes(parts, options.parentScope);
-    state.sceneEntry = entries[0];
     state.loadedShards = parts.map((part) => part.entry.scope);
+    mark("fetched");
+    installScene(mergeScenes(parts, options.parentScope), entries[0], options);
     state.selectedId = null;
+    finishSceneLoad(entries[0]);
+  }
+
+  // Everything that depends on the loaded objects: records, GPU buffers, filters, findings.
+  function installScene(scene, entry, options) {
+    const started = performance.now();
+    state.scene = scene;
+    state.sceneEntry = entry;
     state.focusedId = null;
     state.multiIds = null;
+    state.hoverId = null;
+    state.isolateIds = null;
     state.marquee = null;
-    state.records = buildRecords(state.scene);
+    state.infoDismissed = false;
+    state.records = buildRecords(scene);
+    Object.assign(state.quality, { level: 0, failed: -1, frozen: false, slow: 0, fast: 0, check: 0, pace: 0 });
     state.needsFit = true;
-    if (entries[0]) dom.sceneSelect.value = entries[0].scene_id;
-    if (!(options && options.keepFacets)) syncFacetControls(entries[0]);
+    if (entry) dom.sceneSelect.value = entry.scene_id;
+    if (!(options && options.keepFacets)) syncFacetControls(entry);
+    renderFamilyToggles();
+    renderStoreyToggles();
+    resetSection();
+    indexFindings();
+    syncColors();
     applyLodBudget();
+    state.timings.build_ms = performance.now() - started;
+    mark("built");
+  }
+
+  function finishSceneLoad(entry) {
     updateRuntime();
-    updateQuery(entries[0] && entries[0].scene_id);
+    updateQuery(entry && entry.scene_id);
     renderSidebar();
+    mark("sidebar");
     resizeCanvas();
     fitVisible();
+    render();
+    if (state.gl && state.timings.ready_ms == null) state.gl.finish();
+    mark("painted");
     dom.loading.hidden = true;
     dom.app.setAttribute("aria-busy", "false");
+    if (state.timings.ready_ms == null) {
+      state.timings.scene_ms = performance.now() - BOOT_AT;
+      state.timings.ready_ms = performance.now();
+    }
+    updateRuntime();
   }
 
   function mergeScenes(parts, parentScope) {
@@ -432,6 +568,7 @@
       objects: objects,
       context_objects: context,
       omissions: omissions,
+      review_findings: base.review_findings,
       counts: Object.assign({}, base.counts, {
         objects: objects.length,
         context_objects: context.length,
@@ -456,57 +593,76 @@
     await loadMergedShards(entries, { parentScope: parent, keepFacets: true });
   }
 
-  function rangeComplete(value) {
-    if (Array.isArray(value) && value.length >= 2) {
-      return Number.isFinite(value[0]) && Number.isFinite(value[1]) && value[1] > value[0];
-    }
-    if (value && typeof value === "object") {
-      const bottom = Number(value.bottom_m ?? value.bottom ?? value.z_bottom_m ?? value.z_bottom);
-      const top = Number(value.top_m ?? value.top ?? value.z_top_m ?? value.z_top);
-      return Number.isFinite(bottom) && Number.isFinite(top) && top > bottom;
-    }
-    return false;
-  }
-
-  function objectHasCompleteZ(object) {
-    const geometry = (object && object.geometry) || {};
-    return rangeComplete(object && object.display_clip)
-      || rangeComplete(geometry.display_z_range_m)
-      || rangeComplete(geometry.source_z_range_m)
-      || (Number.isFinite(geometry.z_bottom_m) && Number.isFinite(geometry.z_top_m) && geometry.z_top_m > geometry.z_bottom_m)
-      || (Number.isFinite(object && object.z_bottom_m) && Number.isFinite(object && object.z_top_m) && object.z_top_m > object.z_bottom_m);
-  }
-
   function cloneForAssumedMesh(object) {
     const geometry = object.geometry ? Object.assign({}, object.geometry) : {};
-    if (!rangeComplete(geometry.source_z_range_m)) {
-      geometry.source_z_range_m = [0, ASSUMED_STOREY_HEIGHT_M];
-    }
+    geometry.source_z_range_m = [0, ASSUMED_STOREY_HEIGHT_M];
     return Object.assign({}, object, { geometry: geometry });
   }
 
   function postToParent(payload) {
-    if (!window.parent || window.parent === window) return;
+    state.outbox.push(payload);
+    state.outboxTotal += 1;
+    if (state.outbox.length > 64) state.outbox.shift();
+    if (!window.parent || window.parent === window) return false;
     window.parent.postMessage(payload, "*");
+    return true;
+  }
+
+  function makeRecord(object, context) {
+    const record = {
+      object: object,
+      context: context,
+      index: -1,
+      family: Card.familyOf(object),
+      lead: Card.isLead(object),
+      storeys: [],
+      storeyIndex: 0,
+      review: [],
+      assembly: [],
+      bounds: null,
+      assumed: false,
+      drawable: false,
+      haystack: null
+    };
+    let mesh = null;
+    // The face mesh is only needed by the Canvas 2D painter and by box selection there.
+    Object.defineProperty(record, "mesh", {
+      enumerable: false,
+      get: function () {
+        if (!mesh) {
+          mesh = Core.meshObject(object);
+          if (!(mesh.points && mesh.points.length) && !Engine.hasCompleteZ(object)) mesh = Core.meshObject(cloneForAssumedMesh(object));
+        }
+        return mesh;
+      }
+    });
+    return record;
   }
 
   function buildRecords(scene) {
-    let assumed = false;
-    const wrap = (object, context) => {
-      const native = Core.meshObject(object);
-      if (native.points && native.points.length) {
-        return { object: object, context: context, mesh: native };
-      }
-      if (!objectHasCompleteZ(object)) {
-        assumed = true;
-        return { object: object, context: context, mesh: Core.meshObject(cloneForAssumedMesh(object)) };
-      }
-      return { object: object, context: context, mesh: native };
-    };
-    const primary = scene.objects.map((object) => wrap(object, false));
-    const context = scene.context_objects.map((object) => wrap(object, true));
-    if (assumed) showShardBanner("假设层高 " + ASSUMED_STOREY_HEIGHT_M.toFixed(1) + " m，非证据");
-    return primary.concat(context);
+    const records = scene.objects.map((object) => makeRecord(object, false))
+      .concat(scene.context_objects.map((object) => makeRecord(object, true)));
+    records.forEach((record, index) => { record.index = index; });
+    state.allRecords = records;
+    state.byId = new Map(records.map((record) => [record.object.scene_object_id, record]));
+    state.buffers = Engine.buildBuffers(records);
+    records.forEach((record) => {
+      const info = state.buffers.objects[record.index];
+      record.bounds = info.bounds;
+      record.assumed = info.assumed;
+      record.drawable = info.drawable;
+    });
+    if (state.gl) state.gl.setScene(state.buffers);
+    state.stateBytes = new Uint8Array(Math.max(1, Math.ceil(records.length / Engine.STATE_TEXTURE_WIDTH)) * Engine.STATE_TEXTURE_WIDTH * 4);
+    state.lastStates = null;
+    state.storeyModel = Engine.deriveStoreys(records, facets().storeys || []);
+    const order = new Map(state.storeyModel.storeys.map((storey, index) => [storey.id, index]));
+    records.forEach((record) => {
+      record.storeys = Engine.objectStoreys(record.object, state.storeyModel);
+      record.storeyIndex = record.storeys.length ? Math.min(255, order.get(record.storeys[0]) || 0) : 0;
+    });
+    if (state.buffers.assumedCount) showShardBanner("假设层高 " + ASSUMED_STOREY_HEIGHT_M.toFixed(1) + " m，非证据");
+    return records.slice();
   }
 
   function loadScript(path) {
@@ -521,6 +677,8 @@
     });
   }
 
+  // ------------------------------------------------------------------ events
+
   function bindEvents() {
     dom.sceneSelect.addEventListener("change", () => {
       hideShardBanner();
@@ -529,24 +687,57 @@
     if (dom.storeySelect) dom.storeySelect.addEventListener("change", onFacetChange);
     if (dom.sectionStorey) dom.sectionStorey.addEventListener("change", onSectionChange);
     if (dom.explodeToggle) dom.explodeToggle.addEventListener("change", onExplodeChange);
-    dom.contextToggle.addEventListener("change", render);
-    dom.dimensionToggle.addEventListener("change", render);
-    dom.fitButton.addEventListener("click", fitVisible);
+    [dom.contextToggle, dom.dimensionToggle, dom.edgeToggle, dom.lightToggle, dom.findingToggle].forEach((box) => {
+      if (box) box.addEventListener("change", () => { renderFindingList(); invalidate(); });
+    });
+    dom.fitButton.addEventListener("click", () => { state.focusedId = null; fitVisible(); });
+    dom.viewPresets.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-view]");
+      if (button) setView(button.dataset.view, { animate: true });
+    });
+    dom.leftToggle.addEventListener("click", () => {
+      const narrow = window.matchMedia("(max-width: 820px)").matches;
+      dom.workspace.classList.toggle(narrow ? "left-open" : "left-collapsed");
+      resizeCanvas();
+    });
     if (dom.search) {
       dom.search.addEventListener("input", renderObjectList);
       dom.search.addEventListener("keydown", onSearchKey);
     }
-    LAYER_IDS.forEach((id) => {
-      const box = document.getElementById("layer-" + id);
-      if (box) box.addEventListener("change", onLayerChange);
+    dom.searchIsolate.addEventListener("click", () => {
+      const rows = listedRecords();
+      if (!dom.search.value.trim() || !rows.length) return;
+      state.isolateIds = new Set(rows.map((record) => record.object.scene_object_id));
+      fitVisible();
+      updateRuntime();
     });
-    dom.canvas.addEventListener("pointerdown", pointerDown);
-    dom.canvas.addEventListener("pointermove", pointerMove);
-    dom.canvas.addEventListener("pointerup", pointerUp);
-    dom.canvas.addEventListener("pointercancel", pointerUp);
-    dom.canvas.addEventListener("wheel", wheel, { passive: false });
+    dom.isolateClear.addEventListener("click", clearIsolation);
+    dom.layerToggles.addEventListener("change", onLayerChange);
+    dom.storeyToggles.addEventListener("change", onLayerChange);
+    document.querySelectorAll("button[data-all]").forEach((button) => button.addEventListener("click", () => {
+      const host = button.dataset.all === "family" ? dom.layerToggles : dom.storeyToggles;
+      host.querySelectorAll("input[type=checkbox]").forEach((box) => { box.checked = button.dataset.value === "1"; });
+      onLayerChange();
+    }));
+    dom.sectionEnable.addEventListener("change", () => {
+      state.section.enabled = dom.sectionEnable.checked;
+      dom.sectionControls.classList.toggle("enabled", state.section.enabled);
+      updateRuntime();
+      invalidate();
+    });
+    dom.sectionControls.addEventListener("input", onSectionSlider);
+    dom.sectionControls.querySelectorAll("button[data-plane]").forEach((button) => button.addEventListener("click", () => cutPlane(Number(button.dataset.plane))));
+    dom.sectionReset.addEventListener("click", () => { resetSection(); invalidate(); });
+    dom.infoClose.addEventListener("click", () => { state.infoDismissed = true; dom.infoCard.hidden = true; });
+    dom.selectionCard.addEventListener("click", onCardClick);
+    dom.findingList.addEventListener("click", (event) => {
+      const row = event.target.closest("[data-object-id]");
+      if (row) focusRecord(row.dataset.objectId);
+    });
+    bindCanvasEvents();
     window.addEventListener("message", onHostCamera);
     window.addEventListener("resize", resizeCanvas);
+    window.addEventListener("keydown", onKeyDown);
     if (typeof ResizeObserver !== "undefined") new ResizeObserver(resizeCanvas).observe(dom.canvas.parentElement);
   }
 
@@ -563,12 +754,13 @@
       loadWideScope(state.parentScope || "project", { keepFacets: true, storeyHint: cut }).catch(showError);
       return;
     }
-    render();
+    invalidate();
     updateRuntime();
   }
 
   function onExplodeChange() {
-    if (dom.explodeToggle && dom.explodeToggle.checked && state.wideScope) {
+    if (dom.explodeToggle && dom.explodeToggle.checked && state.wideScope && state.loadedShards.length < (facets().storeys || []).length
+      && !state.loadedShards.some((scope) => Core.isWideScope(scope))) {
       loadAllStoreyShards().catch(showError);
       return;
     }
@@ -581,11 +773,20 @@
     event.preventDefault();
     const match = listedRecords()[0];
     if (!match) return;
-    selectObject(match.object.scene_object_id);
-    // Search select fits the matched object. Hidden by layer/context toggle → visible set.
-    const hitVisible = visibleRecords().some((record) => record.object.scene_object_id === match.object.scene_object_id);
-    if (hitVisible) applyFitBounds(Core.visibleBounds([match]));
-    else fitVisible();
+    focusRecord(match.object.scene_object_id);
+  }
+
+  function onKeyDown(event) {
+    const target = event.target;
+    if (target instanceof HTMLElement && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) return;
+    if (event.key === "Escape") {
+      if (state.isolateIds) clearIsolation();
+      else selectObject(null);
+    } else if (event.key === "f" || event.key === "F") {
+      const record = state.byId.get(state.selectedId);
+      if (record && record.bounds) applyFitBounds(displayBounds(record), 0.4, true);
+      else fitVisible();
+    }
   }
 
   function canvasPoint(event) {
@@ -595,12 +796,13 @@
 
   function pointerDown(event) {
     dom.canvas.setPointerCapture(event.pointerId);
+    stopTween();
     // Box-select marquee: armed by host command/toolbar, or held Alt as a
     // standalone shortcut. Screen-space rect, applied on pointer-up.
     if (state.boxSelect || event.altKey) {
       const point = canvasPoint(event);
       state.marquee = { pointerId: event.pointerId, x0: point[0], y0: point[1], x1: point[0], y1: point[1] };
-      render();
+      invalidate();
       return;
     }
     state.drag = {
@@ -610,9 +812,10 @@
       lastX: event.clientX,
       lastY: event.clientY,
       moved: false,
-      pan: event.shiftKey || event.button === 1
+      pan: event.shiftKey || event.button === 1 || event.button === 2
     };
     dom.canvas.classList.add("dragging");
+    setHover(null);
   }
 
   function pointerMove(event) {
@@ -620,10 +823,13 @@
       const point = canvasPoint(event);
       state.marquee.x1 = point[0];
       state.marquee.y1 = point[1];
-      render();
+      invalidate();
       return;
     }
-    if (!state.drag || state.drag.pointerId !== event.pointerId) return;
+    if (!state.drag || state.drag.pointerId !== event.pointerId) {
+      scheduleHover(canvasPoint(event));
+      return;
+    }
     const dx = event.clientX - state.drag.lastX;
     const dy = event.clientY - state.drag.lastY;
     state.drag.lastX = event.clientX;
@@ -634,9 +840,9 @@
       state.camera.pan[1] += dy;
     } else {
       state.camera.azimuth -= dx * 0.008;
-      state.camera.elevation = clamp(state.camera.elevation + dy * 0.006, -1.35, 1.35);
+      state.camera.elevation = clamp(state.camera.elevation + dy * 0.006, -Engine.MAX_ELEVATION, Engine.MAX_ELEVATION);
     }
-    render();
+    invalidate();
   }
 
   function pointerUp(event) {
@@ -648,7 +854,7 @@
       } else {
         applyMarqueeSelection(box);
       }
-      render();
+      invalidate();
       return;
     }
     if (!state.drag || state.drag.pointerId !== event.pointerId) return;
@@ -657,16 +863,43 @@
     dom.canvas.classList.remove("dragging");
   }
 
+  function onDoubleClick(event) {
+    const point = canvasPoint(event);
+    const record = recordAt(point[0], point[1]);
+    if (record && record.bounds) applyFitBounds(displayBounds(record), 0.4, true);
+    else fitVisible();
+  }
+
   function wheel(event) {
     event.preventDefault();
-    state.camera.zoom = clamp(state.camera.zoom * Math.exp(-event.deltaY * 0.001), 0.002, 5000);
-    render();
+    stopTween();
+    const point = canvasPoint(event);
+    const size = viewSize();
+    const factor = Math.exp(-event.deltaY * 0.001);
+    const next = clamp(state.camera.zoom * factor, 0.002, 5000);
+    const scale = next / state.camera.zoom;
+    // Keep the model point under the pointer where it is.
+    const cx = point[0] - size[0] / 2;
+    const cy = point[1] - size[1] / 2;
+    state.camera.pan[0] = cx - (cx - state.camera.pan[0]) * scale;
+    state.camera.pan[1] = cy - (cy - state.camera.pan[1]) * scale;
+    state.camera.zoom = next;
+    invalidate();
   }
 
   function onHostCamera(event) {
     if (window.parent && event.source !== window.parent) return;
     const data = event.data;
-    if (!data || typeof data !== "object" || data.type !== "cdm-shower3d-camera") return;
+    if (!data || typeof data !== "object") return;
+    if (data.type === "cdm-shower3d-findings") {
+      state.hostFindings = Array.isArray(data.findings) ? data.findings : [];
+      indexFindings();
+      renderFindingList();
+      renderSelectionCard();
+      invalidate();
+      return;
+    }
+    if (data.type !== "cdm-shower3d-camera") return;
     const action = data.action;
     if (action === "reset") {
       state.focusedId = null;
@@ -678,82 +911,156 @@
       applyFocus(data);
       return;
     }
+    if (action === "view") {
+      setView(String(data.view || data.preset || ""), { animate: data.animate !== false });
+      return;
+    }
     if (action === "select_box") {
       setBoxSelect(Boolean(data.enabled));
       return;
     }
     if (action === "rotate") {
+      stopTween();
       state.camera.azimuth -= Number(data.azimuth_delta || 0);
       state.camera.elevation = clamp(
         state.camera.elevation + Number(data.elevation_delta || 0),
-        -1.35,
-        1.35
+        -Engine.MAX_ELEVATION,
+        Engine.MAX_ELEVATION
       );
-      render();
+      invalidate();
       return;
     }
     if (action === "zoom") {
       const factor = Number(data.factor);
       if (Number.isFinite(factor) && factor > 0) {
-        state.camera.zoom = clamp(state.camera.zoom * factor, 0.002, 5000);
-        render();
+        stopTween();
+        const next = clamp(state.camera.zoom * factor, 0.002, 5000);
+        const scale = next / state.camera.zoom;
+        state.camera.pan[0] *= scale;
+        state.camera.pan[1] *= scale;
+        state.camera.zoom = next;
+        invalidate();
       }
       return;
     }
     if (action === "pan") {
+      stopTween();
       state.camera.pan[0] += Number(data.dx || 0);
       state.camera.pan[1] += Number(data.dy || 0);
-      render();
+      invalidate();
     }
   }
 
-  function hitSelect(event) {
-    const rect = dom.canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
+  // ------------------------------------------------------------------ picking and selection
+
+  function frameInfo() {
+    const size = viewSize();
+    return { camera: state.camera, width: size[0], height: size[1], clip: activeClip(), explode: explodeGap() };
+  }
+
+  // The record drawn under a canvas point: finding pins first, then the GPU id buffer (or the
+  // painter's hit regions in the Canvas 2D fallback).
+  function recordAt(x, y) {
+    for (let index = state.pins.length - 1; index >= 0; index -= 1) {
+      const pin = state.pins[index];
+      if (Math.hypot(pin.x - x, pin.y - y) <= 9) return pin.record;
+    }
+    if (state.mode === "webgl2") {
+      syncStates();
+      const hit = state.gl.pickAt(frameInfo(), x, y, 2);
+      return hit >= 0 ? state.allRecords[hit] || null : null;
+    }
     for (let index = state.hitRegions.length - 1; index >= 0; index -= 1) {
       const hit = state.hitRegions[index];
       if ((hit.path && ctx.isPointInPath(hit.path, x, y)) || hit.segments.some((segment) => distanceToSegment([x, y], segment[0], segment[1]) <= 6)) {
-        selectObject(hit.objectId);
-        return;
+        return state.byId.get(hit.objectId) || null;
       }
     }
-    selectObject(null);
+    return null;
+  }
+
+  function hitSelect(event) {
+    const point = canvasPoint(event);
+    const record = recordAt(point[0], point[1]);
+    selectObject(record ? record.object.scene_object_id : null);
+  }
+
+  function scheduleHover(point) {
+    state.hoverPoint = point;
+    if (state.hoverRaf || state.mode !== "webgl2") return;
+    state.hoverRaf = requestAnimationFrame(() => {
+      state.hoverRaf = 0;
+      if (state.drag || state.marquee || !state.hoverPoint) return;
+      const record = recordAt(state.hoverPoint[0], state.hoverPoint[1]);
+      setHover(record, state.hoverPoint);
+    });
+  }
+
+  function setHover(record, point) {
+    const id = record ? record.object.scene_object_id : null;
+    dom.canvas.classList.toggle("pointing", Boolean(id));
+    if (id && point) {
+      dom.hoverTip.textContent = Card.titleOf(record.object) + " · " + Card.familyLabel(record.object);
+      dom.hoverTip.style.left = Math.min(point[0] + 14, viewSize()[0] - 160) + "px";
+      dom.hoverTip.style.top = (point[1] + 16) + "px";
+      dom.hoverTip.hidden = false;
+    } else {
+      dom.hoverTip.hidden = true;
+    }
+    if (id === state.hoverId) return;
+    state.hoverId = id;
+    invalidate();
+  }
+
+  function pickPayload(record) {
+    const object = record.object;
+    const payload = { type: "cdm-interactor-pick", scene_object_id: object.scene_object_id };
+    if (object.solid_id) payload.solid_id = object.solid_id;
+    if (object.building_object_ids) payload.building_object_ids = object.building_object_ids;
+    const display = object.display || {};
+    if (display.component_id) payload.component_id = display.component_id;
+    payload.family = record.family;
+    if (display.mark) payload.mark = display.mark;
+    return payload;
   }
 
   function selectObject(id) {
     state.selectedId = id;
     state.multiIds = null;
+    state.infoDismissed = false;
     renderObjectList();
     renderSelectionCard();
-    render();
+    invalidate();
     if (!id) {
       // The host must learn the canvas cleared, or its pick chip and ui/state
       // snapshot keep the stale object. Older hosts drop the empty id.
       postToParent({ type: "cdm-interactor-pick", scene_object_id: "" });
       return;
     }
-    const record = state.records.find((item) => item.object.scene_object_id === id);
-    const object = record && record.object;
-    const payload = { type: "cdm-interactor-pick", scene_object_id: id };
-    if (object && object.solid_id) payload.solid_id = object.solid_id;
-    if (object && object.building_object_ids) payload.building_object_ids = object.building_object_ids;
-    postToParent(payload);
+    const record = state.byId.get(id);
+    postToParent(record ? pickPayload(record) : { type: "cdm-interactor-pick", scene_object_id: id });
   }
 
   function findRecordByAnyId(payload) {
     const sceneId = String(payload.scene_object_id || "");
     const buildingId = String(payload.building_object_id || "");
-    if (!sceneId && !buildingId) return null;
-    return state.records.find((record) => {
+    const componentId = String(payload.component_id || "");
+    if (!sceneId && !buildingId && !componentId) return null;
+    if (sceneId && state.byId.has(sceneId)) return state.byId.get(sceneId);
+    return state.allRecords.find((record) => {
       const object = record.object;
-      if (sceneId && object.scene_object_id === sceneId) return true;
+      if (componentId && (object.display || {}).component_id === componentId) return true;
       return Boolean(
         buildingId
         && Array.isArray(object.building_object_ids)
         && object.building_object_ids.indexOf(buildingId) >= 0
       );
     }) || null;
+  }
+
+  function resolveSceneId(token) {
+    const record = findRecordByAnyId({ scene_object_id: token, building_object_id: token, component_id: token });
+    return record ? record.object.scene_object_id : "";
   }
 
   function applyFocus(payload) {
@@ -768,7 +1075,27 @@
     const id = record.object.scene_object_id;
     state.focusedId = id;
     selectObject(id);
-    applyFitBounds(Core.visibleBounds([record]));
+    applyFitBounds(displayBounds(record), 0.4, true);
+    updateRuntime();
+  }
+
+  // Select a member and bring it into view without dimming the rest.
+  function focusRecord(id) {
+    const record = state.byId.get(id);
+    if (!record) return;
+    selectObject(id);
+    syncStates();
+    if (state.visible.indexOf(record) < 0) {
+      showToast("该构件被当前筛选隐藏");
+      return;
+    }
+    if (record.bounds) applyFitBounds(displayBounds(record), 0.35, true);
+  }
+
+  function clearIsolation() {
+    if (!state.isolateIds) return;
+    state.isolateIds = null;
+    fitVisible();
     updateRuntime();
   }
 
@@ -777,7 +1104,7 @@
     state.marquee = null;
     dom.canvas.style.cursor = state.boxSelect ? "crosshair" : "";
     updateRuntime();
-    render();
+    invalidate();
   }
 
   function applyMarqueeSelection(box) {
@@ -786,15 +1113,40 @@
     const ymin = Math.min(box.y0, box.y1);
     const ymax = Math.max(box.y0, box.y1);
     const hits = [];
-    visibleRecords().forEach((record) => {
-      if (record.context) return;
-      const points = (record.mesh && record.mesh.points) || [];
-      const inside = points.some((point) => {
-        const projected = project(displayPoint(point, record.object));
-        return projected[0] >= xmin && projected[0] <= xmax && projected[1] >= ymin && projected[1] <= ymax;
+    if (state.mode === "webgl2") {
+      // What the user can see inside the rectangle: read the ids drawn there.
+      syncStates();
+      const image = state.gl.pickImage(frameInfo());
+      const seen = new Set();
+      if (image) {
+        const x0 = Math.max(0, Math.floor(xmin));
+        const x1 = Math.min(image.width - 1, Math.ceil(xmax));
+        const y0 = Math.max(0, Math.floor(ymin));
+        const y1 = Math.min(image.height - 1, Math.ceil(ymax));
+        for (let y = y0; y <= y1; y += 1) {
+          const row = (image.height - 1 - y) * image.width;
+          for (let x = x0; x <= x1; x += 1) {
+            const at = (row + x) * 4;
+            const index = Engine.decodePickColor(image.pixels[at], image.pixels[at + 1], image.pixels[at + 2]);
+            if (index >= 0) seen.add(index);
+          }
+        }
+      }
+      [...seen].sort((a, b) => a - b).forEach((index) => {
+        const record = state.allRecords[index];
+        if (record && !record.context) hits.push(record.object);
       });
-      if (inside) hits.push(record.object);
-    });
+    } else {
+      visibleRecords().forEach((record) => {
+        if (record.context) return;
+        const points = (record.mesh && record.mesh.points) || [];
+        const inside = points.some((point) => {
+          const projected = project(displayPoint(point, record.object));
+          return projected[0] >= xmin && projected[0] <= xmax && projected[1] >= ymin && projected[1] <= ymax;
+        });
+        if (inside) hits.push(record.object);
+      });
+    }
     const sceneIds = hits.map((object) => object.scene_object_id);
     const buildingIds = [];
     hits.forEach((object) => {
@@ -805,6 +1157,7 @@
     state.multiIds = sceneIds.length ? new Set(sceneIds) : null;
     state.focusedId = null;
     state.selectedId = sceneIds[0] || null;
+    state.infoDismissed = false;
     renderObjectList();
     renderSelectionCard();
     updateRuntime();
@@ -819,12 +1172,25 @@
     });
   }
 
+  // ------------------------------------------------------------------ view and filters
+
+  function viewSize() {
+    return [dom.canvas.clientWidth || 1, dom.canvas.clientHeight || 1];
+  }
+
   function resizeCanvas() {
     const rect = dom.canvas.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.round(rect.width * dpr));
     const height = Math.max(1, Math.round(rect.height * dpr));
-    if (dom.canvas.width !== width || dom.canvas.height !== height) {
+    if (state.mode === "webgl2") {
+      state.gl.resize(rect.width, rect.height, dpr * state.quality.scale);
+      if (dom.overlay.width !== width || dom.overlay.height !== height) {
+        dom.overlay.width = width;
+        dom.overlay.height = height;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    } else if (dom.canvas.width !== width || dom.canvas.height !== height) {
       dom.canvas.width = width;
       dom.canvas.height = height;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -832,68 +1198,209 @@
     render();
   }
 
-  function isLayerVisible(object) {
-    const box = document.getElementById("layer-" + Core.layerId(object && object.solid_type));
-    return !box || box.checked;
+  function renderFamilyToggles() {
+    const counts = new Map();
+    state.allRecords.forEach((record) => counts.set(record.family, (counts.get(record.family) || 0) + 1));
+    const previous = new Map([...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => [box.dataset.family, box.checked]));
+    const allowed = state.urlLayers && state.urlLayers.length ? new Set(state.urlLayers) : null;
+    dom.layerToggles.innerHTML = Card.FAMILIES.filter((family) => counts.has(family.id)).map((family) => {
+      let checked = previous.has(family.id) ? previous.get(family.id) : true;
+      if (allowed && !previous.has(family.id)) checked = allowed.has(family.layer);
+      return `<label class="check-row"><input id="layer-${attr(family.id)}" type="checkbox" data-family="${attr(family.id)}" data-layer="${attr(family.layer)}"${checked ? " checked" : ""}>
+        <i class="chip" style="--chip:${family.color}"></i><span>${html(family.label)}</span><span class="count">${counts.get(family.id)}</span></label>`;
+    }).join("") || '<p class="empty">场景中没有构件。</p>';
   }
 
-  function isDisciplineVisible(object) {
-    const boxes = [...dom.disciplineFilters.querySelectorAll("input[type=checkbox]")];
-    if (!boxes.length) return true;
-    const checked = boxes.filter((box) => box.checked).map((box) => box.value);
-    if (!checked.length) return false;
-    if (checked.length === boxes.length) return true;
-    return checked.includes(object.discipline);
+  function renderStoreyToggles() {
+    const model = state.storeyModel;
+    const counts = new Map();
+    let loose = 0;
+    state.allRecords.forEach((record) => {
+      if (!record.storeys.length) loose += 1;
+      record.storeys.forEach((id) => counts.set(id, (counts.get(id) || 0) + 1));
+    });
+    if (!model.storeys.length) {
+      dom.storeyToggles.innerHTML = '<p class="empty">场景没有楼层信息。</p>';
+      return;
+    }
+    const rows = model.storeys.slice().reverse().filter((storey) => counts.has(storey.id)).map((storey) =>
+      `<label class="check-row storey"><input type="checkbox" class="storey-box" data-storey="${attr(storey.id)}" checked><span>${html(storey.label)}</span><span class="count">${counts.get(storey.id)}</span></label>`);
+    if (loose) rows.push(`<label class="check-row storey"><input type="checkbox" class="storey-box" data-storey="${NO_STOREY}" checked><span>未分层</span><span class="count">${loose}</span></label>`);
+    dom.storeyToggles.innerHTML = rows.join("");
   }
 
-  function sectionAllows(object) {
-    const cut = dom.sectionStorey ? dom.sectionStorey.value : "";
-    return Core.objectOnStorey(object, cut);
+  function readFilters() {
+    const families = new Set();
+    let anyFamilyBox = false;
+    dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => {
+      anyFamilyBox = true;
+      if (box.checked) families.add(box.dataset.family);
+    });
+    const storeyBoxes = [...dom.storeyToggles.querySelectorAll("input.storey-box")];
+    const checked = storeyBoxes.filter((box) => box.checked).map((box) => box.dataset.storey);
+    const disciplineBoxes = [...dom.disciplineFilters.querySelectorAll("input[type=checkbox]")];
+    const disciplines = disciplineBoxes.filter((box) => box.checked).map((box) => box.value);
+    return {
+      families: anyFamilyBox ? families : null,
+      storeys: storeyBoxes.length && checked.length < storeyBoxes.length ? new Set(checked) : null,
+      disciplines: disciplineBoxes.length && disciplines.length < disciplineBoxes.length ? new Set(disciplines) : null,
+      noDiscipline: disciplineBoxes.length > 0 && disciplines.length === 0,
+      context: dom.contextToggle.checked,
+      cut: dom.sectionStorey ? dom.sectionStorey.value : ""
+    };
   }
 
   function distantHides(object) {
+    if (state.mode === "webgl2") return false;
     if (state.camera.zoom >= Core.DISTANT_ZOOM) return false;
     const layer = Core.layerId(object && object.solid_type);
     return layer === "slabs" || layer === "openings";
   }
 
+  function recordShown(record, filters) {
+    if (record.context && !filters.context) return false;
+    if (filters.families && !filters.families.has(record.family)) return false;
+    if (filters.noDiscipline) return false;
+    if (filters.disciplines && !filters.disciplines.has(record.object.discipline)) return false;
+    if (filters.cut && !Core.objectOnStorey(record.object, filters.cut)) return false;
+    if (filters.storeys) {
+      if (record.storeys.length) {
+        if (!record.storeys.some((id) => filters.storeys.has(id))) return false;
+      } else if (!filters.storeys.has(NO_STOREY)) return false;
+    }
+    if (state.isolateIds && !state.isolateIds.has(record.object.scene_object_id)) return false;
+    if (distantHides(record.object)) return false;
+    return true;
+  }
+
   function visibleRecords() {
-    return state.records.filter((record) => {
-      if (record.context && !dom.contextToggle.checked) return false;
-      if (!isLayerVisible(record.object)) return false;
-      if (!isDisciplineVisible(record.object)) return false;
-      if (!sectionAllows(record.object)) return false;
-      if (distantHides(record.object)) return false;
-      return true;
+    const filters = readFilters();
+    return state.records.filter((record) => recordShown(record, filters));
+  }
+
+  function alphaFor(record, visual) {
+    if (state.focusedId && record.object.scene_object_id !== state.focusedId) return 24;
+    if (record.context || visual === "context") return 70;
+    if (visual === "void") return 90;
+    if (record.lead) return 96;
+    if (record.assumed || visual === "omitted" || visual === "outline") return 84;
+    return 255;
+  }
+
+  // Per-object flags and alpha for the renderer; uploaded only when something changed.
+  function syncStates() {
+    const visible = visibleRecords();
+    state.visible = visible;
+    if (state.mode !== "webgl2" || !state.stateBytes) return visible;
+    const bytes = state.stateBytes;
+    bytes.fill(0);
+    const showFindings = dom.findingToggle.checked;
+    const multi = state.multiIds;
+    visible.forEach((record) => {
+      if (!record.drawable) return;
+      const id = record.object.scene_object_id;
+      let flags = FLAG.VISIBLE;
+      if (id === state.selectedId) flags |= FLAG.SELECTED;
+      if (multi && multi.has(id)) flags |= FLAG.MULTI;
+      if (id === state.hoverId) flags |= FLAG.HOVER;
+      if (showFindings && record.review.length) flags |= FLAG.REVIEW;
+      if (showFindings && record.assembly.length) flags |= FLAG.ASSEMBLY;
+      const at = record.index * 4;
+      bytes[at] = flags;
+      bytes[at + 1] = alphaFor(record, Core.visualState(record.object, record.context));
+      bytes[at + 2] = record.storeyIndex;
     });
+    const last = state.lastStates;
+    let changed = !last || last.length !== bytes.length;
+    if (!changed) {
+      for (let index = 0; index < bytes.length; index += 1) {
+        if (last[index] !== bytes[index]) { changed = true; break; }
+      }
+    }
+    if (changed) {
+      state.gl.setStates(bytes);
+      state.lastStates = bytes.slice();
+    }
+    return visible;
+  }
+
+  function syncColors() {
+    if (state.mode !== "webgl2" || !state.buffers) return;
+    const colors = new Uint8Array(state.stateBytes.length);
+    state.allRecords.forEach((record) => {
+      const visual = Core.visualState(record.object, record.context);
+      const rgb = Card.hexToRgb(colorFor(record.object, visual));
+      const at = record.index * 4;
+      colors[at] = rgb[0];
+      colors[at + 1] = rgb[1];
+      colors[at + 2] = rgb[2];
+      colors[at + 3] = 255;
+    });
+    state.gl.setColors(colors);
   }
 
   function applyLodBudget() {
+    if (state.mode === "webgl2") {
+      state.lod = { hide_slabs: false, degrade: false, banner: null };
+      if (!state.buffers.assumedCount) {
+        if (state.loadedShards.length && state.wideScope) showShardBanner("已载 " + state.loadedShards.join("、"));
+        else hideShardBanner();
+      }
+      return;
+    }
     const objects = state.records.filter((record) => !record.context).length;
-    const faces = state.records.reduce((sum, record) => sum + ((record.mesh && record.mesh.faces) || []).length, 0);
+    const faces = state.buffers ? state.buffers.triangleCount / 2 : 0;
     const decision = Core.lodDecision({ objects: objects, faces: faces, zoom: state.camera.zoom });
     state.lod = decision;
-    const box = document.getElementById("layer-slabs");
-    if (decision.hide_slabs && box) box.checked = false;
-    if (decision.banner) showShardBanner(decision.banner);
+    if (decision.hide_slabs) {
+      dom.layerToggles.querySelectorAll('input[data-layer="slabs"]').forEach((box) => { box.checked = false; });
+    }
+    if (decision.banner) showShardBanner(decision.banner + "（Canvas 2D 回退渲染）");
     else if (state.loadedShards.length) {
       showShardBanner("首屏已载 " + state.loadedShards.join("、"));
     }
   }
 
+  function explodeGap() {
+    return dom.explodeToggle && dom.explodeToggle.checked ? Core.EXPLODE_GAP_M : 0;
+  }
+
+  function displayBounds(record) {
+    const bounds = record.bounds;
+    const gap = explodeGap();
+    if (!bounds || !gap) return bounds;
+    const dz = record.storeyIndex * gap;
+    return { min: [bounds.min[0], bounds.min[1], bounds.min[2] + dz], max: [bounds.max[0], bounds.max[1], bounds.max[2] + dz] };
+  }
+
+  function visibleBounds() {
+    const merged = Engine.mergeBounds(state.visible.map(displayBounds));
+    const clip = activeClip();
+    if (!merged || !clip) return merged;
+    const min = [0, 1, 2].map((axis) => Math.max(merged.min[axis], clip.min[axis]));
+    const max = [0, 1, 2].map((axis) => Math.min(merged.max[axis], clip.max[axis]));
+    return min.every((value, axis) => value < max[axis]) ? { min: min, max: max } : merged;
+  }
+
   function updateRuntime() {
     const payload = {
+      viewer_version: VIEWER_VERSION,
+      renderer: state.mode,
       loaded_shards: state.loadedShards.slice(),
       object_count: state.records.filter((record) => !record.context).length,
-      face_count: state.records.reduce((sum, record) => sum + ((record.mesh && record.mesh.faces) || []).length, 0),
+      face_count: state.buffers ? state.buffers.triangleCount : 0,
       lod: state.lod,
       wide_scope: state.wideScope,
       parent_scope: state.parentScope,
       section_storey: dom.sectionStorey ? dom.sectionStorey.value : "",
+      section_box: state.section.enabled ? { min: state.section.min.slice(), max: state.section.max.slice() } : null,
       explode: Boolean(dom.explodeToggle && dom.explodeToggle.checked),
       focused_id: state.focusedId,
       box_select: state.boxSelect,
-      multi_count: state.multiIds ? state.multiIds.size : 0
+      multi_count: state.multiIds ? state.multiIds.size : 0,
+      isolated: state.isolateIds ? state.isolateIds.size : 0,
+      ready_ms: state.timings.ready_ms,
+      build_ms: state.timings.build_ms
     };
     window.CDM_IR_3D_RUNTIME = payload;
     return payload;
@@ -901,36 +1408,369 @@
 
   function listedRecords() {
     const query = dom.search ? dom.search.value : "";
-    return state.records.filter((record) => Core.matchesSearch(record.object, query));
+    return state.records.filter((record) => Card.matchesSearch(record.object, query));
   }
 
-  function applyFitBounds(bounds) {
-    if (!bounds) {
-      state.camera.target = [0, 0, 0];
-      state.camera.zoom = 40;
-      state.camera.pan = [0, 0];
-      render();
+  function applyFitBounds(bounds, fill, animate) {
+    const size = viewSize();
+    const next = Engine.fitCamera(state.camera, bounds, size[0], size[1], fill);
+    if (animate && state.mode === "webgl2") {
+      tweenCamera(next);
       return;
     }
-    state.camera.target = [0, 1, 2].map((axis) => (bounds.min[axis] + bounds.max[axis]) / 2);
-    state.camera.pan = [0, 0];
-    const corners = boundsCorners(bounds).map(projectUnit);
-    const xs = corners.map((point) => point[0]);
-    const ys = corners.map((point) => point[1]);
-    const spanX = Math.max(...xs) - Math.min(...xs);
-    const spanY = Math.max(...ys) - Math.min(...ys);
-    const width = dom.canvas.clientWidth || 800;
-    const height = dom.canvas.clientHeight || 600;
-    state.camera.zoom = 0.78 * Math.min(width / Math.max(spanX, 0.01), height / Math.max(spanY, 0.01));
+    stopTween();
+    state.camera.target = next.target;
+    state.camera.zoom = next.zoom;
+    state.camera.pan = next.pan;
     render();
   }
 
   function fitVisible() {
     if (!state.scene) return;
-    applyFitBounds(Core.visibleBounds(visibleRecords()));
+    syncStates();
+    applyFitBounds(visibleBounds());
   }
 
+  function setView(name, options) {
+    const preset = Engine.VIEW_PRESETS[name];
+    if (!preset) return false;
+    syncStates();
+    const size = viewSize();
+    const aimed = Engine.fitCamera(
+      { azimuth: preset.azimuth, elevation: preset.elevation, target: state.camera.target, zoom: state.camera.zoom, pan: [0, 0] },
+      visibleBounds(), size[0], size[1]
+    );
+    dom.viewPresets.querySelectorAll("button[data-view]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.view === name)));
+    if (options && options.animate && state.mode === "webgl2") {
+      tweenCamera(aimed);
+    } else {
+      stopTween();
+      Object.assign(state.camera, aimed);
+      render();
+    }
+    return true;
+  }
+
+  function stopTween() {
+    state.tween = null;
+  }
+
+  // Short eased move between two cameras; the angle takes the shorter way round.
+  function tweenCamera(next) {
+    const from = { azimuth: state.camera.azimuth, elevation: state.camera.elevation, target: state.camera.target.slice(), zoom: state.camera.zoom, pan: state.camera.pan.slice() };
+    let turn = (next.azimuth - from.azimuth) % (Math.PI * 2);
+    if (turn > Math.PI) turn -= Math.PI * 2;
+    if (turn < -Math.PI) turn += Math.PI * 2;
+    const tween = { started: performance.now(), duration: 320 };
+    state.tween = tween;
+    const step = (now) => {
+      if (state.tween !== tween) return;
+      const t = Math.min(1, (now - tween.started) / tween.duration);
+      const k = t * t * (3 - 2 * t);
+      state.camera.azimuth = from.azimuth + turn * k;
+      state.camera.elevation = from.elevation + (next.elevation - from.elevation) * k;
+      state.camera.zoom = Math.exp(Math.log(from.zoom) + (Math.log(next.zoom) - Math.log(from.zoom)) * k);
+      state.camera.target = from.target.map((value, axis) => value + (next.target[axis] - value) * k);
+      state.camera.pan = from.pan.map((value, axis) => value + (next.pan[axis] - value) * k);
+      drawFrame();
+      if (t < 1) requestAnimationFrame(step);
+      else { state.camera.azimuth = next.azimuth; state.tween = null; }
+    };
+    requestAnimationFrame(step);
+  }
+
+  // ------------------------------------------------------------------ section box
+
+  function activeClip() {
+    return state.section.enabled && state.section.bounds ? { min: state.section.min, max: state.section.max } : null;
+  }
+
+  function resetSection() {
+    const bounds = state.buffers && state.buffers.bounds;
+    if (!bounds) {
+      state.section.bounds = null;
+      return;
+    }
+    const pad = 0.25;
+    state.section.bounds = { min: bounds.min.map((value) => value - pad), max: bounds.max.map((value) => value + pad) };
+    state.section.min = state.section.bounds.min.slice();
+    state.section.max = state.section.bounds.max.slice();
+    dom.sectionControls.querySelectorAll(".section-axis").forEach((row) => {
+      row.querySelector('[data-end="min"]').value = 0;
+      row.querySelector('[data-end="max"]').value = 1000;
+    });
+    describeSection();
+  }
+
+  function describeSection() {
+    const bounds = state.section.bounds;
+    dom.sectionControls.querySelectorAll(".section-axis").forEach((row) => {
+      const axis = Number(row.dataset.axis);
+      row.querySelector("output").textContent = bounds
+        ? state.section.min[axis].toFixed(2) + " … " + state.section.max[axis].toFixed(2) + " m"
+        : "";
+    });
+  }
+
+  function onSectionSlider(event) {
+    const input = event.target;
+    const row = input.closest(".section-axis");
+    const bounds = state.section.bounds;
+    if (!row || !bounds) return;
+    const axis = Number(row.dataset.axis);
+    const low = row.querySelector('[data-end="min"]');
+    const high = row.querySelector('[data-end="max"]');
+    if (Number(low.value) > Number(high.value) - 2) {
+      if (input === low) low.value = Number(high.value) - 2;
+      else high.value = Number(low.value) + 2;
+    }
+    const span = bounds.max[axis] - bounds.min[axis];
+    state.section.min[axis] = bounds.min[axis] + span * Number(low.value) / 1000;
+    state.section.max[axis] = bounds.min[axis] + span * Number(high.value) / 1000;
+    if (!state.section.enabled) {
+      state.section.enabled = true;
+      dom.sectionEnable.checked = true;
+      dom.sectionControls.classList.add("enabled");
+    }
+    describeSection();
+    updateRuntime();
+    invalidate();
+  }
+
+  // One cutting plane: keep the half of the model below / behind the middle of the chosen axis.
+  function cutPlane(axis) {
+    const bounds = state.section.bounds;
+    if (!bounds) return;
+    resetSection();
+    const row = dom.sectionControls.querySelector(`.section-axis[data-axis="${axis}"]`);
+    const selected = state.byId.get(state.selectedId);
+    let at = 500;
+    if (selected && selected.bounds) {
+      const centre = (selected.bounds.min[axis] + selected.bounds.max[axis]) / 2;
+      at = Math.round((centre - bounds.min[axis]) / (bounds.max[axis] - bounds.min[axis]) * 1000);
+    }
+    row.querySelector('[data-end="max"]').value = clamp(at, 2, 1000);
+    onSectionSlider({ target: row.querySelector('[data-end="max"]') });
+  }
+
+  // ------------------------------------------------------------------ findings
+
+  // Review findings and assembly issues per record: from the object's own display fields, from
+  // an optional scene-level list, and from what the host posted.
+  function indexFindings() {
+    const sceneLevel = Card.indexFindings((state.scene && state.scene.review_findings) || [], resolveSceneId);
+    const hostLevel = Card.indexFindings(state.hostFindings, resolveSceneId);
+    state.allRecords.forEach((record) => {
+      const id = record.object.scene_object_id;
+      const extra = (sceneLevel.get(id) || []).concat(hostLevel.get(id) || []);
+      record.extraFindings = extra;
+      const findings = Card.findingsOf(record.object, extra);
+      record.review = findings.filter((item) => item.kind === "review");
+      record.assembly = findings.filter((item) => item.kind === "assembly");
+    });
+  }
+
+  function renderFindingList() {
+    const rows = [];
+    let review = 0;
+    let assembly = 0;
+    state.allRecords.forEach((record) => {
+      review += record.review.length;
+      assembly += record.assembly.length;
+      record.review.forEach((finding) => rows.push({ record: record, finding: finding }));
+    });
+    state.allRecords.forEach((record) => record.assembly.forEach((finding) => rows.push({ record: record, finding: finding })));
+    dom.findingCount.textContent = review || assembly ? `审查 ${review} · 组装 ${assembly}` : "";
+    if (!rows.length) {
+      dom.findingList.innerHTML = '<p class="empty">场景包没有问题引用；宿主可用 cdm-shower3d-findings 消息注入。</p>';
+      return;
+    }
+    const shown = rows.slice(0, LIST_LIMIT);
+    dom.findingList.innerHTML = shown.map((row) =>
+      `<button type="button" class="finding-row ${row.finding.kind === "assembly" ? "assembly" : ""}" data-object-id="${attr(row.record.object.scene_object_id)}">
+        ${html(row.finding.title)}<small>${html(Card.titleOf(row.record.object))}${row.finding.code ? " · " + html(row.finding.code) : ""}${row.finding.severity ? " · " + html(row.finding.severity) : ""}</small></button>`
+    ).join("") + (rows.length > shown.length ? `<p class="empty">另有 ${rows.length - shown.length} 条未列出。</p>` : "");
+  }
+
+  // ------------------------------------------------------------------ drawing
+
+  function invalidate() {
+    if (state.raf) return;
+    state.raf = requestAnimationFrame(() => {
+      state.raf = 0;
+      drawFrame();
+    });
+  }
+
+  // Synchronous draw. UI code calls invalidate(); QA hooks and resize call this directly.
   function render() {
+    drawFrame();
+  }
+
+  function drawFrame() {
+    const now = performance.now();
+    const gap = now - state.frames.last;
+    state.frames.last = now;
+    if (gap < 200) {
+      state.frames.samples.push(gap);
+      if (state.frames.samples.length > 40) state.frames.samples.shift();
+    } else {
+      state.frames.samples.length = 0;
+    }
+    if (state.mode === "webgl2") {
+      try {
+        adaptQuality(gap);
+        drawWebgl();
+      } catch (error) {
+        degradeToCanvas2d(error);
+        return;
+      }
+    } else {
+      render2d();
+    }
+    updateHud();
+  }
+
+  // Cost of the moving picture. While the camera moves, a software GL (no GPU) leaves the edge
+  // lines out, and a GPU that cannot hold about 35 fps draws at a lower resolution; as soon as
+  // the view rests the frame is redrawn sharp. Repaints that do not move the camera stay sharp.
+  const RENDER_SCALES = [1, 0.75, 0.5, 0.35];
+
+  function adaptQuality(gap) {
+    const quality = state.quality;
+    const camera = state.camera;
+    const key = [camera.azimuth, camera.elevation, camera.zoom, camera.pan[0], camera.pan[1], camera.target[0], camera.target[1], camera.target[2]].join(",");
+    const moved = key !== quality.camera;
+    quality.camera = key;
+    if (quality.locked) return;
+    clearTimeout(quality.timer);
+    if (!moved) {
+      quality.moving = false;
+      setRenderScale(1);
+      return;
+    }
+    quality.moving = true;
+    quality.timer = setTimeout(invalidate, 220);
+    // Reallocating a software drawing buffer costs more than the smaller picture saves.
+    if (state.gl.info && state.gl.info.software || quality.frozen) return;
+    if (gap <= 250) {
+      // Runs of slow or fast frames, not single ones: a pause or a hitch is not a slow renderer.
+      quality.slow = gap > 29 ? quality.slow + 1 : 0;
+      quality.fast = gap < 18.5 ? quality.fast + 1 : 0;
+      quality.pace = quality.pace ? quality.pace * 0.7 + gap * 0.3 : gap;
+      if (quality.check > 0) {
+        quality.check -= 1;
+        // A smaller picture that is no faster means the display, not the GPU, sets the pace.
+        if (quality.check === 0 && quality.pace > quality.before * 0.85) {
+          quality.level = 0;
+          quality.frozen = true;
+        }
+      } else if (quality.slow >= 5 && quality.level < RENDER_SCALES.length - 1) {
+        quality.failed = Math.max(quality.failed, quality.level);
+        quality.before = quality.pace;
+        quality.level += 1;
+        quality.check = 8;
+        quality.slow = 0;
+        quality.pace = 0;
+      } else if (quality.fast >= 90 && quality.level - 1 > quality.failed) {
+        quality.level -= 1;
+        quality.fast = 0;
+        quality.pace = 0;
+      }
+    }
+    setRenderScale(RENDER_SCALES[quality.level]);
+  }
+
+  function setRenderScale(scale) {
+    if (state.quality.scale === scale) return;
+    state.quality.scale = scale;
+    const rect = dom.canvas.getBoundingClientRect();
+    state.gl.resize(rect.width, rect.height, Math.min(window.devicePixelRatio || 1, 2) * scale);
+  }
+
+  function drawWebgl() {
+    const size = viewSize();
+    syncStates();
+    const selected = [];
+    const review = [];
+    if (state.scene) {
+      const chosen = state.byId.get(state.selectedId);
+      if (chosen && state.visible.indexOf(chosen) >= 0) selected.push(chosen.index);
+      if (state.multiIds) state.multiIds.forEach((id) => { const record = state.byId.get(id); if (record && record !== chosen) selected.push(record.index); });
+      if (dom.findingToggle.checked) state.visible.forEach((record) => { if (record.review.length) review.push(record.index); });
+    }
+    state.gl.render({
+      camera: state.camera,
+      width: size[0],
+      height: size[1],
+      clip: activeClip(),
+      edges: dom.edgeToggle.checked && !(state.quality.moving && state.gl.info.software),
+      lighting: dom.lightToggle.checked,
+      findingTint: dom.findingToggle.checked ? 0.55 : 0,
+      explode: explodeGap(),
+      selected: selected,
+      review: review
+    });
+    ctx.clearRect(0, 0, size[0], size[1]);
+    if (!state.scene) return;
+    drawPins();
+    drawDimensions();
+    drawAxes(size[0], size[1]);
+    drawMarquee();
+  }
+
+  function updateHud() {
+    if (!dom.hud) return;
+    const samples = state.frames.samples;
+    let fps = "";
+    if (samples.length >= 5) {
+      const mean = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+      state.frames.fps = 1000 / mean;
+      fps = " · " + Math.round(state.frames.fps) + " fps";
+    }
+    if (!state.scene) { dom.hud.textContent = ""; return; }
+    if (state.mode === "webgl2") {
+      const stats = state.gl.stats;
+      dom.hud.textContent = `WebGL2 · ${state.visible.length}/${state.allRecords.length} 构件 · ${Math.round(stats.triangles / 100) / 10}k 三角面 · 块 ${stats.chunks_drawn}/${stats.chunks_total} · 绘制调用 ${stats.draw_calls}${fps}`;
+    } else {
+      dom.hud.textContent = `Canvas 2D 回退${state.glError ? "（WebGL 不可用）" : ""} · ${state.visible.length}/${state.allRecords.length} 构件${fps}`;
+    }
+  }
+
+  // Markers over members that carry review findings (red) or assembly issues (amber).
+  function drawPins() {
+    state.pins = [];
+    if (!dom.findingToggle.checked) return;
+    const marked = state.visible.filter((record) => record.bounds && (record.review.length || record.assembly.length));
+    if (!marked.length) return;
+    marked.sort((a, b) => b.review.length - a.review.length);
+    const clip = activeClip();
+    marked.slice(0, PIN_LIMIT).forEach((record) => {
+      const bounds = displayBounds(record);
+      const top = [(bounds.min[0] + bounds.max[0]) / 2, (bounds.min[1] + bounds.max[1]) / 2, bounds.max[2]];
+      if (clip && [0, 1, 2].some((axis) => top[axis] < clip.min[axis] || top[axis] > clip.max[axis])) return;
+      const point = project(top);
+      const review = record.review.length > 0;
+      const x = point[0];
+      const y = point[1] - 12;
+      ctx.save();
+      ctx.strokeStyle = review ? COLORS.review : COLORS.assembly;
+      ctx.fillStyle = review ? COLORS.review : COLORS.assembly;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(point[0], point[1]); ctx.lineTo(x, y + 6); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#0b111b";
+      ctx.font = "700 10px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const count = record.review.length + record.assembly.length;
+      ctx.fillText(count > 1 ? String(Math.min(count, 9)) : "!", x, y + 0.5);
+      ctx.restore();
+      state.pins.push({ x: x, y: y, record: record });
+    });
+  }
+
+  function render2d() {
     const width = dom.canvas.clientWidth || 1;
     const height = dom.canvas.clientHeight || 1;
     ctx.clearRect(0, 0, width, height);
@@ -938,7 +1778,7 @@
     if (!state.scene) return;
     state.hitRegions = [];
     drawGround(width, height);
-    const visible = visibleRecords();
+    const visible = syncStates();
     const faces = [];
     visible.forEach((record) => {
       record.mesh.faces.forEach((face, faceIndex) => {
@@ -950,6 +1790,7 @@
     faces.sort((a, b) => a.depth - b.depth);
     faces.forEach(drawFace);
     visible.forEach(drawEdges);
+    drawPins();
     drawDimensions();
     drawAxes(width, height);
     drawMarquee();
@@ -1043,9 +1884,11 @@
 
   function drawDimensions() {
     const showAll = dom.dimensionToggle.checked;
-    visibleRecords().filter((record) => !record.context).forEach((record) => {
+    if (!showAll && !state.selectedId) return;
+    state.visible.filter((record) => !record.context).forEach((record) => {
       const selected = record.object.scene_object_id === state.selectedId;
       if (!(showAll || selected)) return;
+      if (!(record.object.dimensions || []).length) return;
       Core.dimensionPrimitives(record.object).forEach(drawDimension);
     });
   }
@@ -1134,9 +1977,11 @@
     ];
     ctx.save();
     ctx.font = "600 10px ui-monospace, monospace";
+    ctx.lineWidth = 1.5;
     axes.forEach((axis) => {
-      const length = Math.max(Math.hypot(axis.vector[0], axis.vector[1]), 0.01);
-      const end = [origin[0] + axis.vector[0] / length * 28, origin[1] + axis.vector[1] / length * 28];
+      const length = Math.hypot(axis.vector[0], axis.vector[1]);
+      if (length < 0.05) return;
+      const end = [origin[0] + axis.vector[0] * 30, origin[1] + axis.vector[1] * 30];
       ctx.strokeStyle = axis.color; ctx.fillStyle = axis.color;
       ctx.beginPath(); ctx.moveTo(origin[0], origin[1]); ctx.lineTo(end[0], end[1]); ctx.stroke();
       ctx.fillText(axis.label, end[0] + 4, end[1] + 3);
@@ -1165,11 +2010,11 @@
   function colorFor(object, visual) {
     if (visual === "conflicted") return COLORS.conflicted;
     if (visual === "void") return COLORS.void;
-    if (visual === "outline") return COLORS.outline;
-    if (visual === "omitted") return COLORS.omitted;
     if (visual === "context") return COLORS.context;
-    return object.discipline === "structure" ? COLORS.solidStructure : COLORS.solidArchitecture;
+    return Card.familyInfo(Card.familyOf(object)).color;
   }
+
+  // ------------------------------------------------------------------ side panels
 
   function scopeTitle(request) {
     const scope = String(request.scope || "");
@@ -1201,78 +2046,189 @@
     if (dom.emptyScene) dom.emptyScene.hidden = !empty;
     renderObjectList();
     renderSelectionCard();
+    renderFindingList();
     renderOmissions();
     const shardNote = state.loadedShards.length ? ` · 已载 ${state.loadedShards.length} 片` : "";
     dom.statusLeft.textContent = `${scene.scene_id} · ${String(scene.content_hash || "").slice(0, 12)}${shardNote}`;
-    dom.statusRight.textContent = `Viewer ${state.manifest.viewer_version} · Scene ${scene.schema_version} · 本地 Canvas SceneBundle`;
+    const engine = state.mode === "webgl2" ? "WebGL2 · " + (state.gl.info.renderer || "") : "Canvas 2D 回退";
+    dom.statusRight.textContent = `Viewer ${VIEWER_VERSION} · Scene ${scene.schema_version} · ${engine}`;
   }
 
   function renderObjectList() {
     const rows = listedRecords();
+    const query = dom.search ? dom.search.value.trim() : "";
+    dom.searchCount.textContent = query ? `匹配 ${rows.length}` : `${rows.length} 个`;
     if (!rows.length) {
-      dom.objectList.innerHTML = '<p class="empty">场景中没有可展示对象。</p>';
+      dom.objectList.innerHTML = '<p class="empty">没有匹配的构件。</p>';
       return;
     }
-    dom.objectList.innerHTML = rows.map((record) => {
+    const shown = rows.slice(0, LIST_LIMIT);
+    const chosen = state.byId.get(state.selectedId);
+    if (chosen && rows.indexOf(chosen) >= LIST_LIMIT) shown.unshift(chosen);
+    dom.objectList.innerHTML = shown.map((record) => {
       const object = record.object;
       const visual = Core.visualState(object, record.context);
-      const label = object.display && (object.display.label || object.display.mark) || object.solid_type;
       const renderStatus = Core.objectRenderStatus(object);
       return `<button class="object-row" role="option" data-object-id="${attr(object.scene_object_id)}" aria-selected="${object.scene_object_id === state.selectedId}" style="--dot:${colorFor(object, visual)}">
-        <i></i><span><strong>${html(label)}</strong><small>${html(object.solid_type)} · ${record.context ? "上下文" : html(object.discipline)}${renderStatus.drawable ? "" : ` · ${html(renderStatus.label)}`}</small></span>
+        <i></i><span><strong>${html(Card.titleOf(object))}</strong><small>${html(Card.familyLabel(object))} · ${record.context ? "上下文" : html(object.discipline)}${renderStatus.drawable ? "" : ` · ${html(renderStatus.label)}`}</small></span>
       </button>`;
-    }).join("");
-    dom.objectList.querySelectorAll("[data-object-id]").forEach((button) => button.addEventListener("click", () => selectObject(button.dataset.objectId)));
+    }).join("") + (rows.length > shown.length ? `<p class="empty">另有 ${rows.length - shown.length} 个，输入编号缩小范围。</p>` : "");
+    dom.objectList.querySelectorAll("[data-object-id]").forEach((button) => button.addEventListener("click", () => focusRecord(button.dataset.objectId)));
+  }
+
+  function cardContext(record) {
+    return {
+      findings: record.extraFindings || [],
+      labelOf: (id) => {
+        const other = state.byId.get(resolveSceneId(id));
+        return other ? Card.titleOf(other.object) : "";
+      }
+    };
   }
 
   function renderSelectionCard() {
-    const record = state.records.find((item) => item.object.scene_object_id === state.selectedId);
+    const record = state.byId.get(state.selectedId);
     if (!record) {
       dom.selectionTitle.textContent = "未选择对象";
-      dom.selectionSubtitle.textContent = "单击模型或左侧对象列表查看证据。";
+      dom.selectionSubtitle.textContent = "单击模型或左侧对象列表查看构件信息。";
       dom.selectionCard.replaceChildren();
+      dom.infoCard.hidden = true;
       return;
     }
     const object = record.object;
-    const label = object.display && (object.display.label || object.display.mark) || object.solid_type;
-    dom.selectionTitle.textContent = label;
-    dom.selectionSubtitle.textContent = `${object.extractor_id} · ${record.context ? "上下文层" : "选择层"}`;
-    const ids = [
-      ["Scene Object", object.scene_object_id], ["Solid", object.solid_id],
-      ["Candidate", (object.candidate_group_ids || []).join(", ") || "—"],
-      ["Building Object", (object.building_object_ids || []).join(", ") || "—"]
-    ];
-    const status = [
-      ["总状态", object.status], ["渲染", object.render_mode], ["几何", object.geometry_status],
-      ["竖向", object.z_status], ["身份", object.identity_status],
-      ["楼层", (object.storey_refs || []).join(" → ") || "—"],
-      ["3D绘制", Core.objectRenderStatus(object).label]
-    ];
+    const model = Card.cardModel(object, cardContext(record));
+    dom.infoCard.hidden = state.infoDismissed;
+    dom.selectionTitle.textContent = model.title;
+    const multi = state.multiIds && state.multiIds.size > 1 ? ` · 框选 ${state.multiIds.size} 个` : "";
+    dom.selectionSubtitle.textContent = `${model.family_label} · ${record.context ? "上下文层" : "选择层"}${multi}`;
+
+    const chips = [`<span class="card-chip"><i style="--chip:${model.color}"></i>${html(model.family_label)}</span>`];
+    if (model.verification) chips.push(`<span class="card-chip ${attr(model.verification.tone)}">${html(model.verification.label)}</span>`);
+    else chips.push('<span class="card-chip">核对状态未提供</span>');
+    if (model.review_findings.length) chips.push(`<span class="card-chip danger">审查问题 ${model.review_findings.length}</span>`);
+    if (model.assembly_issues.length) chips.push(`<span class="card-chip warn">组装问题 ${model.assembly_issues.length}</span>`);
+    if (record.assumed) chips.push('<span class="card-chip warn">缺标高·按假定层高画</span>');
+
+    const fieldRows = model.fields.filter((field) => !(field.optional && !field.present) && !["relations", "source_drawings", "handles", "review_findings"].includes(field.key)).map((field) => {
+      const classes = [field.present ? "" : "missing", field.warn ? "warn" : ""].filter(Boolean).join(" ");
+      const note = field.note ? `<small>${html(field.note)}</small>` : "";
+      return `<dt>${html(field.label)}</dt><dd class="${classes}" data-field="${attr(field.key)}" data-present="${field.present ? 1 : 0}">${field.present ? html(field.value) : "—"}${note}</dd>`;
+    }).join("");
+
+    const relations = model.relations.length
+      ? model.relations.map((relation) => `<dt>${html(relation.label)}</dt><dd>${relation.targets.map((target) => {
+        const sceneId = resolveSceneId(target);
+        const other = sceneId ? state.byId.get(sceneId) : null;
+        return other
+          ? `<button type="button" class="link-chip" data-goto="${attr(sceneId)}">${html(Card.titleOf(other.object))}</button>`
+          : `<span class="link-chip unknown" title="${attr(target)}">不在本场景</span>`;
+      }).join("")}</dd>`).join("")
+      : "";
+
+    const source = model.source;
+    const drawings = source.drawings.length
+      ? source.drawings.map((item) => `<button type="button" class="link-chip" data-open-drawing="${attr(item.drawing_id)}" title="在二维图纸中打开并高亮">${html(item.label)} ↗</button>`).join("")
+      : '<span class="missing">—</span>';
+    const handles = source.handles.length
+      ? `<span class="handle-list">${source.handles.map((handle) => `<code>${html(handle)}</code>`).join("")}</span>${source.handles_total > source.handles.length ? `<small>共 ${source.handles_total} 个句柄</small>` : ""}`
+      : "—";
+
+    const findings = model.review_findings.concat(model.assembly_issues).map((finding) =>
+      `<div class="finding-item ${finding.kind === "assembly" ? "assembly" : ""}">${html(finding.title)}<small>${finding.kind === "assembly" ? "组装问题" : "审查问题"}${finding.code ? " · " + html(finding.code) : ""}${finding.severity ? " · " + html(finding.severity) : ""}${finding.status ? " · " + html(finding.status) : ""}</small></div>`
+    ).join("") || '<p class="empty">没有关联的审查问题。</p>';
+
+    const status = model.status;
+    const statusRows = [
+      ["总状态", status.status], ["几何", status.geometry], ["竖向", status.vertical], ["身份", status.identity],
+      ["3D 绘制", Core.objectRenderStatus(object).label],
+      ["缺失字段", status.missing_fields.join("、")]
+    ].filter((row) => row[1]).map((row) => `<dt>${html(row[0])}</dt><dd>${html(row[1])}</dd>`).join("");
+
     const dimensions = (object.dimensions || []).map((dimension) => {
       const drawStatus = Core.dimensionRenderStatus(object, dimension);
       return `<div class="dimension-row ${dimension.status === "unresolved" || !drawStatus.drawable ? "unresolved" : ""}">
         <strong>${html(Core.formatDimension(dimension))}</strong>
-        <small>${html(dimension.kind)} · ${html(dimension.status)} · 锚点 ${dimension.anchors.length}</small>
-        <small>${html(dimension.derivation)}</small>
+        <small>${html(dimension.kind)} · ${html(dimension.status)} · 锚点 ${(dimension.anchors || []).length}</small>
         <small>${html(drawStatus.label)}</small>
       </div>`;
-    }).join("") || '<p class="empty">没有经过接口发布的尺寸；查看器不会从包围盒猜值。</p>';
-    const evidence = (object.evidence_refs || []).map((ref) => `<code>${html(ref)}</code>`).join("") || '<p class="empty">无证据引用</p>';
-    const missing = (object.missing_fields || []).map((value) => `<code>${html(value)}</code>`).join("") || '<p class="empty">无缺失字段</p>';
-    const display = object.display && Object.keys(object.display).length
-      ? `<pre class="muted">${html(JSON.stringify(object.display, null, 2))}</pre>` : '<p class="empty">无附加展示属性</p>';
+    }).join("");
+
+    const ids = [
+      ["构件 ID", model.component_id], ["Scene Object", object.scene_object_id],
+      ["Solid", object.solid_id], ["来源事实", source.facts.join("、")], ["读取工具", source.tool]
+    ].filter((row) => row[1]).map((row) => `<dt>${html(row[0])}</dt><dd>${html(row[1])}</dd>`).join("");
+
     dom.selectionCard.innerHTML = `
-      ${dataGroup("标识", ids)}
-      ${dataGroup("状态", status)}
-      <section class="card-group"><h3>完整尺寸</h3>${dimensions}</section>
-      <section class="card-group"><h3>证据引用</h3><div class="ref-list">${evidence}</div></section>
-      <section class="card-group"><h3>缺失字段</h3><div class="ref-list">${missing}</div></section>
-      <section class="card-group"><h3>展示属性</h3>${display}</section>`;
+      <div class="card-chips">${chips.join("")}</div>
+      <div class="card-actions">
+        <button type="button" class="primary" data-action="open-source"${source.drawings.length ? "" : " disabled"} title="在二维图纸中打开来源图并高亮句柄">在图纸中查看</button>
+        <button type="button" data-action="focus">聚焦</button>
+        <button type="button" data-action="isolate">${state.isolateIds ? "取消隔离" : "隔离"}</button>
+      </div>
+      <section class="card-group" data-group="params"><h3>构件参数</h3><dl class="card-fields">${fieldRows}</dl></section>
+      <section class="card-group" data-group="relations"><h3>关系</h3>${relations ? `<dl class="card-fields" data-field="relations" data-present="1">${relations}</dl>` : '<p class="empty" data-field="relations" data-present="0">场景包未给出与其它构件的关系。</p>'}</section>
+      <section class="card-group" data-group="source"><h3>来源图与句柄</h3><dl class="card-fields">
+        <dt>来源图</dt><dd data-field="source_drawings" data-present="${source.drawings.length ? 1 : 0}">${drawings}</dd>
+        <dt>句柄</dt><dd class="${source.handles.length ? "" : "missing"}" data-field="handles" data-present="${source.handles.length ? 1 : 0}">${handles}</dd>
+      </dl></section>
+      <section class="card-group" data-group="findings" data-field="review_findings" data-present="${model.review_findings.length ? 1 : 0}"><h3>相关审查问题</h3>${findings}</section>
+      <section class="card-group" data-group="status"><h3>核对状态</h3><dl class="card-fields">${statusRows}</dl></section>
+      ${dimensions ? `<section class="card-group"><h3>尺寸</h3>${dimensions}</section>` : ""}
+      <section class="card-group"><h3>标识</h3><dl class="card-fields">${ids}</dl>
+        <details><summary>原始展示属性</summary><pre class="muted">${html(JSON.stringify(object.display || {}, null, 2))}</pre></details></section>`;
+  }
+
+  function onCardClick(event) {
+    const record = state.byId.get(state.selectedId);
+    if (!record) return;
+    const goto = event.target.closest("[data-goto]");
+    if (goto) {
+      focusRecord(goto.dataset.goto);
+      return;
+    }
+    const drawing = event.target.closest("[data-open-drawing]");
+    if (drawing) {
+      openSource(record, drawing.dataset.openDrawing);
+      return;
+    }
+    const action = event.target.closest("[data-action]");
+    if (!action) return;
+    if (action.dataset.action === "open-source") openSource(record, "");
+    else if (action.dataset.action === "focus") {
+      if (record.bounds) applyFitBounds(displayBounds(record), 0.4, true);
+    } else if (action.dataset.action === "isolate") {
+      if (state.isolateIds) clearIsolation();
+      else {
+        state.isolateIds = new Set(state.multiIds && state.multiIds.size ? [...state.multiIds] : [record.object.scene_object_id]);
+        fitVisible();
+        updateRuntime();
+      }
+      renderSelectionCard();
+    }
+  }
+
+  // Hand the source drawing and its CAD handles to the host, which opens the sheet and highlights.
+  function openSource(record, drawingId) {
+    const payload = Card.sourceJump(record.object, drawingId);
+    if (!payload) {
+      showToast("场景包没有给出该构件的来源图");
+      return null;
+    }
+    state.lastSourceJump = payload;
+    if (!postToParent(payload)) showToast("独立打开的查看器无法跳转图纸：" + payload.drawing_id);
+    return payload;
+  }
+
+  function showToast(message) {
+    dom.toast.textContent = message;
+    dom.toast.hidden = false;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => { dom.toast.hidden = true; }, 2600);
   }
 
   function renderOmissions() {
     const omissions = state.scene.omissions || [];
-    dom.omissionList.innerHTML = omissions.length ? omissions.map((item) => `<div class="omission">
+    dom.omissionList.innerHTML = omissions.length ? omissions.slice(0, LIST_LIMIT).map((item) => `<div class="omission">
       <strong>${html(item.reason)}</strong>
       <span>${html(item.object_ref || item.scene_object_id || item.project_ref || "未指定对象")}</span>
       ${item.detail ? `<span>${html(item.detail)}</span>` : ""}
@@ -1299,21 +2255,20 @@
     if (dom.emptyScene) dom.emptyScene.hidden = true;
     dom.error.textContent = `3D_Shower 无法载入：${error && error.message ? error.message : error}`;
     dom.app.setAttribute("aria-busy", "false");
+    window.CDM_IR_3D_ERROR = String(error && error.stack || error);
   }
 
+  // ------------------------------------------------------------------ projection helpers
+
   function basis() {
-    const az = state.camera.azimuth;
-    const el = state.camera.elevation;
-    return {
-      right: [-Math.sin(az), Math.cos(az), 0],
-      up: [-Math.sin(el) * Math.cos(az), -Math.sin(el) * Math.sin(az), Math.cos(el)],
-      depth: [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)]
-    };
+    return Engine.cameraBasis(state.camera);
   }
 
   function displayPoint(point, object) {
-    if (!dom.explodeToggle || !dom.explodeToggle.checked) return point;
-    const dz = Core.explodeOffsetZ(object, facets().storeys || [], Core.EXPLODE_GAP_M);
+    const gap = explodeGap();
+    if (!gap) return point;
+    const record = state.byId.get(object && object.scene_object_id);
+    const dz = record ? record.storeyIndex * gap : Core.explodeOffsetZ(object, facets().storeys || [], gap);
     return [point[0], point[1], point[2] + dz];
   }
 
@@ -1340,12 +2295,6 @@
   function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
   function clamp(value, low, high) { return Math.max(low, Math.min(high, value)); }
 
-  function boundsCorners(bounds) {
-    const result = [];
-    [bounds.min[0], bounds.max[0]].forEach((x) => [bounds.min[1], bounds.max[1]].forEach((y) => [bounds.min[2], bounds.max[2]].forEach((z) => result.push([x, y, z]))));
-    return result;
-  }
-
   function pathFor(projected) {
     const path = new Path2D();
     projected.forEach((point, index) => index ? path.lineTo(point[0], point[1]) : path.moveTo(point[0], point[1]));
@@ -1366,14 +2315,6 @@
     return Math.hypot(point[0] - (start[0] + t * dx), point[1] - (start[1] + t * dy));
   }
 
-  function drawDataRows(rows) {
-    return rows.map(([key, value]) => `<dt>${html(key)}</dt><dd>${html(value)}</dd>`).join("");
-  }
-
-  function dataGroup(title, rows) {
-    return `<section class="card-group"><h3>${html(title)}</h3><dl class="data-grid">${drawDataRows(rows)}</dl></section>`;
-  }
-
   function badge(label, tone) { return `<span class="badge ${tone}">${html(label)}</span>`; }
   function html(value) { return String(value == null ? "" : value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[char]); }
   function attr(value) { return html(value); }
@@ -1386,10 +2327,13 @@
   }
 
   function enabledLayers() {
-    return LAYER_IDS.filter((id) => {
-      const box = document.getElementById("layer-" + id);
-      return box && box.checked;
+    const all = new Set();
+    const on = new Set();
+    dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => {
+      all.add(box.dataset.layer);
+      if (box.checked) on.add(box.dataset.layer);
     });
+    return { all: [...all], on: [...on] };
   }
 
   function updateQuery(sceneId) {
@@ -1405,13 +2349,290 @@
       if (active.length === 1) url.searchParams.set("discipline", active[0]);
       else url.searchParams.delete("discipline");
       const layers = enabledLayers();
-      if (layers.length && layers.length < LAYER_IDS.length) url.searchParams.set("layers", layers.join(","));
+      if (layers.on.length && layers.on.length < layers.all.length) url.searchParams.set("layers", layers.on.join(","));
       else url.searchParams.delete("layers");
       history.replaceState(null, "", url);
     } catch (_) {
       /* file:// implementations may disallow history mutation; scene still loads. */
     }
   }
+
+  // ------------------------------------------------------------------ QA surface
+
+  // What the automated viewer check (cadh_eval/harness/qa3d_viewer.mjs) drives. Read-only apart
+  // from the camera, the filters and the selection, which a user could change the same way.
+  function setFilter(spec) {
+    const options = spec || {};
+    if (options.families) {
+      const wanted = new Set(options.families);
+      dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => { box.checked = wanted.has(box.dataset.family); });
+    }
+    if (options.storeys) {
+      const wanted = new Set(options.storeys);
+      dom.storeyToggles.querySelectorAll("input.storey-box").forEach((box) => { box.checked = wanted.has(box.dataset.storey); });
+    }
+    if (options.ids !== undefined) state.isolateIds = options.ids ? new Set(options.ids) : null;
+    syncStates();
+    return state.visible.length;
+  }
+
+  function showAll() {
+    dom.layerToggles.querySelectorAll("input[data-family]").forEach((box) => { box.checked = true; });
+    dom.storeyToggles.querySelectorAll("input.storey-box").forEach((box) => { box.checked = true; });
+    dom.contextToggle.checked = true;
+    state.isolateIds = null;
+    state.focusedId = null;
+    state.section.enabled = false;
+    dom.sectionEnable.checked = false;
+    dom.sectionControls.classList.remove("enabled");
+    if (dom.explodeToggle) dom.explodeToggle.checked = false;
+    syncStates();
+    return state.visible.length;
+  }
+
+  // A client point where the object is the front-most thing drawn, taken from the id image.
+  function screenPoint(id) {
+    const record = state.byId.get(id);
+    if (!record) return { status: "unknown" };
+    if (state.mode !== "webgl2") return { status: "no_webgl" };
+    syncStates();
+    if (!record.drawable || state.visible.indexOf(record) < 0) return { status: "hidden" };
+    const image = state.gl.pickImage(frameInfo());
+    if (!image) return { status: "no_pick" };
+    const want = Engine.encodePickColor(record.index);
+    const xs = [];
+    const ys = [];
+    const pixels = image.pixels;
+    let x0 = 0; let x1 = image.width - 1; let y0 = 0; let y1 = image.height - 1;
+    const bounds = displayBounds(record);
+    if (bounds) {
+      const corners = Engine.boundsCorners(bounds).map(project);
+      x0 = Math.max(0, Math.floor(Math.min(...corners.map((p) => p[0]))) - 2);
+      x1 = Math.min(image.width - 1, Math.ceil(Math.max(...corners.map((p) => p[0]))) + 2);
+      y0 = Math.max(0, Math.floor(Math.min(...corners.map((p) => p[1]))) - 2);
+      y1 = Math.min(image.height - 1, Math.ceil(Math.max(...corners.map((p) => p[1]))) + 2);
+    }
+    const matches = (x, y) => {
+      if (x < 0 || y < 0 || x >= image.width || y >= image.height) return false;
+      const at = ((image.height - 1 - y) * image.width + x) * 4;
+      return pixels[at] === want[0] && pixels[at + 1] === want[1] && pixels[at + 2] === want[2];
+    };
+    for (let y = y0; y <= y1; y += 1) {
+      for (let x = x0; x <= x1; x += 1) {
+        if (matches(x, y)) { xs.push(x); ys.push(y); }
+      }
+    }
+    if (!xs.length) return { status: x1 < 0 || y1 < 0 || x0 >= image.width || y0 >= image.height ? "off_screen" : "occluded" };
+    const cx = xs.reduce((sum, value) => sum + value, 0) / xs.length;
+    const cy = ys.reduce((sum, value) => sum + value, 0) / ys.length;
+    // Nearest to the middle of what shows, interior pixels first; a point another object's
+    // finding pin or a floating panel would take is passed over.
+    const rect = dom.canvas.getBoundingClientRect();
+    const scored = xs.map((x, index) => {
+      const y = ys[index];
+      const inner = matches(x - 1, y) && matches(x + 1, y) && matches(x, y - 1) && matches(x, y + 1);
+      return { x: x, y: y, inner: inner, score: (x - cx) * (x - cx) + (y - cy) * (y - cy) + (inner ? 0 : 1e6) };
+    }).sort((a, b) => a.score - b.score);
+    let blocked = "";
+    for (let index = 0; index < scored.length && index < 400; index += 1) {
+      const item = scored[index];
+      const px = item.x + 0.5;
+      const py = item.y + 0.5;
+      if (state.pins.some((pin) => pin.record !== record && Math.hypot(pin.x - px, pin.y - py) <= 11)) { blocked = "under_pin"; continue; }
+      if (document.elementFromPoint(rect.left + px, rect.top + py) !== dom.canvas) { blocked = "covered"; continue; }
+      return { status: "ok", x: rect.left + px, y: rect.top + py, pixels: xs.length, interior: item.inner };
+    }
+    return { status: blocked || "occluded", pixels: xs.length };
+  }
+
+  function domCard() {
+    const rows = {};
+    dom.selectionCard.querySelectorAll("[data-field]").forEach((node) => {
+      rows[node.dataset.field] = { present: node.dataset.present === "1", text: node.textContent.trim().slice(0, 2000) };
+    });
+    return rows;
+  }
+
+  function selectionInfo() {
+    const record = state.byId.get(state.selectedId);
+    if (!record) return { id: null, title: dom.selectionTitle.textContent, card_open: !dom.infoCard.hidden };
+    const model = Card.cardModel(record.object, cardContext(record));
+    return {
+      id: state.selectedId,
+      title: dom.selectionTitle.textContent,
+      card_open: !dom.infoCard.hidden,
+      family: record.family,
+      completeness: Card.cardCompleteness(model),
+      fields: model.fields.map((field) => ({ key: field.key, label: field.label, present: field.present, value: field.value })),
+      dom: domCard(),
+      source_jump: Card.sourceJump(record.object, "")
+    };
+  }
+
+  function orbit(durationMs) {
+    const duration = durationMs || 3000;
+    return new Promise((resolve) => {
+      const gaps = [];
+      const scales = [];
+      let cpu = 0;
+      let last = 0;
+      let begun = 0;
+      const step = (now) => {
+        if (!begun) { begun = now; last = now; }
+        else { gaps.push(now - last); last = now; }
+        state.camera.azimuth += 0.02;
+        const started = performance.now();
+        drawFrame();
+        cpu += performance.now() - started;
+        scales.push(state.quality.scale);
+        if (now - begun < duration) requestAnimationFrame(step);
+        else {
+          const sorted = gaps.slice().sort((a, b) => a - b);
+          const elapsed = now - begun;
+          resolve({
+            frames: gaps.length,
+            elapsed_ms: elapsed,
+            fps: gaps.length ? gaps.length / elapsed * 1000 : 0,
+            frame_ms_median: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
+            frame_ms_p95: sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null,
+            frame_ms_max: sorted.length ? sorted[sorted.length - 1] : null,
+            cpu_ms_mean: gaps.length ? cpu / (gaps.length + 1) : null,
+            render_scale_mean: scales.reduce((sum, value) => sum + value, 0) / scales.length,
+            render_scale_min: Math.min(...scales),
+            edges_while_moving: !(state.gl && state.gl.info.software) && dom.edgeToggle.checked
+          });
+        }
+      };
+      requestAnimationFrame(step);
+    });
+  }
+
+  // Frames drawn back to back with a GPU flush after each: the cost of one frame without vsync.
+  function renderSync(count) {
+    const times = [];
+    state.quality.locked = true;
+    state.quality.moving = false;
+    if (state.mode === "webgl2") setRenderScale(1);
+    for (let index = 0; index < (count || 30); index += 1) {
+      state.camera.azimuth += 0.02;
+      const started = performance.now();
+      drawFrame();
+      if (state.gl) state.gl.finish();
+      times.push(performance.now() - started);
+    }
+    state.quality.locked = false;
+    const sorted = times.slice().sort((a, b) => a - b);
+    const mean = times.reduce((sum, value) => sum + value, 0) / times.length;
+    return { frames: times.length, mean_ms: mean, median_ms: sorted[Math.floor(sorted.length / 2)], max_ms: sorted[sorted.length - 1], fps: 1000 / mean };
+  }
+
+  // Object ids present in the id image and how many pixels each one covers.
+  function census() {
+    if (state.mode !== "webgl2") return null;
+    syncStates();
+    const image = state.gl.pickImage(frameInfo());
+    if (!image) return null;
+    const counts = new Map();
+    const pixels = image.pixels;
+    for (let at = 0; at < pixels.length; at += 4) {
+      const index = Engine.decodePickColor(pixels[at], pixels[at + 1], pixels[at + 2]);
+      if (index >= 0) counts.set(index, (counts.get(index) || 0) + 1);
+    }
+    const out = {};
+    counts.forEach((count, index) => {
+      const record = state.allRecords[index];
+      if (record) out[record.object.scene_object_id] = count;
+    });
+    return out;
+  }
+
+  // Scripted search, the same path as typing into the search box.
+  function searchFor(text, isolate) {
+    dom.search.value = text || "";
+    renderObjectList();
+    const rows = listedRecords();
+    if (isolate && text && rows.length) {
+      state.isolateIds = new Set(rows.map((record) => record.object.scene_object_id));
+      fitVisible();
+    }
+    return rows.map((record) => record.object.scene_object_id);
+  }
+
+  window.CDM_IR_3D_QA = {
+    version: VIEWER_VERSION,
+    ready: () => Boolean(state.scene && state.timings.ready_ms != null),
+    renderer: () => ({ mode: state.mode, error: state.glError, info: state.gl ? state.gl.info : null }),
+    timings: () => Object.assign({}, state.timings),
+    stats: () => ({
+      objects: state.allRecords.length,
+      visible: state.visible.length,
+      drawable: state.allRecords.filter((record) => record.drawable).length,
+      assumed: state.buffers ? state.buffers.assumedCount : 0,
+      triangles: state.buffers ? state.buffers.triangleCount : 0,
+      boxes: state.buffers ? state.buffers.boxCount : 0,
+      merged_vertices: state.buffers ? state.buffers.vertexCount : 0,
+      chunks: state.buffers ? state.buffers.chunks.length : 0,
+      geometry_bytes: state.buffers ? state.buffers.byteLength : 0,
+      bounds: state.buffers && state.buffers.bounds ? { min: state.buffers.bounds.min.slice(), max: state.buffers.bounds.max.slice() } : null,
+      gl: state.gl ? Object.assign({}, state.gl.stats) : null,
+      heap_bytes: performance.memory ? performance.memory.usedJSHeapSize : null,
+      storeys: state.storeyModel.storeys.map((storey) => ({ id: storey.id, label: storey.label })),
+      families: [...dom.layerToggles.querySelectorAll("input[data-family]")].map((box) => box.dataset.family)
+    }),
+    objects: () => state.allRecords.map((record) => ({
+      id: record.object.scene_object_id, label: Card.titleOf(record.object), family: record.family,
+      storeys: record.storeys, drawable: record.drawable, context: record.context,
+      review: record.review.length, assembly: record.assembly.length
+    })),
+    camera: () => JSON.parse(JSON.stringify(state.camera)),
+    setView: (name) => setView(name, { animate: false }),
+    setCamera: (azimuth, elevation) => { stopTween(); state.camera.azimuth = azimuth; state.camera.elevation = elevation; fitVisible(); return true; },
+    fit: () => { fitVisible(); return true; },
+    showAll: showAll,
+    setFilter: setFilter,
+    setSection: (min, max) => {
+      state.section.enabled = Boolean(min && max);
+      if (min && max) { state.section.min = min.slice(); state.section.max = max.slice(); }
+      dom.sectionEnable.checked = state.section.enabled;
+      dom.sectionControls.classList.toggle("enabled", state.section.enabled);
+      describeSection();
+      render();
+      return state.section.bounds;
+    },
+    screenPoint: screenPoint,
+    pickAt: (x, y) => { const rect = dom.canvas.getBoundingClientRect(); const record = recordAt(x - rect.left, y - rect.top); return record ? record.object.scene_object_id : null; },
+    select: (id) => { selectObject(id); return selectionInfo(); },
+    focus: (id) => { focusRecord(id); return true; },
+    selection: selectionInfo,
+    openSource: () => { const record = state.byId.get(state.selectedId); return record ? openSource(record, "") : null; },
+    lastSourceJump: () => state.lastSourceJump || null,
+    setFindings: (findings) => { state.hostFindings = findings || []; indexFindings(); renderFindingList(); renderSelectionCard(); render(); return state.allRecords.filter((record) => record.review.length).length; },
+    pins: () => state.pins.map((pin) => ({ x: pin.x, y: pin.y, id: pin.record.object.scene_object_id })),
+    render: () => { render(); return true; },
+    orbit: orbit,
+    renderSync: renderSync,
+    census: census,
+    search: searchFor,
+    visibleIds: () => { syncStates(); return state.visible.filter((record) => record.drawable).map((record) => record.object.scene_object_id); },
+    prisms: (id) => { const record = state.byId.get(id); return record ? Engine.objectPrisms(record.object).prisms.map((prism) => ({ ring: prism.ring, z0: prism.z0, z1: prism.z1 })) : null; },
+    project: (point) => { const rect = dom.canvas.getBoundingClientRect(); const at = project(point); return [rect.left + at[0], rect.top + at[1], at[2]]; },
+    canvasRect: () => { const rect = dom.canvas.getBoundingClientRect(); return [rect.left, rect.top, rect.width, rect.height]; },
+    outbox: () => state.outbox.slice(),
+    outboxTotal: () => state.outboxTotal,
+    frame: (id, fill) => { const record = state.byId.get(id); if (!record || !record.bounds) return false; stopTween(); applyFitBounds(displayBounds(record), fill || 0.4, false); render(); return true; },
+    // The handful of internals older QA scripts drove through a patched copy of this file.
+    legacy: {
+      state: state,
+      fit: () => fitVisible(),
+      render: () => render(),
+      visibleRecords: () => visibleRecords(),
+      project: (point) => project(point),
+      hitRegions: () => state.hitRegions,
+      inPath: (path, x, y) => ctx.isPointInPath(path, x, y),
+      canvasRect: () => { const rect = dom.canvas.getBoundingClientRect(); return [rect.left, rect.top, rect.width, rect.height]; },
+      selection: () => ({ id: state.selectedId, title: dom.selectionTitle.textContent })
+    }
+  };
 
   boot();
 })();

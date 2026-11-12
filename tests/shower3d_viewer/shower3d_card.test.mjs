@@ -1,0 +1,172 @@
+// The component info card: field mapping from a scene object, tolerance of missing fields, the
+// jump back to the 2D drawing, findings and search.
+// Run: node --test tests/shower3d_viewer/*.test.mjs
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import test from 'node:test'
+
+const require = createRequire(import.meta.url)
+const Card = require('../../cdm_ir/preview/assets/shower3d/shower3d-card.js')
+
+// A beam the way the scene builder writes a component card.
+const beam = () => ({
+  scene_object_id: 'cmp:beam:1', solid_type: 'beam', z_bottom_m: 3.15, z_top_m: 3.85, storey_refs: ['storey:F01'], building_object_ids: ['bo-9'],
+  display: {
+    label: 'KL1(10) 梁', mark: 'KL1(10)', family: 'beam', family_label: '梁', component_id: 'cmp:beam:1', type_id: 'type:beam:KL1',
+    section: { b_mm: 300, h_mm: 700 }, material: { concrete: 'C30' }, params: {}, anchor: '1~2/A',
+    vertical: {
+      bottom: { symbol: 'elevation:+3.150', status: 'resolved', value_m: 3.15 },
+      top: { symbol: 'level:基础顶面', status: 'unresolved', value_m: null, drawn_to_m: -0.05, note: '按图上可取的 -0.050 画到此处' },
+    },
+    source: {
+      drawings: ['S-17 (S17)'], drawing_ids: ['S17'], view_keys: ['S17:plan'], handles: ['1A', '2B', '3C'], handles_total: 3, facts: ['fact:1'],
+      tool: 'extract.beam', verification: 'model_verified', verification_label: '模型识别·代码已核对', corroborated_by: [],
+    },
+    relations: { frames_into: ['cmp:column:1', 'cmp:column:2'], supports: ['cmp:slab:1'] },
+    issues: ['column_bottom_level: 基础顶面 未解'],
+    review_findings: [{ finding_id: 'RF-1', title: '梁截面与方案不一致', severity: 'major', status: 'open' }],
+  },
+})
+const field = (model, key) => model.fields.find((item) => item.key === key)
+
+test('a full component card fills every field the owner listed', () => {
+  const model = Card.cardModel(beam(), { labelOf: (id) => ({ 'cmp:column:1': 'KZ1 柱' }[id] || '') })
+  assert.equal(model.title, 'KL1(10) 梁')
+  assert.equal(model.family, 'beam')
+  assert.equal(field(model, 'family').value, '梁')
+  assert.equal(field(model, 'mark').value, 'KL1(10)')
+  assert.equal(field(model, 'section').value, '300×700 mm')
+  assert.equal(field(model, 'bottom').value, 'elevation:+3.150 = +3.150 m')
+  assert.equal(field(model, 'anchor').value, '1~2/A')
+  assert.equal(field(model, 'source_drawings').value, 'S-17 (S17)')
+  assert.equal(field(model, 'handles').value, '1A 2B 3C')
+  assert.equal(field(model, 'verification').value, '模型识别·代码已核对')
+  assert.equal(field(model, 'review_findings').value, '梁截面与方案不一致')
+  // relations name the other component when the scene knows it, and fall back to its id
+  assert.equal(field(model, 'relations').value, '搭接到 KZ1 柱、cmp:column:2；支承 cmp:slab:1')
+  assert.deepEqual(model.relations.map((item) => item.kind), ['frames_into', 'supports'])
+  assert.deepEqual(model.source.drawings, [{ drawing_id: 'S17', label: 'S-17 (S17)' }])
+
+  const complete = Card.cardCompleteness(model)
+  assert.equal(complete.fields, Card.CARD_FIELDS.length)
+  assert.equal(complete.present, Card.CARD_FIELDS.length)
+  assert.deepEqual(complete.missing, [])
+  for (const key of Card.CARD_FIELDS) assert.ok(field(model, key), `card has a row for ${key}`)
+})
+
+test('an elevation the drawings do not resolve is said so, with where the solid was drawn to', () => {
+  const model = Card.cardModel(beam(), {})
+  const top = field(model, 'top')
+  assert.equal(top.value, 'level:基础顶面 = 未解，画到 −0.050 m')
+  assert.equal(top.warn, true)
+  assert.equal(top.note, '按图上可取的 -0.050 画到此处')
+  assert.equal(field(model, 'bottom').warn, false)
+})
+
+test('findings attached to the object are split into review findings and assembly issues', () => {
+  const model = Card.cardModel(beam(), { findings: [{ finding_id: 'HOST-1', title: '宿主下发', severity: 'minor' }] })
+  assert.deepEqual(model.review_findings.map((item) => item.id), ['RF-1', 'HOST-1'])
+  assert.deepEqual(model.assembly_issues.map((item) => [item.code, item.title]), [['column_bottom_level', '基础顶面 未解']])
+  const plain = Card.normalizeFinding('没有代码的一句话', 'assembly', 3)
+  assert.equal(plain.title, '没有代码的一句话')
+  assert.equal(plain.code, '')
+  assert.equal(Card.normalizeFinding('   ', 'assembly', 0), null)
+  assert.equal(Card.normalizeFinding(null, 'review', 0), null)
+})
+
+test('a scene object without a component card still gets a card and nothing throws', () => {
+  const bare = { scene_object_id: 'x1', solid_type: 'wall_leaf', z_bottom_m: 0, z_top_m: 3, evidence_refs: ['cad-entity:57C41:4B4AB', 'cad-entity:57C41:4B6C4', 'other:zzz'] }
+  const model = Card.cardModel(bare, {})
+  assert.equal(model.family, 'wall')
+  assert.equal(field(model, 'family').value, '墙')
+  assert.equal(field(model, 'bottom').value, '±0.000 m')
+  assert.equal(field(model, 'top').value, '+3.000 m')
+  // drawing and handles are read from the CAD evidence references
+  assert.equal(field(model, 'source_drawings').value, '57C41')
+  assert.equal(field(model, 'handles').value, '4B4AB 4B6C4')
+  for (const key of ['mark', 'section', 'anchor', 'relations', 'verification', 'review_findings']) {
+    assert.equal(field(model, key).present, false, `${key} has no data`)
+  }
+  assert.deepEqual(Card.cardCompleteness(model).missing, ['mark', 'section', 'anchor', 'relations', 'verification', 'review_findings'])
+
+  for (const odd of [{}, { scene_object_id: 'n' }, { scene_object_id: 'd', display: null }, { scene_object_id: 'e', display: { source: 'S17', relations: [], section: 'oops', vertical: 7, review_findings: 'x' } }]) {
+    const loose = Card.cardModel(odd, {})
+    assert.equal(loose.fields.length, model.fields.length)
+    assert.ok(typeof loose.title === 'string')
+  }
+})
+
+test('the prototype scene shape (component_class, loose source) maps onto the same card', () => {
+  const proto = { scene_object_id: 'proto:column:1', solid_type: 'column', component_class: 'wall_column', z_bottom_m: -2, z_top_m: 7.75, source: { fact: 'ground.column-instance', drawing_id: '57C41' }, display: { label: 'GBZ1', mark: 'GBZ1' } }
+  const model = Card.cardModel(proto, {})
+  assert.equal(model.family, 'wall_column')
+  assert.equal(field(model, 'source_drawings').value, '57C41')
+  assert.equal(field(model, 'mark').value, 'GBZ1')
+})
+
+test('family, colour and lead state', () => {
+  assert.equal(Card.familyOf({ display: { family: 'raft' }, solid_type: 'slab' }), 'raft')
+  assert.equal(Card.familyOf({ component_class: 'wall_column' }), 'wall_column')
+  assert.equal(Card.familyOf({ solid_type: 'column' }), 'column')
+  assert.equal(Card.familyOf({ solid_type: 'never-heard-of-it' }), 'other')
+  assert.equal(Card.familyOf(null), 'other')
+  const seen = new Set()
+  for (const family of Card.FAMILIES) {
+    assert.match(family.color, /^#[0-9a-f]{6}$/)
+    assert.ok(family.label)
+    seen.add(family.id)
+  }
+  for (const id of ['column', 'beam', 'slab', 'wall', 'wall_column', 'raft', 'footing', 'stair', 'other']) assert.ok(seen.has(id), id)
+  assert.deepEqual(Card.hexToRgb('#e3a857'), [227, 168, 87])
+  assert.equal(Card.isLead(beam()), false)
+  assert.equal(Card.isLead({ display: { source: { verification: 'lead' } } }), true)
+  assert.equal(Card.isLead({ render_mode: 'ghost' }), true)
+})
+
+test('elevations are written with a sign and three decimals', () => {
+  assert.equal(Card.formatElevation(3.15), '+3.150')
+  assert.equal(Card.formatElevation(-0.05), '−0.050')
+  assert.equal(Card.formatElevation(0), '±0.000')
+  assert.equal(Card.formatElevation(null), '')
+  assert.equal(Card.formatElevation(undefined), '')
+})
+
+test('the jump back to the drawing carries the drawing and every handle', () => {
+  assert.deepEqual(Card.sourceJump(beam(), ''), {
+    type: 'cdm-shower3d-open-source', scene_object_id: 'cmp:beam:1', component_id: 'cmp:beam:1', drawing_id: 'S17',
+    drawing_ids: ['S17'], handles: ['1A', '2B', '3C'], label: 'KL1(10)', family: 'beam',
+  })
+  const two = beam()
+  two.display.source.drawing_ids = ['S17', 'S18']
+  two.display.source.drawings = ['S-17 (S17)', 'S-18 (S18)']
+  assert.equal(Card.sourceJump(two, 'S18').drawing_id, 'S18')
+  assert.deepEqual(Card.sourceJump(two, '').drawing_ids, ['S17', 'S18'])
+  assert.equal(Card.sourceJump({ scene_object_id: 'n' }, ''), null, 'no source drawing, no jump')
+  const bare = Card.sourceJump({ scene_object_id: 'x1', solid_type: 'wall_leaf', evidence_refs: ['cad-entity:57C41:4B4AB'] }, '')
+  assert.equal(bare.drawing_id, '57C41')
+  assert.deepEqual(bare.handles, ['4B4AB'])
+})
+
+test('host findings are indexed by whichever id they name', () => {
+  const known = { 'cmp:beam:1': 'cmp:beam:1', 'bo-9': 'cmp:beam:1', x1: 'x1' }
+  const index = Card.indexFindings([
+    { finding_id: 'F1', title: 't', component_ids: ['cmp:beam:1'] },
+    { finding_id: 'F2', title: 'u', scene_object_ids: ['x1', 'gone'] },
+    { finding_id: 'F3', title: 'v', building_object_ids: ['bo-9'] },
+    'not an object', null,
+  ], (id) => known[id] || '')
+  assert.deepEqual(index.get('cmp:beam:1').map((item) => item.finding_id), ['F1', 'F3'])
+  assert.deepEqual(index.get('x1').map((item) => item.finding_id), ['F2'])
+  assert.equal(index.has('gone'), false)
+  assert.equal(Card.indexFindings(null).size, 0)
+})
+
+test('search matches mark, family name and ids, case-insensitively', () => {
+  const object = beam()
+  assert.equal(Card.matchesSearch(object, 'kl1'), true)
+  assert.equal(Card.matchesSearch(object, '梁'), true)
+  assert.equal(Card.matchesSearch(object, 'BO-9'), true)
+  assert.equal(Card.matchesSearch(object, 'type:beam'), true)
+  assert.equal(Card.matchesSearch(object, 'KZ'), false)
+  assert.equal(Card.matchesSearch(object, ''), true)
+})

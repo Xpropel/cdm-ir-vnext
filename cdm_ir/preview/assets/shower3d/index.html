@@ -11,8 +11,9 @@
   <main id="app" class="app-shell" aria-busy="true">
     <header class="topbar">
       <div class="brand">
+        <button id="left-toggle" class="icon-button" type="button" title="收起/展开筛选栏" aria-label="收起或展开筛选栏">☰</button>
         <span class="brand-mark" aria-hidden="true"></span>
-        <span><strong>3D_Shower</strong><small>本地 Canvas SceneBundle 查看器</small></span>
+        <span><strong>3D_Shower</strong><small>本地 SceneBundle 查看器</small></span>
       </div>
       <div class="topbar-main">
         <label class="scene-picker">
@@ -21,8 +22,8 @@
         </label>
         <div class="facet-bar" aria-label="分面选择">
           <label class="storey-picker">
-            <span>楼层</span>
-            <select id="storey-select" aria-label="选择楼层">
+            <span>分片</span>
+            <select id="storey-select" aria-label="选择楼层分片">
               <option value="">全部楼层</option>
             </select>
           </label>
@@ -32,34 +33,30 @@
             <label><input type="checkbox" data-discipline="structure" value="structure" checked> 结构</label>
           </fieldset>
         </div>
-        <div class="layer-bar" id="layer-toggles" role="group" aria-label="图层">
-          <label><input id="layer-walls" type="checkbox" data-layer="walls" checked> 墙</label>
-          <label><input id="layer-openings" type="checkbox" data-layer="openings" checked> 洞口</label>
-          <label><input id="layer-beams" type="checkbox" data-layer="beams" checked> 梁</label>
-          <label><input id="layer-columns" type="checkbox" data-layer="columns" checked> 柱</label>
-          <label><input id="layer-slabs" type="checkbox" data-layer="slabs"> 板</label>
-          <label><input id="layer-other" type="checkbox" data-layer="other" checked> 其他</label>
-        </div>
-        <div class="section-bar" aria-label="剖切与爆炸">
-          <label class="storey-picker">
-            <span>剖切层</span>
-            <select id="section-storey" aria-label="按层剖切显隐">
-              <option value="">全部已载层</option>
-            </select>
-          </label>
-          <label><input id="explode-toggle" type="checkbox"> 爆炸</label>
+        <div class="view-bar" id="view-presets" role="group" aria-label="视图预设">
+          <button type="button" data-view="top" title="俯视">俯视</button>
+          <button type="button" data-view="front" title="南立面">南</button>
+          <button type="button" data-view="back" title="北立面">北</button>
+          <button type="button" data-view="east" title="东立面">东</button>
+          <button type="button" data-view="west" title="西立面">西</button>
+          <button type="button" data-view="iso_sw" title="西南等轴测">西南轴测</button>
+          <button type="button" data-view="iso_ne" title="东北等轴测">东北轴测</button>
         </div>
         <div class="toolbar" aria-label="查看器工具">
+          <label><input id="edge-toggle" type="checkbox" checked> 边线</label>
+          <label><input id="light-toggle" type="checkbox" checked> 光照</label>
+          <label><input id="finding-toggle" type="checkbox" checked> 问题标注</label>
           <label><input id="context-toggle" type="checkbox" checked> 上下文</label>
           <label><input id="dimension-toggle" type="checkbox"> 全部尺寸</label>
+          <label><input id="explode-toggle" type="checkbox"> 爆炸</label>
           <button id="fit-button" type="button">适配视图</button>
         </div>
       </div>
     </header>
     <div id="shard-banner" class="shard-banner" hidden role="status">无对应分片</div>
 
-    <section class="workspace">
-      <aside class="left-panel panel">
+    <section class="workspace" id="workspace">
+      <aside class="left-panel panel" id="left-panel">
         <section>
           <p class="eyebrow">SCENE</p>
           <h1 id="scene-title">正在载入场景</h1>
@@ -67,58 +64,113 @@
           <div id="scene-badges" class="badges"></div>
         </section>
         <section>
-          <h2>搜索</h2>
+          <h2>搜索构件</h2>
           <label class="search-box">
-            <input id="object-search" type="search" placeholder="编号 / ID / 标注" autocomplete="off" aria-label="按对象编号或标注搜索">
+            <input id="object-search" type="search" placeholder="编号 / 构件 ID / 类别，回车定位" autocomplete="off" aria-label="按构件编号或 ID 搜索">
           </label>
-        </section>
-        <section>
-          <h2>对象</h2>
+          <div class="row-actions">
+            <button id="search-isolate" type="button" title="只显示匹配的构件">隔离匹配</button>
+            <button id="isolate-clear" type="button" title="恢复全部构件">取消隔离</button>
+            <span id="search-count" class="muted"></span>
+          </div>
           <div id="object-list" class="object-list" role="listbox" aria-label="场景对象"></div>
         </section>
         <section>
-          <h2>状态图例</h2>
-          <div class="legend">
-            <span><i class="swatch solid"></i>实体</span>
-            <span><i class="swatch outline"></i>线框</span>
-            <span><i class="swatch conflict"></i>冲突</span>
-            <span><i class="swatch void"></i>洞口</span>
-            <span><i class="swatch omitted"></i>省略/缺参</span>
-            <span><i class="swatch context"></i>上下文</span>
+          <div class="section-head">
+            <h2>类别</h2>
+            <span class="row-actions"><button type="button" data-all="family" data-value="1">全选</button><button type="button" data-all="family" data-value="0">全不选</button></span>
+          </div>
+          <div id="layer-toggles" class="check-list" role="group" aria-label="按类别显示"></div>
+        </section>
+        <section>
+          <div class="section-head">
+            <h2>楼层</h2>
+            <span class="row-actions"><button type="button" data-all="storey" data-value="1">全选</button><button type="button" data-all="storey" data-value="0">全不选</button></span>
+          </div>
+          <div id="storey-toggles" class="check-list" role="group" aria-label="按楼层显示"></div>
+          <label class="storey-picker legacy-cut" hidden>
+            <span>剖切层</span>
+            <select id="section-storey" aria-label="按层剖切显隐">
+              <option value="">全部已载层</option>
+            </select>
+          </label>
+        </section>
+        <section>
+          <div class="section-head">
+            <h2>剖切</h2>
+            <label class="inline-check"><input id="section-enable" type="checkbox"> 启用剖切盒</label>
+          </div>
+          <div id="section-controls" class="section-controls" aria-label="剖切盒范围">
+            <div class="section-axis" data-axis="0"><span>X</span><input type="range" min="0" max="1000" value="0" data-end="min" aria-label="X 下限"><input type="range" min="0" max="1000" value="1000" data-end="max" aria-label="X 上限"><output></output></div>
+            <div class="section-axis" data-axis="1"><span>Y</span><input type="range" min="0" max="1000" value="0" data-end="min" aria-label="Y 下限"><input type="range" min="0" max="1000" value="1000" data-end="max" aria-label="Y 上限"><output></output></div>
+            <div class="section-axis" data-axis="2"><span>Z</span><input type="range" min="0" max="1000" value="0" data-end="min" aria-label="Z 下限"><input type="range" min="0" max="1000" value="1000" data-end="max" aria-label="Z 上限"><output></output></div>
+            <div class="row-actions">
+              <button type="button" data-plane="0" title="沿 X 方向的竖向剖切面">X 剖面</button>
+              <button type="button" data-plane="1" title="沿 Y 方向的竖向剖切面">Y 剖面</button>
+              <button type="button" data-plane="2" title="水平剖切面">水平剖面</button>
+              <button type="button" id="section-reset">重置</button>
+            </div>
           </div>
         </section>
-      </aside>
-
-      <section class="viewport-wrap" aria-label="三维模型">
-        <canvas id="viewport"></canvas>
-        <div class="viewport-hint">拖拽旋转 · Shift/中键平移 · 滚轮缩放 · 单击精确选择</div>
-        <div id="loading" class="loading">载入 SceneBundle…</div>
-        <div id="empty-scene" class="empty-scene" hidden>空场景 · 见右侧省略账</div>
-        <div id="error" class="error" hidden></div>
-      </section>
-
-      <aside class="right-panel panel">
         <section>
-          <p class="eyebrow">SELECTION</p>
-          <h2 id="selection-title">未选择对象</h2>
-          <p id="selection-subtitle" class="muted">单击模型或左侧对象列表查看证据。</p>
+          <h2>问题 <span id="finding-count" class="muted"></span></h2>
+          <div id="finding-list" class="finding-list"></div>
         </section>
-        <div id="selection-card"></div>
+        <section>
+          <h2>图例</h2>
+          <div class="legend">
+            <span><i class="swatch selected"></i>选中</span>
+            <span><i class="swatch review"></i>审查问题</span>
+            <span><i class="swatch assembly"></i>组装问题</span>
+            <span><i class="swatch lead"></i>线索（半透明）</span>
+            <span><i class="swatch conflict"></i>冲突</span>
+            <span><i class="swatch omitted"></i>缺标高（假定）</span>
+            <span><i class="swatch context"></i>上下文</span>
+            <span><i class="swatch void"></i>洞口</span>
+          </div>
+        </section>
         <section id="omissions-section">
           <h2>未展示记录</h2>
           <div id="omission-list" class="omission-list"></div>
         </section>
       </aside>
+
+      <section class="viewport-wrap" aria-label="三维模型">
+        <canvas id="viewport"></canvas>
+        <canvas id="overlay" class="overlay-canvas" aria-hidden="true"></canvas>
+        <div id="hud" class="hud" aria-live="off"></div>
+        <div id="hover-tip" class="hover-tip" hidden></div>
+        <div class="viewport-hint">拖拽旋转 · Shift/右键/中键平移 · 滚轮缩放 · 单击选择 · 双击聚焦 · Alt 拖拽框选</div>
+        <div id="loading" class="loading">载入 SceneBundle…</div>
+        <div id="empty-scene" class="empty-scene" hidden>空场景 · 见左侧未展示记录</div>
+        <div id="error" class="error" hidden></div>
+
+        <aside class="info-card panel" id="info-card" hidden aria-label="构件信息卡">
+          <header class="info-head">
+            <div>
+              <p class="eyebrow">SELECTION</p>
+              <h2 id="selection-title">未选择对象</h2>
+              <p id="selection-subtitle" class="muted">单击模型或左侧对象列表查看构件信息。</p>
+            </div>
+            <button id="info-close" class="icon-button" type="button" title="关闭信息卡" aria-label="关闭信息卡">×</button>
+          </header>
+          <div id="selection-card"></div>
+        </aside>
+        <div id="toast" class="toast" hidden role="status"></div>
+      </section>
     </section>
 
     <footer class="statusbar">
       <span id="status-left">等待场景</span>
-      <span id="status-right">Viewer 1.1.0 · 本地 Canvas SceneBundle</span>
+      <span id="status-right">Viewer 2.0.0 · 本地 SceneBundle</span>
     </footer>
   </main>
 
   <script src="manifest.data.js"></script>
   <script src="assets/shower3d-core.js"></script>
+  <script src="assets/shower3d-engine.js"></script>
+  <script src="assets/shower3d-card.js"></script>
+  <script src="assets/shower3d-gl.js"></script>
   <script src="assets/shower3d.js" defer></script>
 </body>
 </html>

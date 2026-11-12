@@ -19,7 +19,7 @@ from typing import Any, Mapping, Sequence
 
 WEB_MANIFEST_SCHEMA_ID = "cdm.shower3d_web_manifest/1.1.0"
 WEB_MANIFEST_SCHEMA_VERSION = "1.1.0"
-WEB_VIEWER_VERSION = "1.1.0"
+WEB_VIEWER_VERSION = "2.0.0"
 SCOPE_KIND_ORDER = (
     "project",
     "discipline",
@@ -31,6 +31,9 @@ ASSET_SOURCE_DIR = Path(__file__).with_name("assets") / "shower3d"
 ASSET_FILENAMES = (
     "index.html",
     "shower3d-core.js",
+    "shower3d-engine.js",
+    "shower3d-card.js",
+    "shower3d-gl.js",
     "shower3d.js",
     "shower3d.css",
 )
