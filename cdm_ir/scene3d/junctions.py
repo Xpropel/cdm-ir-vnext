@@ -15,6 +15,11 @@ card's solved end, or records an issue on the card for QA to report.
 4. A wall column is merged into the wall body: every wall whose footprint touches the column
    (within the junction tolerance) takes it as ``part_of``; the column then takes the walls' bottom
    rule (3). A wall column touching no wall is reported.
+   From v2 on, a wall or wall column whose ``基础顶面`` bottom stands on a foundation member takes
+   rule 5 first (owner ruling, work package G1): the top of the member ``foundation_top`` finds
+   under it (a wall column at its centre, a wall at five points along its axis, all on one top) —
+   so on a foundation beam inside a raft it stands on the beam, not in it; a wall over different
+   tops keeps rule 3 and reports ``foundation_top_varies``.
 
 Junction rules v2 (work package E), on the cards of one frame at a time (a detached sub-model
 never joins the main building):
@@ -128,13 +133,15 @@ def _frame_rules(cards: list[InstanceCard], vertical: Any, foundation_top: Found
     records: list[dict[str, Any]] = []
     rafts = [card for card in cards if card.family == "raft" and card.plan is not None and card.top.resolved]
     walls = [card for card in cards if card.family == "wall" and card.plan is not None]
+    hook = foundation_top if version >= 2 else None
+    maps = _maps(cards)
     for card in cards:
         if card.family == "column":
             records.extend(_column_levels(card, vertical))
         elif card.family == "slab":
             records.extend(_slab_level(card, vertical))
     for wall in walls:
-        records.append(_on_raft(wall, rafts))
+        records.append(_on_foundation(wall, rafts, vertical, hook, maps))
     for column in (card for card in cards if card.family == "wall_column" and card.plan is not None):
         hosts = [wall for wall in walls if _touch(column.plan.footprint(), wall.plan.footprint(), JUNCTION_TOL_MM)]
         if hosts:
@@ -146,10 +153,10 @@ def _frame_rules(cards: list[InstanceCard], vertical: Any, foundation_top: Found
             column.add_issue("wall_column_no_wall", "墙柱没有接到任何墙身，单独成体")
             records.append({"rule": "wall_column_in_wall", "component_id": column.component_id, "target": None,
                             "status": "issue", "detail": "墙柱没有接到墙身"})
-        records.append(_on_raft(column, rafts))
+        records.append(_on_foundation(column, rafts, vertical, hook, maps))
     if version < 2:
         return records
-    records.extend(_column_bottoms(cards, rafts, vertical, foundation_top))
+    records.extend(_column_bottoms(cards, rafts, vertical, foundation_top, maps))
     records.extend(_in_raft(cards, rafts))
     records.extend(_stairs(cards))
     records.extend(_strips(cards))
@@ -196,6 +203,91 @@ def _slab_level(card: InstanceCard, vertical: Any) -> list[dict[str, Any]]:
         card.add_issue("slab_top_off_level", f"板面 {top.value_m} 不是标高表里的楼面标高")
         return [{"rule": "slab_at_floor", "component_id": card.component_id, "target": None, "status": "issue", "detail": "板面不在楼面标高"}]
     return [{"rule": "slab_at_floor", "component_id": card.component_id, "target": top.level_id, "status": "ok", "detail": top.basis}]
+
+
+def _on_foundation(card: InstanceCard, rafts: Sequence[InstanceCard], vertical: Any, foundation_top: FoundationTop | None,
+                   maps: tuple[dict[str, InstanceCard], dict[str, str]]) -> dict[str, Any]:
+    """Walls and wall columns whose bottom is the foundation top: the same rule as columns (rule 5,
+    owner ruling on F1 item 7) — the bottom is the top of the foundation member the hook finds
+    under the member, the same member at every sampled point (a wall column at its centre, a wall
+    at five points along its axis); otherwise, or without the hook, the raft rule (v1)."""
+
+    if foundation_top is None or card.bottom.resolved or not vertical.is_foundation(card.bottom):
+        return _on_raft(card, rafts)
+    hit = _hook_support(card, _sample_points(card), foundation_top, maps)
+    if hit is None:
+        return _on_raft(card, rafts)
+    rule = f"{card.family}_bottom_on_support"
+    if hit.get("varies"):
+        card.add_issue("foundation_top_varies", f"墙下基础顶面不一：{hit['varies']}，按筏板规则")
+        record = _on_raft(card, rafts)
+        record["detail"] = f"{record['detail']}；墙下基础顶面不一".strip("；")
+        return record
+    value, target, family = hit["value_m"], hit["target"], hit["family"]
+    if card.top.resolved and card.top.value_m <= value + LEVEL_TOL_M:
+        card.add_issue("top_below_foundation_top", f"顶 {card.top.value_m} 不高于基础顶面 {value:+.3f}")
+        return _record(rule, card, target, False, "顶不高于基础顶面", support=family)
+    _stand_on(card, hit)
+    label = _FOUNDATION_LABELS.get(family, family)
+    return _record(rule, card, target, True, f"底 = {label}顶 {value:+.3f}", support=family)
+
+
+def _sample_points(card: InstanceCard) -> list[Point]:
+    plan = card.plan
+    if plan.kind == "axis":
+        (x0, y0), (x1, y1) = plan.start_mm, plan.end_mm
+        return [(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t) for t in (0.1, 0.3, 0.5, 0.7, 0.9)]
+    if plan.kind == "point" and plan.point_mm:
+        return [tuple(plan.point_mm)]
+    return [_centre(plan.footprint())]
+
+
+def _maps(cards: Sequence[InstanceCard]) -> tuple[dict[str, InstanceCard], dict[str, str]]:
+    """Component id → card, and reader id → component id (the hook answers with reader ids)."""
+
+    known = {other.component_id: other for other in cards}
+    reader = {str(other.params.get("reader_id")): other.component_id for other in cards if other.params.get("reader_id")}
+    return known, reader
+
+
+def _hook_support(card: InstanceCard, points: Sequence[Point], foundation_top: FoundationTop,
+                  maps: tuple[dict[str, InstanceCard], dict[str, str]]) -> dict[str, Any] | None:
+    """The foundation member under ``points`` by the hook: ``{"value_m", "target", "family",
+    "found"}``, ``{"varies": text}`` when the points stand on different tops, None when the hook
+    resolves none of them."""
+
+    known, reader = maps
+    hits = []
+    for x, y in points:
+        found = foundation_top(x, y)
+        value = (found or {}).get("value_m")
+        if not found or found.get("status") != "resolved" or not isinstance(value, (int, float)) or isinstance(value, bool):
+            continue
+        raw = str(found.get("component_id") or "")
+        target = raw if raw in known else reader.get(raw)
+        family = known[target].family if target else str(found.get("family") or "foundation")
+        hits.append({"value_m": round(float(value), 4), "target": target, "family": family, "found": found})
+    if not hits:
+        return None
+    values = sorted({hit["value_m"] for hit in hits})
+    if len(values) > 1 or len(hits) < len(points):
+        shown = "、".join(f"{value:+.3f}" for value in values) + ("，部分点下没有基础" if len(hits) < len(points) else "")
+        return {"varies": shown}
+    return hits[0]
+
+
+def _stand_on(card: InstanceCard, hit: Mapping[str, Any]) -> None:
+    found, target, value = hit["found"], hit["target"], hit["value_m"]
+    bottom = card.bottom
+    symbol = symbol_ref(target, "top") if target else symbol_elevation(value)
+    basis = "junction_on_foundation_top" + (f":{found['basis']}" if found.get("basis") else "")
+    card.bottom = VerticalEnd(symbol, END_RESOLVED, value, basis=basis, level_id=bottom.level_id,
+                              evidence=(f"was:{bottom.symbol}", *(str(item) for item in found.get("evidence") or ())))
+    if target:
+        card.relate("supported_by", target)
+    label = _FOUNDATION_LABELS.get(hit["family"], hit["family"])
+    for note in found.get("issues") or ():
+        card.add_issue("foundation_top_position", f"{'柱心' if card.family != 'wall' else '墙'}在{label}{_POSITION_LABELS.get(str(note), str(note))}")
 
 
 def _on_raft(card: InstanceCard, rafts: Sequence[InstanceCard]) -> dict[str, Any]:
@@ -288,14 +380,13 @@ def _record(rule: str, card: InstanceCard, target: str | None, ok: bool, detail:
 
 
 def _column_bottoms(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard], vertical: Any,
-                    foundation_top: FoundationTop | None) -> list[dict[str, Any]]:
+                    foundation_top: FoundationTop | None, maps: tuple[dict[str, InstanceCard], dict[str, str]] | None = None) -> list[dict[str, Any]]:
     """Rule 5 (columns), plus walls not on a raft standing on the wall, beam or column below."""
 
     out: list[dict[str, Any]] = []
     columns = [card for card in cards if card.family == "column"]
     bearers = [card for card in cards if card.family in ("wall", "wall_column", "beam", "column", "foundation_beam", "footing")]
-    reader = {str(card.params.get("reader_id")): card.component_id for card in cards if card.params.get("reader_id")}
-    known = {card.component_id: card for card in cards}
+    maps = maps or _maps(cards)
     for column in columns:
         ring = column.plan.footprint()
         bottom = column.bottom
@@ -308,26 +399,17 @@ def _column_bottoms(cards: Sequence[InstanceCard], rafts: Sequence[InstanceCard]
                 out.append(_record("column_continuity", column, lower.component_id, True, _section_change(lower, column)))
                 continue
         foundation = not bottom.resolved and vertical.is_foundation(bottom)
-        found = foundation_top(*column.plan.point_mm) if foundation and foundation_top is not None and column.plan.point_mm else None
-        value = (found or {}).get("value_m")
-        if found and found.get("status") == "resolved" and isinstance(value, (int, float)) and not isinstance(value, bool):
-            raw = str(found.get("component_id") or "")
-            target = raw if raw in known else reader.get(raw)
-            family = known[target].family if target else str(found.get("family") or "foundation")
-            if column.top.resolved and column.top.value_m <= float(value) + LEVEL_TOL_M:
-                column.add_issue("top_below_foundation_top", f"顶 {column.top.value_m} 不高于基础顶面 {float(value):+.3f}")
+        hit = (_hook_support(column, [tuple(column.plan.point_mm)], foundation_top, maps)
+               if foundation and foundation_top is not None and column.plan.point_mm else None)
+        if hit is not None and not hit.get("varies"):
+            value, target, family = hit["value_m"], hit["target"], hit["family"]
+            if column.top.resolved and column.top.value_m <= value + LEVEL_TOL_M:
+                column.add_issue("top_below_foundation_top", f"顶 {column.top.value_m} 不高于基础顶面 {value:+.3f}")
                 out.append(_record("column_bottom_on_support", column, target, False, "顶不高于基础顶面", support=family))
                 continue
-            symbol = symbol_ref(target, "top") if target else symbol_elevation(float(value))
-            basis = "junction_on_foundation_top" + (f":{found['basis']}" if found.get("basis") else "")
-            column.bottom = VerticalEnd(symbol, END_RESOLVED, round(float(value), 4), basis=basis, level_id=bottom.level_id,
-                                        evidence=(f"was:{bottom.symbol}", *(str(item) for item in found.get("evidence") or ())))
-            if target:
-                column.relate("supported_by", target)
+            _stand_on(column, hit)
             label = _FOUNDATION_LABELS.get(family, family)
-            for note in found.get("issues") or ():
-                column.add_issue("foundation_top_position", f"柱心在{label}{_POSITION_LABELS.get(str(note), str(note))}")
-            out.append(_record("column_bottom_on_support", column, target, True, f"柱底 = {label}顶 {float(value):+.3f}", support=family))
+            out.append(_record("column_bottom_on_support", column, target, True, f"柱底 = {label}顶 {value:+.3f}", support=family))
             continue
         raft = next((item for item in rafts if _inside(ring, item.plan.footprint(), JUNCTION_TOL_MM)), None)
         if raft is not None and (foundation or (bottom.resolved and abs(bottom.value_m - raft.top.value_m) <= ELEVATION_TOL_M)):
@@ -537,8 +619,11 @@ def _column_tops(items: Sequence[_Item], index: _Index) -> list[dict[str, Any]]:
                 if other.family in ("beam", "slab", "raft") and other.z is not None and abs(other.z[1] - top) <= tol_m
                 and _touch(item.ring, other.ring, JUNCTION_TOL_MM)]
         if caps:
-            cap = min(caps, key=lambda other: abs(other.z[1] - top))
-            out.append(_record("column_top_capped", item.card, cap.cid, True, f"柱顶接{cap.family}"))
+            cap = min(caps, key=lambda other: (bool(other.card.params.get("indicative")), abs(other.z[1] - top)))
+            if cap.card.params.get("indicative"):
+                out.append(_record("column_top_capped", item.card, cap.cid, True, f"柱顶接{cap.family}（示意）", indicative=True))
+            else:
+                out.append(_record("column_top_capped", item.card, cap.cid, True, f"柱顶接{cap.family}"))
             continue
         above = [other for other in index.near(item.box, JUNCTION_TOL_MM) if other.family == item.family and other is not item
                  and other.z is not None and other.z[0] > item.z[0] and _same_place(item.card, other.card) and abs(other.z[0] - top) <= 1.0]

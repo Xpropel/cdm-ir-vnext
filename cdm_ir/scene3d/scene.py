@@ -31,7 +31,10 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .cards import InstanceCard
+from .context import INDICATIVE_BASIS
 from .registry import Assembly
+
+INDICATIVE_PREFIX = INDICATIVE_BASIS.split(":", 1)[0] + ":"
 
 EXTRACTOR_ID = "scene3d.assembly"
 DISCIPLINE = "structure"
@@ -44,6 +47,7 @@ FAMILY_LABELS = {
     "column": "柱", "wall": "墙", "wall_column": "墙柱", "wall_beam": "墙梁", "beam": "梁", "slab": "板", "raft": "筏板",
     "footing": "独立基础", "sump": "集水坑", "foundation_beam": "基础梁", "stair": "楼梯", "post_pour_strip": "后浇带",
 }
+LAYER_GROUPS = {"footing": "基础", "sump": "基础", "foundation_beam": "基础", "stair": "楼梯", "post_pour_strip": "后浇带"}
 VERIFICATION_LABELS = {"rule": "规则读取", "model_verified": "模型识别·代码已核对", "model_cross_sheet": "跨图已核对", "lead": "线索"}
 THIN_FAMILIES = ("slab", "raft")
 HANDLES_SHOWN = 12
@@ -243,6 +247,8 @@ def display(card: InstanceCard, assembly: Assembly, formal_numbers: Mapping[str,
         "relations": {kind: list(targets) for kind, targets in card.relations.items() if targets},
         "issues": [f"{item.get('code')}: {item.get('detail')}" for item in card.issues],
         "review_findings": [],
+        **({"layer_group": LAYER_GROUPS[card.family]} if card.family in LAYER_GROUPS else {}),
+        **({"indicative": dict(card.params["indicative"])} if isinstance(card.params.get("indicative"), Mapping) else {}),
     }
 
 
@@ -250,11 +256,35 @@ def _end_text(end: Any) -> dict[str, Any]:
     out = {"symbol": end.symbol, "status": end.status, "value_m": end.value_m}
     if end.offset_mm:
         out["offset_mm"] = end.offset_mm
-    if end.bound_m is not None:
+    if end.bound_m is not None and str(end.basis).startswith(INDICATIVE_PREFIX):
+        out["drawn_to_m"] = end.bound_m
+        out["indicative"] = True
+        out["note"] = f"{end.symbol} 未解；示意：按柱图图名画到 {end.bound_m:+.3f}（板图写的是建筑找坡标高，待确认）"
+    elif end.bound_m is not None:
         out["drawn_to_m"] = end.bound_m
         out["note"] = f"{end.symbol} 未解，按图上写明的 {end.bound_m:+.3f} 画到此处"
     if end.basis:
         out["basis"] = end.basis
+    return out
+
+
+def _put_scene_findings(scene_path: Path, data_js_path: Path, findings: Sequence[Mapping[str, Any]]) -> None:
+    payload = json.loads(scene_path.read_text(encoding="utf-8"))
+    payload["review_findings"] = [dict(item) for item in findings]
+    scene_path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    data_js_path.write_text("window.CDM_IR_3D_SCENE = " + json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + ";\n",
+                            encoding="utf-8")
+
+
+def with_findings(objects: Sequence[Any], per_component: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[Any]:
+    """The scene objects with ``display.review_findings`` filled from ``findings.attach``."""
+
+    from dataclasses import replace
+
+    out = []
+    for item in objects:
+        found = per_component.get(item.scene_object_id)
+        out.append(replace(item, display={**item.display, "review_findings": [dict(entry) for entry in found]}) if found else item)
     return out
 
 
@@ -289,9 +319,14 @@ def write_package(
     stamp: str,
     cards_payload: Mapping[str, Any],
     generated_at: str | None = None,
+    review_findings: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write the scene package for ``scope_token`` under ``destination/3D_Shower``; whole-building
-    scopes get every shard. Returns ``{"scene_id", "index_path", "objects", "warnings"}``."""
+    scopes get every shard. Returns ``{"scene_id", "index_path", "objects", "warnings"}``.
+
+    ``review_findings`` (``findings.attach``) goes into every scene as ``scene.review_findings``
+    (added to ``scene.json`` and ``scene.data.js`` after the scene is written; the scene id and
+    content hash stay those of the objects)."""
 
     from cdm_ir.preview.shower3d_scene import SceneRequest, build_scene, write_scene_package
     from cdm_ir.preview.shower3d_scope import compose_scene_scope, parse_scene_scope
@@ -319,7 +354,9 @@ def write_package(
                              inherited_omissions=left_out if whole else ())
         if not bundle.objects and token != parsed.token:
             continue
-        write_scene_package(bundle, shower_root, input_stamps={project_ref: {"scene3d_input": stamp}}, generated_at=generated_at)
+        package = write_scene_package(bundle, shower_root, input_stamps={project_ref: {"scene3d_input": stamp}}, generated_at=generated_at)
+        if review_findings is not None:
+            _put_scene_findings(package.scene_path, package.data_js_path, review_findings)
         if token == parsed.token:
             wanted = bundle
     if wanted is None:

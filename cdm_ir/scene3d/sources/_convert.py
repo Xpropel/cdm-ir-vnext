@@ -20,7 +20,9 @@ them into type and instance cards that pass ``card_from_dict``:
   of cards made elsewhere), ``offset_mm`` kept; an unresolved end carries no value. A view-title end
   the skeleton cannot solve takes a verified level alias holding at the member
   (``ctx.vertical_for(frame).view_end(..., at_mm=)``); an end defined from the other end of the same
-  card is then solved from it;
+  card is then solved from it; without an alias, an indicative value (``view_indicative``) is
+  only drawn: the end stays unresolved with ``bound_m`` (passed on to an end defined from it) and
+  ``params.indicative`` carries the label and evidence;
 * relations: only component ids (reader ids mapped, others to ``params.reader_relations``); the
   reader's support claims (end, kind, handles, ids) go to ``params.supports`` for the junction rules;
 * source: handles flattened, the other reader source keys to ``params.source``; issue strings
@@ -35,8 +37,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from ..cards import END_RESOLVED, END_UNRESOLVED, FAMILIES, RELATIONS, VERIFICATIONS, component_id, symbol_elevation, symbol_ref, type_id
-from ..context import Unplaced
+from ..context import INDICATIVE_BASIS, Unplaced
 
+INDICATIVE_PREFIX = INDICATIVE_BASIS.split(":", 1)[0] + ":"
 _CARD_KEYS = {"component_id", "family", "mark", "type_id", "plan", "vertical", "relations", "source", "issues"}
 _PLAN_READER_KEYS = ("drawing_units", "length_mm", "ends", "drawn_width_mm", "reason", "along", "ascending", "along_range_mm",
                      "across_range_mm", "outline_basis", "width_status", "side", "run_mm")
@@ -276,17 +279,29 @@ def _vertical(
         raw = vertical.get(which) or {}
         if end["status"] == END_UNRESOLVED and end["symbol"].startswith("level:") and plan is not None and drawing and view_key:
             solved = _view_alias(ctx, plan, drawing, view_key, raw)
+            offset = float(end.get("offset_mm") or 0.0)
             if solved is not None:
-                offset = float(end.get("offset_mm") or 0.0)
                 end.update({"symbol": solved.symbol, "status": END_RESOLVED, "value_m": round(solved.value_m + offset / 1000.0, 4),
                             "basis": solved.basis, "level_id": solved.level_id,
                             "evidence": list(dict.fromkeys([*solved.evidence, *end.get("evidence", [])]))})
                 issues[:] = [issue for issue in issues if not (issue["code"].endswith("_unresolved") and issue["code"].startswith(("beam_top", "level")))]
+                continue
+            shown = _view_indicative(ctx, plan, drawing, view_key, raw)
+            if shown is not None and "bound_m" not in end:
+                end.update({"bound_m": round(shown.bound_m + offset / 1000.0, 4), "basis": shown.basis, "level_id": shown.level_id,
+                            "evidence": list(dict.fromkeys([*shown.evidence, *end.get("evidence", [])]))})
+                params["indicative"] = ctx.vertical_for(plan["frame_id"]).indicative_note(shown)
+                issues.append({"code": "level_indicative", "end": which,
+                               "detail": f"{end['symbol']} 标高表解不出；按柱图图名示意 {shown.bound_m:.3f}，待确认"})
     for which, other in _DEFINED_FROM.items():
         end, base = ends[which], ends[other]
         if (end["status"] == END_UNRESOLVED and end["symbol"] == symbol_ref(cid, other) and base["status"] == END_RESOLVED
                 and end.get("offset_known")):
             end.update({"status": END_RESOLVED, "value_m": round(base["value_m"] + float(end["offset_mm"]) / 1000.0, 4)})
+        elif (end["status"] == END_UNRESOLVED and end["symbol"] == symbol_ref(cid, other) and "bound_m" not in end
+              and str(base.get("basis") or "").startswith(INDICATIVE_PREFIX) and "bound_m" in base and end.get("offset_known")):
+            end.update({"bound_m": round(base["bound_m"] + float(end["offset_mm"]) / 1000.0, 4), "basis": f"{base['basis']}+{end['basis']}".rstrip("+"),
+                        "evidence": list(dict.fromkeys([*base.get("evidence", []), *end.get("evidence", [])]))})
     for end in ends.values():
         end.pop("offset_known", None)
         if end["status"] != END_RESOLVED:
@@ -295,6 +310,15 @@ def _vertical(
 
 
 def _view_alias(ctx: Any, plan: Mapping[str, Any], drawing: str, view_key: str, raw: Mapping[str, Any]) -> Any | None:
+    found = _title_end(ctx, plan, drawing, view_key, raw, "view_end")
+    return found if found is not None and found.resolved else None
+
+
+def _view_indicative(ctx: Any, plan: Mapping[str, Any], drawing: str, view_key: str, raw: Mapping[str, Any]) -> Any | None:
+    return _title_end(ctx, plan, drawing, view_key, raw, "view_indicative")
+
+
+def _title_end(ctx: Any, plan: Mapping[str, Any], drawing: str, view_key: str, raw: Mapping[str, Any], method: str) -> Any | None:
     if not hasattr(ctx, "vertical_for"):
         return None
     if plan["kind"] == "axis":
@@ -309,8 +333,8 @@ def _view_alias(ctx: Any, plan: Mapping[str, Any], drawing: str, view_key: str, 
     ends = [end for end in (title.ends if title is not None else ()) if end.end == "at"]
     if not ends or (raw.get("level_id") and ends[0].level_id and raw["level_id"] != ends[0].level_id):
         return None
-    found = vertical.view_end(drawing, view_key, "at", at)
-    return found if found is not None and found.resolved else None
+    lookup = getattr(vertical, method, None)
+    return lookup(drawing, view_key, "at", at) if lookup is not None else None
 
 
 def _end(raw: Mapping[str, Any], which: str, cid: str, known: Mapping[str, str], drawing: str | None) -> dict[str, Any]:

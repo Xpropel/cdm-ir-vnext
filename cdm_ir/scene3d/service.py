@@ -3,10 +3,12 @@ the package by input hash and builds in the background when it takes long.
 
 Input hash (``input_stamp``): this package's code, the card sources present (a new ``beams.py``
 changes it), the sheet tokens and reader versions behind the column/slab extractors and the
-skeleton, and the stored wall recognition rows. A package whose ``input_stamp.json`` carries the
-hash and whose manifest has the scope is reused. Otherwise one background job per (destination,
-hash) assembles and writes into a sibling folder that replaces the destination when done; the
-request waits up to ``wait_s`` and answers ``completed``, or ``queued`` while the job runs.
+skeleton, and the stored wall recognition rows. The package hash adds the project's review
+findings (``findings.py``: they are attached when the package is written, the assembly is reused).
+A package whose ``input_stamp.json`` carries the hash and whose manifest has the scope is reused.
+Otherwise one background job per (destination, hash) assembles and writes into a sibling folder
+that replaces the destination when done; the request waits up to ``wait_s`` and answers
+``completed``, or ``queued`` while the job runs.
 
 ``request`` returns None when runtime assembly does not apply (no compiler sheets, switched off
 with ``CDM_IR_SCENE3D=0``, or the assembly drew nothing): the caller keeps the compile-time path.
@@ -38,8 +40,8 @@ ENV_SWITCH = "CDM_IR_SCENE3D"
 WAIT_S = 15.0
 RENDERER_ID = "shower-3d"
 RENDERER_VERSION = "1.0.0"
-_CODE_FILES = ("cards.py", "context.py", "registry.py", "junctions.py", "scene.py", "service.py", "assemble.py", "sources/_convert.py",
-               "sources/foundations.py")
+_CODE_FILES = ("cards.py", "context.py", "registry.py", "junctions.py", "scene.py", "service.py", "assemble.py", "findings.py",
+               "sources/_convert.py", "sources/foundations.py")
 
 
 @dataclass
@@ -51,6 +53,8 @@ class _Job:
     error: str | None = None
     empty: bool = False
     started: float = field(default_factory=time.monotonic)
+    assembly_stamp: str = ""
+    findings: tuple[dict[str, Any], ...] = ()
 
 
 _JOBS: dict[tuple[str, str], _Job] = {}
@@ -85,6 +89,7 @@ class RuntimeSceneService:
         wait_s: float = WAIT_S,
         port_factory: Callable[[], Any] | None = None,
         context_factory: Callable[[Any, Any], AssemblyContext] | None = None,
+        findings_root: Callable[[Path], Path | None] | None = None,
     ) -> None:
         self.project_ref = project_ref
         self.outputs_root = outputs_root
@@ -92,6 +97,21 @@ class RuntimeSceneService:
         self.wait_s = wait_s
         self._port_factory = port_factory
         self._context_factory = context_factory
+        self._findings_root = findings_root
+
+    def findings(self, destination: Path) -> list[dict[str, Any]]:
+        """The project's review findings (``findings.load_findings``) for a render destination;
+        the project folder is ``findings_root(destination)``, by default the nearest ancestor with
+        a ``review`` folder."""
+
+        from .findings import load_findings, project_root
+
+        try:
+            root = (self._findings_root or project_root)(destination)
+            return load_findings(root)
+        except Exception:  # noqa: BLE001 - the scene is drawn without findings
+            logger.warning("scene3d: review findings unavailable", exc_info=True)
+            return []
 
     # ------------------------------------------------------------ inputs
 
@@ -151,9 +171,13 @@ class RuntimeSceneService:
         if port is None:
             return None
         overlay = self.overlay()
-        stamp = self.input_stamp(port, overlay)
-        if stamp in _EMPTY:
+        assembly_stamp = self.input_stamp(port, overlay)
+        if assembly_stamp in _EMPTY:
             return None
+        records = self.findings(destination)
+        from .findings import findings_digest
+
+        stamp = f"{assembly_stamp}+review:{findings_digest(records)}" if records else assembly_stamp
         reused = reusable(destination, stamp, scope_token)
         if reused is not None:
             return reused
@@ -161,7 +185,7 @@ class RuntimeSceneService:
         with _LOCK:
             job = _JOBS.get(key)
             if job is None or (job.done.is_set() and (job.error or not destination.joinpath("3D_Shower", "index.html").is_file())):
-                job = _Job(stamp, destination)
+                job = _Job(stamp, destination, assembly_stamp=assembly_stamp, findings=tuple(records))
                 _JOBS[key] = job
                 thread = threading.Thread(target=self._run, args=(job, port, overlay, scope_token), name=f"scene3d-{destination.name}", daemon=True)
                 thread.start()
@@ -178,12 +202,14 @@ class RuntimeSceneService:
 
     def _run(self, job: _Job, port: Any, overlay: Any, scope_token: str) -> None:
         try:
-            built = self.assembled(job.stamp, port, overlay)
+            assembly_stamp = job.assembly_stamp or job.stamp
+            built = self.assembled(assembly_stamp, port, overlay)
             if not built["objects"]:
                 job.empty = True
-                _EMPTY.add(job.stamp)
+                _EMPTY.add(assembly_stamp)
                 return
-            job.result = publish(built, scope_token, job.destination, job.stamp, self.project_ref)
+            job.result = publish(built, scope_token, job.destination, job.stamp, self.project_ref,
+                                 findings=job.findings, sheet_of=_sheet_loader(port))
         except Exception as exc:  # noqa: BLE001 - reported as unavailable, never raised into the tool
             logger.exception("scene3d assembly failed")
             job.error = f"{type(exc).__name__}: {exc}"[:400]
@@ -234,18 +260,36 @@ def reusable(destination: Path, stamp: str, scope_token: str) -> dict[str, Any] 
     return {"artifact_ref": artifact_ref(destination), "status": "completed", "warnings": ["cache_reuse"]}
 
 
-def publish(built: Mapping[str, Any], scope_token: str, destination: Path, stamp: str, project_ref: str) -> dict[str, Any]:
-    """Write into a sibling folder, then swap it in for ``destination``."""
+def _sheet_loader(port: Any) -> Callable[[str], Any]:
+    def load(drawing_id: str) -> Any:
+        from cdm_ir.disciplines.structure.extractors.readers.entities import load_sheet
 
-    from .scene import write_package
+        return load_sheet(port, drawing_id)
 
+    return load
+
+
+def publish(built: Mapping[str, Any], scope_token: str, destination: Path, stamp: str, project_ref: str, *,
+            findings: Any = (), sheet_of: Callable[[str], Any] | None = None) -> dict[str, Any]:
+    """Write into a sibling folder, then swap it in for ``destination``. ``findings``
+    (``findings.load_findings``) are attached to the components here (``findings.attach``, source
+    entity boxes through ``sheet_of``) and every scene lists them."""
+
+    from .findings import attach, sheet_boxes
+    from .scene import with_findings, write_package
+
+    objects, scene_findings = built["objects"], None
+    if findings:
+        scene_findings, per_component = attach(list(findings), built["assembly"].instances.values(),
+                                               sheet_boxes(sheet_of) if sheet_of is not None else None)
+        objects = with_findings(objects, per_component)
     staging = destination.with_name(f"{destination.name}.building-{os.getpid()}-{threading.get_ident()}")
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
     try:
-        result = write_package(built["objects"], built["vertical"], built["project_ref"], scope_token, staging,
-                               stamp=stamp, cards_payload=built["payload"])
+        result = write_package(objects, built["vertical"], built["project_ref"], scope_token, staging,
+                               stamp=stamp, cards_payload=built["payload"], review_findings=scene_findings)
         old = destination.with_name(f"{destination.name}.old-{os.getpid()}-{threading.get_ident()}")
         if destination.exists():
             destination.rename(old)

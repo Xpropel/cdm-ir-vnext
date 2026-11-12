@@ -28,6 +28,13 @@ Verified level aliases (``structure.level_alias`` proposals that passed their co
 name without a number to a level inside an axis range; the vertical system uses them only where
 they hold (``view_end(..., at_mm=)``, ``by_name(..., at_mm=)``) with basis
 ``level_alias_verified`` and the proposal and drawing handles as evidence.
+
+Indicative ends (owner decision 2026-11-12, cross-sheet design 10.1 #4; ``view_indicative``): a
+view-title name that neither the level table nor a verified alias solves, where the drawing's own
+note states an architectural elevation over the member's place and a column plan's title states a
+structural level of that same number over that place, is drawn at that number as an indication
+only: the end stays ``unresolved``, ``bound_m`` carries the number, ``basis`` is
+``INDICATIVE_BASIS`` and the evidence cites both statements.
 """
 
 from __future__ import annotations
@@ -49,6 +56,9 @@ ALIAS_BASIS = "level_alias_verified"
 ALIAS_ZONE_TOL_MM = 500.0  # an eccentric member on the range's boundary axis still belongs to it
 DETACHED_GAP_MM = 10000.0
 DETACHED_NOTE = "未定位：结构图未给出与主楼的相对位置"
+INDICATIVE_BASIS = "indicative:architectural_note_vs_column_plan_title"
+INDICATIVE_LABEL = "板图写的是建筑找坡标高，按柱图图名示意，待确认"
+INDICATIVE_VIEW_TYPE = "column_plan"
 
 
 @dataclass(frozen=True)
@@ -225,6 +235,79 @@ class VerticalSystem:
         if len(values) != 1:
             return None
         return hits[0].end(ref.name or ref.written)
+
+    def view_indicative(self, drawing_id: str, view_key: str, which: str, at_mm: tuple[float, float] | None) -> VerticalEnd | None:
+        """The indicative end of the view's title level at ``at_mm`` (module docstring), or None.
+
+        Needed: the title end names a level without a number; this drawing's own notes state an
+        architectural elevation whose zone holds the member; a column plan title of another
+        drawing states a structural level of the same number and role whose zone holds it; exactly
+        one number satisfies both. The end is never resolved: the scene draws to ``bound_m`` and the
+        card says it is an indication waiting for confirmation."""
+
+        level = self.view_level(drawing_id, view_key)
+        if level is None or at_mm is None:
+            return None
+        ref = next((end for end in level.ends if end.end == which), None)
+        if ref is None or (ref.value_m is not None and ref.status in ("stated", "borrowed_exact_name")):
+            return None
+        named = self.level(ref.level_id)
+        role = getattr(named, "role", None)
+        drawing = str(drawing_id).upper()
+        notes: list[tuple[float, Any]] = []
+        titles: list[tuple[float, Any]] = []
+        for candidate in self.levels:
+            if candidate.value_m is None:
+                continue
+            value = round(float(candidate.value_m), 4)
+            for source in getattr(candidate, "sources", ()) or ():
+                if source.status != "stated" or not self._zones_hold(source.zone_ids or candidate.zone_ids, at_mm):
+                    continue
+                if source.nature == "architectural" and str(source.drawing_id).upper() == drawing and source.source_kind != "view_title":
+                    notes.append((value, source))
+                elif (source.nature == "structural" and candidate.nature == "structural" and source.source_kind == "view_title"
+                      and str(source.drawing_id).upper() != drawing and (role is None or candidate.role == role)
+                      and self._view_type(source.drawing_id, source.view_key) == INDICATIVE_VIEW_TYPE):
+                    titles.append((value, source))
+        common = sorted({a for a, _ in notes if any(abs(a - b) <= LEVEL_TOL_M for b, _ in titles)})
+        if len(common) != 1:
+            return None
+        value = common[0]
+        cited = [source for found, source in (*notes, *titles) if abs(found - value) <= LEVEL_TOL_M]
+        evidence = tuple(dict.fromkeys(f"cad:{source.drawing_id}:{handle}" for source in cited for handle in source.handles))
+        return VerticalEnd(symbol_level(ref.name or ref.written), END_UNRESOLVED, None, basis=INDICATIVE_BASIS, level_id=ref.level_id,
+                           bound_m=value, evidence=evidence)
+
+    def indicative_note(self, end: VerticalEnd) -> dict[str, Any]:
+        """``display.indicative`` of an end ``view_indicative`` gave: the label, the basis and the
+        cited drawings with their handles."""
+
+        cited: dict[str, list[str]] = {}
+        for ref in end.evidence:
+            parts = str(ref).split(":")
+            if len(parts) == 3 and parts[0] == "cad":
+                cited.setdefault(parts[1], []).append(parts[2])
+        return {"label": INDICATIVE_LABEL, "basis": INDICATIVE_BASIS.split(":", 1)[1], "value_m": end.bound_m,
+                "evidence": [{"drawing_id": drawing, "handles": list(dict.fromkeys(handles))} for drawing, handles in cited.items()]}
+
+    def _zones_hold(self, zone_ids: Sequence[str], at_mm: tuple[float, float]) -> bool:
+        for zone_id in zone_ids or ():
+            zone = self.skeleton.zone(zone_id) if hasattr(self.skeleton, "zone") else None
+            if zone is None:
+                continue
+            box = zone.bbox_mm if getattr(zone, "kind", None) != "frame" else None
+            if not box:
+                return True
+            tol = ALIAS_ZONE_TOL_MM
+            if box[0] - tol <= at_mm[0] <= box[2] + tol and box[1] - tol <= at_mm[1] <= box[3] + tol:
+                return True
+        return False
+
+    def _view_type(self, drawing_id: str, view_key: str | None) -> str | None:
+        try:
+            return self.skeleton.registration(drawing_id, view_key).view_type
+        except (KeyError, AttributeError):
+            return None
 
     def name_alias(self, name: str, at_mm: tuple[float, float]) -> VerticalEnd | None:
         from cdm_ir.disciplines.structure.extractors.readers.levels import level_name_key

@@ -4,7 +4,9 @@ one type card per thickness.
 
 Plan: the panel outline (and holes) through one patch of the view's registration. Vertical: the
 top is the panel's own top elevation (sheet note default, local text or note exception), else
-the view's title level through the vertical system; the bottom is the top minus the thickness."""
+the view's title level through the vertical system; the bottom is the top minus the thickness.
+A title level the vertical system leaves open but can indicate (``view_indicative``) is drawn at
+the indicated value: both ends stay unresolved with ``bound_m``, ``params.indicative`` says why."""
 
 from __future__ import annotations
 
@@ -65,11 +67,20 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
             top = view_top
         else:
             top = VerticalEnd(symbol_level("未注明"), END_UNRESOLVED, basis="view_title_missing")
-        if not top.resolved:
+        indicative = None
+        if not top.resolved and view_key and top_value is None:
+            indicative = vertical.view_indicative(drawing, view_key, "at", centre)
+            top = indicative or top
+        if indicative is not None:
+            issues.append({"code": "level_indicative", "detail": f"板面 {top.symbol} 标高表解不出；按柱图图名示意 {top.bound_m:.3f}，待确认", "end": "top"})
+        elif not top.resolved:
             issues.append({"code": "level_unresolved", "detail": f"板面 {top.symbol} 标高表解不出", "end": "top"})
         if thickness and top.resolved:
             bottom = VerticalEnd(top.symbol, END_RESOLVED, round(top.value_m - float(thickness) / 1000.0, 4), offset_mm=-float(thickness),
                                  basis="top_minus_thickness", level_id=top.level_id)
+        elif thickness and indicative is not None:
+            bottom = VerticalEnd(top.symbol, END_UNRESOLVED, None, offset_mm=-float(thickness), basis=f"{top.basis}+top_minus_thickness",
+                                 level_id=top.level_id, bound_m=round(top.bound_m - float(thickness) / 1000.0, 4), evidence=top.evidence)
         else:
             bottom = VerticalEnd(top.symbol, END_UNRESOLVED, None, offset_mm=-float(thickness or 0.0), basis="top_minus_thickness")
             if not thickness:
@@ -91,6 +102,7 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
                 "top_basis": top_info.get("basis"), "panel_key": value.get("panel_key"), "grid_bay": value.get("grid_bay"),
                 "grid_relative_mm": value.get("grid_relative_mm"), "area_m2": geometry.get("area_m2"),
                 "formal_number": value.get("formal_number"),
+                **({"indicative": vertical.indicative_note(indicative)} if indicative is not None else {}),
             },
         })
     for drawing, count in sorted(unclassified.items()):

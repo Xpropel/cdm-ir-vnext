@@ -23,6 +23,7 @@
 6. **模型只在识图环节辅助**，沿用“三段式提示 + 整图数据包 + 代码核对”；未核对的只作线索，不进 3D 实体（可作为半透明提示层）。
 7. **图纸没给相对位置的子结构单独成模**（2026-11-12 主控决定，例：33/33 厂廊自成一套无轴号小轴网，33 张结构图都没写它与主楼的相对位置）：按它自己的轴网和竖向体系组装成独立子模型，内部照常做交接，与主楼之间不做任何交接；场景里整体平移到主楼右侧、留出 10 m 间距显示，对象与分组都标“未定位：结构图未给出与主楼的相对位置”，平移量只作显示用偏移写明（`offset_basis: display_only`），不当作定位；质检对它单独计分，不计入主楼。
 8. **已核对的标高别名按其轴线范围生效**：图名或柱表只写名称（“屋面”“楼梯屋面”）、标高表解不出的端点，取辅助任务 `structure.level_alias` 已存且代码核对通过的绑定，只作用于绑定写明的视图与轴线范围（端点 `basis = level_alias_verified`，证据带辅助记录与图元句柄）；没核对通过的保持未定，不借别处的值。
+9. **示意端点不算按图准确**（业主 2026-11-12 决定，跨图补全设计 10.1 决定 4；工作包 G1）：图名端点只写名称、标高表和已核对别名都解不出，而该图自己的说明在构件所在分区写了建筑标高（如 29/33、30/33 “建筑找坡标高 26.200 / 31.600”）、另一张柱平面图的图名在同一分区写了同一数值、同一角色的结构标高（11/33 “主屋面至楼电梯屋面(标高26.20m)柱平面定位图”），且两边相交只有一个数值时，按这个数值“示意”画出：端点仍是 `unresolved`、不写 `value_m`，`bound_m` 写示意值，`basis = indicative:architectural_note_vs_column_plan_title`（由它定义的另一端 `basis` 以同一前缀开头、`bound_m` 随之推出），证据带说明与图名两处句柄；卡片 `params.indicative`、场景 `display.indicative` 写 `{label: "板图写的是建筑找坡标高，按柱图图名示意，待确认", basis, value_m, evidence: [{drawing_id, handles}]}`。审查侧照旧是待确认候选（不改）。按问题类型通用，不写死图号；不在 `cards.py` 增加状态。质检把示意构件计入完整性，不计入“按图准确”的标高合格；柱顶由示意构件托住的结点单列为“示意”。
 
 ## 3. 构件参数卡（v1）
 
@@ -85,7 +86,7 @@ issues         解算或交接中发现的问题（缺标高、配准失败、�
 
 - `component_id = cards.component_id(family, 来源 key)`（`cmp:<family>:<sha256 前 20 位>`）；柱、板、筏板的来源 key 是 Ground 事实 key，墙与墙柱是 `assist:<task>:<图>:<类>:<句柄>`。
 - `plan`：`{"kind": "point", "frame_id", "point_mm", "outline_mm"}` / `{"kind": "axis", "start_mm", "end_mm", "width_mm"}` / `{"kind": "polygon", "points_mm", "holes_mm"}`，另带 `anchor`（`ctx.anchor` 给）。
-- `vertical.bottom/top`：`{"symbol", "status": "resolved"|"unresolved", "value_m", "offset_mm", "basis", "level_id", "bound_m", "evidence"}`。`resolved` 必须有 `value_m`；`unresolved` 不许有 `value_m`；`bound_m` 只给未解端点，表示图上写明、构件必定到达的标高（如“基础顶面至 7.750”柱段下端的 bound 为最低楼面 −0.050），场景画到 bound 并标 `degraded`。
+- `vertical.bottom/top`：`{"symbol", "status": "resolved"|"unresolved", "value_m", "offset_mm", "basis", "level_id", "bound_m", "evidence"}`。`resolved` 必须有 `value_m`；`unresolved` 不许有 `value_m`；`bound_m` 只给未解端点，表示图上写明、构件必定到达的标高（如“基础顶面至 7.750”柱段下端的 bound 为最低楼面 −0.050），或第 2 节第 9 条的示意值（`basis` 以 `indicative:` 开头），场景画到 bound 并标 `degraded`。
 - `source.verification`：`rule | model_verified | model_cross_sheet`；`lead` 直接拒收（线索不进实体）。跨图核对过的同一构件记在 `source.corroborated_by`，不另起实体。
 - `params`：实例级的读数（实测截面、板厚依据、图上轴号偏移等），原样进信息卡。
 
@@ -107,7 +108,7 @@ def cards(ctx):
 `convert(instances, types, ctx, *, external=None)` 先出类型卡再出实例卡，全部能过 `card_from_dict`：
 - ID：`component_id(family, 读取器 id)`、`type_id(family, mark, 读取器类型 id)`；读取器 id 留在 `params.reader_id`（`reader_ids(cards)` 反查），`external` 给别的来源已出卡的 读取器 id → component_id（如基础梁底端指向独立基础顶）。
 - 平面：已定位的 `centerline` → `axis`（宽取 `width_mm`，其次 `section_mm[0]`，都没有按图上宽度画并记 `section_missing`）、`polygon` → `polygon`（`top_outline_mm` 进 params）、`point` → `point`；未定位的 `plan = None`，记 `plan_<code>`（`view_other_frame`、`view_<status>`、`outside_patches`、`spans_patches`、`unresolved`），不画；视图在独立子模型（第 2 节第 7 条）的，用 `drawing_units` 经 `ctx.locate_ring` 重新定位到子模型坐标。
-- 竖向：`level:+4.150`/`abs:`/`elevation:` → `elevation:4.150`（`offset_mm` 照留，`abs` 的偏移归零）；名称 → `level:<名>`；`top-h` → `ref:<本件>.top`、`bottom+h` → `ref:<本件>.bottom`；`<读取器 id>.top` → `ref:<component_id>.top`。图名端点标高表解不出时取已核对别名（第 2 节第 8 条）；由另一端加偏移定义的端点随之解出。未解端点不带值、可带 `bound_m`。
+- 竖向：`level:+4.150`/`abs:`/`elevation:` → `elevation:4.150`（`offset_mm` 照留，`abs` 的偏移归零）；名称 → `level:<名>`；`top-h` → `ref:<本件>.top`、`bottom+h` → `ref:<本件>.bottom`；`<读取器 id>.top` → `ref:<component_id>.top`。图名端点标高表解不出时取已核对别名（第 2 节第 8 条）；由另一端加偏移定义的端点随之解出。没有别名而能示意的（第 2 节第 9 条，`VerticalSystem.view_indicative`）只写 `bound_m`，另一端的 `bound_m` 随之推出，`params.indicative` 写明。未解端点不带值、可带 `bound_m`。
 - relations 只放 component_id；读取器的支座声明（端、类型、句柄、指向）进 `params.supports`，`supported_by` 由交接 v2 按几何填。
 
 ### 6.3a 竖向别名与独立子模型（工作包 E）
@@ -120,11 +121,11 @@ def cards(ctx):
 
 按坐标系分组，每组先跑 v1 再跑下列规则（容差：平面 50 mm，标高 20 mm）；子模型之间、子模型与主楼之间不做交接，`foundation_top` 只用于主框架：
 1. 柱底：同位置下柱顶 = 本柱底 → `supported_by` 下柱（截面变化写进记录）；柱在筏板内且底为“基础顶面” → 底 = `ref:<筏板>.top`；在筏板外 → 问 `foundation_top(x_mm, y_mm)`（C 包提供，返回 `{"status": "resolved", "value_m", "component_id"(读取器 id 或 component_id), "basis", "evidence"}` 或 None），有值 → 底 = `ref:<基础>.top`（或 `elevation:`）、`supported_by` 基础，无值 → 记 `foundation_top_pending`；其余立在同标高的墙、梁上，否则报缝隙/穿插或无支承。
-2. 柱顶：顶标高 50 mm 内有接触的梁、板（或筏板）；没有的记 `column_top_free`，同位置上柱底不接的报缝隙/穿插。
+2. 柱顶：顶标高 50 mm 内有接触的梁、板（或筏板）；没有的记 `column_top_free`，同位置上柱底不接的报缝隙/穿插。按图准确的梁板优先；只由示意构件（第 2 节第 9 条）托住的，记录带 `indicative: true`、说明写“（示意）”。
 3. 梁端：每跨两端到柱面、墙面、墙柱或主梁边（端点到支承轮廓的距离 ≤ 50 mm，竖向有重叠），优先读取器声明的支座类型与句柄 → `supported_by`；伸进支承 > 50 mm 记穿插，离开 > 50 mm 记缝隙；`XL` 悬挑梁的自由端不查。
 4. 梁顶与板顶：两侧有板的梁，梁顶须等于其中一块板顶（无标高差注写即楼面板顶，有注写按注写），不等的报出、不改。
 5. 板边：每条 ≥ 300 mm 的边中点在某梁/墙中线的半宽 + 50 mm 内且顶标高相等 → `supported_by`；落不上的边报出。
-6. 墙柱 `part_of` 所在的墙（v1）。
+6. 墙柱 `part_of` 所在的墙（v1）。墙与墙柱的底（工作包 G1，总监裁定）：与柱同一规则——底为“基础顶面”的墙、墙柱先问 `foundation_top`（墙柱取中心一点，墙取中线 10%/30%/50%/70%/90% 五点，五点须落在同一个顶面上），有值 → 底 = 其下基础构件顶面（`ref:<基础>.top`，`basis = junction_on_foundation_top:<依据>`，`supported_by` 该构件，记录 `wall_bottom_on_support` / `wall_column_bottom_on_support`）；例：④ C/D/E 的墙柱落 JL2 顶 −2.0，不再穿入 JL2。五点顶面不一或没有钩子 → 仍按 v1 筏板规则，不一的记 `foundation_top_varies`。
 7. 支承链：从筏板、独立基础、集水坑、基础梁往上推（柱经其支承，墙与墙柱经底部或所属墙，梁两端都要落在已落地构件上，板一半以上的边），推不到的记 `floating`；同类构件平面重叠 > 较小者 25% 且竖向重叠 > 50 mm 的记 `overlap_same_family`。
 
 `assemble(..., foundation_top=None, junction_version=2)`：不传时用 `foundation_top_hook(ctx)` 试取 `cdm_ir.scene3d.sources.foundations.foundation_top(ctx)`（C 包合并后生效，失败记 `foundation_top_failed`）；传进去的 `ctx` 就是 `AssemblyContext`，读取器式来源要的 `sheet_port`、`skeleton`、`frame_id` 都在。
@@ -135,8 +136,12 @@ def cards(ctx):
 
 ### 6.4 场景包与服务
 
-- 每张已定位、竖向可画的实例卡一个场景对象，`scene_object_id = solid_id = building_object_id = component_id`；几何单位米。`solid_type`：柱、墙柱 `column`，墙 `wall_leaf`，板 `slab`，筏板 `raft`（查看器“其它”层），梁 `beam`。`display` 带 family、编号、截面、材料、params、符号式与解算后的竖向、来源图号与句柄、核对状态、relations、issues、`review_findings`（待接）。
+- 每张已定位、竖向可画的实例卡一个场景对象，`scene_object_id = solid_id = building_object_id = component_id`；几何单位米。`solid_type`：柱、墙柱 `column`，墙 `wall_leaf`，板 `slab`，筏板 `raft`（查看器“其它”层），梁 `beam`。`display` 带 family、编号、截面、材料、params、符号式与解算后的竖向、来源图号与句柄、核对状态、relations、issues、`review_findings`（G1 起按下文规则挂上）。
 - 分片：`project`、`discipline:structure`、`storey:*` 及组合；整楼与结构范围首屏画整楼分片（manifest `shard_index.first_paint`）。包内另有 `scene3d_cards.json`（全部卡片、交接记录、未入场景原因、竖向体系）和 `input_stamp.json`（输入哈希）。
 - 整楼与结构范围的分片把没画进场景的卡按类别、原因汇成查看器的“未展示记录”（`omissions`，`reason` 为 `<family>:plan_unplaced` 或 `<family>:vertical_unresolved`，`detail` 写件数、图号、原因和编号），分片 `complete=false`；楼层分片不带这些记录。
 - 工作包 E 的增补（只加不改）：独立子模型的对象 `display.label` 前加“[未定位] ”，`display.placement = {status: "unlocated", frame_id, note, display_offset_mm, offset_basis: "display_only"}`，`candidate_group_ids` 加 `group:detached:<frame>`，`geometry` 的 `frame_id` 是子模型坐标系、`plan_source` 取新值 `"frame_mm/1000+display_offset"`，另加 `display_offset_m`、`placement: "unlocated"`（坐标已含偏移）；未展示记录加一条 `reason = frame:detached`；`scene3d_cards.json` 加 `detached_frames`（每个子模型的偏移、说明、卡数、对象数、竖向体系）与 `vertical.aliases`；输入哈希加 `level_alias` 已存行摘要。
+- 工作包 G1 的增补（只加不改）：
+  - `display.indicative`（第 2 节第 9 条）；示意端点的 `display.vertical.<端>` 另加 `indicative: true`，`note` 写“示意：按柱图图名画到 …（板图写的是建筑找坡标高，待确认）”。
+  - `display.layer_group`：独基、集水坑、基础梁 `"基础"`，楼梯 `"楼梯"`，后浇带 `"后浇带"`；其它类别不设。
+  - 审查问题（`findings.py`）：读项目 `review/findings.jsonl` 与 `review/archive/findings-*.jsonl`，每条取最新修订；在写场景包时挂到构件，规则不猜：问题的某条证据与构件同图（构件的 `source.drawing_ids` 或 `corroborated_by` 的图），且（问题的标题、理由、标签、建议或该条证据说明里按整词写了构件编号——编号须含字母和数字，`KL1` 不匹配 `KL10`；或该条证据的标注框与构件在该图的来源图元框重叠）。每个分片的 `scene.json` / `scene.data.js` 顶层加 `review_findings = [{finding_id, title, severity, status, drawing_id, component_ids, evidence: [{drawing_id, handles}], archived, matched_by}]`（挂不上的 `component_ids` 为空、只带图号；撤回的照列并带 `status`，由查看器区分），场景 ID 与内容哈希仍只取对象；挂上的构件 `display.review_findings` 列 `{finding_id, title, severity, status, drawing_id, archived}`。项目目录取渲染目标 `<项目>/artifacts/render3d/<名>` 的 `artifacts` 上一级（`RuntimeSceneService(findings_root=)` 可改）；包的输入哈希加审查问题摘要（`+review:<摘要>`），组装缓存不受影响。
 - `view.render.scene` 先问 `service.RuntimeSceneService`：输入哈希（本包代码、来源模块、提取器与骨架的图纸令牌、已存墙识别行）命中且清单有该范围 → `completed`（`cache_reuse`）；否则后台组装，等待 15 秒内完成 → `completed`，否则 `queued`（同一范围再取即得）。无编译图纸、组装为空或 `CDM_IR_SCENE3D=0` 时回到原编译期路径。不写编译期正式产物。
