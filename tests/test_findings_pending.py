@@ -456,7 +456,7 @@ class FindingsPendingTests(unittest.TestCase):
             self.assertIn(phrase, load_l2_hint(PENDING_ID))
         for flow in (PENDING_ID, "review.full_plan_against_drawings", "review.findings.record"):
             text = load_l2_hint(flow)
-            for phrase in ("再调前先把上一次的待记项处理完", "待记项照记", "待复核项读原文能确认才记",
+            for phrase in ("再调前先把上一次的待记项处理完", "待记项全部记入", "主题外的也传", "待复核项读原文能确认才记",
                            "不记的不必在答复里逐条说明，答复只讲已记的问题"):
                 self.assertIn(phrase, text, flow)
             self.assertNotIn("说明理由", text, flow)
