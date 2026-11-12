@@ -427,6 +427,15 @@ class FoundationToolTests(unittest.TestCase):
         self.assertTrue([text for text in output["warnings"] if text.startswith("kind_not_on_drawing")])
         self.assertEqual(output["next_hints"][0]["args"]["drawing_ids"], ["D5"])
 
+    def test_unsized_pits_are_said_for_pit_questions_only(self) -> None:
+        views = [{"drawing_id": "D3", "view_key": "primary", "status": "read", "pits_without_size": ["P1", "P2"]}]
+        pitted = SimpleNamespace(**{**vars(FOUNDATIONS), "views": views})
+        with mock.patch.object(ft, "read_foundations", lambda _port, _skeleton: pitted):
+            pits = self.run_tool({"drawing_ids": ["D3"], "kind": "sump"}, CONTEXT)
+            marked = self.run_tool({"drawing_ids": ["D3"], "mark": "DJ1"}, CONTEXT)
+        self.assertIn("pit_size_not_written：另有 2 处坑未写尺寸，未列出（handles P1、P2）。", pits["warnings"])
+        self.assertFalse([text for text in marked["warnings"] if text.startswith("pit_size_not_written")])
+
     def test_a_drawing_with_nothing_to_read_lists_where_each_kind_is(self) -> None:
         output = self.run_tool({"drawing_ids": ["D6"]}, CONTEXT)
         self.assertEqual(output["status"], "empty")

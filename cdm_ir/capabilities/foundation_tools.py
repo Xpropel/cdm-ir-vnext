@@ -710,10 +710,10 @@ def _foundation_views(ctx: _Ctx, drawing: str) -> list[Any]:
             if registration.drawing_id == drawing and registration.view_type in FOUNDATION_VIEW_TYPES]
 
 
-def _unread_foundation_views(ctx: _Ctx, drawing: str, label: str) -> list[str]:
+def _unread_foundation_views(ctx: _Ctx, drawing: str) -> list[str]:
     rows = [row for row in read_foundations(ctx.port, ctx.skeleton).views
             if row.get("drawing_id") == drawing and row.get("status") != "read"]
-    return [f"view_unread：{label} 的基础平面「{row.get('view_key')}」没有读出基础构件（{row.get('reason') or row.get('status')}）。"
+    return [f"view_unread：基础平面「{row.get('view_key')}」没有读出基础构件（{row.get('reason') or row.get('status')}）。"
             for row in rows]
 
 
@@ -732,7 +732,7 @@ def kind_items(ctx: _Ctx, drawing: str, kind: str) -> tuple[list[dict[str, Any]]
             items = [sump_item(ctx, card) for card in cards]
             for row in built.views:
                 if row.get("drawing_id") == drawing and row.get("pits_without_size"):
-                    notes.append(f"pit_size_not_written：{row.get('formal_number') or drawing} 另有 {len(row['pits_without_size'])} 处坑"
+                    notes.append(f"pit_size_not_written：另有 {len(row['pits_without_size'])} 处坑"
                                  f"未写尺寸，未列出（handles {'、'.join(row['pits_without_size'][:4])}）。")
         else:
             spans = {str(card.get("type_id")): int((card.get("section") or {}).get("spans_written") or 0)
@@ -849,7 +849,8 @@ def _drawing_page(
     for each in asked:
         found, said = kind_items(ctx, drawing, each)
         found = [item for item in found if _matches(item, mark)]
-        notes.extend(said)
+        if each != "sump" or not mark:
+            notes.extend(said)
         if found:
             counts[each] = len(found)
         items.extend(found)
@@ -862,7 +863,7 @@ def _drawing_page(
     if "footing" in asked and counts.get("footing"):
         data["footing_types"] = footing_types(ctx, drawing, mark)
     if not available:
-        unread = _unread_foundation_views(ctx, drawing, label)
+        unread = _unread_foundation_views(ctx, drawing)
         nothing = _KIND_NAMES[kind] if kind else "基础构件、柱下基础顶面、楼梯或后浇带"
         return wrap_empty(
             CAPABILITY_ID,
@@ -874,7 +875,7 @@ def _drawing_page(
     parts = "，".join(f"{_KIND_NAMES[key]} {value}" for key, value in counts.items()) or "没读出"
     summary = f"{label} {what}{('（' + mark + '）') if mark else ''}：{parts}"
     if kind and kind not in available:
-        notes.append(f"kind_not_on_drawing：{label} 上没读出{_KIND_NAMES[kind]}（这张图能读：{'、'.join(data['kinds']) or '无'}）；详图与说明里的文字用 ground.search_text 查。")
+        notes.append(f"kind_not_on_drawing：图上没读出{_KIND_NAMES[kind]}（这张图能读：{'、'.join(data['kinds']) or '无'}）；详图与说明里的文字用 ground.search_text 查。")
     return rt.paged(CAPABILITY_ID, summary, data, items, page=page, limit=limit, requested=requested, args=args,
                     warnings=notes)
 

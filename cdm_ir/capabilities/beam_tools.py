@@ -394,10 +394,10 @@ def _drawing_page(
     for row in unread:
         status = str(row.get("status") or "")
         title = (row.get("level") or {}).get("written") or row.get("view_key")
-        warnings.append(f"view_unread：{label} 的「{title}」{_VIEW_STATUS.get(status, status)}"
+        warnings.append(f"view_unread：「{title}」{_VIEW_STATUS.get(status, status)}"
                         f"{'（' + str(row.get('reason')) + '）' if row.get('reason') else ''}。")
     if not views:
-        warnings.append(f"view_unread：{label} 没有读到梁平面视图。")
+        warnings.append("view_unread：没有读到梁平面视图。")
     what = f"梁 {mark}" if mark else "梁"
     level = (data.get("level") or {}).get("written")
     summary = (
