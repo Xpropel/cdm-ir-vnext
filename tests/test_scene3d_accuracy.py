@@ -28,12 +28,13 @@ from cdm_ir.scene3d import junctions
 from cdm_ir.scene3d.assemble import assemble
 from cdm_ir.scene3d.scene import _scoped_issues, assembly_issues, display, geometry, issue_kind
 from cdm_ir.scene3d.service import publish
+from cdm_ir.scene3d.sources import columns as columns_source
 from cdm_ir.scene3d.sources import foundations
 from cdm_ir.scene3d.sources import stairs as stair_cards
 from cdm_ir.scene3d.sources.post_pour_strips import over_openings
-from tests.test_scene3d_assembly import make_ctx
-from tests.test_scene3d_foundation_members import chain, flight
-from tests.test_scene3d_junctions import VERTICAL, beam, box, by_rule, codes, column, raft, slab, wall
+from tests.test_scene3d_assembly import column_fact, make_ctx
+from tests.test_scene3d_foundation_members import chain, flight, landing
+from tests.test_scene3d_junctions import VERTICAL, beam, box, by_rule, codes, column, make, raft, slab, wall
 from tests.test_stair_section_reader import FRAME_X, PROVEN, FakePort, section, stair_plan
 
 ASSEMBLY = SimpleNamespace(types={})
@@ -180,6 +181,20 @@ class IssueKindTest(unittest.TestCase):
         assembly = SimpleNamespace(instances={card.component_id: card for card in flights}, issues=[])
         out = assembly_issues(assembly, {"T1": "32/33"}, {card.component_id for card in flights})
         self.assertEqual(out[0]["detail"], "32/33 2 件：梯段宽度图上没有注写（只有剖面，没有楼梯平面），按楼梯间宽的一半示意")
+
+    def test_an_outline_drawn_enlarged_in_place_is_a_record_a_mismatch_stays_shown(self) -> None:
+        enlarged = column_fact("ground.column-instance:big", "D1", (1060.0, 1060.0), b=1000.0, h=1400.0)
+        uneven = column_fact("ground.column-instance:uneven", "D1", (1060.0, 1060.0), b=1000.0, h=900.0)
+        for fact in (enlarged, uneven):
+            fact.value["section_mm"] = {"status": "detail_scale_outline", "b": 500.0, "h": 700.0, "diameter": None, "detail_ratio": 50.0}
+        cards = columns_source.cards(make_ctx(columns_entry=lambda: SimpleNamespace(instances=[enlarged, uneven])))
+        found = {card["source"]["facts"][0]: [(issue["code"], issue["detail"]) for issue in card["issues"] if issue["code"].startswith("section_")]
+                 for card in cards if card["card"] == "instance"}
+        self.assertEqual(found, {
+            "ground.column-instance:big": [("section_drawn_enlarged", "截面注写、原位放大画法：轮廓 1000×1400 是截面 500×700 放大画的，按截面画")],
+            "ground.column-instance:uneven": [("section_vs_drawn_outline", "截面 500×700 与图上轮廓 1000×900 不符（按截面画）")],
+        })
+        self.assertEqual((issue_kind(None, {"code": "section_drawn_enlarged"}), issue_kind(None, {"code": "section_vs_drawn_outline"})), ("record", "member"))
 
     def test_a_level_a_rule_has_solved_is_a_record(self) -> None:
         solved = column("solved", 0, 0, -2.5, 4.15)
@@ -375,6 +390,17 @@ class FlightSceneTest(unittest.TestCase):
         self.assertIn("剖面上这一端写着梯梁 TL1（梯梁只有剖面与截面详图，没有平面位置，未建模）", low["detail"])
         high = next(r for r in by_rule(records, "stair_flight_end") if r["end"] == "high")
         self.assertNotIn("梯梁", high["detail"])
+
+    def test_end_on_a_landing_with_no_thickness_shows_on_the_flight(self) -> None:
+        card = flight("f", (0, 0), (3240, 0), -0.05, 2.05)
+        top = make("stair", "l-top", {"kind": "polygon", "points_mm": box(3240, -600, 4700, 600)}, 2.05, 2.05, params={"part": "landing"})
+        foot = landing("l-foot", box(-1460, -600, 0, 600), -0.05)
+        records = junctions.apply([card, top, foot], VERTICAL)
+        ends = {r["end"]: (r["status"], r["target"]) for r in by_rule(records, "stair_flight_end")}
+        self.assertEqual(ends, {"low": ("ok", foot.component_id), "high": ("ok", top.component_id)})
+        self.assertEqual([(issue["end"], issue["detail"]) for issue in card.issues if issue["code"] == "stair_flight_end_on_undrawn_landing"],
+                         [("high", "高端 +2.050 落在平台上；这块平台图上只有顶面标高，没有板厚，未画（见未画出清单）")])
+        self.assertEqual(issue_kind(card, {"code": "stair_flight_end_on_undrawn_landing"}), "member")
 
 
 if __name__ == "__main__":

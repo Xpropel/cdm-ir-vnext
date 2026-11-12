@@ -28,7 +28,7 @@
 11. **组装问题只代表真问题**（工作包 H3）：卡片 `issues` 照旧全留；场景按问题代码分三类显示（`scene.ISSUE_KINDS`、`scene.issue_kind`）：
     - 构件问题（未列出的代码都是）：这一件对不上（缝隙、穿插、缺支承、浮空的断点等），进 `display.issues`，查看器画橙色点；
     - 图纸问题（`note_level_contradicts_title`、`level_indicative`、`flight_width_not_written`、`flight_side_unresolved`）：同一张图、同一事实，所有构件共有的，按“代码 × 图”在场景顶层 `assembly_issues` 列一次（件数、构件 ID、至多 3 条不同说明），构件上只作诊断；
-    - 诊断记录（`beam_top_unresolved`、`view_axis_labels_differ_from_frame`、`mark_not_written_on_flight`、`first/last_drawn_tread_on_landing_dropped`、`one_edge_drawn`、`end_gap_closed`、`span_count_not_written`、`landing_drawn_thickness_differs`；另有两种按状态定：端点已由交接规则解出的 `level_unresolved`，以及浮空组里不是断点的 `floating`（`root: false`））：读取器或规则做了什么，进 `display.diagnostics`，不画点。
+    - 诊断记录（`beam_top_unresolved`、`view_axis_labels_differ_from_frame`、`mark_not_written_on_flight`、`first/last_drawn_tread_on_landing_dropped`、`one_edge_drawn`、`end_gap_closed`、`span_count_not_written`、`landing_drawn_thickness_differs`、`section_drawn_enlarged`（柱按“截面注写、原位放大”画法画，轮廓是截面的等比放大，读取器已认出 `detail_scale_outline`；不等比的仍是构件问题 `section_vs_drawn_outline`）；另有两种按状态定：端点已由交接规则解出的 `level_unresolved`，以及浮空组里不是断点的 `floating`（`root: false`））：读取器或规则做了什么，进 `display.diagnostics`，不画点。
 
 ## 3. 构件参数卡（v1）
 
@@ -154,7 +154,7 @@ def cards(ctx):
 - 比较带 0.5 mm 浮点余量（`GEOMETRY_EPS_MM`，配准换算的误差，如 50.03 mm）。
 - 基础梁过柱（C 包读取器把一条基础梁在柱面断成跨）：同一条梁相邻两跨在同一根柱处断开（两跨支座同为该柱的句柄），补一张“节点”卡画柱下这一段（`params.part = "joint"`、`joint_of` 两跨、`joint_column_handles`），例：JL2 在 ④/D 柱下的 0.5 m 空档。
 - 后浇带：带有一半以上落在本图板读取判为洞口的区域内（`h=0` 等），该层此处没有板，不画（`plan = None`，`plan_strip_over_opening` 写洞口编号与依据，进“未展示记录”）。
-- 楼梯（`sources/stairs.py` v2，读取器 `stair_section/2`）：剖面尺寸链在梯段第一级（最后一级）踢面处接出的、短于三级踏步的一段为端部平段（`flat_low_mm` / `flat_high_mm`，例：TB2 低端 540），梯段沿长随之加长；剖面上离梯段端 1.5 m 内的 `TL…` 记为该端梯梁（`end_beams`，梯梁只有剖面与截面，没有平面位置，不建模，端部缺支承时写进说明）；平台按剖面上离它最近、不属于梯段的 `TB…` 编号取平台板详图（详图中竖写的一个板厚、横写的一个长度）的板厚（`thickness_basis = written_detail`），剖面画厚不同的记 `landing_drawn_thickness_differs`；没有详图又没画板底线的平台板厚未定，报 `landing_mark_without_detail` 或 `landing_thickness_not_drawn`。
+- 楼梯（`sources/stairs.py` v2，读取器 `stair_section/2`）：剖面尺寸链在梯段第一级（最后一级）踢面处接出的、短于三级踏步的一段为端部平段（`flat_low_mm` / `flat_high_mm`，例：TB2 低端 540），梯段沿长随之加长；剖面上离梯段端 1.5 m 内的 `TL…` 记为该端梯梁（`end_beams`，梯梁只有剖面与截面，没有平面位置，不建模，端部缺支承时写进说明）；平台按剖面上离它最近、不属于梯段的 `TB…` 编号取平台板详图（详图中竖写的一个板厚、横写的一个长度）的板厚（`thickness_basis = written_detail`），剖面画厚不同的记 `landing_drawn_thickness_differs`；没有详图又没画板底线的平台板厚未定，报 `landing_mark_without_detail` 或 `landing_thickness_not_drawn`。这样的平台画不出（`left_out` 里 `vertical_unresolved`），落在它上面的梯段端仍以它为支承，并在梯段上报 `stair_flight_end_on_undrawn_landing`（构件问题，查看器里有圆点，说明平台为什么没画）。
 
 `assemble(..., foundation_top=None, junction_version=2)`：不传时用 `foundation_top_hook(ctx)` 试取 `cdm_ir.scene3d.sources.foundations.foundation_top(ctx)`（C 包合并后生效，失败记 `foundation_top_failed`）；传进去的 `ctx` 就是 `AssemblyContext`，读取器式来源要的 `sheet_port`、`skeleton`、`frame_id` 都在。
 

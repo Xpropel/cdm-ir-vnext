@@ -72,6 +72,7 @@ ISSUE_KINDS = {
     "end_gap_closed": "record",
     "span_count_not_written": "record",
     "landing_drawn_thickness_differs": "record",
+    "section_drawn_enlarged": "record",
 }
 
 ISSUE_TEXT = {

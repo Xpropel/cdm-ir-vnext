@@ -46,7 +46,10 @@ def cards(ctx: Any) -> list[dict[str, Any]]:
                 if b and h:
                     width, height = (float(b), float(h)) if (drawn_w >= drawn_h) == (b >= h) else (float(h), float(b))
                     if abs(width - drawn_w) > 10 or abs(height - drawn_h) > 10:
-                        issues.append({"code": "section_vs_drawn_outline", "detail": f"截面 {b:g}×{h:g} 与图上轮廓 {drawn_w:.0f}×{drawn_h:.0f} 不符（按截面画）"})
+                        enlarged = section.get("status") == "detail_scale_outline" and abs(drawn_w / width - drawn_h / height) <= 0.02 * drawn_w / width
+                        issues.append({"code": "section_drawn_enlarged", "detail": f"截面注写、原位放大画法：轮廓 {drawn_w:.0f}×{drawn_h:.0f} 是截面 {b:g}×{h:g} 放大画的，按截面画"}
+                                      if enlarged else
+                                      {"code": "section_vs_drawn_outline", "detail": f"截面 {b:g}×{h:g} 与图上轮廓 {drawn_w:.0f}×{drawn_h:.0f} 不符（按截面画）"})
                 elif diameter:
                     width = height = float(diameter)
                 else:

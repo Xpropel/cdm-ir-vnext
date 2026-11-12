@@ -586,6 +586,9 @@ def _stairs(cards: Sequence[InstanceCard]) -> list[dict[str, Any]]:
                 landing = "平台" if hosts[0].family == "stair" else "楼面"
                 out.append(_record("stair_flight_end", flight, hosts[0].component_id, True, f"{word} {level:+.3f} 落在{landing}上", end=which,
                                    support=hosts[0].family))
+                if all(host.z_range is None for host in hosts):
+                    flight.add_issue("stair_flight_end_on_undrawn_landing",
+                                     f"{word} {level:+.3f} 落在平台上；这块平台图上只有顶面标高，没有板厚，未画（见未画出清单）", end=which)
                 continue
             gaps = sorted(((_ring_gap(edge, card.plan.footprint()), abs(card.top.value_m - level), card) for card in near),
                           key=lambda item: (item[1] > ELEVATION_TOL_M, item[0], item[1]))
