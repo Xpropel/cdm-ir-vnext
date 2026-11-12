@@ -38,6 +38,13 @@ const REVIEW_FINDINGS_IDS = [
   'plan.locate',
 ]
 
+const HIDDEN_EXTRACTORS = [
+  'extract.axis_grid',
+  'extract.region_extractor',
+  'extract.structure_specialist_ground',
+  'extract.title_block_extractor',
+]
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(HERE, '..', '..', '..', '..', '..')
 const DUMP = join(REPO_ROOT, 'desktop', 'dsh', 'fixtures', 'capabilities.dump.json')
@@ -535,7 +542,10 @@ describe('execution-mode fail-closed classifier', () => {
       classifyExecutionMode({ read_only: true, idempotent: true, concurrency: 'parallel' }),
       EXECUTION_PARALLEL,
     )
-    assert.ok(exclusive.some((row) => row.capability_id === 'extract.axis_grid'))
+    assert.ok(exclusive.some((row) => row.capability_id === 'extract.sheet_census'))
+    for (const id of HIDDEN_EXTRACTORS) {
+      assert.ok(picked.skipped.some((row) => row.id === id), id)
+    }
     assert.ok(exclusive.some((row) => row.capability_id === 'ui.show_sheet'))
     assert.ok(exclusive.some((row) => row.capability_id === 'workspace.compose'))
     for (const row of parallel) {

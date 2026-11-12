@@ -170,7 +170,7 @@ export function wrapTransportError(
   message: string,
 ): ToolEnvelope {
   const recovery = code === 'not_enabled'
-    ? `本波未启用 ${capabilityId}。轴网用 extract.axis_grid；柱和板用 extract.column_extractor / extract.slab_extractor；页/区/图签用 extract.sheet_census / extract.region_extractor / extract.title_block_extractor。不要重试同一 stub。`
+    ? `本波未启用 ${capabilityId}。柱和板用 extract.column_extractor / extract.slab_extractor；图纸页面用 extract.sheet_census。不要重试同一 stub。`
     : '先核对参数或改用宪法内工具，不要根据猜测编造结果。'
   return {
     ok: false,

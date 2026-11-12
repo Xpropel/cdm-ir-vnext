@@ -469,13 +469,10 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "ground.query",
     "ground.expand",
     "ground.search_text",
-    "extract.axis_grid",
     "extract.sheet_census",
     "extract.axis_extractor",
     "extract.column_extractor",
-    "extract.title_block_extractor",
     "extract.table_extractor",
-    "extract.region_extractor",
     "extract.annotation_extractor",
     "extract.dimension_extractor",
     "extract.line_bucket_extractor",
@@ -502,7 +499,6 @@ CONSTITUTION_CAPABILITY_IDS: tuple[str, ...] = (
     "extract.storey_elevation_system",
     "extract.column_schedule_table",
     "extract.section_index_reconcile",
-    "extract.structure_specialist_ground",
     "extract.project_skeleton",
     "compute.measure_distance",
     "workspace.compose",
@@ -693,10 +689,10 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
         max_items=800, max_bytes=INLINE_BUDGET, overflow="truncate_with_warning",
     )
     rows.append((_search_text_spec(search_policy), "llm", True))
-    rows.append((_axis_grid_spec(extract_policy), "llm", True))
+    rows.append((_axis_grid_spec(extract_policy), "internal", True))
     rows.append((_sheet_census_spec(census_policy), "llm", True))
-    rows.append((_region_extractor_spec(region_policy), "llm", True))
-    rows.append((_title_block_extractor_spec(extract_policy), "llm", True))
+    rows.append((_region_extractor_spec(region_policy), "internal", True))
+    rows.append((_title_block_extractor_spec(extract_policy), "internal", True))
     rows.append((_annotation_object_end_spec(identity_policy), "llm", True))
     rows.append((_pingfa_beam_mark_spec(identity_policy), "llm", True))
     rows.append((_storey_elevation_system_spec(identity_policy), "llm", True))
@@ -705,7 +701,7 @@ def _catalog_specs() -> tuple[tuple[CapabilitySpec, str, bool], ...]:
     rows.append((_section_index_reconcile_spec(identity_policy), "llm", True))
     rows.append((
         _structure_specialist_ground_spec(specialist_ground_policy),
-        "llm",
+        "internal",
         True,
     ))
     rows.append((column_extractor_spec(), "llm", True))

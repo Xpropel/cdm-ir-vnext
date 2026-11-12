@@ -5,7 +5,8 @@ holds facts scoped with the bare id, and facts that name their drawing only in t
 value; ``fact_drawing_key`` puts each fact on one drawing. ``ground.search_text`` reads the
 drawings its ``drawing_ids`` name, whatever the canvas shows, and counts the hits on the others;
 ``extract.axis_grid`` without fact_refs reads the drawing on the canvas (the bridge's
-``read_scope``) while what it writes keeps the session's scope.
+``read_scope``) while what it writes keeps the session's scope. The model is not offered it (the
+intake runs it), so the bridge refuses it from the catalog's registry.
 
 Run::
     .venv/bin/python -m unittest tests.test_search_scope -v
@@ -21,7 +22,7 @@ from types import SimpleNamespace
 
 from jsonschema import Draft202012Validator
 
-from cdm_ir.capabilities.catalog import SEARCH_TEXT_INPUT
+from cdm_ir.capabilities.catalog import CONSTITUTION_CAPABILITY_IDS, SEARCH_TEXT_INPUT
 from cdm_ir.capabilities.drawing_scope import MISSING_MESSAGE
 from cdm_ir.capabilities.extract_tools import _collect_axis_sources, make_search_text_executor
 from cdm_ir.capabilities.intake_tools import NullIntakeCatalogPort
@@ -33,7 +34,7 @@ from cdm_ir.ground.models import GroundFact
 from cdm_ir.kernel import RecordScope
 from cdm_ir.kernel.contracts import RecordOrigin
 from cdm_ir.vnext.desktop_bridge.errors import BridgeError
-from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
+from cdm_ir.vnext.desktop_bridge.sessions import capability_disposition, load_l2_hint
 from cdm_ir.vnext.desktop_bridge.tool_invoke import InvokeRepeatGuard, invoke_capability
 from cdm_ir.vnext.ports import ALL_SCOPE_FIELDS, build_capability_registry
 from cdm_ir.vnext.runtime import ProjectRuntime
@@ -420,6 +421,12 @@ class BridgeReadScopeTests(GroundFixture):
     def registry(self):
         return build_capability_registry(self.index, intake_port=NullIntakeCatalogPort())
 
+    def axis_registry(self) -> CapabilityRegistry:
+        spec, executor = self.registry().resolve("extract.axis_grid", "1.0.0")
+        registry = CapabilityRegistry()
+        registry.register(spec, executor)
+        return registry
+
     def test_the_context_carries_both_scopes(self) -> None:
         spec, _executor = self.registry().resolve("ground.search_text", "1.0.0")
         seen = []
@@ -467,7 +474,7 @@ class BridgeReadScopeTests(GroundFixture):
         self.assertEqual([status(D04) for _ in range(2)], ["empty", "error"])
 
     def test_axis_grid_reads_the_canvas_drawing_and_writes_under_the_session_scope(self) -> None:
-        output = self.invoke(self.hub(self.registry(), Canvas(D06)), "extract.axis_grid", {})
+        output = self.invoke(self.hub(self.axis_registry(), Canvas(D06)), "extract.axis_grid", {})
         self.assertEqual(output["status"], "ok", output)
         self.assertEqual(output["data"]["labels"], ["A"])
         written = self.runtime.ground_index().get_many(output["refs"]["facts"])
@@ -476,18 +483,29 @@ class BridgeReadScopeTests(GroundFixture):
             self.assertEqual(record["scope"], SESSION_SCOPE.to_record())
 
     def test_axis_grid_on_a_drawing_without_axes_finds_none(self) -> None:
-        output = self.invoke(self.hub(self.registry(), Canvas(D04)), "extract.axis_grid", {})
+        output = self.invoke(self.hub(self.axis_registry(), Canvas(D04)), "extract.axis_grid", {})
         self.assertEqual(output["status"], "empty", output)
         self.assertEqual(output["refs"]["facts"], [])
 
     def test_axis_grid_writes_no_grid_of_no_axes(self) -> None:
-        registry = self.registry()
+        registry = self.axis_registry()
         self.invoke(self.hub(registry, Canvas(D06)), "extract.axis_grid", {})
         # That grid is stamped with the session drawing, 04/33, and names no axis label itself.
         output = self.invoke(self.hub(registry, Canvas(D04)), "extract.axis_grid", {})
         self.assertEqual((output["status"], output["refs"]["facts"]), ("empty", []))
         grids = self.runtime.ground_index().query(project_ref=PROJECT, fact_kinds=("axis_grid",), limit=10)
         self.assertEqual(len(grids), 1)
+
+    def test_the_intake_extractors_are_not_offered_to_the_model(self) -> None:
+        registry = self.registry()
+        for capability_id in (
+            "extract.axis_grid", "extract.region_extractor", "extract.title_block_extractor",
+            "extract.structure_specialist_ground",
+        ):
+            self.assertEqual(capability_disposition(registry, capability_id), "internal")
+            self.assertNotIn(capability_id, CONSTITUTION_CAPABILITY_IDS)
+            output = self.invoke(self.hub(registry, Canvas(D06)), capability_id, {})
+            self.assertEqual(output["error"]["code"], "not_authorized", capability_id)
 
 
 if __name__ == "__main__":

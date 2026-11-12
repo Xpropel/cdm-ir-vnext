@@ -7,11 +7,16 @@ from cdm_ir.capabilities.drawing_scope import (
     DRAWING_IDS_MAX,
     DrawingScopeError,
     drawing_ids_schema_message,
+    per_drawing,
     resolve_drawing_scope,
 )
+from cdm_ir.capabilities.envelope import empty_refs, host_rendered_bytes, wrap_empty, wrap_ok, wrap_truncated
+from cdm_ir.capabilities.paging import INLINE_BUDGET
 from cdm_ir.review.evidence_boxes import DrawingInfo, formal_number_key
 from cdm_ir.disciplines.structure.extractors.readers import clear_sheet_cache
 from tests.test_column_slab_tools import Harness, synthetic_project
+
+ID = "extract.pingfa_beam_mark"
 
 CATALOG = {
     drawing: DrawingInfo(drawing, title, number, (number, formal_number_key(number)))
@@ -81,6 +86,61 @@ class ExtractorScopeTests(unittest.TestCase):
         self.assertEqual([group["drawing_id"] for group in groups], ["CP1", "CP2"])
         self.assertIn("分组返回", envelope["summary"])
         self.assertEqual({item["drawing"] for item in envelope["data"]["items"]}, {"01/07", "02/07"})
+
+
+class SharedPageTests(unittest.TestCase):
+    """Several drawings on one page of a one-drawing extractor: a part of the items and bytes each."""
+
+    ROWS = {"CP1": (60, 40), "CP2": (5, 40), "NT1": (12, 2400)}
+
+    def setUp(self) -> None:
+        self.calls: list[dict] = []
+
+        def executor(parameters, _context):
+            self.calls.append(dict(parameters))
+            count, width = self.ROWS[parameters["drawing_id"]]
+            page, limit = parameters.get("page", 1), parameters["limit"]
+            start = (page - 1) * limit
+            items = [
+                {"fact_ref": f"ground:{parameters['drawing_id']}:{index}", "mark": f"KL{index}", "text": "梁" * width}
+                for index in range(start, min(start + limit, count))
+            ]
+            refs = {**empty_refs(), "facts": [item["fact_ref"] for item in items]}
+            data = {"items": items, "count": count}
+            if not items:
+                return wrap_empty(ID, "无", data, total=count, refs=refs)
+            more = start + limit < count
+            cursor = {"page": page, "limit": limit, "next": page + 1 if more else None}
+            if more:
+                return wrap_truncated(ID, "一页", data, counts={"total": count, "returned": len(items)}, refs=refs, page=cursor)
+            return wrap_ok(ID, "全部", data, counts={"total": count, "returned": len(items)}, refs=refs, page=cursor)
+
+        self.tool = per_drawing(ID, executor, lambda: CATALOG)
+
+    def test_each_drawing_reads_its_part_with_its_own_cursor(self) -> None:
+        envelope = self.tool({"drawing_ids": ["CP1", "CP2"], "page": 2}, None)
+        self.assertEqual([(call["drawing_id"], call["limit"], call["page"]) for call in self.calls], [("CP1", 20, 2), ("CP2", 20, 2)])
+        first, second = envelope["data"]["groups"]
+        self.assertEqual((first["returned"], second["status"]), (20, "empty"))
+        self.assertEqual(first["more"], '还有下一页：drawing_ids=["CP1"]，page=3，limit=20')
+        self.assertNotIn("more", second)
+        self.assertEqual(envelope["status"], "truncated")
+        self.assertTrue(any(text.startswith("drawing_more_pages：01/07 还有下一页") for text in envelope["warnings"]))
+
+    def test_a_drawing_over_its_part_of_the_bytes_keeps_what_fits_and_says_how_to_read_it_whole(self) -> None:
+        envelope = self.tool({"drawing_ids": ["CP1", "NT1"]}, None)
+        self.assertLessEqual(host_rendered_bytes(envelope), INLINE_BUDGET)
+        first, notes = envelope["data"]["groups"]
+        self.assertEqual(first["returned"], 20)
+        self.assertLess(notes["shown"], 12)
+        self.assertGreater(notes["shown"], 0)
+        self.assertEqual(notes["returned"], notes["shown"])
+        self.assertIn(f"本页 12 条按字节预算只列出前 {notes['shown']} 条", notes["more"])
+        self.assertIn('单独调用：drawing_ids=["NT1"]，page=1，limit=20', notes["more"])
+        cited = {item["fact_ref"] for item in envelope["data"]["items"]}
+        self.assertEqual(set(envelope["refs"]["facts"]), cited)
+        self.assertTrue(any(text.startswith("drawing_page_cut：07/07 ") for text in envelope["warnings"]))
+        self.assertEqual(envelope["status"], "truncated")
 
 
 if __name__ == "__main__":

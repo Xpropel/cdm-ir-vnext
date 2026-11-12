@@ -38,14 +38,14 @@ describe('cad-tools envelope contract', () => {
   })
 
   it('renders registered ids as wire names', () => {
-    const rewrite = createIdRewriter(planWireNames(['ui.show_sheet', 'extract.axis_grid']).wireNames)
+    const rewrite = createIdRewriter(planWireNames(['ui.show_sheet', 'extract.sheet_census']).wireNames)
     const shown = renderEnvelope(wrapTransportError('ui.show_sheet', 'precondition_missing', '画布未连接'), rewrite)
     assert.ok(shown.startsWith('ui_show_sheet 失败'))
     assert.ok(shown.includes('"capability_id": "ui_show_sheet"'))
     assert.equal(shown.includes('ui.show_sheet'), false)
     const stub = renderEnvelope(wrapTransportError('extract.beam_extractor', 'not_enabled', 'stub'), rewrite)
-    assert.ok(stub.includes('extract_axis_grid'))
-    assert.equal(stub.includes('extract.axis_grid'), false)
+    assert.ok(stub.includes('extract_sheet_census'))
+    assert.equal(stub.includes('extract.sheet_census'), false)
     assert.equal(renderEnvelope({ tool: 'ui.show_sheet' }, rewrite), '{\n  "tool": "ui_show_sheet"\n}')
   })
 })

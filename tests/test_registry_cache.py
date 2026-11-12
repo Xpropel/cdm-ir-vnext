@@ -17,6 +17,7 @@ from cdm_ir.ground.models import GroundFact
 from cdm_ir.kernel import RecordScope
 from cdm_ir.kernel.contracts import RecordOrigin
 from cdm_ir.vnext import ports
+from cdm_ir.vnext.desktop_bridge import tool_invoke
 from cdm_ir.vnext.desktop_bridge.sessions import SessionHub, _capability_registry
 from cdm_ir.vnext.desktop_bridge.tool_invoke import InvokeRepeatGuard, invoke_capability
 from cdm_ir.vnext.inbox import register_inbox_bytes
@@ -121,7 +122,9 @@ class RegistryCacheTests(unittest.TestCase):
         )
         self.runtime.refresh_ground_index()
         self.invoke("ground.search_text", {"text": "C30", "drawing_ids": [DRAWING]})
-        written = self.invoke("extract.axis_grid", {})
+        # extract.axis_grid is internal (the model is not offered it), and the one writer here that needs no compiler outputs.
+        with mock.patch.object(tool_invoke, "ADMIN_DISPOSITIONS", frozenset({"admin"})):
+            written = self.invoke("extract.axis_grid", {})
         self.assertEqual(written["status"], "ok", written)
         self.assertEqual(self.builds.count, 2)
         found = self.invoke("ground.expand", {"fact_refs": written["refs"]["facts"]})

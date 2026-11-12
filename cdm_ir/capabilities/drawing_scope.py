@@ -18,11 +18,14 @@ from typing import Any, TypeVar
 from cdm_ir.capabilities.envelope import (
     clip_summary,
     empty_refs,
+    from_executor_payload,
+    host_rendered_bytes,
     wrap_empty,
     wrap_error,
     wrap_ok,
     wrap_truncated,
 )
+from cdm_ir.capabilities.paging import ENVELOPE_ITEM_LIMIT, INLINE_BUDGET
 from cdm_ir.ground.index.sqlite_index import drawing_key
 from cdm_ir.review.evidence_boxes import DrawingInfo, formal_number_key, formal_number_label, resolve_drawing_id
 
@@ -33,6 +36,10 @@ DRAWING_IDS_MAX = 5
 CATALOG_LISTED = 12
 # Drawings named in the warning on what the question has on drawings the call did not name.
 ELSEWHERE_LISTED = 6
+# Rendered bytes of a shared page outside its drawings' parts (envelope, summary, warnings),
+# and the smallest part a drawing is cut down to before the page goes over budget as it is.
+SHARED_PAGE_OVERHEAD = 4_000
+SHARED_PAGE_FLOOR = 1_000
 DRAWING_IDS_DESCRIPTION = (
     f"要读的图纸，必填，1～{DRAWING_IDS_MAX} 张：写 ui.catalog.sheets 的 drawing_id（如 582E3），"
     "标题栏图号（如 10/33）也认。按问题从目录挑相关的图，看更多图就分批调用；只返回这几张图的内容"
@@ -303,9 +310,11 @@ def per_drawing(
     unless: Sequence[str] = ("fact_refs",),
     parallel: bool = False,
 ) -> Callable[[Mapping[str, Any], Any], dict[str, Any]]:
-    """``executor`` (one drawing a call, ``drawing_id``) taking ``drawing_ids``: one call per named
-    drawing, several grouped (``grouped_pages``). A call giving one of ``unless`` (fact refs pin
-    their drawings) needs none. Concurrent only when ``parallel``: most such tools write Ground."""
+    """``executor`` (one drawing a call, ``drawing_id``, paged by ``page`` / ``limit``) taking
+    ``drawing_ids``: one call per named drawing. Several drawings share one page
+    (``shared_page``): each reads ``limit`` split between them, keeps its own page cursor and gets
+    an equal part of the page's bytes. A call giving one of ``unless`` (fact refs pin their
+    drawings) needs none. Concurrent only when ``parallel``: most such tools write Ground."""
 
     def execute(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         rest = {key: value for key, value in dict(parameters or {}).items() if key not in (DRAWING_IDS_FIELD, "drawing_id")}
@@ -316,12 +325,16 @@ def per_drawing(
             scope = resolve_drawing_scope(raw, catalog_of())
         except DrawingScopeError as error:
             return scope_error(capability_id, error)
+        if len(scope.ids) == 1:
+            return executor({**rest, "drawing_id": scope.ids[0]}, context)
+        limit = max(1, min(_whole(rest.get("limit"), ENVELOPE_ITEM_LIMIT), ENVELOPE_ITEM_LIMIT // len(scope.ids)))
 
         def one(drawing: str) -> dict[str, Any]:
-            return executor({**rest, "drawing_id": drawing}, context)
+            arguments = {**rest, "drawing_id": drawing, "limit": limit}
+            return from_executor_payload(capability_id, executor(arguments, context), arguments=arguments)
 
         pages = in_parallel(one, list(scope.ids)) if parallel else [one(drawing) for drawing in scope.ids]
-        return pages[0] if len(pages) == 1 else grouped_pages(capability_id, scope, pages)
+        return shared_page(capability_id, scope, pages, limit=limit)
 
     for name in ("capability_id", "enabled", "read_only", "deterministic"):
         if hasattr(executor, name):
@@ -383,6 +396,110 @@ def grouped_pages(
         capability_id, summary, data, counts={"total": total, "returned": returned, "truncated": False},
         refs=refs, warnings=warnings,
     )
+
+
+def shared_page(
+    capability_id: str, scope: DrawingScope, pages: Sequence[Mapping[str, Any]], *, limit: int,
+) -> dict[str, Any]:
+    """Several drawings' pages (envelopes, ``limit`` items each at most) as one page held to
+    INLINE_BUDGET: each drawing gets an equal part of the bytes, a page over its part keeps the
+    items that fit and says so. Every group whose drawing has more to read carries ``more``, the
+    call that reads it; a warning names those drawings."""
+
+    pages = [_without_cut_flag(page) for page in pages]
+    budget = (INLINE_BUDGET - SHARED_PAGE_OVERHEAD) // len(pages)
+    while True:
+        fitted = [_fit_page(page, budget) for page in pages]
+        result = grouped_pages(capability_id, scope, [page for page, _shown in fitted])
+        _note_more(result, scope, pages, fitted, limit)
+        if host_rendered_bytes(result) <= INLINE_BUDGET or budget < SHARED_PAGE_FLOOR:
+            return result
+        budget = budget * 4 // 5
+
+
+def _whole(value: Any, default: int) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
+
+
+def _without_cut_flag(page: Mapping[str, Any]) -> dict[str, Any]:
+    warnings = [text for text in page.get("warnings") or () if text != "result_size_truncated"]
+    return {**page, "warnings": warnings}
+
+
+def _items_of(page: Mapping[str, Any]) -> list[Any]:
+    data = page.get("data")
+    items = data.get("items") if isinstance(data, Mapping) else None
+    return items if isinstance(items, list) else []
+
+
+def _fit_page(page: dict[str, Any], budget: int) -> tuple[dict[str, Any], int | None]:
+    """``page`` cut to the most leading items within ``budget`` rendered bytes, with how many it
+    kept; ``None`` when it fits whole."""
+
+    items = _items_of(page)
+    if not items or host_rendered_bytes(page) <= budget:
+        return page, None
+    low, high = 0, len(items) - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        if host_rendered_bytes(_with_items(page, items[:middle])) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return _with_items(page, items[:low]), low
+
+
+def _with_items(page: dict[str, Any], kept: list[Any]) -> dict[str, Any]:
+    data = {**page["data"], "items": kept}
+    refs = dict(page.get("refs") or {})
+    if all(isinstance(item, Mapping) and item.get("fact_ref") for item in _items_of(page)):
+        cited = {str(item["fact_ref"]) for item in kept}
+        refs["facts"] = [ref for ref in refs.get("facts") or () if str(ref) in cited]
+        if isinstance(data.get("emitted_fact_refs"), list):
+            data["emitted_fact_refs"] = [ref for ref in data["emitted_fact_refs"] if str(ref) in cited]
+    counts = {**(page.get("counts") or {}), "returned": len(kept), "truncated": True}
+    return {**page, "status": "truncated", "data": data, "refs": refs, "counts": counts}
+
+
+def _note_more(
+    result: dict[str, Any],
+    scope: DrawingScope,
+    pages: Sequence[Mapping[str, Any]],
+    fitted: Sequence[tuple[Mapping[str, Any], int | None]],
+    limit: int,
+) -> None:
+    data = result.get("data")
+    groups = data.get("groups") if isinstance(data, Mapping) else None
+    if not isinstance(groups, list) or len(groups) != len(pages):
+        return
+    cut: list[str] = []
+    paged: list[str] = []
+    for drawing, group, page, (_fitted, shown) in zip(scope.ids, groups, pages, fitted):
+        cursor = page.get("page") if isinstance(page.get("page"), Mapping) else {}
+        number = _whole(cursor.get("page"), 1)
+        call = f'drawing_ids=["{drawing}"]'
+        if shown is not None:
+            group["shown"] = shown
+            group["more"] = (
+                f"本页 {len(_items_of(page))} 条按字节预算只列出前 {shown} 条；"
+                f"看全本页单独调用：{call}，page={number}，limit={limit}"
+            )
+            cut.append(scope.label(drawing))
+        elif cursor.get("next"):
+            group["more"] = f"还有下一页：{call}，page={cursor['next']}，limit={limit}"
+            paged.append(scope.label(drawing))
+    notes = list(result.get("warnings") or ())
+    if cut:
+        notes.append(
+            f"drawing_page_cut：{'、'.join(cut)} 本页超出按图分配的字节预算，只列出了前几条（见该组 shown 与 more）；"
+            "按该组 more 单独调用这张图可看全本页。"
+        )
+    if paged:
+        notes.append(
+            f"drawing_more_pages：{'、'.join(paged)} 还有下一页（几张图同页时每张图每页最多 {limit} 条）；"
+            "按该组 more 翻页，或 drawing_ids 同本次、page 加 1 再调。"
+        )
+    result["warnings"] = notes
 
 
 _WARNING_CODE = re.compile(r"[a-z][a-z0-9_]*：")

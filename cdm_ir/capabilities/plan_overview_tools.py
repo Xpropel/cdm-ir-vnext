@@ -32,18 +32,6 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-from cdm_ir.capabilities.drawing_scope import (
-    DRAWING_IDS_FIELD,
-    DRAWING_IDS_MAX,
-    DrawingScope,
-    DrawingScopeError,
-    ScopedPort,
-    catalog_with,
-    drawing_ids_property,
-    elsewhere_warning,
-    resolve_drawing_scope,
-    scope_error as drawing_scope_error,
-)
 from cdm_ir.capabilities.envelope import (
     empty_counts,
     envelope_output_schema,
@@ -74,7 +62,6 @@ from cdm_ir.disciplines.structure.extractors.readers.evidence_index import build
 from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL
 from cdm_ir.plan.images import ELIGIBLE
 from cdm_ir.plan.inbox import parse_inbox_document_cached
-from cdm_ir.review.evidence_boxes import drawing_catalog
 
 CAPABILITY_ID = "review.plan_overview_check"
 CLAIMS_MAX = 40
@@ -110,17 +97,12 @@ INPUT_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "additionalProperties": False,
-    "required": ["inbox_entry_id", DRAWING_IDS_FIELD],
+    "required": ["inbox_entry_id"],
     "properties": {
         "inbox_entry_id": {
             "type": "string", "minLength": 1, "maxLength": 200,
             "description": "方案的 inbox_entry_id",
         },
-        DRAWING_IDS_FIELD: drawing_ids_property(
-            f"拿来核对的图，必填，1～{DRAWING_IDS_MAX} 张（写 ui.catalog.sheets 的 drawing_id，标题栏图号也认）："
-            "层数、层高、建筑高度看结构设计总说明类图（含地下室总说明）和剖面或各层平面（图名带标高），"
-            "结构形式、基础形式看总说明和基础平面；只用这几张图的说法和标高核对，看更多图就分批调用"
-        ),
         "section": {
             "type": "string", "minLength": 1, "maxLength": SECTION_MAX,
             "description": "只核对这一章（含下级章节）：章节号如 1.2，或章节标题；缺省读标题含“概况”“概述”“简介”的章节",
@@ -1606,7 +1588,6 @@ def _overview_paths(parsed: Any) -> list[str]:
 
 def make_plan_overview_executor(
     plan_inbox: Any | None, port: Any | None, image_reads: Any | None = None,
-    catalog_of: Callable[[], Mapping[str, Any]] | None = None,
 ) -> Callable[..., dict[str, Any]]:
     def execute_plan_overview_check(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         del context
@@ -1653,21 +1634,15 @@ def make_plan_overview_executor(
             return wrap_error(
                 CAPABILITY_ID, "precondition_missing", "没有可读的图纸编译产物：工程还没有编译图纸，或运行目录未就绪。",
             )
-        catalog = catalog_with(catalog_of() if catalog_of is not None else {}, ((drawing, "", "") for drawing in port.drawing_ids()))
         try:
-            drawings = resolve_drawing_scope(parameters.get(DRAWING_IDS_FIELD), catalog)
-        except DrawingScopeError as error:
-            return drawing_scope_error(CAPABILITY_ID, error)
-        named = ScopedPort(port, drawings.ids)
-        try:
-            found = project_set(named)
+            found = project_set(port)
         except Exception as error:  # an unreadable set answers as an envelope, not a crash of the turn
-            return wrap_error(CAPABILITY_ID, "internal", "所给图纸的标高骨架没有建成。", details={"reason": type(error).__name__})
+            return wrap_error(CAPABILITY_ID, "internal", "整套图的标高骨架没有建成。", details={"reason": type(error).__name__})
         try:
-            evidence = build_project_evidence(named)
+            evidence = build_project_evidence(port)
         except Exception:  # the statements only add structure, foundation, use and area facts
             evidence = None
-        facts = _Facts(found, evidence, named)
+        facts = _Facts(found, evidence, port)
         reading, coverage = _read_plan(parsed, set(paths), image_reads)
         rows = plan_text_rows(parsed)
         plan_above = next(
@@ -1710,9 +1685,6 @@ def make_plan_overview_executor(
             warnings.append(f"概况章节里有 {coverage['images']['not_transcribed']} 张图片尚未转写，图片里的内容没有核对。")
         if len(reading.claims) > CLAIMS_MAX:
             warnings.append(f"声明共 {len(reading.claims)} 条，只核对前 {CLAIMS_MAX} 条；用 section 分章核对其余。")
-        outside = elsewhere_warning(_stated_elsewhere(port, drawings), catalog, what="层数、层高或标高的图纸依据")
-        if outside:
-            warnings.append(outside)
 
         def build(evidence_text: bool, shown: int) -> dict[str, Any]:
             data: dict[str, Any] = {
@@ -1761,33 +1733,11 @@ def make_plan_overview_executor(
     return execute_plan_overview_check
 
 
-def _stated_elsewhere(port: Any, drawings: DrawingScope) -> dict[str, int]:
-    """Drawing → how many storey-count or height statements and written levels the whole set has
-    on it, for the drawings the call did not name (none when the set cannot be read)."""
-
-    try:
-        whole = project_set(port)
-    except Exception:  # the hint is optional; the answer stands without it
-        return {}
-    wanted = drawings.upper()
-    written = [
-        source.drawing_id for level in whole.skeleton.levels for source in level.sources if source.status == "stated"
-    ]
-    found: dict[str, int] = {}
-    for drawing in [statement.drawing_id for statement in whole.stated] + written:
-        drawing = str(drawing or "")
-        if drawing and drawing.upper() not in wanted:
-            found[drawing] = found.get(drawing, 0) + 1
-    return found
-
-
 def executors(
     *, plan_inbox: Any | None = None, compiler_outputs_dir: Any | None = None, image_reads: Any | None = None,
 ) -> dict[str, Callable[..., dict[str, Any]]]:
     port = CompilerSheetEntityPort(compiler_outputs_dir) if compiler_outputs_dir else None
-    return {CAPABILITY_ID: make_plan_overview_executor(
-        plan_inbox, port, image_reads, catalog_of=lambda: drawing_catalog(compiler_outputs_dir),
-    )}
+    return {CAPABILITY_ID: make_plan_overview_executor(plan_inbox, port, image_reads)}
 
 
 __all__ = [

@@ -1281,10 +1281,7 @@ def make_findings_pending_executor(
                 warnings.append(f"{tool} 没有运行（{reason}），它会给出的项不在本清单里。")
 
             if OVERVIEW in groups:
-                answer = overview({
-                    "inbox_entry_id": entry_id,
-                    DRAWING_IDS_FIELD: list(drawings.ids) if drawings is not None else parameters.get(DRAWING_IDS_FIELD),
-                }, context)
+                answer = overview({"inbox_entry_id": entry_id}, context)
                 if answer.get("status") == "error":
                     not_run(OVERVIEW_ID, str((answer.get("error") or {}).get("message") or "调用失败"))
                 else:

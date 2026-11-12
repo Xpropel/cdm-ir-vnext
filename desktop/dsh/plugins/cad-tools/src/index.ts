@@ -222,7 +222,7 @@ export async function apply(ctx: {
     }
   }
 
-  const spotIds = ['ui.show_sheet', 'extract.axis_grid', 'view.object.browse']
+  const spotIds = ['ui.show_sheet', 'extract.sheet_census', 'view.object.browse']
   const parallel: string[] = []
   const exclusive: string[] = []
   for (const row of registeredRows) {

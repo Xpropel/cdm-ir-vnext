@@ -12,13 +12,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
 
 from docx import Document
 from docx.shared import Cm
 from PIL import Image
 
-from cdm_ir.capabilities import drawing_scope
 from cdm_ir.capabilities import plan_overview_tools as po
 from cdm_ir.capabilities.envelope import host_rendered_bytes
 from cdm_ir.capabilities.review_findings_tools import find_quote, make_findings_record_executor, plan_text_rows
@@ -34,15 +32,6 @@ CONCRETE_SHA256 = "793e43a0987e9adf29ff5ae2eaf31648cf00df6ddfd1ffe4433a4571303b9
 REBAR_SHA256 = "3be08dcd019e97a406100fc057efbcba28f9056188d54a6c47a19ff5dd08ea51"
 ID = po.CAPABILITY_ID
 ENTRY_ID = "inbox:reference:0123456789abcdef"
-NOTES = ["01/33"]
-# The verdicts below lean on 17 of the 33 sheets (levels on 08–11/19/23/27/29, statements on
-# 01/05/06, …), more than one call may name; they are pinned against the whole set.
-WHOLE_SET = [f"{number:02d}/33" for number in range(1, 34)]
-
-
-def whole_set(tool, parameters: dict) -> dict:
-    with mock.patch.object(drawing_scope, "DRAWING_IDS_MAX", len(WHOLE_SET)):
-        return tool({**parameters, "drawing_ids": WHOLE_SET}, None)
 
 
 def claims_of(text: str) -> tuple[list[po._Claim], list[str]]:
@@ -199,7 +188,7 @@ class SpecAndRegistrationTests(unittest.TestCase):
         self.assertEqual((spec.capability_id, spec.category), (ID, "deterministic_compute"))
         self.assertTrue(spec.read_only and spec.deterministic and spec.idempotent and spec.concurrency_safe)
         self.assertIs(spec.input_schema["additionalProperties"], False)
-        self.assertEqual(spec.input_schema["required"], ["inbox_entry_id", "drawing_ids"])
+        self.assertEqual(spec.input_schema["required"], ["inbox_entry_id"])
 
     def test_registered_everywhere(self) -> None:
         from cdm_ir.capabilities.catalog import CONSTITUTION_CAPABILITY_IDS
@@ -239,20 +228,18 @@ class ErrorTests(unittest.TestCase):
         return envelope["error"]["code"]
 
     def test_errors(self) -> None:
-        named = {"drawing_ids": NOTES}
         self.assertEqual(self.code(self.tool({}, None)), "invalid_args")
-        self.assertEqual(self.code(self.tool({"inbox_entry_id": ENTRY_ID}, None)), "invalid_args")
-        self.assertEqual(self.code(self.tool({"inbox_entry_id": ENTRY_ID, "page": 2, **named}, None)), "invalid_args")
-        self.assertEqual(self.code(po.executors()[ID]({"inbox_entry_id": ENTRY_ID, **named}, None)), "precondition_missing")
-        self.assertEqual(self.code(self.tool({"inbox_entry_id": "inbox:reference:missing", **named}, None)), "not_found")
-        self.assertEqual(self.code(self.tool({"inbox_entry_id": ENTRY_ID, "section": "9.9", **named}, None)), "not_found")
+        self.assertEqual(self.code(self.tool({"inbox_entry_id": ENTRY_ID, "page": 2}, None)), "invalid_args")
+        self.assertEqual(self.code(po.executors()[ID]({"inbox_entry_id": ENTRY_ID}, None)), "precondition_missing")
+        self.assertEqual(self.code(self.tool({"inbox_entry_id": "inbox:reference:missing"}, None)), "not_found")
+        self.assertEqual(self.code(self.tool({"inbox_entry_id": ENTRY_ID, "section": "9.9"}, None)), "not_found")
         no_drawings = po.executors(plan_inbox=self.inbox)[ID]
-        self.assertEqual(self.code(no_drawings({"inbox_entry_id": ENTRY_ID, **named}, None)), "precondition_missing")
+        self.assertEqual(self.code(no_drawings({"inbox_entry_id": ENTRY_ID}, None)), "precondition_missing")
 
     def test_a_plan_without_an_overview_chapter_is_empty(self) -> None:
         document = inbox_document(build_docx(["地上3层"], overview=False))
         tool = po.executors(plan_inbox=MemoryPlanInbox([document]))[ID]
-        envelope = tool({"inbox_entry_id": ENTRY_ID, "drawing_ids": NOTES}, None)
+        envelope = tool({"inbox_entry_id": ENTRY_ID}, None)
         self.assertEqual(envelope["status"], "empty")
         self.assertEqual(envelope["next_hints"][0]["tool"], "plan.sections")
 
@@ -276,7 +263,7 @@ class DrawingSetTests(unittest.TestCase):
     def run_plan(self, paragraphs: list[str], *, picture: bool = False, reads=None) -> tuple[dict, MemoryPlanInbox]:
         inbox = MemoryPlanInbox([inbox_document(build_docx(paragraphs, picture=picture))])
         tool = po.executors(plan_inbox=inbox, compiler_outputs_dir=REAL_OUTPUTS, image_reads=reads)[ID]
-        return whole_set(tool, {"inbox_entry_id": ENTRY_ID}), inbox
+        return tool({"inbox_entry_id": ENTRY_ID}, None), inbox
 
     def test_claims_the_drawings_state_or_explain(self) -> None:
         envelope, inbox = self.run_plan(self.AGREES)
@@ -310,18 +297,6 @@ class DrawingSetTests(unittest.TestCase):
             anchor = record["plan_anchor"]
             self.assertIsNotNone(find_quote(rows, anchor["quote"], anchor["paragraph_id"]), anchor)
         assert_recordable(self, envelope, inbox)
-
-    def test_named_drawings_only_with_the_rest_pointed_to(self) -> None:
-        inbox = MemoryPlanInbox([inbox_document(build_docx(self.AGREES))])
-        tool = po.executors(plan_inbox=inbox, compiler_outputs_dir=REAL_OUTPUTS)[ID]
-        items = by_label(envelope := tool({"inbox_entry_id": ENTRY_ID, "drawing_ids": NOTES}, None))
-        self.assertEqual(items["结构形式“框架”"]["verdict"], po.CONSISTENT)
-        self.assertEqual(items["±0.000 相当于绝对标高 4.700 m"]["verdict"], po.CONSISTENT)
-        self.assertEqual(items["首层层高 7.8 m"]["verdict"], po.NEEDS_REVIEW)
-        self.assertEqual({ref["drawing_id"] for item in items.values() for ref in item.get("evidence", [])}, set(NOTES))
-        (outside,) = [warning for warning in envelope["warnings"] if warning.startswith("另有")]
-        self.assertIn("08/33《基础顶面至标高7.750m柱平面定位图》", outside)
-        self.assertIn("需要时把这些图传进来", outside)
 
     def test_conflicts_need_a_differing_drawing_statement(self) -> None:
         envelope, inbox = self.run_plan(self.DIFFERS)
@@ -375,7 +350,7 @@ class DrawingSetTests(unittest.TestCase):
         self.assertLessEqual(host_rendered_bytes(envelope), po.RESPONSE_BUDGET)
         self.assertNotIn("裙楼 2 层", by_label(envelope))
         tool = po.executors(plan_inbox=inbox, compiler_outputs_dir=REAL_OUTPUTS)[ID]
-        scoped = whole_set(tool, {"inbox_entry_id": ENTRY_ID, "section": "2"})
+        scoped = tool({"inbox_entry_id": ENTRY_ID, "section": "2"}, None)
         self.assertEqual(scoped["data"]["scope"]["section_path"], "2")
         self.assertEqual({label: item["verdict"] for label, item in by_label(scoped).items()}, {"裙楼 2 层": po.NEEDS_REVIEW})
 
@@ -391,7 +366,7 @@ class RealPlanTests(unittest.TestCase):
                 document = inbox_document(path.read_bytes(), entry_id=f"inbox:reference:{sha256[:16]}")
                 inbox = MemoryPlanInbox([document])
                 tool = po.executors(plan_inbox=inbox, compiler_outputs_dir=REAL_OUTPUTS)[ID]
-                cls.plans[name] = (whole_set(tool, {"inbox_entry_id": document.entry_id}), inbox)
+                cls.plans[name] = (tool({"inbox_entry_id": document.entry_id}, None), inbox)
 
     def plan(self, name: str) -> tuple[dict, MemoryPlanInbox]:
         if name not in self.plans:
