@@ -17,12 +17,16 @@ landing (``part = "landing"``), all ``part_of`` the stair ``stair-assembly:<draw
   ``flight_width_not_written``). The flights are drawn indicatively (``plan_indicative``, basis
   ``indicative:double_run_halves``): flights rising one way along the stairwell take its lower half
   across, flights rising the other way the upper half (the two runs of a double-run stair lie side
-  by side; which side is which is not drawn), no stair well.
+  by side; which side is which is not drawn), no stair well (its width is not written either:
+  ``well_status = "not_written"``).
 * Along: the section's run, extended by a flat end the section dimensions (``flat_low_mm`` /
   ``flat_high_mm``, e.g. TB2's 540 from the stair beam to its first riser).
 * Vertical: levels from the section's level scale (``elevation:<value>``); a landing's bottom is its
   top less its slab thickness: written in the landing's detail (by its mark in the section), else
-  drawn.
+  drawn. A landing with neither (no mark by it, no bottom line drawn) keeps its bottom unresolved;
+  when every landing of the same section whose thickness a landing detail writes has one and the
+  same thickness, the landing is drawn indicatively to its top less that thickness (``bound_m``,
+  basis ``LANDING_INDICATIVE_BASIS``, ``params.indicative``, issue ``landing_thickness_indicative``).
 """
 
 from __future__ import annotations
@@ -49,14 +53,17 @@ from cdm_ir.disciplines.structure.extractors.readers.stair_section import (
     stairs_in_title,
     view_title,
 )
+from cdm_ir.scene3d.context import LANDING_INDICATIVE_BASIS
 from cdm_ir.scene3d.sources import foundations
 from cdm_ir.scene3d.sources.foundations import MAIN_FRAME
 
-SOURCE_VERSION = "scene3d.stairs/2"
+SOURCE_VERSION = "scene3d.stairs/3"
 PLAN_INDICATIVE = {
     "label": "梯段宽与左右位置图上没写（结构图只有楼梯剖面与详图，没有楼梯平面），按双跑楼梯示意：上行方向相反的两跑各占梯间一半，"
              "哪一跑在哪一侧、梯井宽待确认",
     "basis": "indicative:double_run_halves",
+    "well_mm": None,
+    "well_status": "not_written",
 }
 FAMILY = "stair"
 VERIFICATION = "rule"
@@ -180,9 +187,22 @@ def _stair_cards(
     built = []
     for flight in section.flights:
         built.append(_flight_card(section, formal_number, number, along, region, frame_id, flight, assembly))
+    usual = _usual_landing(section)
     for landing in _merged_landings(section.landings):
-        built.append(_landing_card(section, formal_number, number, along, region, frame_id, landing, assembly))
+        built.append(_landing_card(section, formal_number, number, along, region, frame_id, landing, assembly, usual))
     return built
+
+
+def _usual_landing(section: StairSection) -> LandingDetail | None:
+    """The one thickness every landing of the section whose thickness a landing detail writes has
+    (as a detail carrying all their marks and handles), or None when there is none or more than one."""
+
+    written = [landing.detail for landing in section.landings if landing.thickness_basis == "written_detail" and landing.detail is not None]
+    if not written or len({detail.thickness_mm for detail in written}) != 1:
+        return None
+    marks = tuple(dict.fromkeys(mark for detail in written for mark in detail.marks))
+    handles = tuple(dict.fromkeys(handle for detail in written for handle in detail.handles))
+    return LandingDetail(marks, written[0].view_key, written[0].thickness_mm, None, handles)
 
 
 def _rect(along: str, low: float, high: float, across: Sequence[float]) -> list[list[float]]:
@@ -299,7 +319,7 @@ def _merged_landings(landings: Sequence[Landing]) -> list[Landing]:
 
 def _landing_card(
     section: StairSection, formal_number: str, number: str, along: str, region: Mapping[str, Any] | None, frame_id: str,
-    landing: Landing, assembly: str,
+    landing: Landing, assembly: str, usual: LandingDetail | None = None,
 ) -> dict[str, Any]:
     issues = list(landing.issues)
     block: dict[str, Any] = {"kind": "landing", "along": along, "drawing_units": {"x_range": list(landing.x_range), "y": landing.y}}
@@ -326,8 +346,19 @@ def _landing_card(
                            "status": "resolved" if bottom_m is not None else "unresolved",
                            "basis": basis if thickness else "landing_thickness_not_drawn"},
                 "thickness_mm": thickness}
+    indicative = None
     if thickness is None and landing.mark:
         issues.append(f"landing_mark_without_detail:平台 {landing.mark} 没有平台板详图，剖面也没画板底线，板厚未定")
+    elif thickness is None and top is not None and usual is not None:
+        issues = [issue for issue in issues if issue != "landing_thickness_not_drawn"]
+        marks = "、".join(usual.marks)
+        label = (f"这块平台剖面没画板底线、旁边也没写平台编号，板厚图上没有；按同一剖面平台板详图（{marks}）都写的 "
+                 f"{usual.thickness_mm:.0f} mm 示意，待确认")
+        bound = round(top - usual.thickness_mm / 1000.0, 4)
+        vertical["bottom"].update({"bound_m": bound, "basis": LANDING_INDICATIVE_BASIS, "handles": list(usual.handles)})
+        indicative = {"label": label, "basis": LANDING_INDICATIVE_BASIS.split(":", 1)[1], "value_m": bound,
+                      "thickness_mm": usual.thickness_mm, "evidence": [{"drawing_id": section.drawing_id, "handles": list(usual.handles)}]}
+        issues.append(f"landing_thickness_indicative:{label}")
     elif thickness is None:
         issues = [issue for issue in issues if issue != "landing_thickness_not_drawn"]
         issues.append("landing_thickness_not_drawn:剖面没画板底线，旁边也没写平台编号，板厚未定")
@@ -346,6 +377,7 @@ def _landing_card(
         "vertical": vertical,
         "section_mm": {"thickness": thickness, "thickness_basis": landing.thickness_basis,
                        **({"drawn_thickness": landing.drawn_thickness_mm} if landing.drawn_thickness_mm is not None else {})},
+        **({"indicative": indicative} if indicative else {}),
         "relations": {"supported_by": [], "frames_into": [], "hosted_by": [], "part_of": [assembly]},
         "source": {
             "drawing_ids": [section.drawing_id], "formal_number": formal_number, "view_key": section.view_key,

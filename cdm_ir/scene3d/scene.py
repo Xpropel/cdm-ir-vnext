@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .cards import InstanceCard
-from .context import INDICATIVE_BASIS
+from .context import INDICATIVE_BASIS, LANDING_INDICATIVE_BASIS
 from .registry import Assembly
 
 INDICATIVE_PREFIX = INDICATIVE_BASIS.split(":", 1)[0] + ":"
@@ -63,6 +63,8 @@ ISSUE_KINDS = {
     "level_indicative": "drawing",
     "flight_width_not_written": "drawing",
     "flight_side_unresolved": "drawing",
+    "landing_thickness_indicative": "drawing",
+    "stair_flight_end_on_unlocated_beam": "drawing",
     "beam_top_unresolved": "record",
     "view_axis_labels_differ_from_frame": "record",
     "mark_not_written_on_flight": "record",
@@ -371,7 +373,11 @@ def _end_text(end: Any) -> dict[str, Any]:
     out = {"symbol": end.symbol, "status": end.status, "value_m": end.value_m}
     if end.offset_mm:
         out["offset_mm"] = end.offset_mm
-    if end.bound_m is not None and str(end.basis).startswith(INDICATIVE_PREFIX):
+    if end.bound_m is not None and str(end.basis).startswith(LANDING_INDICATIVE_BASIS):
+        out["drawn_to_m"] = end.bound_m
+        out["indicative"] = True
+        out["note"] = f"板底未定；示意：按同一剖面平台板详图的板厚画到 {end.bound_m:+.3f}（这块平台剖面没画板底线、没写平台编号，待确认）"
+    elif end.bound_m is not None and str(end.basis).startswith(INDICATIVE_PREFIX):
         out["drawn_to_m"] = end.bound_m
         out["indicative"] = True
         out["note"] = f"{end.symbol} 未解；示意：按柱图图名画到 {end.bound_m:+.3f}（板图写的是建筑找坡标高，待确认）"

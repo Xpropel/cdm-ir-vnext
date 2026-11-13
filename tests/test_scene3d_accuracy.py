@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +27,7 @@ from cdm_ir.disciplines.structure.extractors.readers.stair_section import (
 from cdm_ir.disciplines.structure.extractors.readers.subviews import split_sheet
 from cdm_ir.scene3d import junctions
 from cdm_ir.scene3d.assemble import assemble
+from cdm_ir.scene3d.context import LANDING_INDICATIVE_BASIS
 from cdm_ir.scene3d.scene import _scoped_issues, assembly_issues, display, geometry, issue_kind
 from cdm_ir.scene3d.service import publish
 from cdm_ir.scene3d.sources import columns as columns_source
@@ -350,6 +352,7 @@ class StairCardTest(unittest.TestCase):
         self.assertEqual((indicative["basis"], indicative["side"], indicative["width_mm"], indicative["stairwell_across_mm"]),
                          ("indicative:double_run_halves", "lower", 1250.0, [500.0, 3000.0]))
         self.assertEqual(second["plan_indicative"]["side"], "upper")
+        self.assertEqual((indicative["well_mm"], indicative["well_status"]), (None, "not_written"))
         self.assertEqual(first["end_beams"], {"low": "TL1", "high": None})
         self.assertIn("flight_width_not_written", first["issues"])
 
@@ -360,6 +363,50 @@ class StairCardTest(unittest.TestCase):
         self.assertEqual((mid["vertical"]["bottom"]["value_m"], mid["vertical"]["bottom"]["basis"]), (1.38, "written_landing_detail"))
         self.assertIn("landing_drawn_thickness_differs:剖面画厚 100 mm，平台板详图 TB3 写 120 mm；按详图", mid["issues"])
         self.assertEqual(mid["source"]["detail"]["thickness_mm"], 120.0)
+
+
+class IndicativeLandingTest(unittest.TestCase):
+    """A landing with no mark by it and no bottom line drawn: drawn to the thickness every landing
+    detail of its section writes, the bottom left unresolved; not drawn when the details disagree
+    or there are none."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        draw, _ = section()
+        stair_extras(draw)
+        views = split_sheet(draw.sheet()).views
+        view = next(view for view in views if view_title(view) == "楼梯1结构布置图")
+        cls.marked = mark_landings(read_stair_section(view, frame_axes=FRAME_X), view, read_landing_details(views))
+        cls.region = {"box_mm": [0.0, 500.0, 4000.0, 3000.0]}
+
+    BARE = {"thickness_mm": None, "drawn_thickness_mm": None, "thickness_basis": None, "issues": ("landing_thickness_not_drawn",)}
+
+    def cards(self, change: dict[float, dict[str, Any]], extra: tuple[Any, ...] = ()) -> dict[float, dict[str, Any]]:
+        landings = tuple(replace(landing, **change[landing.level_m]) if landing.level_m in change else landing
+                         for landing in self.marked.landings) + extra
+        built = stair_cards._stair_cards(replace(self.marked, landings=landings), "32/33", "1", "x", self.region, "main")
+        return {card["vertical"]["top"]["value_m"]: card for card in built if card["part"] == "landing"}
+
+    def test_bare_landing_drawn_to_the_section_detail_thickness_and_left_unresolved(self) -> None:
+        card = self.cards({3.0: self.BARE})[3.0]
+        bottom = card["vertical"]["bottom"]
+        self.assertEqual((bottom["status"], bottom["value_m"], bottom["bound_m"], bottom["basis"]),
+                         ("unresolved", None, 2.88, LANDING_INDICATIVE_BASIS))
+        self.assertEqual((card["indicative"]["basis"], card["indicative"]["thickness_mm"], card["indicative"]["value_m"]),
+                         ("same_section_landing_detail", 120.0, 2.88))
+        self.assertTrue(set(card["indicative"]["evidence"][0]["handles"]) & set(bottom["handles"]))
+        self.assertEqual([issue.split(":", 1)[0] for issue in card["issues"]], ["landing_thickness_indicative"])
+        self.assertIn("按同一剖面平台板详图（TB3）都写的 120 mm 示意，待确认", card["issues"][0])
+
+    def test_no_indication_when_the_details_disagree_or_none_is_written(self) -> None:
+        mid = next(landing for landing in self.marked.landings if landing.level_m == 1.5)
+        thicker = replace(mid, level_m=4.5, x_range=(120.0, 130.0), mark="TB9", thickness_mm=150.0,
+                          detail=replace(mid.detail, marks=("TB9",), thickness_mm=150.0))
+        for change, extra in (({3.0: self.BARE}, (thicker,)), ({3.0: self.BARE, 1.5: {"thickness_basis": "drawn", "detail": None}}, ())):
+            card = self.cards(change, extra)[3.0]
+            self.assertEqual((card["vertical"]["bottom"]["status"], card["vertical"]["bottom"].get("bound_m")), ("unresolved", None))
+            self.assertNotIn("indicative", card)
+            self.assertIn("landing_thickness_not_drawn:剖面没画板底线，旁边也没写平台编号，板厚未定", card["issues"])
 
 
 class FlightSceneTest(unittest.TestCase):
@@ -379,17 +426,35 @@ class FlightSceneTest(unittest.TestCase):
         card.params["section_mm"]["flat_low"] = 5000.0
         self.assertEqual(geometry(card)["axis"], {"start": [0.0, 0.0], "end": [3.78, 0.0]})
 
-    def test_indicative_plan_shown_and_stair_beam_named_at_an_unsupported_end(self) -> None:
+    def test_end_on_a_stair_beam_with_no_plan_position_is_undetermined_and_a_drawing_issue(self) -> None:
         card = flight("f", (0, 0), (3240, 0), -0.05, 2.05)
         card.params["plan_indicative"] = {"label": "示意", "basis": "indicative:double_run_halves", "side": "lower"}
         card.params["end_beams"] = {"low": "TL1", "high": None}
         self.assertEqual(display(card, ASSEMBLY, {})["plan_indicative"]["basis"], "indicative:double_run_halves")
         records = junctions.apply([card], VERTICAL)
         low = next(r for r in by_rule(records, "stair_flight_end") if r["end"] == "low")
-        self.assertEqual(low["status"], "issue")
-        self.assertIn("剖面上这一端写着梯梁 TL1（梯梁只有剖面与截面详图，没有平面位置，未建模）", low["detail"])
+        self.assertEqual((low["status"], low["support"], low["beam"]), ("issue", "stair_beam_unlocated", "TL1"))
+        self.assertTrue(low["detail"].startswith("低端 -0.050 按剖面落在梯梁 TL1 上；结构图没有楼梯平面，梯梁只有剖面与截面详图，平面位置未定"))
+        self.assertEqual([issue["end"] for issue in card.issues if issue["code"] == "stair_flight_end_on_unlocated_beam"], ["low"])
         high = next(r for r in by_rule(records, "stair_flight_end") if r["end"] == "high")
         self.assertNotIn("梯梁", high["detail"])
+        shown = display(card, ASSEMBLY, {})
+        self.assertFalse(any(text.startswith("stair_flight_end_on_unlocated_beam") for text in shown["issues"]))
+        self.assertTrue(any(text.startswith("stair_flight_end_on_unlocated_beam") for text in shown["diagnostics"]))
+        listed = assembly_issues(SimpleNamespace(instances={card.component_id: card}, issues=[]), {"T1": "32/33"}, {card.component_id})
+        self.assertEqual([(item["code"], item["count"]) for item in listed if item["code"] == "stair_flight_end_on_unlocated_beam"],
+                         [("stair_flight_end_on_unlocated_beam", 1)])
+
+    def test_a_floor_at_the_level_near_the_end_keeps_it_a_member_problem_naming_the_beam(self) -> None:
+        card = flight("f", (0, 0), (3240, 0), -0.05, 2.05)
+        card.params["end_beams"] = {"low": "TL1", "high": None}
+        floor = slab("s", box(-3000, -600, -400, 600), -0.05)
+        records = junctions.apply([card, floor], VERTICAL)
+        low = next(r for r in by_rule(records, "stair_flight_end") if r["end"] == "low")
+        self.assertEqual((low["status"], low["support"], low["target"]), ("issue", "", floor.component_id))
+        self.assertIn("同标高的平台或楼面没接上", low["detail"])
+        self.assertIn("剖面上这一端写着梯梁 TL1（梯梁只有剖面与截面详图，没有平面位置，未建模）", low["detail"])
+        self.assertEqual(issue_kind(card, {"code": "stair_flight_end_unsupported"}), "member")
 
     def test_end_on_a_landing_with_no_thickness_shows_on_the_flight(self) -> None:
         card = flight("f", (0, 0), (3240, 0), -0.05, 2.05)
@@ -401,6 +466,23 @@ class FlightSceneTest(unittest.TestCase):
         self.assertEqual([(issue["end"], issue["detail"]) for issue in card.issues if issue["code"] == "stair_flight_end_on_undrawn_landing"],
                          [("high", "高端 +2.050 落在平台上；这块平台图上只有顶面标高，没有板厚，未画（见未画出清单）")])
         self.assertEqual(issue_kind(card, {"code": "stair_flight_end_on_undrawn_landing"}), "member")
+
+    def test_end_on_an_indicative_landing_lands_and_the_landing_shows_why(self) -> None:
+        card = flight("f", (0, 0), (3240, 0), -0.05, 2.05)
+        top = make("stair", "l-top", {"kind": "polygon", "points_mm": box(3240, -600, 4700, 600)}, "top-t@1.93", 2.05,
+                   params={"part": "landing", "indicative": {"label": "按同一剖面平台板详图示意", "basis": "same_section_landing_detail",
+                                                             "value_m": 1.93}})
+        top.bottom = replace(top.bottom, basis=LANDING_INDICATIVE_BASIS)
+        foot = landing("l-foot", box(-1460, -600, 0, 600), -0.05)
+        records = junctions.apply([card, top, foot], VERTICAL)
+        ends = {r["end"]: (r["status"], r["target"]) for r in by_rule(records, "stair_flight_end")}
+        self.assertEqual(ends, {"low": ("ok", foot.component_id), "high": ("ok", top.component_id)})
+        self.assertNotIn("stair_flight_end_on_undrawn_landing", codes(card))
+        shown = display(top, ASSEMBLY, {})
+        self.assertEqual((shown["indicative"]["basis"], shown["vertical"]["bottom"]["drawn_to_m"], shown["vertical"]["bottom"]["indicative"]),
+                         ("same_section_landing_detail", 1.93, True))
+        self.assertTrue(shown["vertical"]["bottom"]["note"].startswith("板底未定；示意：按同一剖面平台板详图的板厚画到 +1.930"))
+        self.assertEqual(issue_kind(top, {"code": "landing_thickness_indicative"}), "drawing")
 
 
 if __name__ == "__main__":

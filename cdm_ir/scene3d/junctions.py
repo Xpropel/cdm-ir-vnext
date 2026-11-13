@@ -66,8 +66,10 @@ Junction rules for the foundation and detail members (work package F1):
     level; the end edge across the flight's drawn width) must land on a landing or a floor (slab or
     raft) whose top equals that level within ``ELEVATION_TOL_M`` and whose outline the edge
     reaches within ``JUNCTION_TOL_MM``; ``supported_by`` names them, a mismatch is reported with the
-    nearest candidate's level and plan gap. A landing beside a slab or beam at its own top (within
-    the tolerance) is ``supported_by`` it.
+    nearest candidate's level and plan gap. An end with no landing or floor at its level nearby whose
+    section writes a stair beam there (``end_beams``) rests on that beam, which has no plan position
+    (no stair plan): ``stair_flight_end_on_unlocated_beam``, the end's support undetermined. A landing
+    beside a slab or beam at its own top (within the tolerance) is ``supported_by`` it.
 13. A post-pour strip is ``part_of`` the slabs of its floor it lies in (top equal within
     ``ELEVATION_TOL_M``, outlines overlapping); a strip in no slab is reported.
 
@@ -600,6 +602,13 @@ def _stairs(cards: Sequence[InstanceCard]) -> list[dict[str, Any]]:
             else:
                 detail, target = f"{word} {level:+.3f} 在 {NEAREST_MM / 1000:.0f} m 内没有平台或楼面", None
             beam = (flight.params.get("end_beams") or {}).get(which) if isinstance(flight.params.get("end_beams"), Mapping) else None
+            if beam and not (gaps and gaps[0][1] <= ELEVATION_TOL_M):
+                head = f"{word} {level:+.3f} "
+                detail = (f"{head}按剖面落在梯梁 {beam} 上；结构图没有楼梯平面，梯梁只有剖面与截面详图，平面位置未定，未建模，"
+                          f"这一端的落点待定（{detail.removeprefix(head)}）")
+                flight.add_issue("stair_flight_end_on_unlocated_beam", detail, end=which)
+                out.append(_record("stair_flight_end", flight, target, False, detail, end=which, support="stair_beam_unlocated", beam=beam))
+                continue
             if beam:
                 detail += f"；剖面上这一端写着梯梁 {beam}（梯梁只有剖面与截面详图，没有平面位置，未建模）"
             flight.add_issue("stair_flight_end_unsupported", detail, end=which)
@@ -940,6 +949,7 @@ def _support_chain(items: Sequence[_Item], by_id: Mapping[str, _Item], ends: Seq
 
 SUPPORT_ISSUES = frozenset({
     "beam_end_unsupported", "column_bottom_unsupported", "slab_edge_unsupported", "stair_flight_end_unsupported",
+    "stair_flight_end_on_unlocated_beam",
     "foundation_top_pending", "wall_column_no_wall", "strip_no_slab", "column_continuity", "top_below_foundation_top",
     "top_below_raft_top", "foundation_top_varies", "landing_unsupported",
 })

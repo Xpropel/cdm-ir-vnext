@@ -58,6 +58,7 @@ DETACHED_GAP_MM = 10000.0
 DETACHED_NOTE = "未定位：结构图未给出与主楼的相对位置"
 INDICATIVE_BASIS = "indicative:architectural_note_vs_column_plan_title"
 INDICATIVE_LABEL = "板图写的是建筑找坡标高，按柱图图名示意，待确认"
+LANDING_INDICATIVE_BASIS = "indicative:same_section_landing_detail"
 INDICATIVE_VIEW_TYPE = "column_plan"
 
 
