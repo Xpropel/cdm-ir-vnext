@@ -209,6 +209,18 @@ class FindingsTest(unittest.TestCase):
         self.assertEqual(per_card[kl1.component_id][1]["status"], "withdrawn")
         self.assertEqual(set(scene[0]), {"finding_id", "title", "severity", "status", "drawing_id", "component_ids", "evidence", "archived", "matched_by"})
 
+    def test_a_named_member_keeps_the_finding_from_members_its_box_also_covers(self) -> None:
+        base, kl1, _kl10 = self.cards()
+        inside = card_from_dict({**kl1.to_dict(), "source": {"drawing_ids": ["D4"], "handles": ["W1"], "tool": "t", "verification": "rule"}})
+        boxes = {("D4", "R1"): (0.0, 0.0, 100.0, 100.0), ("D4", "W1"): (40.0, 40.0, 60.0, 60.0)}
+        outline = [{"drawing_id": "D4", "handles": ["R1"], "boxes": [[0, 0, 100, 100]]}]
+        records = [finding("f-named", "方案未写明 BPB01 板底标高", outline), finding("f-unnamed", "筏板所在区域方案未写", outline)]
+        scene, per_card = attach(records, [base, inside], lambda drawing, handle: boxes.get((drawing, handle)))
+        by_id = {entry["finding_id"]: entry for entry in scene}
+        self.assertEqual(by_id["f-named"]["matched_by"], {base.component_id: ["box", "mark"]})
+        self.assertEqual(by_id["f-unnamed"]["component_ids"], sorted([base.component_id, inside.component_id]))
+        self.assertEqual([entry["finding_id"] for entry in per_card[inside.component_id]], ["f-unnamed"])
+
     def test_latest_revision_from_archive_and_live_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "project"

@@ -10,6 +10,10 @@ is read from (``source.drawing_ids`` or a corroborating occurrence) and either
 - one of that item's boxes overlaps the box of one of the component's source entities on that
   drawing (drawing coordinates).
 
+A finding that writes the mark of a component it attaches to stays on the components it names: a box
+drawn around a named member (a raft outline) also covers the walls, sumps and beams inside it, which
+the finding is not about.
+
 A finding attached to no component stays on the scene with its drawings only. ``scene_findings``
 gives the scene-level list (``scene.review_findings``: ``finding_id``, ``title``, ``severity``,
 ``status``, ``drawing_id``, ``component_ids``, ``evidence`` [{``drawing_id``, ``handles``}], plus
@@ -143,6 +147,8 @@ def attach(records: Sequence[Mapping[str, Any]], cards: Iterable[Any], entity_bo
                     matched.setdefault(card.component_id, set()).add("mark")
                 if item_boxes and any(_overlap(a, b) for a in item_boxes for b in card_boxes(card, drawing)):
                     matched.setdefault(card.component_id, set()).add("box")
+        if any("mark" in ways for ways in matched.values()):
+            matched = {cid: ways for cid, ways in matched.items() if "mark" in ways}
         drawings = list(dict.fromkeys(str(item["drawing_id"]).upper() for item in evidence))
         entry = {
             "finding_id": record.get("finding_id"), "title": record.get("title"), "severity": record.get("severity"),
