@@ -209,17 +209,26 @@ class FindingsTest(unittest.TestCase):
         self.assertEqual(per_card[kl1.component_id][1]["status"], "withdrawn")
         self.assertEqual(set(scene[0]), {"finding_id", "title", "severity", "status", "drawing_id", "component_ids", "evidence", "archived", "matched_by"})
 
-    def test_a_named_member_keeps_the_finding_from_members_its_box_also_covers(self) -> None:
-        base, kl1, _kl10 = self.cards()
-        inside = card_from_dict({**kl1.to_dict(), "source": {"drawing_ids": ["D4"], "handles": ["W1"], "tool": "t", "verification": "rule"}})
-        boxes = {("D4", "R1"): (0.0, 0.0, 100.0, 100.0), ("D4", "W1"): (40.0, 40.0, 60.0, 60.0)}
-        outline = [{"drawing_id": "D4", "handles": ["R1"], "boxes": [[0, 0, 100, 100]]}]
-        records = [finding("f-named", "方案未写明 BPB01 板底标高", outline), finding("f-unnamed", "筏板所在区域方案未写", outline)]
-        scene, per_card = attach(records, [base, inside], lambda drawing, handle: boxes.get((drawing, handle)))
+    def test_a_finding_stays_on_the_member_it_names_or_its_box_frames(self) -> None:
+        base, kl1, kl10 = self.cards()
+        wall = card_from_dict({**kl1.to_dict(), "source": {"drawing_ids": ["D4"], "handles": ["W1"], "tool": "t", "verification": "rule"}})
+        sump = card_from_dict({**kl10.to_dict(), "source": {"drawing_ids": ["D4"], "handles": ["S1"], "tool": "t", "verification": "rule"}})
+        boxes = {("D4", "R1"): (0.0, 0.0, 100.0, 100.0), ("D4", "W1"): (40.0, 40.0, 60.0, 42.0), ("D4", "S1"): (45.0, 50.0, 55.0, 60.0)}
+
+        def at(box: list[float]) -> list[dict[str, Any]]:
+            return [{"drawing_id": "D4", "handles": ["R1"], "boxes": [box]}]
+
+        records = [
+            finding("f-named", "方案未写明 BPB01 板底标高", at([30, 30, 70, 70])),
+            finding("f-outline", "筏板抗渗等级方案未写", at([-2, -2, 101, 101])),
+            finding("f-region", "水池区域做法未写", at([35, 35, 65, 65])),
+        ]
+        scene, per_card = attach(records, [base, wall, sump], lambda drawing, handle: boxes.get((drawing, handle)))
         by_id = {entry["finding_id"]: entry for entry in scene}
         self.assertEqual(by_id["f-named"]["matched_by"], {base.component_id: ["box", "mark"]})
-        self.assertEqual(by_id["f-unnamed"]["component_ids"], sorted([base.component_id, inside.component_id]))
-        self.assertEqual([entry["finding_id"] for entry in per_card[inside.component_id]], ["f-unnamed"])
+        self.assertEqual(by_id["f-outline"]["matched_by"], {base.component_id: ["box"]})
+        self.assertEqual(by_id["f-region"]["component_ids"], sorted([base.component_id, wall.component_id, sump.component_id]))
+        self.assertEqual([entry["finding_id"] for entry in per_card[wall.component_id]], ["f-region"])
 
     def test_latest_revision_from_archive_and_live_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

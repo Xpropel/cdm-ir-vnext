@@ -8,7 +8,8 @@ is read from (``source.drawing_ids`` or a corroborating occurrence) and either
 - the finding writes the component's mark as a whole token (title, reason, label, suggestion or that
   item's note; only marks with a letter and a digit, ``KL1`` does not match ``KL10``), or
 - one of that item's boxes overlaps the box of one of the component's source entities on that
-  drawing (drawing coordinates).
+  drawing (drawing coordinates). When the box is drawn around components (their extent on that
+  drawing and the box overlap by at least half of the two together), it attaches to those only.
 
 A finding that writes the mark of a component it attaches to stays on the components it names: a box
 drawn around a named member (a raft outline) also covers the walls, sumps and beams inside it, which
@@ -34,6 +35,7 @@ ARCHIVE = Path("review") / "archive"
 ARCHIVE_GLOB = "findings-*.jsonl"
 _TEXT_KEYS = ("title", "reason", "label", "suggestion")
 _MARK_RE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)^[A-Za-z0-9\-]+$")
+_FRAMED = 0.5
 
 Box = tuple[float, float, float, float]
 EntityBox = Callable[[str, str], "Box | None"]
@@ -145,7 +147,8 @@ def attach(records: Sequence[Mapping[str, Any]], cards: Iterable[Any], entity_bo
             for card in by_drawing.get(drawing, ()):
                 if card.mark and _MARK_RE.match(card.mark) and _writes(item_text, card.mark):
                     matched.setdefault(card.component_id, set()).add("mark")
-                if item_boxes and any(_overlap(a, b) for a in item_boxes for b in card_boxes(card, drawing)):
+            for box in item_boxes:
+                for card in _box_matches(box, [(card, card_boxes(card, drawing)) for card in by_drawing.get(drawing, ())]):
                     matched.setdefault(card.component_id, set()).add("box")
         if any("mark" in ways for ways in matched.values()):
             matched = {cid: ways for cid, ways in matched.items() if "mark" in ways}
@@ -199,3 +202,21 @@ def _box(raw: Any) -> Box | None:
 
 def _overlap(a: Box, b: Box) -> bool:
     return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+
+
+def _box_matches(box: Box, cards: Sequence[tuple[Any, list[Box]]]) -> list[Any]:
+    hits = [(card, _extent(own)) for card, own in cards if any(_overlap(box, b) for b in own)]
+    framed = [card for card, extent in hits if _iou(box, extent) >= _FRAMED]
+    return framed or [card for card, _ in hits]
+
+
+def _extent(boxes: Sequence[Box]) -> Box:
+    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+
+def _iou(a: Box, b: Box) -> float:
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    common = max(width, 0.0) * max(height, 0.0)
+    together = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - common
+    return common / together if together > 0 else 0.0
