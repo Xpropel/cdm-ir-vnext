@@ -1571,7 +1571,13 @@ export type SceneCameraCommand =
   | { action: "zoom"; factor: number }
   | { action: "pan"; dx?: number; dy?: number }
   | { action: "focus"; building_object_id?: string; scene_object_id?: string }
-  | { action: "select_box"; enabled: boolean };
+  | { action: "select_box"; enabled: boolean }
+  /** One storey (by id, elevation or the drawing that shows it); "all" for the whole building. */
+  | { action: "storey"; storey?: string; drawing_id?: string; top?: boolean }
+  /** The viewer's shows: the guided tour, the construction-order growth, a screenshot to save. */
+  | { action: "tour" }
+  | { action: "grow" }
+  | { action: "screenshot"; width?: number };
 
 export function dispatchSceneCamera(command: SceneCameraCommand): void {
   if (typeof window === "undefined") return;

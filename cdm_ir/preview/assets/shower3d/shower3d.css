@@ -285,3 +285,76 @@ button:hover { border-color: var(--accent); }
 .indicative-evidence { margin-top: 7px; }
 .info-card.indicative { border-color: rgba(247,185,85,.55); }
 .tag-indicative { color: var(--warn); font-weight: 600; }
+
+/* ---------------------------------------------------------------- 2.2: storeys, look, growth, tour */
+.toolbar .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.toolbar .seg button { min-height: 26px; padding: 0 9px; border: 0; border-radius: 0; background: transparent; color: var(--muted); font-size: 12px; }
+.toolbar .seg button[aria-pressed="true"] { background: rgba(85,214,190,.18); color: var(--text); }
+.toolbar button.accent { border-color: var(--accent); color: var(--accent); }
+.toolbar button.accent[aria-pressed="true"], .toolbar button[aria-pressed="true"] { background: rgba(85,214,190,.2); color: var(--text); }
+.toolbar .explode-control { display: inline-flex; align-items: center; gap: 5px; }
+.toolbar .explode-control input[type=range] { width: 74px; accent-color: var(--accent); }
+.toolbar input:disabled + span, .toolbar label.off { opacity: .5; }
+
+/* The storey switcher: the whole building or one storey, on the canvas. */
+.storey-rail { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); z-index: 3; display: grid; gap: 4px; max-height: calc(100% - 96px); padding: 6px; border: 1px solid rgba(255,255,255,.14); border-radius: 12px; background: rgba(13, 20, 32, .82); box-shadow: 0 10px 34px rgba(0,0,0,.28); }
+.storey-rail[hidden] { display: none; }
+#info-card:not([hidden]) ~ .storey-rail { right: 364px; }
+.storey-rail .rail-list { display: grid; gap: 2px; overflow-y: auto; min-height: 0; scrollbar-width: thin; }
+.storey-rail button { min-height: 24px; padding: 2px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: #c9d5e6; font: 600 11px/1.3 ui-monospace, "SF Mono", Menlo, monospace; white-space: nowrap; text-align: center; cursor: pointer; }
+.storey-rail button:hover { background: rgba(255,255,255,.08); }
+.storey-rail button[aria-pressed="true"] { background: var(--accent); color: #06231d; border-color: rgba(255,255,255,.5); box-shadow: 0 0 0 2px rgba(85,214,190,.25); }
+.storey-rail button.rail-all { font: 700 12px/1.3 system-ui, sans-serif; letter-spacing: .12em; }
+.storey-rail button .tag { font: 500 10px/1 system-ui, sans-serif; opacity: .75; margin-right: 5px; letter-spacing: 0; }
+.storey-rail .rail-steps { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.storey-rail .rail-steps button { border-color: rgba(255,255,255,.14); font-size: 10px; }
+.storey-rail .rail-tools { display: grid; gap: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.12); }
+.storey-rail .rail-tools button { border-color: rgba(255,255,255,.14); font: 500 11px/1.3 system-ui, sans-serif; }
+.storey-rail .rail-tools button:disabled { opacity: .4; cursor: default; }
+.storey-rail .rail-tools label { display: flex; align-items: center; justify-content: center; gap: 5px; color: #b5c2d6; font-size: 11px; }
+.storey-rail .rail-tools label.off { opacity: .45; }
+
+.stage-banner { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 3; display: flex; align-items: baseline; gap: 12px; max-width: min(78%, 980px); padding: 7px 16px; border: 1px solid rgba(255,255,255,.16); border-radius: 999px; background: rgba(13, 20, 32, .84); color: #dfe8f5; font-size: 12px; white-space: nowrap; overflow: hidden; pointer-events: none; box-shadow: 0 8px 28px rgba(0,0,0,.25); }
+.stage-banner[hidden] { display: none; }
+.stage-banner strong { font: 700 15px/1.2 ui-monospace, "SF Mono", Menlo, monospace; color: #fff; letter-spacing: .02em; }
+.stage-banner .kind { font: 600 11px/1 system-ui, sans-serif; color: var(--accent); letter-spacing: .1em; }
+.stage-banner .counts { color: #aebdd2; overflow: hidden; text-overflow: ellipsis; }
+.stage-banner .counts b { color: #fff; font-weight: 600; margin-left: 2px; }
+.toast { top: 58px; }
+
+.timeline { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 10px; width: min(760px, calc(100% - 320px)); min-width: 320px; padding: 8px 12px; border: 1px solid rgba(255,255,255,.16); border-radius: 12px; background: rgba(13, 20, 32, .86); color: #dfe8f5; box-shadow: 0 10px 34px rgba(0,0,0,.28); }
+.timeline[hidden] { display: none; }
+.timeline button { width: 30px; min-height: 28px; padding: 0; border: 1px solid rgba(255,255,255,.2); border-radius: 7px; background: transparent; color: #fff; cursor: pointer; }
+.timeline input[type=range] { flex: 1 1 auto; min-width: 80px; accent-color: var(--accent); }
+.timeline .grow-stage { flex: none; min-width: 132px; font: 600 12px/1.2 ui-monospace, "SF Mono", Menlo, monospace; color: #fff; }
+.timeline select { flex: 0 0 auto; width: 62px; min-width: 0; min-height: 26px; padding: 0 4px; background: transparent; color: #dfe8f5; border: 1px solid rgba(255,255,255,.2); border-radius: 6px; }
+.timeline button { flex: 0 0 auto; }
+.timeline:not([hidden]) ~ .viewport-hint, .viewport-wrap.timeline-open .viewport-hint { display: none; }
+
+.tour-caption { position: absolute; left: 50%; bottom: 76px; transform: translateX(-50%); z-index: 3; max-width: 80%; padding: 10px 22px; border-radius: 12px; background: rgba(9, 15, 25, .86); color: #fff; font: 600 17px/1.4 system-ui, "PingFang SC", sans-serif; letter-spacing: .04em; white-space: nowrap; pointer-events: none; box-shadow: 0 10px 34px rgba(0,0,0,.3); }
+.tour-caption[hidden] { display: none; }
+.tour-caption small { display: block; margin-top: 2px; font: 500 12px/1.4 system-ui, sans-serif; color: #b9c7da; letter-spacing: 0; }
+
+/* The bright structural look: what lies on the canvas is drawn for a light sky. */
+.app-shell[data-look="sky"] .hud { color: rgba(30, 44, 64, .78); text-shadow: 0 1px 0 rgba(255,255,255,.55); }
+.app-shell[data-look="sky"] .viewport-hint { color: rgba(226,234,246,.9); background: rgba(13,20,32,.62); border-color: rgba(255,255,255,.18); }
+.app-shell[data-look="sky"] .canvas-legend { background: rgba(13,20,32,.74); border-color: rgba(255,255,255,.16); }
+.app-shell[data-look="sky"] .viewport-wrap { background: #dfe7f1; }
+
+/* No GPU: the panels on the canvas without their blurred shadows (software compositing). */
+.app-shell.plain .storey-rail, .app-shell.plain .stage-banner, .app-shell.plain .timeline, .app-shell.plain .tour-caption { box-shadow: none; }
+.app-shell.plain .storey-rail button[aria-pressed="true"] { box-shadow: none; }
+
+/* Presentation: the model alone, with the storey banner, the captions and the timeline. */
+.app-shell.present .topbar, .app-shell.present .statusbar, .app-shell.present .left-panel, .app-shell.present .shard-banner,
+.app-shell.present .hud, .app-shell.present .viewport-hint, .app-shell.present .canvas-legend { display: none !important; }
+.app-shell.present { grid-template-rows: minmax(0, 1fr); }
+.app-shell.present .workspace { grid-template-columns: minmax(0, 1fr); }
+.app-shell.present .storey-rail .rail-tools, .app-shell.present .storey-rail .rail-steps { display: none; }
+.app-shell.clean .storey-rail, .app-shell.clean .timeline, .app-shell.clean .stage-banner { display: none !important; }
+
+/* The legend lies in a row under the storey banner, clear of the elevation marks beside the model. */
+.canvas-legend { top: 54px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; max-width: min(62%, 780px); padding: 6px 10px; }
+.canvas-legend button.legend-indicative { margin-top: 0; padding: 3px 8px; }
+.canvas-legend button.legend-look { pointer-events: auto; min-height: 0; padding: 3px 8px; border: 1px solid rgba(255,255,255,.22); border-radius: 6px; background: transparent; color: #c6d3e6; font-size: 11px; cursor: pointer; }
+.canvas-legend button.legend-look:hover { background: rgba(255,255,255,.1); }

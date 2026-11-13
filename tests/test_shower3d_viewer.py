@@ -7,6 +7,8 @@ those files and checks what ``build_shower3d_web`` installs next to a scene.
     tests/shower3d_viewer/shower3d_engine.test.mjs   shower3d-engine.js
     tests/shower3d_viewer/shower3d_card.test.mjs     shower3d-card.js
     tests/shower3d_viewer/shower3d_core.test.mjs     shower3d-core.js, index.html, shower3d.js
+    tests/shower3d_viewer/shower3d_stage.test.mjs    shower3d-stage.js (storey levels, axis grid,
+                                                     drawing → storey, growth sequence, tour)
 
 ``shower3d-gl.js`` (WebGL calls) and ``shower3d.css`` need a browser: the headless-Chrome pass
 ``cadh_eval/harness/qa3d_viewer.mjs`` measures them.
@@ -35,12 +37,14 @@ NODE_TESTS = (
     "tests/shower3d_viewer/shower3d_engine.test.mjs",
     "tests/shower3d_viewer/shower3d_card.test.mjs",
     "tests/shower3d_viewer/shower3d_core.test.mjs",
+    "tests/shower3d_viewer/shower3d_stage.test.mjs",
 )
 VIEWER_FILES = (
     "index.html",
     "shower3d-core.js",
     "shower3d-engine.js",
     "shower3d-card.js",
+    "shower3d-stage.js",
     "shower3d-gl.js",
     "shower3d.js",
     "shower3d.css",

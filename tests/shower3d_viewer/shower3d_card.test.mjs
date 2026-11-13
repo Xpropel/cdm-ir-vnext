@@ -347,3 +347,21 @@ test('material is written as a grade, not as a dump of the record', () => {
   assert.equal(Card.materialOf({ something: 'else', handles: ['1'] }).value, 'else')
   assert.equal(Card.materialOf(null).value, '')
 })
+
+// ---- viewer 2.2: the structural look ----
+
+test('every family has a concrete colour: a light grey with a faint hue of its own', () => {
+  const seen = new Set()
+  for (const family of Card.FAMILIES) {
+    assert.match(family.concrete, /^#[0-9a-f]{6}$/, family.id)
+    const [r, g, b] = Card.hexToRgb(family.concrete)
+    const high = Math.max(r, g, b)
+    const low = Math.min(r, g, b)
+    assert.ok(low >= 140 && high <= 225, `${family.id} is a light grey`)
+    assert.ok((high - low) / high <= 0.22, `${family.id} keeps only a faint hue`)
+    seen.add(family.concrete)
+    // the category colour stays what it was: the other palette of the switch
+    assert.notEqual(family.concrete, family.color)
+  }
+  assert.equal(seen.size, Card.FAMILIES.length, 'no two families share a concrete colour')
+})

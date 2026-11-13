@@ -21,7 +21,7 @@
           <select id="scene-select" aria-label="选择全局或局部场景"></select>
         </label>
         <div class="facet-bar" aria-label="分面选择">
-          <label class="storey-picker">
+          <label class="storey-picker" id="storey-picker" hidden>
             <span>分片</span>
             <select id="storey-select" aria-label="选择楼层分片">
               <option value="">全部楼层</option>
@@ -43,13 +43,24 @@
           <button type="button" data-view="iso_ne" title="东北等轴测">东北轴测</button>
         </div>
         <div class="toolbar" aria-label="查看器工具">
+          <div class="seg" id="look-switch" role="group" aria-label="配色">
+            <button type="button" data-look="structural" aria-pressed="true" title="混凝土浅灰，各类别只留很弱的色相差">结构真实感</button>
+            <button type="button" data-look="category" aria-pressed="false" title="按构件类别着色">分类着色</button>
+          </div>
+          <label title="阴影、环境遮蔽、地面与天空；没有显卡时自动关闭"><input id="fx-toggle" type="checkbox" checked> 光影</label>
           <label><input id="edge-toggle" type="checkbox" checked> 边线</label>
           <label><input id="light-toggle" type="checkbox" checked> 光照</label>
-          <label><input id="finding-toggle" type="checkbox" checked> 问题标注</label>
+          <label title="审查问题的图钉与标签"><input id="finding-toggle" type="checkbox" checked> 问题标注</label>
+          <label title="质检模式：显示场景组装问题（标高未解析等）的琥珀色圆点与着色"><input id="qa-toggle" type="checkbox"> 质检模式</label>
+          <label title="地面轴线、轴号与楼层标高"><input id="grid-toggle" type="checkbox" checked> 轴网标高</label>
           <label><input id="context-toggle" type="checkbox" checked> 上下文</label>
           <label><input id="dimension-toggle" type="checkbox"> 全部尺寸</label>
-          <label><input id="explode-toggle" type="checkbox"> 爆炸</label>
+          <label class="explode-control" title="楼层爆炸：拖动滑块调间距"><input id="explode-toggle" type="checkbox"> 爆炸
+            <input id="explode-range" type="range" min="0" max="12" step="0.5" value="4" aria-label="楼层爆炸间距（米）"></label>
           <button id="fit-button" type="button">适配视图</button>
+          <button id="grow-button" type="button" title="按施工顺序逐层生长：基础 → 柱墙 → 梁 → 板">施工生长</button>
+          <button id="tour-button" type="button" class="accent" title="自动导览：生长 → 环绕 → 楼层分解 → 停在审查问题上">演示模式</button>
+          <button id="shot-button" type="button" title="导出高清截图（PNG）">截图</button>
         </div>
       </div>
     </header>
@@ -145,6 +156,20 @@
         <div id="hud" class="hud" aria-live="off"></div>
         <div id="canvas-legend" class="canvas-legend" hidden aria-label="图例"></div>
         <div id="hover-tip" class="hover-tip" hidden></div>
+        <div id="stage-banner" class="stage-banner" hidden aria-live="polite"></div>
+        <div id="tour-caption" class="tour-caption" hidden aria-live="polite"></div>
+        <div id="timeline" class="timeline" hidden aria-label="施工生长时间轴">
+          <button id="grow-play" type="button" title="播放 / 暂停（空格）" aria-label="播放或暂停">⏸</button>
+          <input id="grow-range" type="range" min="0" max="1000" step="1" value="0" aria-label="施工进度">
+          <span id="grow-stage" class="grow-stage"></span>
+          <select id="grow-speed" aria-label="播放速度">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+          </select>
+          <button id="grow-close" type="button" title="结束生长，显示完整模型" aria-label="结束生长">×</button>
+        </div>
         <div class="viewport-hint">拖拽旋转 · Shift/右键/中键平移 · 滚轮缩放 · 单击选择 · 双击聚焦 · Alt 拖拽框选</div>
         <div id="loading" class="loading">载入 SceneBundle…</div>
         <div id="empty-scene" class="empty-scene" hidden>空场景 · 见左侧未展示记录</div>
@@ -161,13 +186,14 @@
           </header>
           <div id="selection-card"></div>
         </aside>
+        <nav id="storey-rail" class="storey-rail" hidden aria-label="楼层切换"></nav>
         <div id="toast" class="toast" hidden role="status"></div>
       </section>
     </section>
 
     <footer class="statusbar">
       <span id="status-left">等待场景</span>
-      <span id="status-right">Viewer 2.1.0 · 本地 SceneBundle</span>
+      <span id="status-right">Viewer 2.2.0 · 本地 SceneBundle</span>
     </footer>
   </main>
 
@@ -175,6 +201,7 @@
   <script src="assets/shower3d-core.js"></script>
   <script src="assets/shower3d-engine.js"></script>
   <script src="assets/shower3d-card.js"></script>
+  <script src="assets/shower3d-stage.js"></script>
   <script src="assets/shower3d-gl.js"></script>
   <script src="assets/shower3d.js" defer></script>
 </body>

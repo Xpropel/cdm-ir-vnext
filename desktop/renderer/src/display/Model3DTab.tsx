@@ -7,6 +7,7 @@ import {
   classifySceneSourceMessage,
   sceneFindingsMessage,
 } from "./sceneSourceMessage";
+import { SCENE_SCREENSHOT_TYPE, classifySceneScreenshotMessage, storeyHintCommand } from "./sceneStageMessage";
 import {
   applyScenePick,
   clearScenePick,
@@ -43,7 +44,19 @@ type CameraAction =
   | { type: typeof CAMERA_TYPE; action: "zoom"; factor: number }
   | { type: typeof CAMERA_TYPE; action: "pan"; dx?: number; dy?: number }
   | { type: typeof CAMERA_TYPE; action: "focus"; building_object_id?: string; scene_object_id?: string }
-  | { type: typeof CAMERA_TYPE; action: "select_box"; enabled: boolean };
+  | { type: typeof CAMERA_TYPE; action: "select_box"; enabled: boolean }
+  | { type: typeof CAMERA_TYPE; action: "storey"; storey?: string; drawing_id?: string; top?: boolean }
+  | { type: typeof CAMERA_TYPE; action: "tour" }
+  | { type: typeof CAMERA_TYPE; action: "grow" }
+  | { type: typeof CAMERA_TYPE; action: "screenshot"; width?: number };
+
+/** The viewer's screenshot: a sandboxed frame may not download, the host saves it. */
+function savePng(name: string, dataUrl: string): void {
+  const link = document.createElement("a");
+  link.href = dataUrl;
+  link.download = name;
+  link.click();
+}
 
 function allowedFrameOrigin(origin: string): boolean {
   if (origin === "null") return true;
@@ -66,15 +79,37 @@ export function Model3DTab() {
     sceneBoxSelect,
     sceneSourceNote,
     findingIndex,
+    tab,
+    drawingId,
+    buildingMode,
   } = useApp();
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  /** The viewer has loaded its scene and listens. */
+  const viewerReadyRef = useRef(false);
+  /** The sheet the viewer was last pointed at. */
+  const storeyHintRef = useRef("");
 
   function postCamera(payload: CameraAction): void {
     frameRef.current?.contentWindow?.postMessage(payload, "*");
   }
 
   function postSceneCommand(command: SceneCameraCommand): void {
+    postCamera({ type: CAMERA_TYPE, ...command });
+  }
+
+  /** Opening the 3D view from a floor plan goes straight to that storey. */
+  function postStoreyHint(): void {
+    if (!viewerReadyRef.current) return;
+    const snapshot = getState();
+    const command = storeyHintCommand({
+      visible: snapshot.tab === "3d",
+      buildingMode: snapshot.buildingMode,
+      drawingId: snapshot.drawingId,
+      lastDrawingId: storeyHintRef.current,
+    });
+    if (!command) return;
+    storeyHintRef.current = command.drawing_id;
     postCamera({ type: CAMERA_TYPE, ...command });
   }
 
@@ -105,6 +140,15 @@ export function Model3DTab() {
         // effect below posts it once it arrives.
         if (snapshot.findingIndex.status === "idle") void loadFindingIndex();
         else postFindings();
+        // A reloaded viewer starts on the whole building again.
+        viewerReadyRef.current = true;
+        storeyHintRef.current = "";
+        postStoreyHint();
+        return;
+      }
+      if (type === SCENE_SCREENSHOT_TYPE) {
+        const shot = classifySceneScreenshotMessage(data);
+        if (shot.kind === "save") savePng(shot.name, shot.data_url);
         return;
       }
       if (type === SCENE_FINDING_TYPE) {
@@ -143,6 +187,15 @@ export function Model3DTab() {
   useEffect(() => {
     if (sceneUrl) postFindings();
   }, [findingIndex, sceneUrl]);
+
+  useEffect(() => {
+    // another scene loads into the frame: wait for its ready message
+    viewerReadyRef.current = false;
+  }, [sceneUrl]);
+
+  useEffect(() => {
+    postStoreyHint();
+  }, [tab, drawingId, buildingMode]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {

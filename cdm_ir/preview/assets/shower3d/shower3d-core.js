@@ -5,7 +5,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  const VERSION = "2.1.0";
+  const VERSION = "2.2.0";
   const EPS = 1e-9;
   const LAYER_BY_SOLID_TYPE = {
     wall_leaf: "walls",

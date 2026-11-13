@@ -27,24 +27,25 @@
   });
 
   // Family → label, colour (sRGB), the layer token and the layer group it belongs to when the
-  // scene does not say (display.layer_group). Order is the legend order. `depth` settles faces
+  // scene does not say (display.layer_group). Order is the legend order. `concrete` is the colour
+  // of the structural look: light concrete greys that differ by a faint hue only. `depth` settles faces
   // that lie in one plane: 0 gives way (slab, raft), 2 shows on top (a strip cast in a slab, a
   // pit in the raft), so a beam flush with its slab stays visible and pickable from above.
   const FAMILIES = [
-    { id: "column", label: "柱", color: "#e3a857", layer: "columns", group: "structure", depth: 1 },
-    { id: "beam", label: "梁", color: "#5aa9e6", layer: "beams", group: "structure", depth: 1 },
-    { id: "slab", label: "板", color: "#b9c6d3", layer: "slabs", group: "structure", depth: 0 },
-    { id: "wall", label: "墙", color: "#86c79a", layer: "walls", group: "structure", depth: 1 },
-    { id: "wall_column", label: "墙柱", color: "#d7829b", layer: "columns", group: "structure", depth: 1 },
-    { id: "wall_beam", label: "墙梁", color: "#6fd0c5", layer: "beams", group: "structure", depth: 1 },
-    { id: "raft", label: "筏板", color: "#8f7d6b", layer: "foundation", group: "foundation", depth: 0 },
-    { id: "footing", label: "独立基础", color: "#c79a62", layer: "foundation", group: "foundation", depth: 1 },
-    { id: "sump", label: "集水坑", color: "#5f7fa6", layer: "foundation", group: "foundation", depth: 2 },
-    { id: "foundation_beam", label: "基础梁", color: "#a6714b", layer: "foundation", group: "foundation", depth: 1 },
-    { id: "stair", label: "楼梯", color: "#b99cf0", layer: "stairs", group: "stair", depth: 1 },
-    { id: "post_pour_strip", label: "后浇带", color: "#f0d264", layer: "post_pour", group: "post_pour", depth: 2 },
-    { id: "opening", label: "洞口", color: "#57dfcf", layer: "openings", group: "opening", depth: 1 },
-    { id: "other", label: "其他", color: "#9aa7b8", layer: "other", group: "other", depth: 1 }
+    { id: "column", label: "柱", color: "#e3a857", concrete: "#b9b2a7", layer: "columns", group: "structure", depth: 1 },
+    { id: "beam", label: "梁", color: "#5aa9e6", concrete: "#bfc5cb", layer: "beams", group: "structure", depth: 1 },
+    { id: "slab", label: "板", color: "#b9c6d3", concrete: "#d9d8d3", layer: "slabs", group: "structure", depth: 0 },
+    { id: "wall", label: "墙", color: "#86c79a", concrete: "#b3b6ae", layer: "walls", group: "structure", depth: 1 },
+    { id: "wall_column", label: "墙柱", color: "#d7829b", concrete: "#b8aca6", layer: "columns", group: "structure", depth: 1 },
+    { id: "wall_beam", label: "墙梁", color: "#6fd0c5", concrete: "#b5c2c0", layer: "beams", group: "structure", depth: 1 },
+    { id: "raft", label: "筏板", color: "#8f7d6b", concrete: "#a39d94", layer: "foundation", group: "foundation", depth: 0 },
+    { id: "footing", label: "独立基础", color: "#c79a62", concrete: "#ada393", layer: "foundation", group: "foundation", depth: 1 },
+    { id: "sump", label: "集水坑", color: "#5f7fa6", concrete: "#98a1ab", layer: "foundation", group: "foundation", depth: 2 },
+    { id: "foundation_beam", label: "基础梁", color: "#a6714b", concrete: "#a89c90", layer: "foundation", group: "foundation", depth: 1 },
+    { id: "stair", label: "楼梯", color: "#b99cf0", concrete: "#cdc6d2", layer: "stairs", group: "stair", depth: 1 },
+    { id: "post_pour_strip", label: "后浇带", color: "#f0d264", concrete: "#d6cfa9", layer: "post_pour", group: "post_pour", depth: 2 },
+    { id: "opening", label: "洞口", color: "#57dfcf", concrete: "#a9c9c4", layer: "openings", group: "opening", depth: 1 },
+    { id: "other", label: "其他", color: "#9aa7b8", concrete: "#b4b8bd", layer: "other", group: "other", depth: 1 }
   ];
   const FAMILY_BY_ID = {};
   FAMILIES.forEach((family) => { FAMILY_BY_ID[family.id] = family; });

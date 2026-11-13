@@ -90,7 +90,7 @@ test('visual state follows status and render mode', () => {
 
 test('the three scripts agree on the viewer version and the page loads them in order', () => {
   const html = readFileSync(join(ASSETS, 'index.html'), 'utf8')
-  const order = ['manifest.data.js', 'shower3d-core.js', 'shower3d-engine.js', 'shower3d-card.js', 'shower3d-gl.js', 'shower3d.js']
+  const order = ['manifest.data.js', 'shower3d-core.js', 'shower3d-engine.js', 'shower3d-card.js', 'shower3d-stage.js', 'shower3d-gl.js', 'shower3d.js']
   let at = -1
   for (const name of order) {
     const found = html.indexOf(name, at + 1)

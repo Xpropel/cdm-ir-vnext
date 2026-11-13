@@ -5,7 +5,8 @@
   const Engine = window.CDMIR3DEngine;
   const Card = window.CDMIR3DCard;
   const GL = window.CDMIR3DGL;
-  const VIEWER_VERSION = "2.1.0";
+  const Stage = window.CDMIR3DStage;
+  const VIEWER_VERSION = "2.2.0";
   const BOOT_AT = performance.now();
   const DISCIPLINE_LABELS = {
     architecture: "建筑",
@@ -22,7 +23,17 @@
   const NO_STOREY = "__none__";
   const LIST_LIMIT = 200;
   const PIN_LIMIT = 300;
-  const FLAG = { VISIBLE: 1, SELECTED: 2, HOVER: 4, REVIEW: 16, MULTI: 32, ASSEMBLY: 64 };
+  const FLAG = { VISIBLE: 1, SELECTED: 2, HOVER: 4, FRESH: 8, REVIEW: 16, MULTI: 32, ASSEMBLY: 64, GHOST: 128 };
+  // The structural look: a light sky, a sun from the south-east, and (on a GPU) shadows, a
+  // ground plate and ambient occlusion. The classic look is the dark one the viewer always had.
+  const SKY = { top: [0.56, 0.71, 0.90], bottom: [0.94, 0.96, 0.98] };
+  const DARK = { top: [0.075, 0.115, 0.175], bottom: [0.035, 0.05, 0.08] };
+  const SUN_STRUCTURAL = [0.55, -0.38, 0.74];
+  const GROUND = { color: [0.83, 0.84, 0.84], line: [0.30, 0.38, 0.50, 0.5], margin: 7 };
+  // Growth animation: seconds for the whole building at 1×, the share of the timeline a member
+  // takes to settle, and the height it comes down from.
+  const GROW = { seconds: 18, window: 0.012, drop: 2.4 };
+  const GHOST_ALPHA = 46;
   const dom = {
     app: document.getElementById("app"),
     workspace: document.getElementById("workspace"),
@@ -32,6 +43,24 @@
     storeySelect: document.getElementById("storey-select"),
     sectionStorey: document.getElementById("section-storey"),
     explodeToggle: document.getElementById("explode-toggle"),
+    explodeRange: document.getElementById("explode-range"),
+    storeyPicker: document.getElementById("storey-picker"),
+    lookSwitch: document.getElementById("look-switch"),
+    fxToggle: document.getElementById("fx-toggle"),
+    qaToggle: document.getElementById("qa-toggle"),
+    gridToggle: document.getElementById("grid-toggle"),
+    growButton: document.getElementById("grow-button"),
+    tourButton: document.getElementById("tour-button"),
+    shotButton: document.getElementById("shot-button"),
+    stageBanner: document.getElementById("stage-banner"),
+    storeyRail: document.getElementById("storey-rail"),
+    timeline: document.getElementById("timeline"),
+    growPlay: document.getElementById("grow-play"),
+    growRange: document.getElementById("grow-range"),
+    growStage: document.getElementById("grow-stage"),
+    growSpeed: document.getElementById("grow-speed"),
+    growClose: document.getElementById("grow-close"),
+    tourCaption: document.getElementById("tour-caption"),
     disciplineFilters: document.getElementById("discipline-filters"),
     contextToggle: document.getElementById("context-toggle"),
     dimensionToggle: document.getElementById("dimension-toggle"),
@@ -111,7 +140,8 @@
     visible: [],
     hitRegions: [],
     hitFaces: [],
-    camera: { azimuth: -0.78, elevation: 0.58, target: [0, 0, 0], zoom: 40, pan: [0, 0] },
+    // The opening view: the long front in three-quarter view, low enough for the storeys to read.
+    camera: { azimuth: -1.95, elevation: 0.45, target: [0, 0, 0], zoom: 40, pan: [0, 0] },
     drag: null,
     needsFit: true,
     loadToken: 0,
@@ -127,6 +157,19 @@
     stateBytes: null,
     lastStates: null,
     storeyModel: { kind: "none", storeys: [] },
+    levels: [],
+    palette: "structural",
+    ghost: false,
+    ghosts: [],
+    grid: undefined,
+    sequence: null,
+    grow: { active: false, t: 1, playing: false, speed: 1, last: 0, raf: 0 },
+    tour: null,
+    fade: null,
+    explodeOverride: null,
+    pendingFit: null,
+    fxArmed: false,
+    hitPin: false,
     section: { enabled: false, bounds: null, min: [0, 0, 0], max: [0, 0, 0] },
     hostFindings: [],
     sourceIndex: null,
@@ -148,7 +191,7 @@
 
   async function boot() {
     try {
-      if (!Core || Core.VERSION !== VIEWER_VERSION || !Engine || !Card) throw new Error("3D_Shower 本地核心资产版本不匹配");
+      if (!Core || Core.VERSION !== VIEWER_VERSION || !Engine || !Card || !Stage) throw new Error("3D_Shower 本地核心资产版本不匹配");
       mark("script");
       setupRenderer();
       mark("renderer");
@@ -177,6 +220,7 @@
         await loadScene(initial.scene_id, { keepFacets: facetRequested });
       }
       if (facetRequested && !facetEntry && !state.wideScope) showShardBanner("无对应分片");
+      applyUrlStage(params);
       postToParent(Object.assign({ type: "cdm-shower3d-ready", renderer: state.mode, viewer_version: VIEWER_VERSION }, updateRuntime()));
     } catch (error) {
       showError(error);
@@ -210,6 +254,7 @@
     dom.overlay.hidden = true;
     ctx = dom.canvas.getContext("2d");
     dom.app.dataset.renderer = state.mode;
+    applyLook();
     bindCanvasEvents();
     resizeCanvas();
   }
@@ -246,6 +291,11 @@
       ctx = dom.canvas.getContext("2d");
     }
     dom.app.dataset.renderer = state.mode;
+    if (params.get("look") === "category" || params.get("look") === "structural") state.palette = params.get("look");
+    if (dom.fxToggle && params.get("fx") === "0") dom.fxToggle.checked = false;
+    if (dom.qaToggle && params.get("qa") === "1") dom.qaToggle.checked = true;
+    if (dom.gridToggle && params.get("grid") === "0") dom.gridToggle.checked = false;
+    applyLook();
   }
 
   function validateManifest(manifest) {
@@ -529,9 +579,11 @@
     state.needsFit = true;
     if (entry) dom.sceneSelect.value = entry.scene_id;
     if (!(options && options.keepFacets)) syncFacetControls(entry);
+    stopShow();
     renderFamilyToggles();
     renderLegend();
     renderStoreyToggles();
+    renderRail();
     resetSection();
     indexFindings();
     syncColors();
@@ -547,6 +599,7 @@
     mark("sidebar");
     resizeCanvas();
     fitVisible();
+    syncStage();
     render();
     if (state.gl && state.timings.ready_ms == null) state.gl.finish();
     mark("painted");
@@ -555,6 +608,12 @@
     if (state.timings.ready_ms == null) {
       state.timings.scene_ms = performance.now() - BOOT_AT;
       state.timings.ready_ms = performance.now();
+    }
+    // The first picture is drawn without shadows and occlusion, so that it is there as early as
+    // it ever was; their buffers are set up for the frame after it.
+    if (!state.fxArmed) {
+      state.fxArmed = true;
+      if (effectsOn()) invalidate();
     }
     updateRuntime();
   }
@@ -688,6 +747,12 @@
       record.storeys = Engine.objectStoreys(record.object, state.storeyModel);
       record.storeyIndex = record.storeys.length ? Math.min(255, order.get(record.storeys[0]) || 0) : 0;
     });
+    state.levels = Stage.storeyLevels(state.storeyModel.storeys, records.map((record) => ({
+      storeys: record.storeys, family: record.family, top_m: record.bounds ? record.bounds.max[2] : null
+    })));
+    state.grid = undefined;
+    state.sequence = null;
+    state.drawingMembers = null;
     if (state.buffers.assumedCount) showShardBanner("假设层高 " + ASSUMED_STOREY_HEIGHT_M.toFixed(1) + " m，非证据");
     return records.slice();
   }
@@ -714,9 +779,10 @@
     if (dom.storeySelect) dom.storeySelect.addEventListener("change", onFacetChange);
     if (dom.sectionStorey) dom.sectionStorey.addEventListener("change", onSectionChange);
     if (dom.explodeToggle) dom.explodeToggle.addEventListener("change", onExplodeChange);
-    [dom.contextToggle, dom.dimensionToggle, dom.edgeToggle, dom.lightToggle, dom.findingToggle].forEach((box) => {
-      if (box) box.addEventListener("change", () => { renderFindingList(); invalidate(); });
+    [dom.contextToggle, dom.dimensionToggle, dom.edgeToggle, dom.lightToggle, dom.findingToggle, dom.qaToggle, dom.gridToggle].forEach((box) => {
+      if (box) box.addEventListener("change", () => { renderFindingList(); syncStage(); invalidate(); });
     });
+    bindStageEvents();
     dom.fitButton.addEventListener("click", () => { state.focusedId = null; fitVisible(); });
     dom.viewPresets.addEventListener("click", (event) => {
       const button = event.target.closest("button[data-view]");
@@ -744,6 +810,7 @@
     if (dom.indicativeToggle) dom.indicativeToggle.addEventListener("change", () => setIndicativeShown(dom.indicativeToggle.checked));
     if (dom.canvasLegend) dom.canvasLegend.addEventListener("click", (event) => {
       if (event.target.closest("[data-indicative-toggle]")) setIndicativeShown(!indicativeShown());
+      else if (event.target.closest("[data-legend-look]")) setPalette(state.palette === "structural" ? "category" : "structural");
     });
     document.querySelectorAll("button[data-all]").forEach((button) => button.addEventListener("click", () => {
       const host = button.dataset.all === "family" ? dom.layerToggles : dom.storeyToggles;
@@ -812,6 +879,7 @@
     syncGroupHeads();
     renderObjectList();
     fitVisible();
+    syncStage();
     updateRuntime();
     updateQuery(state.sceneEntry && state.sceneEntry.scene_id);
   }
@@ -836,6 +904,20 @@
     updateRuntime();
   }
 
+  // The slider is the gap between storeys; it switches the explosion on when moved off zero.
+  function onExplodeRange() {
+    const gap = Number(dom.explodeRange.value) || 0;
+    const on = gap > 0;
+    if (dom.explodeToggle.checked !== on) {
+      dom.explodeToggle.checked = on;
+      onExplodeChange();
+      return;
+    }
+    syncStates();
+    applyFitBounds(visibleBounds());
+    updateRuntime();
+  }
+
   function onSearchKey(event) {
     if (event.key !== "Enter") return;
     event.preventDefault();
@@ -847,9 +929,26 @@
   function onKeyDown(event) {
     const target = event.target;
     if (target instanceof HTMLElement && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "Escape") {
-      if (state.isolateIds) clearIsolation();
+      if (state.tour || dom.app.classList.contains("present")) stopShow();
+      else if (state.grow.active) stopGrowth();
+      else if (state.isolateIds) clearIsolation();
       else selectObject(null);
+    } else if (event.key === "PageUp" || event.key === "]") {
+      event.preventDefault();
+      stepStorey(1);
+    } else if (event.key === "PageDown" || event.key === "[") {
+      event.preventDefault();
+      stepStorey(-1);
+    } else if (event.key === "Home" || event.key === "0") {
+      event.preventDefault();
+      goStorey("", { animate: true });
+    } else if (event.key === "t" || event.key === "T") {
+      setView("top", { animate: true });
+    } else if (event.key === " " && state.grow.active && !state.tour) {
+      event.preventDefault();
+      toggleGrowth();
     } else if (event.key === "f" || event.key === "F") {
       const record = state.byId.get(state.selectedId);
       if (record && record.bounds) applyFitBounds(displayBounds(record), 0.4, true);
@@ -865,6 +964,7 @@
   function pointerDown(event) {
     dom.canvas.setPointerCapture(event.pointerId);
     stopTween();
+    if (state.tour && state.tour.playing) pauseTour();
     // Box-select marquee: armed by host command/toolbar, or held Alt as a
     // standalone shortcut. Screen-space rect, applied on pointer-up.
     if (state.boxSelect || event.altKey) {
@@ -941,6 +1041,7 @@
   function wheel(event) {
     event.preventDefault();
     stopTween();
+    if (state.tour && state.tour.playing) pauseTour();
     const point = canvasPoint(event);
     const size = viewSize();
     const factor = Math.exp(-event.deltaY * 0.001);
@@ -981,6 +1082,24 @@
     }
     if (action === "view") {
       setView(String(data.view || data.preset || ""), { animate: data.animate !== false });
+      return;
+    }
+    if (action === "storey") {
+      hostStorey(data);
+      return;
+    }
+    if (action === "tour") {
+      if (data.stop) stopShow();
+      else startTour();
+      return;
+    }
+    if (action === "grow") {
+      if (data.stop) stopGrowth();
+      else startGrowth();
+      return;
+    }
+    if (action === "screenshot") {
+      exportScreenshot(Number(data.width) || 0);
       return;
     }
     if (action === "select_box") {
@@ -1029,9 +1148,10 @@
   // The record drawn under a canvas point: finding pins first, then the GPU id buffer (or the
   // painter's hit regions in the Canvas 2D fallback).
   function recordAt(x, y) {
+    state.hitPin = false;
     for (let index = state.pins.length - 1; index >= 0; index -= 1) {
       const pin = state.pins[index];
-      if (Math.hypot(pin.x - x, pin.y - y) <= pin.r + 2) return pin.record;
+      if (Math.hypot(pin.x - x, pin.y - y) <= pin.r + 2) { state.hitPin = true; return pin.record; }
     }
     if (state.mode === "webgl2") {
       syncStates();
@@ -1058,6 +1178,11 @@
   function hitSelect(event) {
     const point = canvasPoint(event);
     const record = recordAt(point[0], point[1]);
+    // A click on a review pin flies to its member and opens the card.
+    if (record && state.hitPin && record.review.length && state.mode === "webgl2") {
+      focusRecord(record.object.scene_object_id);
+      return;
+    }
     selectObject(record ? record.object.scene_object_id : null);
   }
 
@@ -1271,6 +1396,12 @@
       dom.canvas.height = height;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    if (state.pendingFit && rect.width >= 8 && rect.height >= 8 && state.scene) {
+      const fill = state.pendingFit.fill;
+      state.pendingFit = null;
+      applyFitBounds(visibleBounds(), fill);
+      return;
+    }
     render();
   }
 
@@ -1316,10 +1447,14 @@
     if (!dom.canvasLegend) return;
     const present = new Set(state.allRecords.map((record) => record.family));
     const items = Card.FAMILIES.filter((family) => present.has(family.id)).map((family) =>
-      `<span class="legend-item" data-legend-family="${attr(family.id)}"><i class="chip" style="--chip:${family.color}"></i>${html(family.label)}</span>`);
+      `<span class="legend-item" data-legend-family="${attr(family.id)}"><i class="chip" style="--chip:${familyColor(family)}"></i>${html(family.label)}</span>`);
     if (indicative) {
       items.push(`<button type="button" class="legend-item legend-indicative" data-indicative-toggle aria-pressed="${shown}" title="${shown ? "隐藏" : "显示"}示意构件：图上依据不足，按说明示意画出，待确认">
         <i class="swatch indicative"></i>${html(Card.INDICATIVE_TAG)}<span class="count">${indicative}</span><em>${shown ? "显示中" : "已隐藏"}</em></button>`);
+    }
+    // the palette switch, where a screenshot's reader looks for what the colours mean
+    if (state.mode === "webgl2" && items.length) {
+      items.push(`<button type="button" class="legend-look" data-legend-look title="在结构真实感与分类着色之间切换">${state.palette === "structural" ? "分类着色" : "结构真实感"}</button>`);
     }
     dom.canvasLegend.innerHTML = items.join("");
     dom.canvasLegend.hidden = !items.length || dom.canvasLegend.dataset.off === "1";
@@ -1415,27 +1550,54 @@
 
   // Per-object flags and alpha for the renderer; uploaded only when something changed.
   function syncStates() {
-    const visible = visibleRecords();
+    const filters = readFilters();
+    const visible = state.records.filter((record) => recordShown(record, filters));
     state.visible = visible;
+    state.ghosts = ghostRecords(filters, visible);
     if (state.mode !== "webgl2" || !state.stateBytes) return visible;
     const bytes = state.stateBytes;
     bytes.fill(0);
     const showFindings = dom.findingToggle.checked;
+    const showAssembly = showFindings && qaMode();
     const multi = state.multiIds;
+    const growing = state.grow.active && state.grow.t < 1 ? growthSequence() : null;
+    const clock = state.grow.t;
+    const fade = state.fade;
     visible.forEach((record) => {
       if (!record.drawable) return;
       const id = record.object.scene_object_id;
       let flags = FLAG.VISIBLE;
+      let alpha = alphaFor(record, Core.visualState(record.object, record.context));
+      if (growing) {
+        // not placed yet; or settling into place
+        const since = clock - growing.at[record.index];
+        if (since < 0) return;
+        if (since < GROW.window) {
+          flags |= FLAG.FRESH;
+          alpha = Math.min(alpha, Math.max(6, Math.round(since / GROW.window * 250)));
+        }
+      }
+      if (fade && record.storeys.indexOf(fade.storey) < 0) {
+        if (fade.alpha <= 0) return;
+        alpha = Math.min(alpha, fade.alpha);
+      }
       if (id === state.selectedId) flags |= FLAG.SELECTED;
       if (multi && multi.has(id)) flags |= FLAG.MULTI;
       if (id === state.hoverId) flags |= FLAG.HOVER;
       if (showFindings && record.review.length) flags |= FLAG.REVIEW;
-      if (showFindings && record.assembly.length) flags |= FLAG.ASSEMBLY;
+      if (showAssembly && record.assembly.length) flags |= FLAG.ASSEMBLY;
       const at = record.index * 4;
       bytes[at] = flags;
-      bytes[at + 1] = alphaFor(record, Core.visualState(record.object, record.context));
+      bytes[at + 1] = alpha;
       bytes[at + 2] = record.storeyIndex;
       bytes[at + 3] = record.style;
+    });
+    state.ghosts.forEach((record) => {
+      const at = record.index * 4;
+      bytes[at] = FLAG.VISIBLE | FLAG.GHOST;
+      bytes[at + 1] = GHOST_ALPHA;
+      bytes[at + 2] = record.storeyIndex;
+      bytes[at + 3] = record.style & ~1;
     });
     const last = state.lastStates;
     let changed = !last || last.length !== bytes.length;
@@ -1488,8 +1650,13 @@
     }
   }
 
+  // Metres between storeys of the exploded view: the slider's value while the switch is on
+  // (the guided tour drives it itself).
   function explodeGap() {
-    return dom.explodeToggle && dom.explodeToggle.checked ? Core.EXPLODE_GAP_M : 0;
+    if (state.explodeOverride != null) return state.explodeOverride;
+    if (!(dom.explodeToggle && dom.explodeToggle.checked)) return 0;
+    const gap = dom.explodeRange ? Number(dom.explodeRange.value) : NaN;
+    return gap > 0 ? gap : Core.EXPLODE_GAP_M;
   }
 
   function displayBounds(record) {
@@ -1522,6 +1689,13 @@
       section_storey: dom.sectionStorey ? dom.sectionStorey.value : "",
       section_box: state.section.enabled ? { min: state.section.min.slice(), max: state.section.max.slice() } : null,
       explode: Boolean(dom.explodeToggle && dom.explodeToggle.checked),
+      explode_gap_m: explodeGap(),
+      storey: currentStorey() || "",
+      storey_mode: storeyMode(),
+      look: state.palette,
+      effects: effectsOn(),
+      growth: state.grow.active ? state.grow.t : null,
+      tour: state.tour ? state.tour.t : null,
       focused_id: state.focusedId,
       box_select: state.boxSelect,
       multi_count: state.multiIds ? state.multiIds.size : 0,
@@ -1551,11 +1725,15 @@
     return { right: right };
   }
 
-  function applyFitBounds(bounds, fill, animate) {
+  function applyFitBounds(bounds, fill, animate, duration) {
     const size = viewSize();
+    // A host may point the viewer at a storey while its frame is still hidden: there is no view
+    // to fit into yet, so the fit waits for the first real size (resizeCanvas).
+    state.pendingFit = size[0] < 8 || size[1] < 8 ? { fill: fill } : null;
+    if (state.pendingFit) return;
     const next = Engine.fitCamera(state.camera, bounds, size[0], size[1], fill, viewInset());
     if (animate && state.mode === "webgl2") {
-      tweenCamera(next);
+      tweenCamera(next, duration);
       return;
     }
     stopTween();
@@ -1596,12 +1774,12 @@
   }
 
   // Short eased move between two cameras; the angle takes the shorter way round.
-  function tweenCamera(next) {
+  function tweenCamera(next, duration) {
     const from = { azimuth: state.camera.azimuth, elevation: state.camera.elevation, target: state.camera.target.slice(), zoom: state.camera.zoom, pan: state.camera.pan.slice() };
     let turn = (next.azimuth - from.azimuth) % (Math.PI * 2);
     if (turn > Math.PI) turn -= Math.PI * 2;
     if (turn < -Math.PI) turn += Math.PI * 2;
-    const tween = { started: performance.now(), duration: 320 };
+    const tween = { started: performance.now(), duration: duration || 320 };
     state.tween = tween;
     const step = (now) => {
       if (state.tween !== tween) return;
@@ -1857,8 +2035,10 @@
       const chosen = state.byId.get(state.selectedId);
       if (chosen && state.visible.indexOf(chosen) >= 0) selected.push(chosen.index);
       if (state.multiIds) state.multiIds.forEach((id) => { const record = state.byId.get(id); if (record && record !== chosen) selected.push(record.index); });
-      if (dom.findingToggle.checked) state.visible.forEach((record) => { if (record.review.length) review.push(record.index); });
+      if (dom.findingToggle.checked) state.visible.forEach((record) => { if (record.review.length && placed(record)) review.push(record.index); });
     }
+    const sky = skyLook();
+    const hovered = sky && state.hoverId && state.hoverId !== state.selectedId ? state.byId.get(state.hoverId) : null;
     state.gl.render({
       camera: state.camera,
       width: size[0],
@@ -1870,7 +2050,15 @@
       findingTint: dom.findingToggle.checked ? 0.55 : 0,
       explode: explodeGap(),
       selected: selected,
-      review: review
+      review: review,
+      look: sky ? "structural" : "classic",
+      sunDir: sky ? SUN_STRUCTURAL : null,
+      edgeAlpha: sky ? 0.5 : 1,
+      hover: hovered ? [hovered.index] : null,
+      hoverColor: [0.10, 0.42, 0.95, 0.95],
+      selectedColor: sky ? [1.0, 0.56, 0.04, 1.0] : null,
+      glow: sky,
+      fx: effectsFrame()
     });
     // Without a GPU the overlay is painted on the CPU as well. While the camera moves it keeps
     // the review pins and leaves the hundreds of assembly dots until the view rests
@@ -1886,6 +2074,7 @@
     state.pinsPartial = softwareMoving && state.quality.softOverlay === "review";
     ctx.clearRect(0, 0, size[0], size[1]);
     if (!state.scene) return;
+    if (!softwareMoving) drawGridAndLevels();
     drawPins(state.pinsPartial);
     drawDimensions();
     drawAxes(size[0], size[1]);
@@ -1910,16 +2099,20 @@
     }
   }
 
-  // Markers over members: a review finding is a red pin with its count; an assembly issue (a
-  // level the builder could not resolve, say) is a small amber dot, so that hundreds of them do
-  // not bury the model or the review findings.
+  // Markers over members. A review finding is a red pin with its count and a short label; a
+  // click on it flies to the member and opens its card. An assembly issue (a level the builder
+  // could not resolve, say) is a small amber dot, drawn in the quality-check mode only, so that
+  // hundreds of them do not bury the model or the review findings.
   function drawPins(reviewOnly) {
     state.pins = [];
     if (!dom.findingToggle.checked) return;
-    const marked = state.visible.filter((record) => record.bounds && (record.review.length || !reviewOnly && record.assembly.length));
+    const dots = !reviewOnly && qaMode();
+    const marked = state.visible.filter((record) => record.bounds && (record.review.length || dots && record.assembly.length) && placed(record) && !fadedOut(record));
     if (!marked.length) return;
     marked.sort((a, b) => b.review.length - a.review.length);
     const clip = activeClip();
+    const labels = [];
+    const size = viewSize();
     // Review pins are drawn last so that they stay on top and are picked first.
     marked.slice(0, PIN_LIMIT).reverse().forEach((record) => {
       const bounds = displayBounds(record);
@@ -1935,23 +2128,69 @@
         ctx.lineWidth = 1;
         ctx.beginPath(); ctx.arc(x, point[1], 3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
         ctx.restore();
-        state.pins.push({ x: x, y: point[1], r: 3, record: record });
+        state.pins.push({ x: x, y: point[1], r: 3, record: record, kind: "assembly" });
         return;
       }
-      const y = point[1] - 12;
+      const y = point[1] - 16;
       ctx.strokeStyle = COLORS.review;
       ctx.fillStyle = COLORS.review;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.6;
       ctx.beginPath(); ctx.moveTo(point[0], point[1]); ctx.lineTo(x, y + 6); ctx.stroke();
-      ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#0b111b";
+      ctx.beginPath(); ctx.arc(point[0], point[1], 2.2, 0, Math.PI * 2); ctx.fill();
+      // the soft glow under the pin is a blur: not where the page is composited in software
+      if (state.gl && state.gl.info.effects) {
+        ctx.shadowColor = "rgba(120, 10, 14, .45)";
+        ctx.shadowBlur = 6;
+      }
+      ctx.beginPath(); ctx.arc(x, y, 8, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = "#fff";
+      ctx.stroke();
+      ctx.fillStyle = "#fff";
       ctx.font = "700 10px ui-monospace, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(record.review.length > 1 ? String(Math.min(record.review.length, 9)) : "!", x, y + 0.5);
+      // The label beside the pin: left out where it would cover another one. It takes no clicks.
+      if (!reviewOnly && x > -40 && x < size[0] + 40 && y > -20 && y < size[1] + 20) {
+        const text = pinLabel(record);
+        ctx.font = "600 11px system-ui, 'PingFang SC', sans-serif";
+        const width = Math.ceil(ctx.measureText(text).width) + 14;
+        const box = [x + 11, y - 10, width, 20];
+        if (text && !labels.some((other) => box[0] < other[0] + other[2] + 3 && other[0] < box[0] + box[2] + 3 && box[1] < other[1] + other[3] + 2 && other[1] < box[1] + box[3] + 2)) {
+          labels.push(box);
+          ctx.fillStyle = "rgba(190, 28, 34, .94)";
+          roundRect(box[0], box[1], box[2], box[3], 5);
+          ctx.fill();
+          ctx.fillStyle = "#fff";
+          ctx.textAlign = "left";
+          ctx.fillText(text, box[0] + 7, y + 0.5);
+        }
+      }
       ctx.restore();
-      state.pins.push({ x: x, y: y, r: 7, record: record });
+      state.pins.push({ x: x, y: y, r: 8, record: record, kind: "review" });
     });
+  }
+
+  // What a review pin says: the member's mark and the head of the finding.
+  function pinLabel(record) {
+    const finding = record.review[0];
+    const title = String(finding && finding.title || "").replace(/\s+/g, " ").trim();
+    const mark = Card.titleOf(record.object);
+    const head = title.length > 18 ? title.slice(0, 17) + "…" : title;
+    if (!head) return mark;
+    return head.indexOf(mark) >= 0 || mark.length > 14 ? head : mark + " · " + head;
+  }
+
+  function roundRect(x, y, width, height, radius) {
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + width, y, x + width, y + height, radius);
+    ctx.arcTo(x + width, y + height, x, y + height, radius);
+    ctx.arcTo(x, y + height, x, y, radius);
+    ctx.arcTo(x, y, x + width, y, radius);
+    ctx.closePath();
   }
 
   function render2d() {
@@ -2235,7 +2474,13 @@
     if (visual === "conflicted") return COLORS.conflicted;
     if (visual === "void") return COLORS.void;
     if (visual === "context") return COLORS.context;
-    return Card.familyInfo(Card.familyOf(object)).color;
+    return familyColor(Card.familyInfo(Card.familyOf(object)));
+  }
+
+  // A family's colour in the palette in use: concrete greys with a faint hue (the structural
+  // look), or one colour per family. The Canvas 2D painter keeps the family colours.
+  function familyColor(family) {
+    return state.palette === "structural" && state.mode === "webgl2" && family.concrete ? family.concrete : family.color;
   }
 
   // ------------------------------------------------------------------ side panels
@@ -2630,10 +2875,823 @@
       else url.searchParams.delete("layers");
       if (indicativeShown()) url.searchParams.delete("indicative");
       else url.searchParams.set("indicative", "0");
+      const level = levelOf(currentStorey());
+      if (level) url.searchParams.set("level", level.short);
+      else url.searchParams.delete("level");
       history.replaceState(null, "", url);
     } catch (_) {
       /* file:// implementations may disallow history mutation; scene still loads. */
     }
+  }
+
+  // ------------------------------------------------------------------ look: palette, light, effects
+
+  // The bright sky and the structural light: WebGL with the effects switch on. On a GPU the
+  // renderer adds shadows, the ground plate and ambient occlusion; a software GL gets the sky
+  // and the palette only, at the cost it always had.
+  function skyLook() {
+    return state.mode === "webgl2" && Boolean(dom.fxToggle && dom.fxToggle.checked);
+  }
+
+  function effectsOn() {
+    return skyLook() && Boolean(state.gl && state.gl.info.effects);
+  }
+
+  function qaMode() {
+    return Boolean(dom.qaToggle && dom.qaToggle.checked);
+  }
+
+  function applyLook() {
+    const sky = skyLook();
+    dom.app.dataset.look = sky ? "sky" : "dark";
+    dom.app.dataset.palette = state.palette;
+    // Without a GPU the page itself is composited in software, where every blurred shadow under
+    // a panel costs about as much as the first picture of the model: the panels go flat.
+    dom.app.classList.toggle("plain", !(state.gl && state.gl.info.effects));
+    if (state.gl) state.gl.background = sky ? SKY : DARK;
+    if (dom.lookSwitch) dom.lookSwitch.querySelectorAll("button[data-look]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.look === state.palette)));
+    if (dom.fxToggle && state.mode === "webgl2" && state.gl && !state.gl.info.effects) {
+      dom.fxToggle.parentElement.title = "没有显卡：阴影、环境遮蔽与地面已自动关闭，只保留天空与配色";
+    }
+    if (!state.scene) return;
+    syncColors();
+    renderLegend();
+    renderObjectList();
+    invalidate();
+  }
+
+  function setPalette(name) {
+    if (name !== "structural" && name !== "category") return state.palette;
+    state.palette = name;
+    applyLook();
+    return state.palette;
+  }
+
+  // Bounds of everything drawn (the members that show and the ghost storeys), exploded.
+  function shownBounds() {
+    const bounds = Engine.mergeBounds(state.visible.concat(state.ghosts).map(displayBounds));
+    return bounds;
+  }
+
+  // The axis grid of the scene (shower3d-stage.js works it out from the columns' grid anchors),
+  // with the span its lines are drawn over. null when the members name no axes.
+  function sceneGrid() {
+    if (state.grid !== undefined) return state.grid;
+    state.grid = null;
+    if (!state.scene) return null;
+    const axes = Stage.gridAxes(state.scene.objects);
+    if (axes.x.length < 2 || axes.y.length < 2) return null;
+    const xs = axes.x.map((axis) => axis.at_m);
+    const ys = axes.y.map((axis) => axis.at_m);
+    const reach = 4;
+    state.grid = { x: axes.x, y: axes.y, xs: xs, ys: ys, span: [xs[0] - reach, xs[xs.length - 1] + reach, ys[0] - reach, ys[ys.length - 1] + reach], basis: axes.basis };
+    return state.grid;
+  }
+
+  function gridShown() {
+    return Boolean(dom.gridToggle && dom.gridToggle.checked) && Boolean(sceneGrid());
+  }
+
+  // What the renderer needs for the structural look; null where it does not draw it.
+  function effectsFrame() {
+    if (!effectsOn() || !state.fxArmed) return null;
+    const bounds = shownBounds();
+    if (!bounds) return null;
+    const grid = gridShown() ? sceneGrid() : null;
+    let x0 = bounds.min[0]; let x1 = bounds.max[0]; let y0 = bounds.min[1]; let y1 = bounds.max[1];
+    if (grid) {
+      x0 = Math.min(x0, grid.span[0]); x1 = Math.max(x1, grid.span[1]);
+      y0 = Math.min(y0, grid.span[2]); y1 = Math.max(y1, grid.span[3]);
+    }
+    const half = [(x1 - x0) / 2 + GROUND.margin, (y1 - y0) / 2 + GROUND.margin];
+    const z = bounds.min[2] - 0.03;
+    state.groundZ = z;
+    const growing = state.grow.active && state.grow.t < 1;
+    return {
+      shadows: true,
+      ao: true,
+      grain: true,
+      bounds: { min: [x0 - 2, y0 - 2, z - 0.5], max: [x1 + 2, y1 + 2, bounds.max[2] + (growing ? GROW.drop : 0)] },
+      ground: { z: z, rect: [(x0 + x1) / 2, (y0 + y1) / 2, half[0], half[1]], round: 10, fade: Math.max(14, Math.max(half[0], half[1]) * 0.45), color: GROUND.color, line: GROUND.line },
+      grid: grid ? { x: grid.xs, y: grid.ys, span: grid.span } : null,
+      growDrop: growing ? GROW.drop : 0,
+      aoRadius: 0.9,
+      aoStrength: 0.9
+    };
+  }
+
+  // Axis bubbles at the near ends of the grid lines and the storey elevations beside the model.
+  function drawGridAndLevels() {
+    if (!(dom.gridToggle && dom.gridToggle.checked) || !state.visible.length) return;
+    const bounds = shownBounds();
+    if (!bounds) return;
+    const sky = skyLook();
+    const grid = sceneGrid();
+    const size = viewSize();
+    const z = effectsOn() && state.groundZ != null ? state.groundZ : bounds.min[2];
+    ctx.save();
+    if (grid && state.camera.elevation > 0.03) {
+      const reach = 11 / Math.max(state.camera.zoom, 1e-6) + 0.6;
+      const midX = (grid.span[0] + grid.span[1]) / 2;
+      const midY = (grid.span[2] + grid.span[3]) / 2;
+      const southNear = project([midX, grid.span[2], z])[2] >= project([midX, grid.span[3], z])[2];
+      const westNear = project([grid.span[0], midY, z])[2] >= project([grid.span[1], midY, z])[2];
+      const drawn = [];
+      const bubble = (world, label, stub) => {
+        const at = project(world);
+        if (at[0] < -12 || at[1] < -12 || at[0] > size[0] + 12 || at[1] > size[1] + 12) return;
+        if (drawn.some((other) => Math.hypot(other[0] - at[0], other[1] - at[1]) < 21)) return;
+        drawn.push(at);
+        if (!effectsOn()) {
+          // without the ground plate there are no lines on it: a short stub shows the direction
+          const end = project(stub);
+          ctx.strokeStyle = sky ? "rgba(50, 70, 100, .55)" : "rgba(160, 185, 215, .5)";
+          ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(at[0], at[1]); ctx.lineTo(end[0], end[1]); ctx.stroke();
+        }
+        ctx.fillStyle = sky ? "rgba(255, 255, 255, .95)" : "rgba(16, 24, 38, .92)";
+        ctx.strokeStyle = sky ? "#40536f" : "#9fb4d0";
+        ctx.lineWidth = 1.3;
+        ctx.beginPath(); ctx.arc(at[0], at[1], 10, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = sky ? "#1d2a3e" : "#e3ecf8";
+        ctx.font = (String(label).length > 2 ? "600 8px" : "700 11px") + " ui-sans-serif, system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, at[0], at[1] + 0.5);
+      };
+      const yEnd = southNear ? grid.span[2] : grid.span[3];
+      const xEnd = westNear ? grid.span[0] : grid.span[1];
+      grid.x.forEach((axis) => bubble([axis.at_m, yEnd + (southNear ? -reach : reach), z], axis.label, [axis.at_m, yEnd + (southNear ? 3 : -3), z]));
+      grid.y.forEach((axis) => bubble([xEnd + (westNear ? -reach : reach), axis.at_m, z], axis.label, [xEnd + (westNear ? 3 : -3), axis.at_m, z]));
+    }
+    drawLevelMarks(bounds, sky, size);
+    ctx.restore();
+  }
+
+  // Storey elevations on the vertical edge of the model's box that is leftmost on screen.
+  function drawLevelMarks(bounds, sky, size) {
+    const levels = state.levels.filter((level) => level.low_m != null);
+    if (!levels.length || Math.abs(state.camera.elevation) > 1.2) return;
+    const single = currentStorey();
+    const gap = explodeGap();
+    const shown = new Set();
+    state.visible.forEach((record) => record.storeys.forEach((id) => shown.add(id)));
+    const midZ = (bounds.min[2] + bounds.max[2]) / 2;
+    let corner = null;
+    [[bounds.min[0], bounds.min[1]], [bounds.max[0], bounds.min[1]], [bounds.min[0], bounds.max[1]], [bounds.max[0], bounds.max[1]]].forEach((xy) => {
+      const at = project([xy[0], xy[1], midZ]);
+      if (!corner || at[0] < corner.x) corner = { x: at[0], xy: xy };
+    });
+    const marks = [];
+    levels.forEach((level) => {
+      if (single ? level.id !== single : !shown.has(level.id)) return;
+      marks.push({ z: level.low_m + level.index * gap, text: level.short, strong: Boolean(single) });
+      if (single && level.high_m != null) marks.push({ z: level.high_m + level.index * gap, text: Stage.formatLevel(level.high_m), strong: false });
+    });
+    ctx.font = "600 11px ui-monospace, 'SF Mono', Menlo, monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    let lastY = Infinity;
+    marks.sort((a, b) => a.z - b.z).forEach((mark) => {
+      const at = project([corner.xy[0], corner.xy[1], mark.z]);
+      if (at[1] < 8 || at[1] > size[1] - 8 || at[0] < 70 || lastY - at[1] < 13) return;
+      lastY = at[1];
+      const x = at[0] - 10;
+      ctx.strokeStyle = sky ? "rgba(40, 58, 86, .7)" : "rgba(170, 192, 220, .7)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(at[0] - 2, at[1]); ctx.lineTo(x - 22, at[1]);
+      // the elevation mark of a drawing: a small triangle standing on the level line
+      ctx.moveTo(x - 6, at[1]); ctx.lineTo(x - 11, at[1] - 6); ctx.lineTo(x - 16, at[1]); 
+      ctx.stroke();
+      const label = mark.text;
+      if (sky) {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(255, 255, 255, .85)";
+        ctx.strokeText(label, x - 26, at[1]);
+      }
+      ctx.fillStyle = sky ? (mark.strong ? "#0c1a30" : "#2a3b55") : (mark.strong ? "#fff" : "#c3d2e6");
+      ctx.fillText(label, x - 26, at[1]);
+    });
+  }
+
+  // ------------------------------------------------------------------ storeys: the whole building or one storey
+
+  function storeyBoxes() {
+    return [...dom.storeyToggles.querySelectorAll("input.storey-box")];
+  }
+
+  // The storey shown alone, or null when the whole building (or a hand-picked set) shows.
+  function currentStorey() {
+    const boxes = storeyBoxes();
+    if (boxes.length < 2) return null;
+    const on = boxes.filter((box) => box.checked);
+    return on.length === 1 && on[0].dataset.storey !== NO_STOREY ? on[0].dataset.storey : null;
+  }
+
+  function storeyMode() {
+    const boxes = storeyBoxes();
+    const on = boxes.filter((box) => box.checked).length;
+    if (!boxes.length || on === boxes.length) return "all";
+    return currentStorey() ? "single" : "custom";
+  }
+
+  // Storeys of the switcher: the levels that hold members, lowest first.
+  function railLevels() {
+    const present = new Set(storeyBoxes().map((box) => box.dataset.storey));
+    return state.levels.filter((level) => present.has(level.id));
+  }
+
+  function levelOf(id) {
+    return state.levels.find((level) => level.id === id) || null;
+  }
+
+  // Members of the storeys next to the one shown alone, drawn grey for reference when asked.
+  function ghostRecords(filters, visible) {
+    if (!state.ghost || !filters.storeys || state.mode !== "webgl2") return [];
+    const single = currentStorey();
+    if (!single) return [];
+    const levels = railLevels();
+    const at = levels.findIndex((level) => level.id === single);
+    const near = new Set([levels[at - 1], levels[at + 1]].filter(Boolean).map((level) => level.id));
+    if (!near.size) return [];
+    const shown = new Set(visible);
+    const loose = Object.assign({}, filters, { storeys: null });
+    return state.records.filter((record) => record.drawable && !shown.has(record) && record.storeys.some((id) => near.has(id)) && recordShown(record, loose));
+  }
+
+  // The switcher on the canvas: the whole building on top, then the storeys from the roof down.
+  function renderRail() {
+    if (!dom.storeyRail) return;
+    const levels = railLevels();
+    if (levels.length < 2) {
+      dom.storeyRail.hidden = true;
+      dom.storeyRail.innerHTML = "";
+      syncStage();
+      return;
+    }
+    const rows = levels.slice().reverse().map((level) =>
+      `<button type="button" data-storey="${attr(level.id)}" aria-pressed="false" title="只看 ${attr(level.name)}${level.foundation ? "（含基础）" : ""}">${level.foundation ? '<span class="tag">基础</span>' : ""}${html(level.name)}</button>`);
+    dom.storeyRail.innerHTML = `
+      <div class="rail-list" role="group" aria-label="楼层">
+        <button type="button" class="rail-all" data-storey="" aria-pressed="true" title="整栋楼（Home）">全景</button>
+        ${rows.join("")}
+      </div>
+      <div class="rail-steps"><button type="button" data-step="1" title="上一层（PageUp 或 ]）">▲ 上层</button><button type="button" data-step="-1" title="下一层（PageDown 或 [）">▼ 下层</button></div>
+      <div class="rail-tools">
+        <button type="button" data-rail="top" title="从正上方看本层（T）">俯视本层</button>
+        <label title="把上下相邻两层画成半透明灰色作参照"><input type="checkbox" id="storey-ghost"${state.ghost ? " checked" : ""}> 邻层参考</label>
+      </div>`;
+    dom.storeyRail.hidden = false;
+    if (dom.storeyPicker) dom.storeyPicker.hidden = !state.wideScope;
+    syncStage();
+  }
+
+  // The switcher's pressed button and the banner: storey name, elevations, members by family.
+  function syncStage() {
+    if (!dom.storeyRail || !dom.stageBanner) return;
+    const mode = storeyMode();
+    const single = currentStorey();
+    dom.storeyRail.querySelectorAll("button[data-storey]").forEach((button) => {
+      button.setAttribute("aria-pressed", String(mode === "single" ? button.dataset.storey === single : mode === "all" && button.dataset.storey === ""));
+    });
+    const top = dom.storeyRail.querySelector('[data-rail="top"]');
+    if (top) top.textContent = single ? "俯视本层" : "俯视";
+    const ghost = dom.storeyRail.querySelector("#storey-ghost");
+    if (ghost) {
+      ghost.disabled = !single || state.mode !== "webgl2";
+      ghost.parentElement.classList.toggle("off", ghost.disabled);
+    }
+    if (!state.scene || !state.levels.length) { dom.stageBanner.hidden = true; return; }
+    const counts = new Map();
+    let total = 0;
+    state.visible.forEach((record) => {
+      if (record.context) return;
+      total += 1;
+      counts.set(record.family, (counts.get(record.family) || 0) + 1);
+    });
+    const parts = Card.FAMILIES.filter((family) => counts.has(family.id)).map((family) => `${html(family.label)}<b>${counts.get(family.id)}</b>`);
+    const levels = railLevels();
+    let head;
+    if (single) {
+      const level = levelOf(single);
+      const height = level && level.low_m != null && level.high_m != null ? ` · 层高 ${(level.high_m - level.low_m).toFixed(3)} m` : "";
+      const order = levels.findIndex((item) => item.id === single) + 1;
+      head = `<span class="kind">${level && level.foundation ? "基础层" : "单层"} ${order}/${levels.length}</span><strong>${html(level ? level.name : single)}</strong><span>结构标高 (m)${height}</span>`;
+    } else if (mode === "custom") {
+      head = `<span class="kind">自选楼层</span><strong>${storeyBoxes().filter((box) => box.checked).length}/${storeyBoxes().length} 层</strong>`;
+    } else {
+      const known = levels.filter((level) => level.low_m != null);
+      const range = known.length ? `${known[0].short}～${Stage.formatLevel(Math.max(...known.map((level) => level.top_m != null ? level.top_m : level.low_m)))}` : "";
+      head = `<span class="kind">全景</span><strong>${levels.length} 层</strong><span>${html(range)} m</span>`;
+    }
+    dom.stageBanner.innerHTML = `${head}<span class="counts">${total} 个构件 · ${parts.join(" · ")}</span>`;
+    dom.stageBanner.hidden = false;
+    dom.stageBanner.dataset.storey = single || "";
+    dom.stageBanner.dataset.mode = mode;
+  }
+
+  // Show one storey alone (its id), or the whole building (""). The camera flies to what shows;
+  // `top` looks straight down on it.
+  function goStorey(id, options) {
+    const settings = options || {};
+    const boxes = storeyBoxes();
+    const wanted = id ? String(id) : "";
+    if (wanted && !boxes.some((box) => box.dataset.storey === wanted)) return false;
+    boxes.forEach((box) => { box.checked = wanted ? box.dataset.storey === wanted : true; });
+    state.focusedId = null;
+    syncGroupHeads();
+    renderObjectList();
+    syncStates();
+    syncStage();
+    if (settings.top) setView("top", { animate: settings.animate !== false });
+    else if (settings.fit !== false) applyFitBounds(visibleBounds(), wanted ? 0.72 : null, settings.animate !== false, 560);
+    else invalidate();
+    updateRuntime();
+    updateQuery(state.sceneEntry && state.sceneEntry.scene_id);
+    return true;
+  }
+
+  // One storey up (+1) or down (-1); past the roof or below the foundation comes the whole building.
+  function stepStorey(delta) {
+    const levels = railLevels();
+    if (levels.length < 2) return false;
+    const single = currentStorey();
+    const at = single ? levels.findIndex((level) => level.id === single) : -1;
+    let next;
+    if (at < 0) next = delta > 0 ? 0 : levels.length - 1;
+    else next = at + delta;
+    return goStorey(next < 0 || next >= levels.length ? "" : levels[next].id, { animate: true });
+  }
+
+  // A storey named by the host: an id, an elevation ("4.150", 4.15) or a range name.
+  function resolveStorey(token) {
+    const text = String(token == null ? "" : token).trim();
+    const levels = railLevels();
+    const exact = levels.find((level) => level.id === text || level.name === text || level.short === text);
+    if (exact) return exact.id;
+    const value = Number(text);
+    if (text && Number.isFinite(value)) {
+      const hit = levels.find((level) => level.low_m != null && Math.abs(level.low_m - value) < 0.0015);
+      if (hit) return hit.id;
+    }
+    return null;
+  }
+
+  // The storey a drawing shows, from the members the scene read from it.
+  function storeyForDrawing(drawingId) {
+    if (!state.drawingMembers) {
+      state.drawingMembers = state.allRecords.filter((record) => !record.context && record.storeys.length).map((record) => ({
+        storeys: record.storeys,
+        drawings: Card.sourceOf(record.object).drawings.map((drawing) => drawing.drawing_id)
+      })).filter((member) => member.drawings.length);
+    }
+    const hit = Stage.storeyOfDrawing(state.drawingMembers, drawingId, railLevels().map((level) => level.id));
+    // a sheet whose members are spread over the building (a schedule, a section) shows no one storey
+    return hit && hit.share >= 0.5 ? hit : null;
+  }
+
+  // {type: "cdm-shower3d-camera", action: "storey", storey | drawing_id, top, animate}: the host
+  // sends the viewer to a storey, named outright or by the floor plan it has open. The answer
+  // ("cdm-shower3d-storey") says where the viewer went.
+  function hostStorey(data) {
+    let id = "";
+    let basis = "all";
+    const named = data.storey != null && data.storey !== "" && data.storey !== "all";
+    if (named) {
+      id = resolveStorey(data.storey);
+      basis = "storey";
+    } else if (data.drawing_id) {
+      const hit = storeyForDrawing(String(data.drawing_id));
+      id = hit ? hit.storey : null;
+      basis = "drawing";
+    }
+    if (id === null) {
+      postToParent({ type: "cdm-shower3d-storey", matched: false, storey: currentStorey() || "", basis: basis, drawing_id: data.drawing_id || "" });
+      return false;
+    }
+    stopShow();
+    goStorey(id, { animate: data.animate !== false, top: Boolean(data.top) });
+    const level = levelOf(id);
+    postToParent({ type: "cdm-shower3d-storey", matched: true, storey: id, name: level ? level.name : "", basis: basis, drawing_id: data.drawing_id || "" });
+    return true;
+  }
+
+  // ?level=<storey id or elevation>, ?drawing=<drawing id>, ?demo=1, ?grow=1, ?present=1
+  function applyUrlStage(params) {
+    if (!state.scene) return;
+    const level = params.get("level");
+    const drawing = params.get("drawing");
+    if (level) {
+      const id = resolveStorey(level);
+      if (id) goStorey(id, { animate: false });
+    } else if (drawing) {
+      const hit = storeyForDrawing(drawing);
+      if (hit) goStorey(hit.storey, { animate: false });
+    }
+    if (params.get("present") === "1") setPresent(true);
+    if (params.get("demo") === "1") startTour();
+    else if (params.get("grow") === "1") startGrowth();
+  }
+
+  function bindStageEvents() {
+    if (dom.storeyRail) {
+      dom.storeyRail.addEventListener("click", (event) => {
+        const storey = event.target.closest("button[data-storey]");
+        if (storey) { goStorey(storey.dataset.storey, { animate: true }); return; }
+        const step = event.target.closest("button[data-step]");
+        if (step) { stepStorey(Number(step.dataset.step)); return; }
+        if (event.target.closest('[data-rail="top"]')) setView("top", { animate: true });
+      });
+      dom.storeyRail.addEventListener("change", (event) => {
+        if (event.target.id !== "storey-ghost") return;
+        state.ghost = event.target.checked;
+        invalidate();
+      });
+    }
+    if (dom.lookSwitch) dom.lookSwitch.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-look]");
+      if (button) setPalette(button.dataset.look);
+    });
+    if (dom.fxToggle) dom.fxToggle.addEventListener("change", applyLook);
+    if (dom.explodeRange) dom.explodeRange.addEventListener("input", onExplodeRange);
+    if (dom.growButton) dom.growButton.addEventListener("click", () => { if (state.grow.active && !state.tour) stopGrowth(); else startGrowth(); });
+    if (dom.tourButton) dom.tourButton.addEventListener("click", () => { if (state.tour) stopShow(); else startTour(); });
+    if (dom.shotButton) dom.shotButton.addEventListener("click", () => exportScreenshot(0));
+    if (dom.growPlay) dom.growPlay.addEventListener("click", () => { if (state.tour) { if (state.tour.playing) pauseTour(); else playTour(); } else toggleGrowth(); });
+    if (dom.growRange) dom.growRange.addEventListener("input", () => {
+      const k = Number(dom.growRange.value) / 1000;
+      if (state.tour) { pauseTour(); seekTour(k * state.tour.plan.duration); }
+      else { state.grow.playing = false; seekGrowth(k); }
+    });
+    if (dom.growSpeed) dom.growSpeed.addEventListener("change", () => { state.grow.speed = Number(dom.growSpeed.value) || 1; });
+    if (dom.growClose) dom.growClose.addEventListener("click", () => { if (state.tour) stopShow(); else stopGrowth(); });
+  }
+
+  // ------------------------------------------------------------------ growth: the building in construction order
+
+  // When each member appears (0..1) and the stages on the way: the foundation, then storey by
+  // storey the columns and walls, the beams, the slabs.
+  function growthSequence() {
+    if (state.sequence) return state.sequence;
+    const floors = state.levels.filter((level) => level.low_m != null).map((level) => level.low_m);
+    state.sequence = Stage.constructionSequence(state.allRecords.map((record) => {
+      const bounds = record.bounds;
+      return {
+        family: record.family,
+        group: record.group,
+        z0: bounds ? bounds.min[2] : NaN,
+        z1: bounds ? bounds.max[2] : NaN,
+        x: bounds ? (bounds.min[0] + bounds.max[0]) / 2 : 0,
+        y: bounds ? (bounds.min[1] + bounds.max[1]) / 2 : 0
+      };
+    }), floors);
+    return state.sequence;
+  }
+
+  // Whether the growth animation has put the member in place yet.
+  function placed(record) {
+    if (!state.grow.active || state.grow.t >= 1) return true;
+    return growthSequence().at[record.index] <= state.grow.t;
+  }
+
+  function fadedOut(record) {
+    return Boolean(state.fade && state.fade.alpha <= 0 && record.storeys.indexOf(state.fade.storey) < 0);
+  }
+
+  function syncTimeline() {
+    if (!dom.timeline) return;
+    const tour = state.tour;
+    const shown = Boolean(tour) || state.grow.active;
+    dom.timeline.hidden = !shown;
+    if (dom.growButton) dom.growButton.setAttribute("aria-pressed", String(state.grow.active && !tour));
+    if (dom.tourButton) dom.tourButton.setAttribute("aria-pressed", String(Boolean(tour)));
+    if (!shown) return;
+    const k = tour ? tour.t / tour.plan.duration : state.grow.t;
+    const playing = tour ? tour.playing : state.grow.playing;
+    dom.growRange.value = String(Math.round(k * 1000));
+    dom.growPlay.textContent = playing ? "⏸" : "▶";
+    const stage = state.grow.active && state.grow.t < 1 ? Stage.stageAt(growthSequence().stages, state.grow.t) : null;
+    let label = stage ? stage.label : state.grow.active ? "结构封顶" : "";
+    if (tour && !stage) label = tour.label || "";
+    dom.growStage.textContent = label;
+    dom.growSpeed.hidden = Boolean(tour);
+  }
+
+  function startGrowth() {
+    if (!state.scene || state.mode !== "webgl2") { showToast("施工生长需要 WebGL 渲染"); return false; }
+    if (state.tour) stopShow();
+    stopTween();
+    state.grow.active = true;
+    state.grow.t = 0;
+    state.grow.playing = true;
+    state.grow.last = 0;
+    syncTimeline();
+    runGrowth();
+    return true;
+  }
+
+  function runGrowth() {
+    cancelAnimationFrame(state.grow.raf);
+    const step = (now) => {
+      const grow = state.grow;
+      if (!grow.active || !grow.playing || state.tour) return;
+      const dt = grow.last ? Math.min(now - grow.last, 100) : 0;
+      grow.last = now;
+      grow.t = Math.min(1, grow.t + dt / 1000 / GROW.seconds * grow.speed);
+      if (grow.t >= 1) grow.playing = false;
+      syncTimeline();
+      drawFrame();
+      if (grow.playing) grow.raf = requestAnimationFrame(step);
+    };
+    state.grow.raf = requestAnimationFrame(step);
+  }
+
+  function toggleGrowth() {
+    const grow = state.grow;
+    if (!grow.active) return startGrowth();
+    grow.playing = !grow.playing;
+    if (grow.playing) {
+      if (grow.t >= 1) grow.t = 0;
+      grow.last = 0;
+      runGrowth();
+    }
+    syncTimeline();
+    return grow.playing;
+  }
+
+  // Put the growth at progress k (0..1) and draw it: what the slider and a frame capture do.
+  function seekGrowth(k) {
+    state.grow.active = true;
+    state.grow.t = clamp(Number(k) || 0, 0, 1);
+    syncTimeline();
+    render();
+    return state.grow.t;
+  }
+
+  function stopGrowth() {
+    cancelAnimationFrame(state.grow.raf);
+    state.grow.active = false;
+    state.grow.playing = false;
+    state.grow.t = 1;
+    syncTimeline();
+    invalidate();
+  }
+
+  // ------------------------------------------------------------------ guided tour and presentation
+
+  // Presentation: the model alone, with the storey banner, the captions and the timeline.
+  function setPresent(on) {
+    dom.app.classList.toggle("present", Boolean(on));
+    resizeCanvas();
+    return dom.app.classList.contains("present");
+  }
+
+  function setCaption(title, note) {
+    if (!dom.tourCaption) return;
+    if (!title) { dom.tourCaption.hidden = true; return; }
+    const markup = html(title) + (note ? `<small>${html(note)}</small>` : "");
+    if (dom.tourCaption.dataset.markup !== markup) {
+      dom.tourCaption.dataset.markup = markup;
+      dom.tourCaption.innerHTML = markup;
+    }
+    dom.tourCaption.hidden = false;
+  }
+
+  // The member the tour ends on: one with a review finding, the raft before any other.
+  function tourTarget() {
+    const flagged = state.records.filter((record) => !record.context && record.drawable && record.bounds && record.review.length);
+    if (!flagged.length) return null;
+    const rank = (record) => (record.family === "raft" ? 0 : record.group === "foundation" ? 1 : 2);
+    return flagged.slice().sort((a, b) => rank(a) - rank(b) || b.review.length - a.review.length || a.index - b.index)[0];
+  }
+
+  // The guided tour on one clock: the building grows, the camera goes round it, the storeys
+  // come apart and close again, the other storeys fade and the camera lands on the member with
+  // the review finding, its card open. Every moment of it follows from the time alone
+  // (seekTour), so that a recording can step through it frame by frame.
+  function startTour(options) {
+    if (!state.scene || state.mode !== "webgl2") { showToast("演示模式需要 WebGL 渲染"); return false; }
+    stopShow();
+    stopTween();
+    const settings = options || {};
+    selectObject(null);
+    state.isolateIds = null;
+    state.focusedId = null;
+    if (dom.explodeToggle) dom.explodeToggle.checked = false;
+    goStorey("", { animate: false, fit: false });
+    if (settings.present !== false) setPresent(true);
+    dom.app.classList.add("touring");
+    const target = tourTarget();
+    const lengths = Object.assign({}, settings.lengths || {});
+    if (!target) { lengths.fly = 0; lengths.hold = lengths.hold == null ? 2 : lengths.hold; }
+    const plan = Stage.tourPlan(lengths);
+    const size = viewSize();
+    syncStates();
+    const whole = Engine.mergeBounds(state.visible.map((record) => record.bounds));
+    const preset = Engine.VIEW_PRESETS.iso_sw;
+    let zoom = Infinity;
+    for (let step = 0; step < 16; step += 1) {
+      zoom = Math.min(zoom, Engine.fitCamera({ azimuth: preset.azimuth + step * Math.PI / 8, elevation: 0.5, target: [0, 0, 0], zoom: 1, pan: [0, 0] }, whole, size[0], size[1], 0.8, null).zoom);
+    }
+    const centre = [0, 1, 2].map((axis) => (whole.min[axis] + whole.max[axis]) / 2);
+    const tour = {
+      plan: plan, t: 0, playing: true, last: 0, raf: 0, target: target, storey: "", label: "",
+      azimuth: preset.azimuth, zoom: zoom, centre: centre, landing: null, gap: 5, apart: null
+    };
+    // the camera that holds the building with its storeys apart
+    const top = Math.max(...state.visible.map((record) => record.storeyIndex)) * tour.gap;
+    tour.apart = Engine.fitCamera({ azimuth: preset.azimuth + 0.9, elevation: 0.5, target: centre, zoom: 1, pan: [0, 0] },
+      { min: whole.min, max: [whole.max[0], whole.max[1], whole.max[2] + top] }, size[0], size[1], 0.84, null);
+    if (target) {
+      const levels = railLevels();
+      const home = levels.find((level) => target.storeys.indexOf(level.id) >= 0);
+      tour.storey = home ? home.id : "";
+      const members = tour.storey ? state.visible.filter((record) => record.storeys.indexOf(tour.storey) >= 0) : state.visible;
+      const box = Engine.mergeBounds(members.map((record) => record.bounds)) || whole;
+      tour.landing = Engine.fitCamera({ azimuth: preset.azimuth + 0.9, elevation: 0.66, target: centre, zoom: 1, pan: [0, 0] }, box, size[0], size[1], 0.74, { right: Math.min(360, size[0] * 0.3) });
+    }
+    state.tour = tour;
+    seekTour(0);
+    playTour();
+    return true;
+  }
+
+  function playTour() {
+    const tour = state.tour;
+    if (!tour) return;
+    if (tour.t >= tour.plan.duration) tour.t = 0;
+    tour.playing = true;
+    tour.last = 0;
+    cancelAnimationFrame(tour.raf);
+    const step = (now) => {
+      if (state.tour !== tour || !tour.playing) return;
+      const dt = tour.last ? Math.min(now - tour.last, 100) : 0;
+      tour.last = now;
+      seekTour(tour.t + dt / 1000);
+      if (tour.t >= tour.plan.duration) { tour.playing = false; syncTimeline(); return; }
+      tour.raf = requestAnimationFrame(step);
+    };
+    tour.raf = requestAnimationFrame(step);
+    syncTimeline();
+  }
+
+  function pauseTour() {
+    if (!state.tour) return;
+    state.tour.playing = false;
+    cancelAnimationFrame(state.tour.raf);
+    syncTimeline();
+  }
+
+  // The tour at time t (seconds): storey filter, growth, exploded gap, selection, camera, caption.
+  function seekTour(time) {
+    const tour = state.tour;
+    if (!tour) return null;
+    tour.t = clamp(Number(time) || 0, 0, tour.plan.duration);
+    const at = Stage.tourAt(tour.plan, tour.t);
+    const k = at.k;
+    const ease = Stage.smooth(k);
+    const orbit = (azimuth, elevation) => ({ azimuth: azimuth, elevation: elevation, target: tour.centre.slice(), zoom: tour.zoom, pan: [0, 0] });
+    const blend = (from, to, share) => ({
+      azimuth: from.azimuth + (to.azimuth - from.azimuth) * share,
+      elevation: from.elevation + (to.elevation - from.elevation) * share,
+      target: from.target.map((value, axis) => value + (to.target[axis] - value) * share),
+      zoom: Math.exp(Math.log(from.zoom) + (Math.log(to.zoom) - Math.log(from.zoom)) * share),
+      pan: from.pan.map((value, axis) => value + (to.pan[axis] - value) * share)
+    });
+    const start = tour.azimuth;
+    const swing = 0.9;
+    let grow = 1; let gap = 0; let storey = ""; let fade = null; let selected = null; let camera;
+    let caption = ""; let note = "";
+    if (at.id === "grow") {
+      grow = k;
+      camera = orbit(start + swing * k, 0.5);
+      const stage = Stage.stageAt(growthSequence().stages, k);
+      caption = "施工模拟 · 按工序逐层生长";
+      note = stage ? stage.label + " · 基础 → 柱墙 → 梁 → 板" : "基础 → 柱墙 → 梁 → 板";
+    } else if (at.id === "orbit") {
+      camera = orbit(start + swing + Math.PI * 2 * ease, 0.5 - 0.14 * Math.sin(Math.PI * k));
+      const members = state.records.filter((record) => !record.context).length;
+      caption = "整栋结构模型";
+      note = `${members} 个构件 · ${railLevels().length} 层 · 由结构施工图自动建模`;
+    } else if (at.id === "explode") {
+      const open = k < 0.35 ? Stage.smooth(k / 0.35) : k > 0.7 ? Stage.smooth((1 - k) / 0.3) : 1;
+      gap = open * tour.gap;
+      camera = blend(orbit(start + swing, 0.5), tour.apart, open);
+      caption = "楼层分解";
+      note = "全景与单层自由切换 · 每层可单独查看";
+    } else if (at.id === "fly") {
+      camera = blend(orbit(start + swing, 0.5), tour.landing, ease);
+      // the other storeys fade away during the first half of the flight
+      if (tour.storey) {
+        const left = Math.max(0, 1 - k / 0.5);
+        if (left > 0) fade = { storey: tour.storey, alpha: Math.round(Stage.smooth(left) * 250) };
+        else storey = tour.storey;
+      }
+      caption = "定位审查问题";
+      note = tour.target ? pinLabel(tour.target) : "";
+    } else {
+      storey = tour.storey;
+      camera = tour.landing || orbit(start + swing, 0.5);
+      selected = tour.target ? tour.target.object.scene_object_id : null;
+      caption = tour.target ? Card.titleOf(tour.target.object) + " · 审查问题" : "演示结束";
+      note = tour.target ? "问题标注 → 信息卡 → 在图纸中查看" : "";
+    }
+    if (currentStorey() !== (storey || null) || storeyMode() === "custom") {
+      storeyBoxes().forEach((box) => { box.checked = storey ? box.dataset.storey === storey : true; });
+      syncStates();
+      syncStage();
+    }
+    state.fade = fade;
+    state.grow.active = grow < 1;
+    state.grow.t = grow;
+    state.explodeOverride = gap;
+    if ((state.selectedId || null) !== selected) selectObject(selected);
+    Object.assign(state.camera, camera);
+    tour.label = caption;
+    setCaption(caption, note);
+    syncTimeline();
+    drawFrame();
+    return { id: at.id, k: k, t: tour.t };
+  }
+
+  // Ends the tour, the growth and the presentation; what the tour left on screen stays.
+  function stopShow() {
+    const tour = state.tour;
+    if (tour) cancelAnimationFrame(tour.raf);
+    state.tour = null;
+    state.fade = null;
+    state.explodeOverride = null;
+    cancelAnimationFrame(state.grow.raf);
+    state.grow.active = false;
+    state.grow.playing = false;
+    state.grow.t = 1;
+    setCaption("");
+    syncTimeline();
+    if (dom.app.classList.contains("present") || dom.app.classList.contains("touring")) {
+      dom.app.classList.remove("touring");
+      setPresent(false);
+    }
+    if (tour && state.scene) { syncStates(); syncStage(); updateRuntime(); }
+    invalidate();
+  }
+
+  // ------------------------------------------------------------------ screenshots
+
+  // The view at `width` pixels across (the canvas keeps its shape), drawn again at that size with
+  // the overlay on top: {canvas, width, height}. The picture on screen is put back afterwards.
+  function captureCanvas(width) {
+    const size = viewSize();
+    const limit = state.gl && state.gl.gl ? Math.min(8192, state.gl.gl.getParameter(state.gl.gl.MAX_RENDERBUFFER_SIZE) || 4096) : 8192;
+    const wanted = Math.min(width > 0 ? width : 3840, limit, Math.floor(limit * size[0] / Math.max(size[0], size[1])));
+    const ratio = Math.max(1, wanted / size[0]);
+    const out = document.createElement("canvas");
+    out.width = Math.round(size[0] * ratio);
+    out.height = Math.round(size[1] * ratio);
+    const pen = out.getContext("2d");
+    if (state.mode === "webgl2") {
+      state.quality.locked = true;
+      state.quality.moving = false;
+      state.gl.resize(size[0], size[1], ratio);
+      dom.overlay.width = out.width;
+      dom.overlay.height = out.height;
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      drawWebgl();
+      pen.drawImage(dom.canvas, 0, 0, out.width, out.height);
+      pen.drawImage(dom.overlay, 0, 0, out.width, out.height);
+      state.quality.locked = false;
+      resizeCanvas();
+    } else {
+      pen.drawImage(dom.canvas, 0, 0, out.width, out.height);
+    }
+    return { canvas: out, width: out.width, height: out.height };
+  }
+
+  // The high-resolution screenshot: a download when the viewer is its own page; handed to the
+  // host ("cdm-shower3d-screenshot" with a PNG data URL) when it is embedded, where a sandboxed
+  // frame may not download.
+  function exportScreenshot(width) {
+    if (!state.scene) return null;
+    const shot = captureCanvas(width);
+    const level = levelOf(currentStorey());
+    const name = "3d_" + (level ? level.short.replace(/[^0-9.-]/g, "") : "all") + "_" + shot.width + "x" + shot.height + ".png";
+    const url = shot.canvas.toDataURL("image/png");
+    const info = { type: "cdm-shower3d-screenshot", name: name, width: shot.width, height: shot.height };
+    state.outbox.push(info);
+    state.outboxTotal += 1;
+    if (state.outbox.length > 64) state.outbox.shift();
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(Object.assign({ data_url: url }, info), "*");
+    } else {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    }
+    showToast(`已导出截图 ${shot.width}×${shot.height}`);
+    return info;
   }
 
   // ------------------------------------------------------------------ QA surface
@@ -2659,6 +3717,7 @@
     }
     if (options.ids !== undefined) state.isolateIds = options.ids ? new Set(options.ids) : null;
     syncStates();
+    syncStage();
     return state.visible.length;
   }
 
@@ -2674,7 +3733,9 @@
     dom.sectionEnable.checked = false;
     dom.sectionControls.classList.remove("enabled");
     if (dom.explodeToggle) dom.explodeToggle.checked = false;
+    if (state.tour || state.grow.active || dom.app.classList.contains("present")) stopShow();
     syncStates();
+    syncStage();
     return state.visible.length;
   }
 
@@ -2945,7 +4006,7 @@
     setFindings: (findings) => { state.hostFindings = findings || []; indexFindings(); renderFindingList(); renderSelectionCard(); render(); return state.allRecords.filter((record) => record.review.length).length; },
     pins: () => {
       for (let pass = 0; pass < 2 && state.pinsPartial; pass += 1) render();
-      return state.pins.map((pin) => ({ x: pin.x, y: pin.y, id: pin.record.object.scene_object_id }));
+      return state.pins.map((pin) => ({ x: pin.x, y: pin.y, id: pin.record.object.scene_object_id, kind: pin.kind }));
     },
     render: () => { render(); return true; },
     orbit: orbit,
@@ -2959,6 +4020,64 @@
     outbox: () => state.outbox.slice(),
     outboxTotal: () => state.outboxTotal,
     frame: (id, fill) => { const record = state.byId.get(id); if (!record || !record.bounds) return false; stopTween(); applyFitBounds(displayBounds(record), fill || 0.4, false); render(); return true; },
+    // ---- 2.2: storeys, look, growth, tour, screenshots
+    // The switcher: its storeys lowest first, which one shows alone ("" for the whole building).
+    storeys: () => ({
+      mode: storeyMode(),
+      current: currentStorey() || "",
+      banner: dom.stageBanner && !dom.stageBanner.hidden ? dom.stageBanner.textContent.replace(/\s+/g, " ").trim() : "",
+      rail: dom.storeyRail && !dom.storeyRail.hidden ? [...dom.storeyRail.querySelectorAll("button[data-storey]")].map((button) => ({ storey: button.dataset.storey, text: button.textContent.trim(), pressed: button.getAttribute("aria-pressed") === "true" })) : [],
+      levels: railLevels().map((level) => ({ id: level.id, name: level.name, short: level.short, low_m: level.low_m, high_m: level.high_m, foundation: level.foundation })),
+      ghost: state.ghost,
+      ghosts: state.ghosts.length
+    }),
+    goStorey: (id, options) => { const done = goStorey(id, Object.assign({ animate: false }, options || {})); render(); return done; },
+    stepStorey: (delta) => { stopTween(); const done = stepStorey(delta); return done ? currentStorey() || "" : null; },
+    setGhost: (on) => { state.ghost = Boolean(on); const box = document.getElementById("storey-ghost"); if (box) box.checked = state.ghost; render(); return state.ghosts.length; },
+    storeyOfDrawing: (drawingId) => storeyForDrawing(drawingId),
+    resolveStorey: (token) => resolveStorey(token),
+    look: () => ({ palette: state.palette, sky: skyLook(), effects: effectsOn(), gpu_effects: Boolean(state.gl && state.gl.info.effects), qa_mode: qaMode(), fx: state.gl && state.gl.stats.fx ? Object.assign({}, state.gl.stats.fx) : null, shadow_passes: state.gl ? state.gl.stats.shadow_passes || 0 : 0 }),
+    setLook: (options) => {
+      const wanted = options || {};
+      if (wanted.palette) state.palette = wanted.palette === "category" ? "category" : "structural";
+      if (wanted.effects !== undefined && dom.fxToggle) dom.fxToggle.checked = Boolean(wanted.effects);
+      if (wanted.qa !== undefined && dom.qaToggle) dom.qaToggle.checked = Boolean(wanted.qa);
+      if (wanted.grid !== undefined && dom.gridToggle) dom.gridToggle.checked = Boolean(wanted.grid);
+      if (wanted.findings !== undefined) dom.findingToggle.checked = Boolean(wanted.findings);
+      if (wanted.edges !== undefined) dom.edgeToggle.checked = Boolean(wanted.edges);
+      applyLook();
+      render();
+      return { palette: state.palette, sky: skyLook(), effects: effectsOn(), qa_mode: qaMode() };
+    },
+    // The axis grid as derived from the members, or null when they name no axes.
+    grid: () => { const grid = sceneGrid(); return grid ? { x: grid.x, y: grid.y, span: grid.span, basis: grid.basis } : null; },
+    setExplode: (gap) => {
+      const value = Math.max(0, Number(gap) || 0);
+      if (dom.explodeRange && value > 0) dom.explodeRange.value = String(value);
+      if (dom.explodeToggle) dom.explodeToggle.checked = value > 0;
+      syncStates();
+      applyFitBounds(visibleBounds());
+      updateRuntime();
+      return explodeGap();
+    },
+    growth: {
+      stages: () => growthSequence().stages.map((stage) => Object.assign({}, stage)),
+      start: () => startGrowth(),
+      seek: (k) => { state.grow.playing = false; return seekGrowth(k); },
+      stop: () => { stopGrowth(); render(); return true; },
+      state: () => ({ active: state.grow.active, t: state.grow.t, playing: state.grow.playing, placed: state.visible.filter((record) => record.drawable && placed(record)).length, visible: state.visible.length })
+    },
+    tour: {
+      start: (options) => { const done = startTour(options); if (done && options && options.paused) pauseTour(); return done ? { duration: state.tour.plan.duration, segments: state.tour.plan.segments, target: state.tour.target ? state.tour.target.object.scene_object_id : null, storey: state.tour.storey } : null; },
+      seek: (time) => { pauseTour(); const at = seekTour(time); updateRuntime(); return at; },
+      play: () => { playTour(); return Boolean(state.tour); },
+      stop: () => { stopShow(); render(); return true; },
+      state: () => (state.tour ? { t: state.tour.t, playing: state.tour.playing, duration: state.tour.plan.duration, caption: dom.tourCaption && !dom.tourCaption.hidden ? dom.tourCaption.textContent : "" } : null)
+    },
+    present: (on) => { const now = setPresent(on); dom.app.classList.toggle("clean", on === "clean"); return now; },
+    // A picture of the view at `width` pixels across: its size, and the PNG when asked for.
+    capture: (width, withData) => { const shot = captureCanvas(width); const url = shot.canvas.toDataURL("image/png"); return { width: shot.width, height: shot.height, bytes: Math.round(url.length * 0.75), data_url: withData ? url : undefined }; },
+    hostMessage: (data) => { onHostCamera({ source: window.parent, data: data }); return state.outbox.slice(-1)[0] || null; },
     // The handful of internals older QA scripts drove through a patched copy of this file.
     legacy: {
       state: state,
