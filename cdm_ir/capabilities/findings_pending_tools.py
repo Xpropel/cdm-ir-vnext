@@ -279,7 +279,7 @@ PENDING_INPUT: dict[str, Any] = {
             "uniqueItems": True,
             "description": (
                 "只看这些来源（默认全部）：" + "；".join(f"{key} {label}" for key, label in GROUPS.items())
-                + "；只审某个主题时传本主题相关的几项；不含 plan_internal 时仍列与所列主题相关的方案内部候选"
+                + "；只审某个主题时传本主题相关的几项，不传 plan_internal（仍列与所列主题相关的方案内部候选）"
             ),
         },
         "sections": {
