@@ -6,7 +6,8 @@ reads them from the project's wall sheets, picked by the wall task's own sheet r
 (``assist_tasks.shear_wall_sheet``): sheets with a plan or table titled as walls (marks,
 thicknesses, the wall table) first, then plans drawing the same walls. Once the wall tool's
 model reading is stored, a review gets the verified walls themselves (``wall_evidence``) and
-is pointed only at the wall sheets the reading leaves out.
+is pointed only at the wall sheets the reading leaves out; a plan practice sized by 墙厚 in a
+plan naming none of them is bound to no wall (``unbound_sizes``).
 """
 
 from __future__ import annotations
@@ -28,6 +29,12 @@ WALL_FACTS_MAX = 8  # walls listed with a plan check, one per drawing and mark
 HANDLES_LISTED = 3
 _LEVEL = re.compile(r"^(.*?\d\s*m)(?![a-zA-Z])")  # 基础顶面至标高-0.050m处… → 基础顶面至标高-0.050m
 _THICKNESS_KEY = re.compile(r"厚")
+# A practice sized by the wall it is used on (长度等于墙厚减2mm, 墙厚+50); not a member sized 墙厚×200 or 3/4墙厚.
+_SIZED_BY_WALL = re.compile(r"(?:等于|同)\s*墙体?厚度?|墙体?厚度?\s*(?:减|加|[-−－+＋]\s*\d)")
+_UNREAD_WALLS = re.compile(r"砌体|砌块|填充墙|砖")  # walls the wall tool does not read
+_WALL_WORD = re.compile(r"墙|壁")
+_SENTENCE = re.compile(r"[^。；;！!？?\n]+")
+_COMMA = re.compile(r"[，,]")
 
 _PORTS: dict[str, Any] = {}
 _LOCK = threading.Lock()
@@ -164,6 +171,49 @@ def wall_evidence(
     return facts, note, hints
 
 
+def unbound_sizes(paragraphs: Iterable[tuple[str, str]], walls: Iterable[Mapping[str, Any]]) -> list[tuple[str, str, str]]:
+    """(paragraph id, sentence, clause) of the plan paragraphs (id, text) sizing a practice by the thickness of
+    the wall it is used on, the clause with the one before it (what is sized), when the plan names none of the
+    verified ``walls`` (``wall_facts``) by mark or thickness: the practice holds for no wall the drawings mark."""
+
+    walls = [wall for wall in walls if wall.get("mark")]
+    paragraphs = [(str(paragraph), str(text or "")) for paragraph, text in paragraphs]
+    if not walls or any(_names_wall(text, walls) for _paragraph, text in paragraphs):
+        return []
+    found: list[tuple[str, str, str]] = []
+    for paragraph, text in paragraphs:
+        for sentence in _SENTENCE.findall(text):
+            match = _SIZED_BY_WALL.search(sentence)
+            if match is None or _UNREAD_WALLS.search(sentence):
+                continue
+            commas = [comma.end() for comma in _COMMA.finditer(sentence, 0, match.start())]
+            after = _COMMA.search(sentence, match.end())
+            clause = sentence[commas[-2] if len(commas) > 1 else 0:after.start() if after else len(sentence)]
+            found.append((paragraph, sentence.strip(), clause.strip()))
+            break
+    return found
+
+
+def _names_wall(text: str, walls: Iterable[Mapping[str, Any]]) -> bool:
+    """The text names one of ``walls``: its mark (Q-1 as Q1), or its thickness by 厚 in a sentence on walls (墙, 池壁)."""
+
+    folded = re.sub(r"(?<=[A-Za-z])[\s\-－—–_]+(?=\d)", "", text).upper()
+    for wall in walls:
+        mark = re.sub(r"[\s\-－—–_]|[（(].*", "", str(wall["mark"])).upper()
+        if mark and re.search(rf"(?<![A-Z\d]){re.escape(mark)}(?!\d)", folded):
+            return True
+        try:
+            thickness = float(wall.get("thickness_mm") or 0)
+        except (TypeError, ValueError):
+            continue
+        if thickness and thickness.is_integer():
+            size = int(thickness)
+            said = re.compile(rf"(?<!\d){size}\s*(?:mm|毫米)?\s*厚|厚度?\s*(?:为|是|[:：=])?\s*{size}(?![\d.])")
+            if any(_WALL_WORD.search(sentence) and said.search(sentence) for sentence in _SENTENCE.findall(text)):
+                return True
+    return False
+
+
 def project_ref_of(scope: Any) -> str:
     value = scope.get("project_ref") if isinstance(scope, Mapping) else getattr(scope, "project_ref", None)
     return str(value or "").strip()
@@ -199,6 +249,7 @@ __all__ = [
     "WALL_KINDS",
     "WALL_TOOL",
     "project_ref_of",
+    "unbound_sizes",
     "wall_class",
     "wall_evidence",
     "wall_facts",

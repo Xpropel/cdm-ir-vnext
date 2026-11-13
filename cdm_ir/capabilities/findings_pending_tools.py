@@ -152,6 +152,7 @@ from cdm_ir.capabilities.requirement_plan_tools import (
     topic_items,
 )
 from cdm_ir.capabilities.review_findings_tools import compact_text, find_quote, plan_text_rows, schema_error
+from cdm_ir.capabilities.wall_hints import WALL_TOOL, project_ref_of, unbound_sizes, wall_facts
 from cdm_ir.plan.consistency import KIND_MATERIAL, KIND_OVERVIEW, KIND_PLACEHOLDER, KIND_VALUES, scan_plan_consistency
 from cdm_ir.plan.inbox import parse_inbox_document_cached
 from cdm_ir.plan.normalize import normalize_plan_text
@@ -1151,6 +1152,72 @@ def _member_items(cards: Sequence[Mapping[str, Any]], rows: Sequence[Any], catal
     return items
 
 
+def _practice_topic(*texts: str) -> tuple[str, tuple[str, ...]]:
+    """The requirement topic the first of ``texts`` naming one names most, with its words; a word of two
+    characters or more (焊 or 孔 alone names no practice). ("", ()) for none."""
+
+    for text in texts:
+        count, _first, topic, words = max(
+            (len(words), -position, key, words) for position, (key, reader) in enumerate(_TOPICS.items())
+            for words in [[match.group(0) for match in reader.quick.finditer(text) if len(match.group(0)) >= 2]]
+        )
+        if count:
+            return topic, tuple(dict.fromkeys(words))
+    return "", ()
+
+
+def _wall_items(rows: Sequence[Any], walls: Sequence[Mapping[str, Any]], topics: Sequence[str],
+                catalog: Mapping[str, Any]) -> list[_Item]:
+    """A practice the plan sizes by 墙厚, bound to none of the walls the wall tool verified
+    (``wall_hints.unbound_sizes``): one item each, citing those walls, under the topic its clause names most
+    (else its sentence, else its paragraph) when that topic is one of ``topics``."""
+
+    found = unbound_sizes([(row[0].paragraph_id, str(row[1])) for row in rows], walls)
+    if not found:
+        return []
+    by_drawing: dict[str, list[Mapping[str, Any]]] = {}
+    for wall in walls:
+        if wall.get("mark"):
+            by_drawing.setdefault(str(wall["drawing_id"]), []).append(wall)
+
+    def sized(wall: Mapping[str, Any]) -> str:
+        return f"{wall['mark']}厚{wall['thickness_mm']}mm" if wall.get("thickness_mm") else str(wall["mark"])
+
+    named = "；".join(
+        f"{group[0].get('drawing') or drawing} {'、'.join(map(sized, group))}"
+        + (f"（{group[0]['level']}）" if group[0].get("level") else "")
+        for drawing, group in by_drawing.items()
+    )
+    evidence = [{"drawing_id": drawing, "handles": [handle for wall in group for handle in (wall.get("handles") or ())[:2]][:6],
+                 "note": _clip(f"墙工具已核对：{named}", 120)} for drawing, group in by_drawing.items()][:EVIDENCE_MAX]
+    marks = tuple(dict.fromkeys(_mark_key(re.sub(r"[（(].*", "", str(wall["mark"]))) for group in by_drawing.values() for wall in group))
+    texts = {row[0].paragraph_id: row for row in rows}
+    items: list[_Item] = []
+    for number, (paragraph, sentence, clause) in enumerate(found, 1):
+        row = texts[paragraph]
+        topic, words = _practice_topic(clause, sentence, str(row[1]))
+        if topic not in topics:
+            continue
+        device = "、".join(words)
+        title = _fits(f"{device}按墙厚的做法未落到图纸的墙（{'、'.join(str(wall['mark']) for group in by_drawing.values() for wall in group)}）",
+                      _TITLE_MAX, f"{device}按墙厚的做法未落到图纸的墙")
+        wording = {
+            "title": title, "label": _clip(f"{device}未落到墙", _LABEL_MAX),
+            "reason": f"方案写“{clause}”，按墙厚定尺寸，却没写用于哪些墙（墙号、墙厚、标高段）；墙工具已核对图纸的墙：{named}。",
+            "suggestion": f"写明{device}做法用于哪些墙，按图纸的墙（{named}）分别给出尺寸。",
+        }
+        items.append(_Item(
+            group=topic, source=WALL_TOOL, ref=f"墙 {number}", verdict=PLAN_SCOPE_UNBOUND,
+            what=_clip(f"方案按墙厚写{device}做法（{clause}），没写用于哪些墙；墙工具已核对的图纸墙：{named}", TEXT_MAX),
+            urged=True, category=_MEMBER_RECORD_AS[PLAN_SCOPE_UNBOUND], severity="medium",
+            anchor=_anchor(rows, clause, paragraph, row[2]), anchor_note="", evidence=evidence,
+            own=frozenset({paragraph}), cites=_cites(evidence, catalog), terms=_Terms(),
+            attribute=_terms(device, loose=True), titled=_Terms(words=("墙厚",)), marks=marks,
+            order=(1, len(TOPICS), number), wording=wording, identity=f"walls|{paragraph}|{clause}|{'、'.join(marks)}",
+        ))
+    return items
+
+
 def _overview_items(data: Mapping[str, Any], rows: Sequence[Any], catalog: Mapping[str, Any]) -> list[_Item]:
     claims = {item.get("id"): item for item in data.get("items") or () if isinstance(item, Mapping)}
     items: list[_Item] = []
@@ -1422,7 +1489,7 @@ def accepted(
         wording = {"title": f"方案“{claim}”需对照图纸核对", "label": _clip(claim, _LABEL_MAX),
                    "reason": "；".join(str(item.wording.get(key) or "") for key in ("verdict_text", "reason") if item.wording.get(key)),
                    "suggestion": "按图纸核对后写明取值与依据"}
-    elif item.source == OVERVIEW_ID:
+    elif item.source in (OVERVIEW_ID, WALL_TOOL):
         wording = {key: str(item.wording.get(key) or "") for key in ("title", "label", "reason", "suggestion")}
     else:
         wording = _scan_wording(item)
@@ -1638,7 +1705,10 @@ def make_findings_pending_executor(
     compiler_outputs_dir: Any | None = None,
     bound_index: Any | None = None,
     image_reads: Any | None = None,
+    assist_overlay: Any | None = None,
 ) -> Callable[[Mapping[str, Any], Any], dict[str, Any]]:
+    """``assist_overlay`` gives the walls the wall tool verified, for the practices bound to none (_wall_items)."""
+
     overview = overview_executors(
         plan_inbox=plan_inbox, compiler_outputs_dir=compiler_outputs_dir, image_reads=image_reads,
     )[OVERVIEW_ID]
@@ -1745,6 +1815,15 @@ def make_findings_pending_executor(
                             f"方案有 {unchecked} 张图片{reason}：not_mentioned 只说明正文和已转写的图片里没写，"
                             "相关章节有这些图片的照 review.findings.record 的图片规则记 needs_confirmation。"
                         )
+            if topics and assist_overlay is not None:
+                walls = wall_facts(assist_overlay, project_ref_of(_context_scope(context)), compiler_outputs_dir)
+                if drawings is not None:
+                    asked = {str(drawing).upper() for drawing in drawings.ids}
+                    walls = [wall for wall in walls if str(wall["drawing_id"]).upper() in asked]
+                found = _wall_items(rows, walls, topics, catalog)
+                items.extend(found)
+                if walls:
+                    checked.append({"tool": WALL_TOOL, "status": "ok", "walls": len(walls), "items": len(found)})
             if MEMBERS in groups:
                 refs = _member_refs(records, index)
                 cards: list[Mapping[str, Any]] = []
@@ -1820,10 +1899,11 @@ def executors(
     compiler_outputs_dir: Any | None = None,
     index: Any | None = None,
     image_reads: Any | None = None,
+    assist_overlay: Any | None = None,
 ) -> dict[str, Callable[..., dict[str, Any]]]:
     return {PENDING_ID: make_findings_pending_executor(
         findings_store=findings_store, plan_inbox=plan_inbox, compiler_outputs_dir=compiler_outputs_dir,
-        bound_index=index, image_reads=image_reads,
+        bound_index=index, image_reads=image_reads, assist_overlay=assist_overlay,
     )}
 
 

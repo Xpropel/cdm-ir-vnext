@@ -28,7 +28,7 @@ from unittest import mock
 
 from docx import Document
 
-from cdm_ir.capabilities import findings_pending_tools
+from cdm_ir.capabilities import findings_pending_tools, wall_hints
 from cdm_ir.capabilities.catalog import CONSTITUTION_CAPABILITY_IDS, _catalog_specs
 from cdm_ir.capabilities.column_slab_tools import SLAB_INSTANCE_KIND
 from cdm_ir.capabilities.envelope import host_rendered_bytes
@@ -56,6 +56,7 @@ from cdm_ir.kernel import RecordScope
 from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox, parse_inbox_document_cached
 from cdm_ir.review.findings_store import ReviewFindingsStore
 from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
+from tests.test_review_flow_hints import WALL_ROWS, Overlay, info
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_REF = "project:findings-pending"
@@ -69,6 +70,9 @@ COVER = "梁、柱的钢筋保护层厚度按20mm控制。"
 LONGER = "受压钢筋搭接长度不应小于300mm。"
 SHORTER = "受压钢筋搭接长度不应小于200mm。"
 PLAN = (COVER, LONGER, "框架梁纵向钢筋采用绑扎搭接。", "钢筋进场应附出厂合格证。", SHORTER)
+LADDER = ("竖向梯子筋采用φ12钢筋焊接而成。沿墙高在梯子筋上设三道顶模棍，长度等于墙厚减2mm，"
+          "顶模棍端头刷防锈漆（长度为保护层厚度），梯子筋按2m间距放置。")
+WALL_CATALOG = {"W2": info("W2", "07/12")}
 
 
 def plan_docx(*paragraphs: str) -> bytes:
@@ -213,11 +217,11 @@ class FindingsPendingTests(unittest.TestCase):
         self.store.append(prepared)
 
     def run_tool(self, parameters: dict | None = None, *, store=None, records=None, data: bytes | None = None,
-                 session: str = "s") -> dict:
+                 session: str = "s", overlay=None) -> dict:
         execute = make_findings_pending_executor(
             findings_store=self.store if store is None else store,
             plan_inbox=MemoryPlanInbox([inbox_document(data or plan_docx(*PLAN))]),
-            bound_index=GroundRows(GROUND if records is None else records), image_reads=Reads(),
+            bound_index=GroundRows(GROUND if records is None else records), image_reads=Reads(), assist_overlay=overlay,
         )
         context = SimpleNamespace(scope=SCOPE, index=None, session_ref=session, action=None)
         arguments = {"inbox_entry_id": ENTRY_ID, **NAMED, **(parameters or {})}
@@ -403,6 +407,50 @@ class FindingsPendingTests(unittest.TestCase):
         self.assertTrue(call()["data"].get("unchanged"))
         anonymous = SimpleNamespace(scope=SCOPE, index=None, session_ref=None, action=None)
         self.assertNotIn("unchanged", execute({"inbox_entry_id": ENTRY_ID, **NAMED}, anonymous)["data"])
+
+    def walled(self, *paragraphs: str, topics=("bar_supports",), rows=WALL_ROWS, overlay: bool = True) -> list[dict]:
+        """The wall items listed for the plan with ``paragraphs`` added, the wall tool's reading ``rows`` stored."""
+
+        data = plan_docx(*PLAN, *paragraphs)
+        self.parsed = parse_inbox_document_cached(inbox_document(data))
+        with mock.patch.object(wall_hints, "drawing_catalog", return_value=WALL_CATALOG):
+            result = self.run_tool({"topics": list(topics), "drawing_ids": None}, data=data,
+                                   overlay=Overlay(rows) if overlay else None)
+        self.assertEqual(result["status"], "ok", result)
+        return [item for item in result["data"]["pending"] + result["data"]["review"] if item["source"] == wall_hints.WALL_TOOL]
+
+    def test_a_practice_sized_by_the_wall_is_listed_with_the_verified_walls(self) -> None:
+        (wall,) = self.walled(LADDER)
+        self.assertEqual((wall["topic"], wall["verdict"], wall["category"], wall["severity"]),
+                         ("bar_supports", "plan_scope_unbound", "scope_mismatch", "medium"))
+        self.assertIn("长度等于墙厚减2mm", wall["plan_anchor"]["quote"])
+        self.assertIn("07/12 Q-1厚300mm、Q-2厚250mm（基础顶面至标高-0.050m）", wall["what"])
+        self.assertEqual([(entry["drawing_id"], entry["handles"]) for entry in wall["evidence"]], [("W2", ["A1", "A2", "B1"])])
+        made = findings_pending_tools.accepted(findings_pending_tools.pending_item(PROJECT_REF, "s", ENTRY_ID, wall["key"]))
+        self.assertEqual((made["title"], made["category"]), ("梯子筋按墙厚的做法未落到图纸的墙（Q-1、Q-2）", "scope_mismatch"))
+        self.assertTrue("长度等于墙厚减2mm" in made["reason"] and "Q-2厚250mm" in made["reason"], made["reason"])
+        self.assertEqual(made["plan_anchor"], wall["plan_anchor"])
+        self.assertEqual(made["evidence"], wall["evidence"])
+
+    def test_no_wall_item_where_the_plan_names_its_walls_or_none_is_verified(self) -> None:
+        self.assertEqual(self.walled(LADDER, "地下室剪力墙Q1竖向分布筋C12@150。"), [])  # a mark
+        self.assertEqual(self.walled(LADDER, "水池壁300厚，抗渗等级P6。"), [])  # a thickness
+        self.assertEqual(self.walled(LADDER, overlay=False), [])
+        self.assertEqual(self.walled(LADDER, rows=[]), [])
+        self.assertEqual(self.walled(LADDER, topics=("concrete_cover", "rebar_connection")), [])  # its clause names 梯子筋
+        self.assertEqual(self.walled("砌体填充墙拉结筋长度等于墙厚减60mm，梯子筋按2m间距放置。"), [])  # walls the tool does not read
+        self.assertEqual(self.walled("构造柱尺寸为墙厚x200，梯子筋按2m间距放置。"), [])  # a member sized by the wall
+        self.assertEqual(self.walled("止水螺杆长度为墙厚+200mm，两端加焊止水片。", topics=("rebar_connection",)), [])  # 焊 alone
+
+    def test_a_finding_on_the_practice_at_those_walls_records_it(self) -> None:
+        self.walled(LADDER)
+        self.record(finding(1, "钢筋网片未写", "图纸要求附加钢筋网片，方案未写。", quote="长度等于墙厚减2mm",
+                            category="missing_in_plan"))
+        (wall,) = self.walled(LADDER)
+        self.assertEqual(wall["same_place"], ["钢筋网片未写"])  # the same paragraph, another matter
+        self.record(finding(2, "梯子筋未落到墙Q-1、Q-2", "顶模棍长度按墙厚减2mm，没写用于哪些墙。", quote="长度等于墙厚减2mm",
+                            category="scope_mismatch"))
+        self.assertEqual(self.walled(LADDER), [])
 
     def test_anchors_pass_the_record_tools_quote_check(self) -> None:
         found = self.listed(self.run_tool())

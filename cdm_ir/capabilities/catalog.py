@@ -652,6 +652,7 @@ def build_full_catalog(
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
             image_reads=plan_image_reads(assist),
+            assist_overlay=overlay,
         ),
         **assist_executors(assist),
         **plan_image_executors(assist, plan_inbox=plan_inbox),

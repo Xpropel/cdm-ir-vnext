@@ -212,6 +212,26 @@ class WallFactTests(unittest.TestCase):
         self.assertIn("其余画墙的图 05/12", hint["why"])
 
 
+class UnboundSizeTests(unittest.TestCase):
+    WALLS = [{"mark": "Q-1", "thickness_mm": 300}, {"mark": "Q-2(2排)", "thickness_mm": 250.0}]
+    PLAN = [("p1", "竖向梯子筋采用φ12钢筋焊接而成。沿墙高设三道顶模棍，长度等于墙厚减2mm，两端刷漆。"),
+            ("p2", "止水螺杆长度为墙厚+200mm，两端加焊止水片。"), ("p3", "钢材采用Q235B，对拉螺栓间距300mm。")]
+
+    def test_a_practice_sized_by_the_wall_with_what_it_sizes(self) -> None:
+        self.assertEqual(wall_hints.unbound_sizes(self.PLAN, self.WALLS), [
+            ("p1", "沿墙高设三道顶模棍，长度等于墙厚减2mm，两端刷漆", "沿墙高设三道顶模棍，长度等于墙厚减2mm"),
+            ("p2", "止水螺杆长度为墙厚+200mm，两端加焊止水片", "止水螺杆长度为墙厚+200mm"),
+        ])
+        for other in ("构造柱尺寸为墙厚x200。", "砌体填充墙拉结筋长度等于墙厚减60mm。", "梁豁深度为3/4墙厚。"):
+            self.assertEqual(wall_hints.unbound_sizes([("p", other)], self.WALLS), [], other)
+
+    def test_none_once_the_plan_names_a_verified_wall_or_without_them(self) -> None:
+        for named in ("剪力墙Q2竖向分布筋C12@150。", "Q－1墙竖向筋。", "水池壁250厚。", "外墙厚度为300mm。"):
+            self.assertEqual(wall_hints.unbound_sizes([*self.PLAN, ("p4", named)], self.WALLS), [], named)
+        self.assertEqual(wall_hints.unbound_sizes(self.PLAN, []), [])
+        self.assertEqual(wall_hints.unbound_sizes(self.PLAN, [{"mark": "", "thickness_mm": 300}]), [])
+
+
 class WallHintTests(unittest.TestCase):
     CATALOG = {"W1": info("W1", "05/12"), "W2": info("W2", "07/12"), "W3": info("W3", "08/12")}
 
