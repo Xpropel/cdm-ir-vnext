@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
+from cdm_ir.llm.settings import resolve_http_transport
 from cdm_ir.vnext.credentials import (
     DASHSCOPE_ENV,
     DASHSCOPE_SLOT,
@@ -339,9 +340,11 @@ def probe_target(
             "reason": "missing_endpoint",
             "checked_at": checked_at,
         }
+    # Probe where the sessions actually go: a configured DeepSeek gateway takes the official URL.
+    endpoint, wire_model = resolve_http_transport(base_url, str(target.get("model") or ""))
     started = time.monotonic()
     probe = http_probe or probe_http
-    ok, reason = probe(base_url, secret, str(target.get("model") or ""), timeout=timeout)
+    ok, reason = probe(endpoint, secret, wire_model, timeout=timeout)
     return {
         "id": provider_id,
         "available": ok,

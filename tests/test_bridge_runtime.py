@@ -291,6 +291,29 @@ class DeepSeekFlashCatalogTests(unittest.TestCase):
             self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-official", "gateway-flash-1017"))
             self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-official", "deepseek-v4-pro"))
 
+    def test_a_gateway_is_probed_where_sessions_go(self) -> None:
+        from cdm_ir.vnext import provider_health
+
+        seen = []
+
+        def probe(base_url, secret, model, *, timeout):
+            seen.append((base_url, model))
+            return True, "ok"
+
+        target = {"id": "deepseek-v4-flash", "kind": "deepseek", "base_url": "https://api.deepseek.com",
+                  "model": "deepseek-flash", "api_key_ref": "env:DEEPSEEK_API_KEY"}
+        gateway = {"DEEPSEEK_BASE_URL": "https://gateway.example/v1",
+                   "DEEPSEEK_MODEL_MAP": "deepseek-flash=gateway-flash-1017"}
+        with mock.patch.object(provider_health, "resolve_probe_secret", return_value="sk-test"):
+            with mock.patch.dict(os.environ, gateway):
+                self.assertTrue(provider_health.probe_target(target, http_probe=probe)["available"])
+            with mock.patch.dict(os.environ):
+                for name in gateway:
+                    os.environ.pop(name, None)
+                provider_health.probe_target(target, http_probe=probe)
+        self.assertEqual(seen, [("https://gateway.example/v1", "gateway-flash-1017"),
+                                ("https://api.deepseek.com", "deepseek-flash")])
+
     def test_registry_row_names_the_wire_model(self) -> None:
         from cdm_ir.vnext.provider_registry import catalog_providers
 
