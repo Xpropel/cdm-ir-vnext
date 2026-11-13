@@ -50,11 +50,12 @@ from cdm_ir.capabilities.requirement_plan_tools import (
     STATED_SAME,
     TOPICS,
     make_requirements_against_plan_executor,
+    topic_items,
 )
 from cdm_ir.disciplines.structure.extractors.contracts import make_candidate, make_source, make_subject
 from cdm_ir.kernel import RecordScope
 from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL, StoredTranscript
-from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox
+from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox, parse_inbox_document_cached
 from cdm_ir.vnext.desktop_bridge.sessions import load_l2_hint
 from cdm_ir.vnext.ports import build_capability_registry
 
@@ -476,7 +477,7 @@ def note_drawings(records: list[dict]) -> list[str]:
     return found or ["D1"]
 
 
-def run_tool(parameters: dict, *, drawing=(), plan: bytes | None = None, reads=None, records=None) -> dict:
+def run_tool(parameters: dict, *, drawing=(), plan: bytes | None = None, reads=None, records=None, overlay=None) -> dict:
     """The tool on ``parameters``; a call naming no drawings names every drawing the notes are on."""
 
     rows = records if records is not None else notes(*drawing)
@@ -484,6 +485,7 @@ def run_tool(parameters: dict, *, drawing=(), plan: bytes | None = None, reads=N
         plan_inbox=MemoryPlanInbox([inbox_document(plan if plan is not None else plan_docx())]),
         bound_index=GroundRows(rows),
         image_reads=reads if reads is not None else Reads(),
+        assist_overlay=overlay,
     )
     context = SimpleNamespace(scope=SCOPE, index=None, session_ref="s", action=None)
     return execute({"inbox_entry_id": ENTRY_ID, "drawing_ids": note_drawings(rows), **parameters}, context)
@@ -554,6 +556,11 @@ class RequirementsAgainstPlanTests(unittest.TestCase):
         cover = found(run_tool({"topic": "concrete_cover"}, drawing=COVER_BY_ENV, plan=plan_docx("楼梯板的保护层厚度为20mm。")),
                       "保护层厚度")
         self.assertIn("只对应图纸环境类别 IIa 的取值", cover["note"])
+        self.assertNotIn("only", cover)  # the classes go to review.findings.pending, not into this tool's reply
+        stair = parse_inbox_document_cached(inbox_document(plan_docx("楼梯板的保护层厚度为20mm。")))
+        listed_items = topic_items(stair, GroundRows(notes(*COVER_BY_ENV)), SCOPE, topics=["concrete_cover"],
+                                   image_reads=Reads())["concrete_cover"]["items"]
+        self.assertEqual([item.get("only") for item in listed_items if item["facet"] == "保护层厚度"], [["IIa"]])
         face = found(run_tool({"topic": "concrete_cover"}, drawing=(WET_FACE,), plan=plan_docx("地下室外墙钢筋保护层厚度为25mm。")),
                      "保护层厚度")
         self.assertIn("没区分图纸迎水（土）面", face["note"])

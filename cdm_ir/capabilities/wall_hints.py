@@ -4,12 +4,17 @@ A plan sentence on walls (wall bars, wall columns, ladder bars, a wall's cover) 
 the drawings mark, so a review checks it against them: ``extract.structure_wall_band_extractor``
 reads them from the project's wall sheets, picked by the wall task's own sheet rule
 (``assist_tasks.shear_wall_sheet``): sheets with a plan or table titled as walls (marks,
-thicknesses, the wall table) first, then plans drawing the same walls.
+thicknesses, the wall table) first, then plans drawing the same walls. Once the wall tool's
+model reading is stored, a review gets the verified walls themselves (``wall_evidence``) and
+is pointed only at the wall sheets the reading leaves out.
 """
 
 from __future__ import annotations
 
+import re
 import threading
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +24,10 @@ from cdm_ir.review.evidence_boxes import drawing_catalog
 WALL_TOOL = "extract.structure_wall_band_extractor"
 # The requirement reader's members that are walls or parts of one.
 WALL_KINDS = frozenset({"wall", "outer_wall", "basement_wall", "pool_wall", "hidden_column", "hidden_beam", "coupling_beam"})
+WALL_FACTS_MAX = 8  # walls listed with a plan check, one per drawing and mark
+HANDLES_LISTED = 3
+_LEVEL = re.compile(r"^(.*?\d\s*m)(?![a-zA-Z])")  # 基础顶面至标高-0.050m处… → 基础顶面至标高-0.050m
+_THICKNESS_KEY = re.compile(r"厚")
 
 _PORTS: dict[str, Any] = {}
 _LOCK = threading.Lock()
@@ -47,12 +56,16 @@ def wall_sheets(compiler_outputs_dir: Any) -> tuple[tuple[str, ...], tuple[str, 
     return titled, drawn
 
 
-def wall_hints(compiler_outputs_dir: Any, *, said: str) -> list[dict[str, Any]]:
+def wall_hints(compiler_outputs_dir: Any, *, said: str, besides: Iterable[str] = ()) -> list[dict[str, Any]]:
     """A next hint calling the wall tool on the project's wall sheets (the titled ones, else the
     others; DRAWING_IDS_MAX at most) for a plan that ``said`` something of walls, naming the other
-    wall sheets; [] without wall sheets."""
+    wall sheets; [] without wall sheets. With ``besides`` (the drawings whose verified walls the
+    caller already gives) only the titled sheets left out, [] when none is."""
 
     titled, drawn = wall_sheets(compiler_outputs_dir)
+    covered = {str(drawing).upper() for drawing in besides}
+    if covered:
+        titled, drawn = tuple(drawing for drawing in titled if drawing.upper() not in covered), ()
     sheets = (*titled, *drawn)
     if not sheets:
         return []
@@ -73,6 +86,101 @@ def wall_hints(compiler_outputs_dir: Any, *, said: str) -> list[dict[str, Any]]:
     return [{"tool": WALL_TOOL, "why": why, "args": {DRAWING_IDS_FIELD: first}}]
 
 
+def wall_facts(overlay: Any, project_ref: str, compiler_outputs_dir: Any) -> list[dict[str, Any]]:
+    """The walls the wall tool's stored model reading verified (never asks for a reading), one per
+    drawing and mark, WALL_FACTS_MAX at most: thickness, the level band of the view or table
+    giving it, the wall table's other columns (the bars) and a few CAD handles; [] when none."""
+
+    from cdm_ir.capabilities.member_recognition import handles_of, mark_of, task_rows
+    from cdm_ir.disciplines.structure.extractors.readers.sheet_members import SHEAR_WALL_TASK_ID
+
+    rows = [row for row in task_rows(overlay, SHEAR_WALL_TASK_ID, project_ref) if row.get("drawing_id")]
+    walls: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    tables: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    views: dict[str, list[str]] = {}
+    for row in rows:
+        drawing, mark = str(row["drawing_id"]).upper(), mark_of(row)
+        if row.get("view"):
+            views.setdefault(drawing, []).append(str(row["view"]))
+        if not mark:
+            continue
+        if row.get("category") == "wall":
+            walls.setdefault((drawing, mark), []).append(row)
+        elif row.get("category") == "table_row" and isinstance(row.get("values"), Mapping):
+            tables.setdefault((drawing, mark), []).append(row)
+    tables = {
+        key: found for key, found in tables.items()
+        if key in walls or any(_THICKNESS_KEY.search(str(name)) for row in found for name in row["values"])
+    }
+    if not walls and not tables:
+        return []
+    catalog = drawing_catalog(compiler_outputs_dir)
+
+    def number(drawing: str) -> str:
+        info = catalog.get(drawing)
+        return info.number if info is not None and info.number else ""
+
+    facts: list[dict[str, Any]] = []
+    for drawing, mark in sorted({*walls, *tables}, key=lambda key: (_natural(number(key[0]) or f"~{key[0]}"), _natural(key[1]))):
+        segments, table = walls.get((drawing, mark), []), tables.get((drawing, mark), [])
+        fact: dict[str, Any] = {"mark": str((segments or table)[0].get("mark") or mark), "drawing_id": drawing}
+        if number(drawing):
+            fact["drawing"] = number(drawing)
+        thickness = Counter(row.get("thickness_mm") or row.get("table_thickness_mm") for row in segments)
+        thickness.pop(None, None)
+        if thickness:
+            fact["thickness_mm"] = thickness.most_common(1)[0][0]
+        level = _level([str(row.get("view") or "") for row in segments] + views.get(drawing, []))
+        if level:
+            fact["level"] = level
+        if segments:
+            fact["segments"] = len(segments)
+        fact["table"] = [
+            {key: str(value) for key, value in row["values"].items() if value not in (None, "")} for row in table[:2]
+        ]
+        if not fact["table"]:
+            del fact["table"]
+        cited = segments or table
+        fact["handles"] = sorted(handles_of(cited[0].get("evidence_refs") or (), drawing))[:HANDLES_LISTED]
+        facts.append(fact)
+    return facts[:WALL_FACTS_MAX]
+
+
+def wall_evidence(
+    compiler_outputs_dir: Any, overlay: Any, project_ref: str, *, said: str,
+) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
+    """For a plan check that ``said`` something of walls: the verified walls (``wall_facts``, for
+    ``data.walls``), the warning that says what they are for ("" without them), and the next hint
+    for the wall sheets they leave out (``wall_hints``)."""
+
+    facts = wall_facts(overlay, project_ref, compiler_outputs_dir)
+    hints = wall_hints(compiler_outputs_dir, said=said, besides={fact["drawing_id"] for fact in facts})
+    if not facts:
+        return [], "", hints
+    note = (
+        f"{said}：data.walls 是墙工具已核对的图纸墙（墙号、墙厚、标高段、墙表各列、图号与句柄），"
+        "据此核对方案写的墙做法与具体墙是否相符，记问题时引用其图号与句柄，不必再调墙工具。"
+    )
+    return facts, note, hints
+
+
+def project_ref_of(scope: Any) -> str:
+    value = scope.get("project_ref") if isinstance(scope, Mapping) else getattr(scope, "project_ref", None)
+    return str(value or "").strip()
+
+
+def _level(views: Iterable[str]) -> str:
+    for view in views:
+        match = _LEVEL.match(view)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def _natural(mark: str) -> tuple[Any, ...]:
+    return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", mark))
+
+
 def _port(compiler_outputs_dir: Any) -> Any | None:
     if not compiler_outputs_dir:
         return None
@@ -86,4 +194,14 @@ def _port(compiler_outputs_dir: Any) -> Any | None:
     return port if port.available else None
 
 
-__all__ = ["WALL_KINDS", "WALL_TOOL", "wall_class", "wall_hints", "wall_sheets"]
+__all__ = [
+    "WALL_FACTS_MAX",
+    "WALL_KINDS",
+    "WALL_TOOL",
+    "project_ref_of",
+    "wall_class",
+    "wall_evidence",
+    "wall_facts",
+    "wall_hints",
+    "wall_sheets",
+]

@@ -41,7 +41,7 @@ from cdm_ir.capabilities.plan_tools import (
     _resolve_index,
     _value,
 )
-from cdm_ir.capabilities.wall_hints import wall_class, wall_hints
+from cdm_ir.capabilities.wall_hints import project_ref_of, wall_class, wall_evidence
 from cdm_ir.disciplines.structure.extractors.contracts import (
     CANDIDATE_SCHEMA_VERSION,
     COVERAGE_SCHEMA_VERSION,
@@ -156,20 +156,20 @@ _PLAN_PARAM_PROPERTY = {
 }
 
 def review_executors(
-    index: Any | None = None, *, compiler_outputs_dir: Any | None = None,
+    index: Any | None = None, *, compiler_outputs_dir: Any | None = None, assist_overlay: Any | None = None,
 ) -> dict[str, Any]:
     """Return the executor mapping used by the central capability registry."""
 
     return {
         CAPABILITY_ID: make_full_plan_review_executor(index, compiler_outputs_dir=compiler_outputs_dir),
         DRAWING_EVIDENCE_CAPABILITY_ID: make_drawing_evidence_executor(
-            index, compiler_outputs_dir=compiler_outputs_dir,
+            index, compiler_outputs_dir=compiler_outputs_dir, assist_overlay=assist_overlay,
         ),
     }
 
 
 def make_drawing_evidence_executor(
-    bound_index: Any | None = None, *, compiler_outputs_dir: Any | None = None,
+    bound_index: Any | None = None, *, compiler_outputs_dir: Any | None = None, assist_overlay: Any | None = None,
 ):
     """Page drawing-parsed facts for a model reading the original plan.
 
@@ -177,6 +177,8 @@ def make_drawing_evidence_executor(
     catalog of ``compiler_outputs_dir`` and the candidates' own title-block
     numbers let drawing_ids also take the formal number (``06/33``
     or ``6/33``), and give every card of a catalogued drawing that number.
+    A page on walls carries the wall tool's verified walls (``data.walls``)
+    read from ``assist_overlay``.
     """
 
     def execute_drawing_evidence(
@@ -368,8 +370,14 @@ def make_drawing_evidence_executor(
             str(item["subject"].get("object_class")) for item in page_rows
             if isinstance(item.get("subject"), Mapping) and wall_class(item["subject"].get("object_class"))
         }
+        wall_items: list[dict[str, Any]] = []
         if walls:
-            more_hints.extend(wall_hints(compiler_outputs_dir, said=f"本页图纸证据涉及墙（{'、'.join(sorted(walls))}）"))
+            wall_items, walls_note, wall_next = wall_evidence(
+                compiler_outputs_dir, assist_overlay, project_ref_of(scope), said=f"本页图纸证据涉及墙（{'、'.join(sorted(walls))}）",
+            )
+            more_hints.extend(wall_next)
+            if walls_note:
+                warnings.append(walls_note)
         warnings.extend(page_limit_warnings(
             requested_limit, MAX_EVIDENCE_CARDS, field="filters.limit",
             more=f"继续翻页请用 filters.offset = {next_offset}。" if next_offset is not None else "",
@@ -412,6 +420,8 @@ def make_drawing_evidence_executor(
         }
         if len(scope_drawings.ids) > 1:
             data["drawing_groups"] = _drawing_groups(scope_drawings, sequence, page_rows)
+        if wall_items:
+            data["walls"] = wall_items
         if related:
             data["related_general_notes"] = {
                 "selected_by": "property_topics" if properties else DRAWING_IDS_FIELD,

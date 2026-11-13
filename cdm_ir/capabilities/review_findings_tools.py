@@ -234,11 +234,12 @@ _RECORD_INPUT_WITH_LIMITS = {
                     "title": _text(TITLE_MAX, f"可选：改写标题，≤{TITLE_MAX} 字", min_length=1),
                     "severity": {"type": "string", "enum": list(FINDING_SEVERITIES)},
                     "reason": _text(REASON_MAX, "可选：一句理由，替换按该项生成的理由；待复核项必填（读原文后的判断）", min_length=1),
+                    "needs_confirmation": {"type": "boolean", "description": "拿不准、但没读到反证时 true：按需确认记入"},
                 },
             },
             "description": (
                 f"按 review.findings.pending 清单项的 key 直接记入，≤{MAX_ACCEPT_PER_CALL} 条；工具按该项生成"
-                "标题、理由、方案原文锚点与图纸证据，照常核对后落库。待复核项读原文能确认的才传，并带 reason"
+                "标题、理由、方案原文锚点与图纸证据，照常核对后落库。待记项没读到反证就传；待复核项读原文能确认的才传，并带 reason"
             ),
         },
         "withdraw_finding_ids": {
@@ -519,7 +520,8 @@ def make_findings_record_executor(
                 warnings.append(
                     f"本会话 review.findings.pending 列出的待记项还有 {len(left)} 条问题库没写到"
                     f"（key：{'、'.join(left[:MAX_ACCEPT_PER_CALL])}{'…' if len(left) > MAX_ACCEPT_PER_CALL else ''}）："
-                    "同一问题不必自己写，把这些 key 传进 accept_pending 记入（主题外的也传，读原文确认不成立的才不传）。"
+                    "同一问题不必自己写，把这些 key 传进 accept_pending 记入（主题外的也传；没读到反证就记，拿不准的带 "
+                    "needs_confirmation: true；读原文找到反证的才不传）。"
                 )
         capped = [entry for outcome in outcomes for entry in outcome["capped_boxes"]]
         if capped:
@@ -1089,7 +1091,7 @@ def _accepted_findings(
             continue
         findings[key] = accepted(
             item, title=str(entry.get("title") or "").strip(), severity=str(entry.get("severity") or ""),
-            reason=str(entry.get("reason") or "").strip(),
+            reason=str(entry.get("reason") or "").strip(), unsure=entry.get("needs_confirmation") is True,
         )
     return findings, rejected
 

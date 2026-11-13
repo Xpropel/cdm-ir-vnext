@@ -33,6 +33,7 @@ from cdm_ir.vnext.dsh_host import DshHostClient, DshHostError, load_dsh_host_rec
 from .catalog import check_token, get_sheet, load_workspace, project_root
 from .display import DisplayHub
 from .errors import BridgeError
+from .leaks import called_name, clean_events, is_nudge, leak_start, nudge, strip_leak
 from .pick_context import (
     CONTEXT_OPENING_RE,
     PLAN_WORD,
@@ -459,6 +460,10 @@ class SessionState:
     awaiting_turn_end: bool = False
     prompt_started_at: float | None = None
     timeout_timer: threading.Timer | None = field(default=None, repr=False, compare=False)
+    # The turn whose answer was a tool call written as text and got the one nudge (leaks.nudge),
+    # and the history head when it was sent: the session runs until a turn ends after it.
+    leak_nudged: str | None = None
+    nudge_after_seq: int | None = None
 
 
 def _event_type(event: SessionEvent) -> str:
@@ -819,13 +824,15 @@ def project_dsh_session_events(
     """Unwrap session.history rows into native dsh SessionEvent objects.
 
     Additive raw projection for the desktop renderer. Keeps type/seq/time/data
-    (reasoning-delta, tool-call arguments, assistant/chunk). Does not change
-    chat_items. after_sequence filters by event.seq when present.
+    (reasoning-delta, tool-call arguments, assistant/chunk), with tool calls the
+    model wrote as answer text cut out and the bridge's nudge marked as its own
+    (``leaks.clean_events``). Does not change chat_items. after_sequence filters
+    by event.seq when present.
     """
 
     events: list[dict[str, Any]] = []
-    for raw in history_entries:
-        event = _dsh_event_payload(raw)
+    cleaned = clean_events((_dsh_event_payload(raw) for raw in history_entries), _dsh_message_text, _known_tool)
+    for event in cleaned:
         seq = event.get("seq")
         if isinstance(seq, int):
             if seq <= after_sequence:
@@ -862,7 +869,8 @@ def _dsh_source(data: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def is_runtime_context_user_message(data: Mapping[str, Any]) -> bool:
-    """dsh injects sandbox/approval snapshots as user/message; hide them in chat."""
+    """dsh injects sandbox/approval snapshots as user/message; hide them in chat,
+    and the bridge's own nudge (``leaks.nudge``) with them."""
 
     source = _dsh_source(data)
     kind = str(source.get("kind") or "").strip()
@@ -873,7 +881,31 @@ def is_runtime_context_user_message(data: Mapping[str, Any]) -> bool:
     if kind and kind != "user":
         return True
     text = _dsh_message_text(data)
-    return any(marker in text for marker in _RUNTIME_CONTEXT_MARKERS)
+    return is_nudge(text) or any(marker in text for marker in _RUNTIME_CONTEXT_MARKERS)
+
+
+def _known_tool(name: str) -> bool:
+    ids = _wire_name_ids()
+    return name in ids or name in ids.values()
+
+
+def leaked_answer(history_entries: list[Mapping[str, Any]]) -> str | None:
+    """The session's closing answer (the last assistant message with no tool call or user message
+    after it) when it is a tool call written as text (``leaks.leak_start``); None otherwise."""
+
+    last: Mapping[str, Any] | None = None
+    for raw in history_entries:
+        event = _dsh_event_payload(raw)
+        kind = str(event.get("type") or "")
+        data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
+        if kind == "assistant/message":
+            last = data
+        elif kind == "tool/call" or (kind == "user/message" and not is_runtime_context_user_message(data)):
+            last = None
+    if last is None:
+        return None
+    text = _dsh_message_text(last)
+    return text if leak_start(text, _known_tool) is not None else None
 
 
 def _dsh_tool_name(data: Mapping[str, Any]) -> str:
@@ -1000,7 +1032,7 @@ def project_dsh_chat_items(
             items.append({
                 "kind": "assistant",
                 "turn_id": turn_id,
-                "text": text,
+                "text": strip_leak(text, _known_tool),
                 "citations": [],
                 "stop_reason": "completed",
             })
@@ -1026,7 +1058,7 @@ def project_dsh_chat_items(
         items.append({
             "kind": "assistant",
             "turn_id": turn_id,
-            "text": text,
+            "text": strip_leak(text, _known_tool),
             "citations": [],
             "stop_reason": None,
         })
@@ -2022,6 +2054,7 @@ class SessionHub:
         with session.lock:
             session.awaiting_turn_end = False
             session.cancel_pending = True
+            session.nudge_after_seq = None
             session.busy = False
             session.status = "failed"
             session.stop_reason = "timeout"
@@ -2090,6 +2123,7 @@ class SessionHub:
             session.stop_reason = None
             session.cancel_pending = False
             session.awaiting_turn_end = True
+            session.nudge_after_seq = None
             session.prompt_started_at = time.monotonic()
             session.updated_at = utc_now()
             if session.first_message is None:
@@ -2132,13 +2166,19 @@ class SessionHub:
                 head = seq
         open_turn = _dsh_turn_open(entries)
         has_end = any(_dsh_event_type(item) == "turn/end" for item in entries)
+        nudged = session.nudge_after_seq
+        nudge_pending = nudged is not None and not any(
+            _dsh_event_type(item) == "turn/end" and (_dsh_event_payload(item).get("seq") or 0) > nudged for item in entries
+        )
         timed_out = False
-        if session.awaiting_turn_end and not (has_end and not open_turn):
+        if session.awaiting_turn_end and (nudge_pending or not (has_end and not open_turn)):
             if self._session_past_deadline(session):
                 self._timeout_session(session)
                 timed_out = True
+        prompt = ""
         with session.lock:
             previous = (session.status, session.busy, session.stop_reason)
+            waiting = session.awaiting_turn_end
             status, busy, stop, awaiting, cancel_pending = classify_dsh_status(
                 entries,
                 history_complete=not has_more,
@@ -2148,6 +2188,18 @@ class SessionHub:
                 current_status=session.status,
                 current_stop=session.stop_reason,
             )
+            if status == "completed" and waiting and nudge_pending:
+                status, busy, stop, awaiting = "running", True, None, True
+            elif status == "completed" and waiting and session.turns and session.leak_nudged != session.turns[-1].turn_id:
+                leaked = leaked_answer(entries)
+                if leaked is not None:
+                    prompt = nudge(called_name(leaked, _known_tool))
+                    session.leak_nudged = session.turns[-1].turn_id
+                    session.nudge_after_seq = head
+                    session.turn_base += 1  # the nudge is a turn of its own in dsh
+                    status, busy, stop, awaiting = "running", True, None, True
+            if status != "running":
+                session.nudge_after_seq = None
             session.status = status
             session.busy = busy
             session.stop_reason = stop
@@ -2162,6 +2214,9 @@ class SessionHub:
                 self._disarm_timeout(session)
             session.updated_at = utc_now()
             changed = previous != (session.status, session.busy, session.stop_reason)
+        if prompt:
+            self._send_nudge(session, prompt)
+            changed = True
         if changed:
             self._upsert_index(session)
         if trace_enabled("session"):
@@ -2189,6 +2244,27 @@ class SessionHub:
             "dsh_events": dsh_events,
         }
 
+    def _send_nudge(self, session: SessionState, prompt: str) -> None:
+        """Ask the model once to make the tool call its answer wrote as text; the turn
+        completes as it was when the prompt cannot be sent."""
+
+        dsh_id = session.dsh_session_id or session.session_id
+        try:
+            self.dsh_host().session_prompt(dsh_id, prompt, mode="queue")
+        except DshHostError as error:
+            logger.warning("leaked tool call nudge failed for %s: %s", session.session_id, error.message)
+            with session.lock:
+                session.nudge_after_seq = None
+                session.turn_base -= 1
+                session.status, session.busy, session.stop_reason = "completed", False, "completed"
+                session.awaiting_turn_end = False
+                if session.turns and session.turns[-1].status == "running":
+                    session.turns[-1].status, session.turns[-1].stop_reason = "completed", "completed"
+                self._disarm_timeout(session)
+            return
+        if trace_enabled("session"):
+            emit_trace("session", "leak_nudge", session_id=session.session_id, dsh_session_id=dsh_id)
+
     def cancel_session(self, session_id: str) -> dict[str, Any]:
         session = self.get(session_id)
         if session.kind != CHAT_KIND:
@@ -2208,6 +2284,7 @@ class SessionHub:
             session.busy = False
             session.awaiting_turn_end = False
             session.cancel_pending = True
+            session.nudge_after_seq = None
             if session.status == "running":
                 session.status = "idle"
             session.updated_at = utc_now()

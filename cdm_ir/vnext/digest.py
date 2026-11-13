@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -10,7 +12,7 @@ from typing import Any, Mapping
 from jsonschema import Draft202012Validator
 
 from cdm_ir.ground.models import GroundFact
-from cdm_ir.kernel.contracts import canonical_hash
+from cdm_ir.kernel.contracts import canonical_hash, revision_id
 
 
 SCHEMA_VERSION = "1.0.0"
@@ -56,8 +58,59 @@ def digest_source_hash(store: Any) -> str:
             "record_id": str(record["record_id"]),
             "revision": int(record["revision"]),
         })
+    return _rows_hash(rows)
+
+
+def _rows_hash(rows: list[dict[str, Any]]) -> str:
     rows.sort(key=lambda item: (item["record_id"], item["revision"]))
     return canonical_hash(rows)
+
+
+_INTAKE_LINE = re.compile(
+    rb'"fact_kind"\s*:\s*"(?:' + b"|".join(re.escape(kind.encode()) for kind in sorted(INTAKE_KINDS)) + rb')"'
+)
+
+
+class GroundIntakeHashes:
+    """``digest_source_hash`` of Ground streams read as they grow. Ground only appends, so each
+    stream keeps its latest intake records and the bytes read: an append parses just the new
+    lines, a stream that shrank or was replaced (another inode) is read again. A full pass
+    over a real project's Ground (hundreds of MB, every record deserialized) takes seconds, and
+    every extractor call appends to it. ``parsed_bytes`` counts the bytes read."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._streams: dict[Path, tuple[int, int, dict[str, tuple[str, int]]]] = {}
+        self.parsed_bytes = 0
+
+    def __call__(self, path: Path) -> str:
+        path = Path(path)
+        with self._lock:
+            inode = path.stat().st_ino
+            known = self._streams.get(path)
+            offset, latest = (known[1], dict(known[2])) if known and known[0] == inode else (0, {})
+            with path.open("rb") as stream:
+                if stream.seek(0, 2) < offset:
+                    offset, latest = 0, {}
+                stream.seek(offset)
+                for line in stream:
+                    if not line.endswith(b"\n"):  # an append still being written
+                        break
+                    offset += len(line)
+                    self.parsed_bytes += len(line)
+                    if not _INTAKE_LINE.search(line):
+                        continue
+                    record = json.loads(line)
+                    if record.get("record_type") != "GroundFact" or record.get("fact_kind") not in INTAKE_KINDS:
+                        continue
+                    key, revision = str(record["stable_key"]), int(record["revision"])
+                    if key not in latest or revision > latest[key][1]:
+                        latest[key] = (str(record.get("record_id") or revision_id(key, revision)), revision)
+            self._streams[path] = (inode, offset, latest)
+        return _rows_hash([{"record_id": record_id, "revision": revision} for record_id, revision in latest.values()])
+
+
+ground_intake_hash = GroundIntakeHashes()
 
 
 def census_drawing_ids(facts: Mapping[str, GroundFact]) -> set[str] | None:

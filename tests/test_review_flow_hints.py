@@ -1,6 +1,7 @@
 """Next hints review tools give for what they leave out: the same call again on the drawings their warning
 names (paging dropped, DRAWING_IDS_MAX drawings a call, the drawings with the most first), and the wall tool on
-the project's wall sheets where the plan or the drawings speak of walls.
+the project's wall sheets where the plan or the drawings speak of walls; once the wall tool's reading is stored,
+the walls it verified come with the result instead.
 
 Run::
     python -m unittest tests.test_review_flow_hints -v
@@ -12,7 +13,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from cdm_ir.capabilities import requirement_plan_tools, review_tools, wall_hints
+from cdm_ir.capabilities import review_tools, wall_hints
 from cdm_ir.capabilities.drawing_scope import (
     DRAWING_IDS_MAX,
     ELSEWHERE_HINTS,
@@ -23,6 +24,7 @@ from cdm_ir.capabilities.drawing_scope import (
 from cdm_ir.capabilities.envelope import HINT_LIMIT, host_rendered_bytes
 from cdm_ir.capabilities.requirement_plan_tools import REQUIREMENTS_AGAINST_PLAN_ID
 from cdm_ir.disciplines.structure.extractors.contracts import make_candidate, make_source, make_subject
+from cdm_ir.disciplines.structure.extractors.readers.sheet_members import SHEAR_WALL_TASK_ID
 from cdm_ir.kernel import RecordScope
 from cdm_ir.review.evidence_boxes import DrawingInfo, formal_number_key
 from tests.test_drawing_evidence_general_notes import PLAN, PROJECT_REF, SHEETS, GroundRows
@@ -94,20 +96,120 @@ class RequirementHintTests(unittest.TestCase):
         self.assertNotIn(REQUIREMENTS_AGAINST_PLAN_ID, [hint["tool"] for hint in alone["next_hints"]])
 
     def test_walls_in_the_plan_or_the_requirements_point_at_the_wall_tool(self) -> None:
-        with mock.patch.object(requirement_plan_tools, "wall_hints", return_value=[WALL_HINT]) as hinted:
+        with mock.patch.object(wall_hints, "wall_hints", return_value=[WALL_HINT]) as hinted:
             result = run_tool({"topic": "concrete_cover"}, drawing=("墙保护层厚度为15mm。",),
                               plan=plan_docx("剪力墙钢筋保护层厚度为15mm。"))
         self.assertIn(WALL_HINT, result["next_hints"])
+        self.assertNotIn("walls", result["data"])
         said = hinted.call_args.kwargs["said"]
         self.assertTrue(said.startswith("方案「") and "剪力墙的保护层厚度" in said, said)
-        with mock.patch.object(requirement_plan_tools, "wall_hints", return_value=[WALL_HINT]) as hinted:
+        with mock.patch.object(wall_hints, "wall_hints", return_value=[WALL_HINT]) as hinted:
             result = run_tool({"topic": "concrete_cover"}, drawing=("剪力墙保护层厚度为15mm。",), plan=plan_docx())
         self.assertEqual(hinted.call_args.kwargs["said"], "图纸对剪力墙有本主题要求")
-        with mock.patch.object(requirement_plan_tools, "wall_hints", return_value=[WALL_HINT]) as hinted:
+        with mock.patch.object(wall_hints, "wall_hints", return_value=[WALL_HINT]) as hinted:
             result = run_tool({"topic": "concrete_cover"}, drawing=("梁保护层厚度为25mm。",),
                               plan=plan_docx("梁钢筋保护层厚度为25mm。"))
         hinted.assert_not_called()
         self.assertNotIn(WALL_HINT, result["next_hints"])
+
+    def test_walls_the_wall_tool_verified_come_with_the_result(self) -> None:
+        with mock.patch.object(wall_hints, "wall_sheets", return_value=(("W2",), ("W1",))), \
+                mock.patch.object(wall_hints, "drawing_catalog", return_value=WallFactTests.CATALOG):
+            result = run_tool({"topic": "concrete_cover"}, drawing=("墙保护层厚度为15mm。",),
+                              plan=plan_docx("剪力墙钢筋保护层厚度为15mm。"), overlay=Overlay(WALL_ROWS))
+        self.assertEqual([wall["mark"] for wall in result["data"]["walls"]], ["Q-1", "Q-2"])
+        self.assertTrue(any("data.walls 是墙工具已核对的图纸墙" in warning and "剪力墙的保护层厚度" in warning
+                            for warning in result["warnings"]), result["warnings"])
+        self.assertNotIn(wall_hints.WALL_TOOL, [hint["tool"] for hint in result["next_hints"]])
+        with mock.patch.object(wall_hints, "wall_sheets", return_value=(("W2",), ())), \
+                mock.patch.object(wall_hints, "drawing_catalog", return_value=WallFactTests.CATALOG):
+            result = run_tool({"topic": "concrete_cover"}, drawing=("梁保护层厚度为25mm。",),
+                              plan=plan_docx("梁钢筋保护层厚度为25mm。"), overlay=Overlay(WALL_ROWS))
+        self.assertNotIn("walls", result["data"])
+
+
+class Overlay:
+    """A stored model reading of the shear-wall task (``AssistOverlay.read`` rows)."""
+
+    enabled = True
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.scopes: list[dict] = []
+
+    def read(self, task_id: str, scope: dict) -> tuple[dict, ...]:
+        self.scopes.append(dict(scope))
+        return tuple(self.rows) if task_id == SHEAR_WALL_TASK_ID else ()
+
+
+def wall_row(mark: str | None, thickness: int, drawing: str, *handles: str, **extra) -> dict:
+    return {"category": "wall", "mark": mark, "thickness_mm": thickness, "drawing_id": drawing,
+            "evidence_refs": [f"cad:{drawing}:{handle}" for handle in handles], "assist_ref": f"assist:{drawing}", **extra}
+
+
+WALL_ROWS = [
+    wall_row("Q-2", 250, "W2", "B1"),
+    wall_row("Q-1", 300, "W2", "A1", "A2", "A3", "A4"),
+    wall_row("Q-1", 300, "W2", "A5"),
+    wall_row(None, 200, "W3", "C1"),
+    {"category": "table_row", "mark": "Q-1(2排)", "drawing_id": "W2", "evidence_refs": ["cad:W2:T1"],
+     "values": {"墙厚": "300", "水平分布筋": "C10@150", "垂直分布筋": "C12@150", "拉筋": ""}},
+    {"category": "table_row", "mark": "YBZ-1", "drawing_id": "W2", "evidence_refs": ["cad:W2:T2"],
+     "values": {"截面": "300", "纵筋": "12C16"}},
+    {"category": "wall_column", "mark": "YBZ-1", "drawing_id": "W2", "evidence_refs": ["cad:W2:Z1"],
+     "view": "基础顶面至标高-0.050m处墙柱平面定位图"},
+    {"category": "sheet_account", "drawing_id": "W2", "hints": [{"category": "wall", "mark": "Q-9", "evidence_refs": ["cad:W2:H1"]}]},
+]
+
+
+class WallFactTests(unittest.TestCase):
+    CATALOG = {"W1": info("W1", "05/12"), "W2": info("W2", "07/12"), "W3": info("W3", "08/12"), "W5": info("W5", "10/12")}
+
+    def facts(self, rows: list[dict]) -> list[dict]:
+        with mock.patch.object(wall_hints, "drawing_catalog", return_value=self.CATALOG):
+            return wall_hints.wall_facts(Overlay(rows), "project:x", "/outputs")
+
+    def test_one_per_drawing_and_mark_with_thickness_level_table_and_handles(self) -> None:
+        q1, q2 = self.facts(WALL_ROWS)
+        self.assertEqual(q1, {
+            "mark": "Q-1", "drawing_id": "W2", "drawing": "07/12", "thickness_mm": 300, "level": "基础顶面至标高-0.050m",
+            "segments": 2, "table": [{"墙厚": "300", "水平分布筋": "C10@150", "垂直分布筋": "C12@150"}],
+            "handles": ["A1", "A2", "A3"],
+        })
+        self.assertEqual((q2["mark"], q2["thickness_mm"], q2["segments"], q2["handles"]), ("Q-2", 250, 1, ["B1"]))
+        self.assertNotIn("table", q2)
+
+    def test_a_wall_table_alone_and_nothing_stored(self) -> None:
+        table = [row for row in WALL_ROWS if row["category"] == "table_row"]
+        (only,) = self.facts(table)
+        self.assertEqual((only["mark"], only["handles"]), ("Q-1(2排)", ["T1"]))
+        self.assertNotIn("segments", only)
+        self.assertEqual(self.facts([]), [])
+        self.assertEqual(wall_hints.wall_facts(None, "project:x", None), [])
+
+    def test_at_most_the_listed_walls_in_drawing_order(self) -> None:
+        rows = [wall_row(f"Q-{n}", 200, drawing, f"{drawing}{n}") for drawing in ("W5", "W1") for n in range(12, 0, -1)]
+        facts = self.facts(rows)
+        self.assertEqual(len(facts), wall_hints.WALL_FACTS_MAX)
+        self.assertEqual([fact["mark"] for fact in facts[:3]], ["Q-1", "Q-2", "Q-3"])
+        self.assertEqual({fact["drawing_id"] for fact in facts}, {"W1"})
+
+    def test_the_hint_is_left_for_wall_sheets_without_verified_walls(self) -> None:
+        def evidence(titled: tuple[str, ...], rows: list[dict]) -> tuple:
+            with mock.patch.object(wall_hints, "wall_sheets", return_value=(titled, ("W1",))), \
+                    mock.patch.object(wall_hints, "drawing_catalog", return_value=self.CATALOG):
+                return wall_hints.wall_evidence("/outputs", Overlay(rows), "project:x", said="方案写了墙")
+
+        facts, note, hints = evidence(("W2",), WALL_ROWS)
+        self.assertEqual(len(facts), 2)
+        self.assertTrue(note.startswith("方案写了墙：data.walls 是墙工具已核对的图纸墙"), note)
+        self.assertEqual(hints, [])
+        facts, note, (hint,) = evidence(("W2", "W5"), WALL_ROWS)
+        self.assertEqual(hint["args"], {"drawing_ids": ["W5"]})
+        self.assertNotIn("其余", hint["why"])
+        facts, note, (hint,) = evidence(("W2",), [])
+        self.assertEqual((facts, note, hint["args"]), ([], "", {"drawing_ids": ["W2"]}))
+        self.assertIn("其余画墙的图 05/12", hint["why"])
 
 
 class WallHintTests(unittest.TestCase):
@@ -154,15 +256,15 @@ def wall_card(i: int, drawing: str) -> dict:
 
 
 class EvidenceHintTests(unittest.TestCase):
-    def call(self, records: list[dict], drawing_ids: list[str], **filters) -> dict:
+    def call(self, records: list[dict], drawing_ids: list[str], overlay=None, **filters) -> dict:
         index = GroundRows([PLAN, *records])
-        execute = review_tools.review_executors(index)["review.drawing_evidence_for_plan"]
+        execute = review_tools.review_executors(index, assist_overlay=overlay)["review.drawing_evidence_for_plan"]
         context = SimpleNamespace(scope=RecordScope(project_ref=PROJECT_REF), index=index, session_ref="s", action=None)
         return execute({"inbox_entry_id": EVIDENCE_ENTRY, "drawing_ids": drawing_ids, "filters": filters}, context)
 
     def test_cards_on_other_drawings_and_walls_on_the_page(self) -> None:
         records = [wall_card(1, "84944"), wall_card(2, "6D8D4")]
-        with mock.patch.object(review_tools, "wall_hints", return_value=[WALL_HINT]) as hinted:
+        with mock.patch.object(wall_hints, "wall_hints", return_value=[WALL_HINT]) as hinted:
             output = self.call(records, ["84944"], properties=["durability.concrete_cover"], offset=0)
         same, wall = output["next_hints"][:2]
         self.assertEqual(same["tool"], "review.drawing_evidence_for_plan")
@@ -170,9 +272,18 @@ class EvidenceHintTests(unittest.TestCase):
                                         "filters": {"properties": ["durability.concrete_cover"]}})
         self.assertEqual(wall, WALL_HINT)
         self.assertIn("basement_wall", hinted.call_args.kwargs["said"])
-        with mock.patch.object(review_tools, "wall_hints", return_value=[WALL_HINT]) as hinted:
+        with mock.patch.object(wall_hints, "wall_hints", return_value=[WALL_HINT]) as hinted:
             output = self.call(records[:1], ["84944"], properties=["durability.concrete_cover"])
         self.assertEqual(output["next_hints"][0], WALL_HINT)
+
+    def test_a_page_on_walls_carries_the_verified_walls(self) -> None:
+        overlay = Overlay(WALL_ROWS)
+        with mock.patch.object(wall_hints, "wall_sheets", return_value=(("W2",), ())):
+            output = self.call([wall_card(1, "84944")], ["84944"], overlay=overlay, properties=["durability.concrete_cover"])
+        self.assertEqual([wall["mark"] for wall in output["data"]["walls"]], ["Q-1", "Q-2"])
+        self.assertTrue(any(warning.startswith("本页图纸证据涉及墙（basement_wall）：data.walls") for warning in output["warnings"]))
+        self.assertNotIn(wall_hints.WALL_TOOL, [hint["tool"] for hint in output["next_hints"]])
+        self.assertEqual(overlay.scopes, [{"project_ref": PROJECT_REF}])
 
 
 if __name__ == "__main__":

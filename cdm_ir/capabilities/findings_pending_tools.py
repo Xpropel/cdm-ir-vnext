@@ -73,12 +73,18 @@ each, by every part. Every item, urged or left to a reader, has a key drawn from
 listed: a session keeps an item's key across pages, filters and drawing_ids batches, and a finding recorded
 by the key records the item.
 
+A requirement whose plan value is that of some environment classes alone (方案未分环境类别，只写了20mm，只对应
+IIa) is recorded only by a finding also giving that reason (see _gives_reason): one listing the drawing's
+classes leaves it to record.
+
 Called again in one session with the same request (topics, sections, offset, at most the same limit)
 while the plan's open findings have not changed, it answers in a few lines that the list is as before.
 ``sections`` keeps the items the source places in those plan sections or their subsections (a wording
 candidate the overview contradicts in the overview chapter too) and those the plan writes nowhere. When
 the sections or topics leave out items still to record, one warning says how many, in which plan sections
-and topics, and that asking without them lists all. Read only, no model.
+and topics, and that asking without them lists all. The scan candidates are listed whatever the topics:
+topics without plan_internal (and no sections) keep those bearing on a topic asked for (see _bears), one
+warning counting the others and their sections. Read only, no model.
 """
 
 from __future__ import annotations
@@ -141,6 +147,7 @@ from cdm_ir.capabilities.requirement_plan_tools import (
     _TOPICS,
     _ZONE_PATTERN,
     _ZONE_WORDS,
+    _env,
     topic_drawings,
     topic_items,
 )
@@ -271,7 +278,7 @@ PENDING_INPUT: dict[str, Any] = {
             "uniqueItems": True,
             "description": (
                 "只看这些来源（默认全部）：" + "；".join(f"{key} {label}" for key, label in GROUPS.items())
-                + "；只审某个主题时传本主题相关的几项"
+                + "；只审某个主题时传本主题相关的几项；不含 plan_internal 时仍列与所列主题相关的方案内部候选"
             ),
         },
         "sections": {
@@ -615,6 +622,8 @@ class _Item:
     same: tuple[Any, ...] = ()  # a requirement's topic, facet, verdict and value: equal ones may be one requirement
     reach: _Reach | None = None  # a requirement's scope (see _Reach)
     parts: tuple["_Item", ...] = ()  # one requirement stated on several drawings: the items it was merged from
+    only: frozenset[str] = frozenset()  # the environment classes alone a requirement's plan value is for (see _gives_reason)
+    bears: frozenset[str] = frozenset()  # the topics a scan candidate bears on (see _bears)
 
 
 def _points(finding: _Finding, item: _Item) -> bool:
@@ -751,7 +760,24 @@ def _records(finding: _Finding, item: _Item) -> bool:
         return _within(finding, item)
     if finding.category == INTERNAL and item.group == OVERVIEW and item.against_drawings:
         return False
-    return _about(finding, item) and _states(finding, item)
+    return _about(finding, item) and _states(finding, item) and _gives_reason(finding, item)
+
+
+_ONLY = re.compile(r"只|仅|对应|相当|符合|属于|适用")
+
+
+def _gives_reason(finding: _Finding, item: _Item) -> bool:
+    """A requirement whose plan value is that of some environment classes alone is recorded with that reason:
+    a piece of the finding names those classes and no other beside a word tying the value to them (仅对应二a类);
+    listing the drawing's classes (一类15mm、二a类20mm、二b类25mm) gives none."""
+
+    if not item.only:
+        return True
+    for piece in re.split(r"[,，;；。！？!?]", finding.text):
+        named = _env(piece)
+        if named and named <= item.only and _ONLY.search(piece):
+            return True
+    return False
 
 
 def _one_place(parts: Sequence[_Item]) -> bool:
@@ -892,19 +918,37 @@ def _hidden_note(outside: Sequence[_Item], section_of: Mapping[str, str], order:
 
     if not outside:
         return ""
-    first: dict[str, int] = {}
-    for number, path in enumerate(order):
-        first.setdefault(path, number)
-    paths = {path for item in outside for path in (*(section_of.get(paragraph, "") for paragraph in item.own), *item.chapters) if path}
-    places = sorted(
-        (path for path in paths if not any(path.startswith(f"{other}.") for other in paths)),
-        key=lambda path: (first.get(path, len(first)), path),
-    )
+    places = _places_of(outside, section_of, order)
     more = "等" if len(places) > HIDDEN_PLACES_MAX else ""
     where = f"写在方案第 {'、'.join(places[:HIDDEN_PLACES_MAX])} 节{more}、" if places else ""
     return (
         f"另有 {len(outside)} 条待记项因所限章节未列出（{where}不在所限章节内的 {len(outside)} 条），"
         "不限章节再调一次可看全部。"
+    )
+
+
+def _aside_note(aside: Sequence[_Item], section_of: Mapping[str, str], order: Sequence[str]) -> str:
+    """One sentence on the plan-internal candidates still to record that the topics asked for do not bear on:
+    how many and where, for a review of those sections."""
+
+    if not aside:
+        return ""
+    places = _places_of(aside, section_of, order)
+    more = "等" if len(places) > HIDDEN_PLACES_MAX else ""
+    where = f"（在方案第 {'、'.join(places[:HIDDEN_PLACES_MAX])} 节{more}）" if places else ""
+    return f"方案内部另有 {len(aside)} 条候选与所查主题无关，未列出{where}；审到这些章节时传 sections 再调。"
+
+
+def _places_of(items: Sequence[_Item], section_of: Mapping[str, str], order: Sequence[str]) -> list[str]:
+    """The outermost plan sections the items are written in, in the plan's order."""
+
+    first: dict[str, int] = {}
+    for number, path in enumerate(order):
+        first.setdefault(path, number)
+    paths = {path for item in items for path in (*(section_of.get(paragraph, "") for paragraph in item.own), *item.chapters) if path}
+    return sorted(
+        (path for path in paths if not any(path.startswith(f"{other}.") for other in paths)),
+        key=lambda path: (first.get(path, len(first)), path),
     )
 
 
@@ -989,7 +1033,7 @@ def _requirement_items(found: Mapping[str, Mapping[str, Any]], rows: Sequence[An
                          "if_applicable": str(applicable.get("record_as") or "")},
                 identity=f"{topic}|{entry['facet']}|{entry['requirement']}|{entry['scope']}|{verdict}",
                 same=(topic, entry["facet"], verdict, tuple(sorted(value.codes)), tuple(sorted(value.words))),
-                reach=_reach(entry["scope"]),
+                reach=_reach(entry["scope"]), only=frozenset(entry.get("only") or ()),
             ))
     said: dict[tuple[str, str], set[str]] = {}
     for item in items:
@@ -1153,6 +1197,7 @@ def _scan_items(candidates: Sequence[Mapping[str, Any]], rows: Sequence[Any], ov
     """``overview`` is the section path of the plan's overview chapter, which the wording candidates are judged
     against; their ``basis`` (the overview line they contradict) counts as one of their places."""
 
+    section_of = {row[0].paragraph_id: row[0].section_path for row in rows}
     items: list[_Item] = []
     for number, candidate in enumerate(candidates, 1):
         kind = str(candidate.get("kind") or "")
@@ -1186,8 +1231,26 @@ def _scan_items(candidates: Sequence[Mapping[str, Any]], rows: Sequence[Any], ov
             order=(3, 0, number),
             wording={"statement": str(candidate.get("statement") or ""), "kind": kind},
             identity=f"{kind}|{candidate.get('statement') or ''}", against_drawings=False,
+            bears=_bears(candidate, [section_of.get(paragraph, "") for paragraph in _own(places)], overview),
         ))
     return items
+
+
+_DESCRIBED = ("statement", "parameter", "object", "condition", "when", "column", "word", "text", "quantity", "material")
+
+
+def _bears(candidate: Mapping[str, Any], paths: Sequence[str], overview: str) -> frozenset[str]:
+    """The topics a scan candidate bears on: the overview, a placeholder, wording at odds with the overview or
+    what the overview chapter writes; a requirement topic, its words in the candidate's own description (the
+    quotes are the plan's words and are not searched)."""
+
+    described = "\n".join([*(str(candidate.get(key) or "") for key in _DESCRIBED),
+                           *(str(value.get("value") or "") for value in candidate.get("values") or () if isinstance(value, Mapping))])
+    found = {key for key, topic in _TOPICS.items() if topic.quick.search(described)}
+    if candidate.get("kind") in (KIND_PLACEHOLDER, KIND_OVERVIEW) or (
+            overview and any(path == overview or path.startswith(f"{overview}.") for path in paths)):
+        found.add(OVERVIEW)
+    return frozenset(found)
 
 
 # --------------------------------------------------------------------------- recording by key
@@ -1341,11 +1404,14 @@ def _review_category(item: _Item) -> str:
     return str(item.wording.get("if_applicable") or "") or "needs_confirmation"
 
 
-def accepted(item: _Item, *, title: str = "", severity: str = "", reason: str = "") -> dict[str, Any]:
+def accepted(
+    item: _Item, *, title: str = "", severity: str = "", reason: str = "", unsure: bool = False,
+) -> dict[str, Any]:
     """The finding review.findings.record writes for a pending item recorded by its key: the item's category,
     severity, anchor and evidence (an item left to a reader: see _review_category, medium); its title, label,
     reason and suggestion worded from what its source says, the title, severity and reason the caller gave
-    instead."""
+    instead. One the caller is ``unsure`` of, with no reading against it, is recorded as needs_confirmation
+    when it cites the drawings (a plan-internal one, citing none, keeps its category)."""
 
     if item.source == REQUIREMENTS_AGAINST_PLAN_ID:
         wording = _requirement_wording(item)
@@ -1366,8 +1432,9 @@ def accepted(item: _Item, *, title: str = "", severity: str = "", reason: str = 
         wording["title"], wording["label"] = title, _clip(title, _LABEL_MAX)
     if reason:
         wording["reason"] = reason
+    category = "needs_confirmation" if unsure and item.evidence else item.category or _review_category(item)
     finding: dict[str, Any] = {
-        **wording, "category": item.category or _review_category(item), "severity": severity or item.severity or "medium",
+        **wording, "category": category, "severity": severity or item.severity or "medium",
         "evidence": [dict(entry) for entry in item.evidence], "source_finding_id": ACCEPT_SOURCE + item.key,
     }
     if item.anchor:
@@ -1474,9 +1541,10 @@ def _respond(
         )
         if listed:
             notes.append(
-                "列出的项问题库都还没写到（已记问题写到同一对象、属性与取值的才算记过）；待复核项读原文能确认的，按 key 传进 "
-                "accept_pending 并带一句 reason（读原文后的判断）。读原文确认不成立的待记项、确认不了的待复核项不传，"
-                "也不必在答复里逐条说明；处理完用 ui.reveal_findings 上图。"
+                "列出的项问题库都还没写到（已记问题写到同一对象、属性与取值的才算记过）。待记项有锚点与证据，没读到反证就记入，"
+                "拿不准的也记、带 needs_confirmation: true；只有读原文找到反证（方案别处写对了、对象或工况不同）才不传。"
+                "待复核项读原文能确认的，按 key 传进 accept_pending 并带一句 reason（读原文后的判断），确认不了的不传；"
+                "不记的不必在答复里逐条说明；处理完用 ui.reveal_findings 上图。"
             )
         wrap = wrap_truncated if next_offset is not None else wrap_ok
         return wrap(
@@ -1691,15 +1759,12 @@ def make_findings_pending_executor(
                 found = _member_items(cards, rows, catalog)
                 items.extend(found)
                 checked.append({"tool": MEMBER_AGAINST_PLAN_ID, "status": "ok", "members": len(cards), "items": len(found)})
-            if INTERNAL in groups:
-                scan = scan_plan_consistency(parsed)
-                label = (scan.coverage.get("overview") or {}).get("section")
-                chapter = next((row[0].section_path for row in rows if label and row[2] == label), "")
-                found = _scan_items(scan.candidates, rows, chapter)
-                items.extend(found)
-                checked.append({"tool": CONSISTENCY_ID, "status": "ok", "items": len(found)})
-                if any(item.group == INTERNAL and item.urged for item in items):
-                    warnings.append("plan_internal 的候选先用 plan.read 读两处原文，确认同一对象、同一工况再记；对象或工况不同的不记。")
+            scan = scan_plan_consistency(parsed)
+            label = (scan.coverage.get("overview") or {}).get("section")
+            chapter = next((row[0].section_path for row in rows if label and row[2] == label), "")
+            found = _scan_items(scan.candidates, rows, chapter)
+            items.extend(found)
+            checked.append({"tool": CONSISTENCY_ID, "status": "ok", "items": len(found)})
             return items
 
         items = collect(wanted, checked, warnings)
@@ -1707,7 +1772,9 @@ def make_findings_pending_executor(
         items = _keyed(entry_id, items, listed_for)
         sections = list(parameters.get("sections") or ())
         section_of = {row[0].paragraph_id: row[0].section_path for row in rows}
+        order = [row[0].section_path for row in rows]
         outside: list[_Item] = []
+        aside: list[_Item] = []
         if sections:
             outside = [item for item in items if not _in_sections(item, sections, section_of)]
             items = [item for item in items if _in_sections(item, sections, section_of)]
@@ -1715,15 +1782,20 @@ def make_findings_pending_executor(
                 f"只列方案第 {'、'.join(sections)} 节里写到的项（与工程概况不符的用语也算在概况一章），"
                 "以及方案没写到的要求项与构件参数。"
             )
+        elif INTERNAL not in wanted:
+            aside = [item for item in items if item.group == INTERNAL and not item.bears & wanted]
+            items = [item for item in items if item.group != INTERNAL or item.bears & wanted]
         listed = sorted((item for item in items if not _recorded(item, findings)), key=_order)
         _remember(listed_for, listed)
         recorded = len(items) - len(listed)
-        hidden = _hidden_note(
-            [item for item in outside if item.urged and not _recorded(item, findings)],
-            section_of, [row[0].section_path for row in rows],
-        )
+        if any(item.group == INTERNAL and item.urged for item in listed):
+            warnings.append("plan_internal 的候选先用 plan.read 读两处原文，确认同一对象、同一工况再记；对象或工况不同的不记。")
+        hidden = _hidden_note([item for item in outside if item.urged and not _recorded(item, findings)], section_of, order)
         if hidden:
             warnings.append(hidden)
+        aside_note = _aside_note([item for item in aside if item.urged and not _recorded(item, findings)], section_of, order)
+        if aside_note:
+            warnings.append(aside_note)
         envelope = _respond(entry_id, listed, recorded, len(records), checked, warnings, offset, limit)
         if request is not None:
             data = envelope.get("data") or {}

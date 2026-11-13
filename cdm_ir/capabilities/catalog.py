@@ -612,7 +612,7 @@ def build_full_catalog(
         **plan_executors(
             index, plan_inbox=plan_inbox, image_reads=plan_image_reads(assist), compiler_outputs_dir=compiler_outputs_dir,
         ),
-        **review_executors(index, compiler_outputs_dir=compiler_outputs_dir),
+        **review_executors(index, compiler_outputs_dir=compiler_outputs_dir, assist_overlay=overlay),
         **findings_executors(
             findings_store=findings_store,
             plan_inbox=plan_inbox,
@@ -644,6 +644,7 @@ def build_full_catalog(
             compiler_outputs_dir=compiler_outputs_dir,
             index=index,
             image_reads=plan_image_reads(assist),
+            assist_overlay=overlay,
         ),
         **findings_pending_executors(
             findings_store=findings_store,

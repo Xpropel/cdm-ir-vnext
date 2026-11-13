@@ -82,7 +82,7 @@ from cdm_ir.capabilities.plan_tools import (
     _resolve_index,
 )
 from cdm_ir.capabilities.review_findings_tools import image_places, schema_error, section_labels
-from cdm_ir.capabilities.wall_hints import WALL_KINDS, wall_hints
+from cdm_ir.capabilities.wall_hints import WALL_KINDS, project_ref_of, wall_evidence
 from cdm_ir.plan.image_transcripts import TRANSCRIPT_LABEL, TRANSCRIPTS_WARNING
 from cdm_ir.plan.images import ELIGIBLE, unique_images
 from cdm_ir.plan.inbox import parse_inbox_document_cached
@@ -2314,6 +2314,7 @@ class _Pair:
     open: int = 0  # the drawing's qualifiers this plan sentence leaves unstated
     default: bool = False  # a plan default unlike the drawing's value: heard only where nothing else answers
     band: str = ""  # stated_different on the band both sides write (直径>22mm)
+    only: tuple[str, ...] = ()  # plan_covers_subset by environment class: the classes whose value the plan's is
 
 
 @dataclass
@@ -2517,7 +2518,7 @@ def _matrix_pair(
             whole = tie == "exact" and len(cells) == len(requirement.cells)
             label = "、".join(sorted(cells))
             return _Pair(said, place, tie, STATED_SAME if whole else PLAN_COVERS_SUBSET,
-                         "" if whole else f"方案只写了环境类别 {label}", narrower)
+                         "" if whole else f"方案只写了环境类别 {label}", narrower, only=() if whole else tuple(sorted(cells)))
         if any(outcome == "different" for outcome in outcomes.values()):
             if said.fallback:
                 return _Pair(said, place, tie, NEEDS_REVIEW, "取值不同", narrower, default=True)
@@ -2536,7 +2537,7 @@ def _matrix_pair(
     return _Pair(
         said, place, tie, PLAN_COVERS_SUBSET,
         f"方案未分环境类别，只写了 {said.value.shown}，只对应图纸环境类别 {'、'.join(sorted(matches))} 的取值"
-        f"（图纸按环境类别为 {table}），须按所处环境类别确认", narrower,
+        f"（图纸按环境类别为 {table}），须按所处环境类别确认", narrower, only=tuple(sorted(matches)),
     )
 
 
@@ -3101,11 +3102,11 @@ def _first_drawing(judged: _Judged) -> str:
 def _respond(
     entry_id: str, topic: _Topic, judged: list[_Judged], plan: _PlanSide, plan_only: list[dict[str, Any]],
     numbers: Mapping[str, str], offset: int, limit: int, *, drawings: DrawingScope | None = None, elsewhere: str = "",
-    hints: Sequence[Mapping[str, Any]] = (),
+    hints: Sequence[Mapping[str, Any]] = (), walls: Sequence[Mapping[str, Any]] = (), walls_note: str = "",
 ) -> dict[str, Any]:
     """Items grouped by the drawing of their first source in the order the drawings were named
     (``data.drawing_groups`` counts each group), then in the tool's order; ``hints`` go before the
-    standing next hints."""
+    standing next hints; ``walls`` (``wall_hints.wall_evidence``) become ``data.walls``."""
 
     grouped = drawings is not None and len(drawings.ids) > 1
     judged = sorted(judged, key=lambda item: (
@@ -3138,6 +3139,8 @@ def _respond(
             warnings.append(f"还有 {len(judged) - following} 项，用 offset={following} 继续。")
         if elsewhere:
             warnings.append(elsewhere)
+        if walls_note:
+            warnings.append(walls_note)
         data: dict[str, Any] = {
             "inbox_entry_id": entry_id,
             "topic": topic.key,
@@ -3149,6 +3152,8 @@ def _respond(
         }
         if plan_only:
             data["plan_only"] = plan_only
+        if walls:
+            data["walls"] = list(walls)
         if drawings is not None:
             data["drawings"] = drawings.rows()
             if grouped:
@@ -3224,8 +3229,10 @@ def make_requirements_against_plan_executor(
     compiler_outputs_dir: Any | None = None,
     bound_index: Any | None = None,
     image_reads: Any | None = None,
+    assist_overlay: Any | None = None,
 ) -> Callable[[Mapping[str, Any], Any], dict[str, Any]]:
-    """``image_reads`` is the stored-transcript reader plan.read and plan.search use (``PlanImageReads``)."""
+    """``image_reads`` is the stored-transcript reader plan.read and plan.search use (``PlanImageReads``);
+    ``assist_overlay`` gives the wall tool's stored reading (the verified walls of ``data.walls``)."""
 
     def execute_requirements_against_plan(parameters: Mapping[str, Any], context: Any) -> dict[str, Any]:
         invalid = schema_error(REQUIREMENTS_AGAINST_PLAN_ID, _VALIDATOR, parameters)
@@ -3277,11 +3284,14 @@ def make_requirements_against_plan_executor(
             found, drawings.catalog, tool=REQUIREMENTS_AGAINST_PLAN_ID, args=parameters, what="本主题的图纸要求",
         )
         said = _wall_said(plan, requirements)
+        walls: list[dict[str, Any]] = []
+        walls_note = ""
         if said:
-            hints.extend(wall_hints(compiler_outputs_dir, said=said))
+            walls, walls_note, wall_next = wall_evidence(compiler_outputs_dir, assist_overlay, project_ref_of(scope), said=said)
+            hints.extend(wall_next)
         return _respond(
             entry_id, topic, judged, plan, _plan_only(topic, requirements, plan), numbers, offset, limit, drawings=drawings,
-            elsewhere=elsewhere, hints=hints,
+            elsewhere=elsewhere, hints=hints, walls=walls, walls_note=walls_note,
         )
 
     execute_requirements_against_plan.capability_id = REQUIREMENTS_AGAINST_PLAN_ID  # type: ignore[attr-defined]
@@ -3332,7 +3342,8 @@ def topic_items(
 ) -> dict[str, dict[str, Any]]:
     """Topic → every item as this tool lists it (same order and numbers, no paging), with the plan's pictures
     left unread (``unchecked``) and whether transcripts are shown; the candidate pool is read once. With
-    ``drawings`` only the requirements stated on them are listed, as a call naming them would.
+    ``drawings`` only the requirements stated on them are listed, as a call naming them would. An item the
+    plan covers for some environment classes alone also carries them (``only``).
 
     Raises IncompletePlanIndexError when the index cannot be read whole."""
 
@@ -3344,9 +3355,16 @@ def topic_items(
         topic = _TOPICS[key]
         _requirements_found, plan, judged = _judge_topic(topic, parsed, scoped, index, scope, image_reads, pool=candidates)
         judged = sorted(judged, key=lambda item: _order(item, topic, numbers))
+        items = []
+        for number, entry in enumerate(judged, 1):
+            item = _item(entry, number, topic, SAYINGS_MAX, numbers)
+            only = sorted({env for pair in entry.pairs if pair.verdict == PLAN_COVERS_SUBSET for env in pair.only})
+            if entry.verdict == PLAN_COVERS_SUBSET and only:
+                item["only"] = only
+            items.append(item)
         found[key] = {
             "label": topic.label,
-            "items": [_item(entry, number, topic, SAYINGS_MAX, numbers) for number, entry in enumerate(judged, 1)],
+            "items": items,
             "unchecked": plan.unchecked,
             "transcripts_shown": bool(plan.shown),
             "elsewhere": requirements_elsewhere(topic, candidates, drawings) if drawings is not None else {},
@@ -3418,9 +3436,11 @@ def executors(
     compiler_outputs_dir: Any | None = None,
     index: Any | None = None,
     image_reads: Any | None = None,
+    assist_overlay: Any | None = None,
 ) -> dict[str, Callable[..., dict[str, Any]]]:
     return {REQUIREMENTS_AGAINST_PLAN_ID: make_requirements_against_plan_executor(
         plan_inbox=plan_inbox, compiler_outputs_dir=compiler_outputs_dir, bound_index=index, image_reads=image_reads,
+        assist_overlay=assist_overlay,
     )}
 
 

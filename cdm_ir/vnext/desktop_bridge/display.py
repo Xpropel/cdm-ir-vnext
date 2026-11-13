@@ -967,18 +967,19 @@ class BridgeDisplayPort:
 
     def _source_hash(self, ground_path: Path) -> str:
         """``digest_source_hash`` of the Ground at ``ground_path``, kept while ``facts.jsonl`` keeps
-        its size, mtime and inode (a Ground write appends to it). It parses every record: about a
-        second on a real project, asked by ``ui.show_sheet`` (5 s host timeout) on every call."""
+        its size, mtime and inode (a Ground write appends to it), asked by ``ui.show_sheet`` (5 s
+        host timeout) on every call. Every extractor call appends, so the hash is read on as the
+        stream grows (``digest.ground_intake_hash``) instead of from a full pass: seconds on a
+        real project, beyond the UI tools' timeouts on a loaded machine."""
 
-        from cdm_ir.ground.store import GroundStore
-        from cdm_ir.vnext.digest import digest_source_hash
+        from cdm_ir.vnext import digest
 
         stamp = _file_stamp(ground_path)
         with self._source_hashes_lock:
             cached = self._source_hashes.get(ground_path)
         if cached is not None and cached[0] == stamp:
             return cached[1]
-        value = digest_source_hash(GroundStore(ground_path))
+        value = digest.ground_intake_hash(ground_path)
         with self._source_hashes_lock:
             self._source_hashes[ground_path] = (stamp, value)
         return value

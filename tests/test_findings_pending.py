@@ -21,6 +21,7 @@ import io
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -49,7 +50,7 @@ from cdm_ir.capabilities.findings_pending_tools import (
     make_findings_pending_executor,
 )
 from cdm_ir.capabilities.review_findings_tools import find_quote, plan_text_rows
-from cdm_ir.plan.consistency import KIND_MATERIAL
+from cdm_ir.plan.consistency import KIND_MAGNITUDE, KIND_MATERIAL, KIND_OVERVIEW, KIND_PLACEHOLDER, KIND_VALUES
 from cdm_ir.disciplines.structure.extractors.contracts import make_candidate, make_source, make_subject
 from cdm_ir.kernel import RecordScope
 from cdm_ir.plan.inbox import InboxDocument, MemoryPlanInbox, parse_inbox_document_cached
@@ -425,6 +426,42 @@ class FindingsPendingTests(unittest.TestCase):
         cover = self.listed(self.run_tool({"topics": ["concrete_cover"]}))
         self.assertEqual(set(cover), {"concrete_cover 第 1 项", "concrete_cover 第 2 项"})
 
+    def test_topics_without_plan_internal_keep_the_candidates_bearing_on_them(self) -> None:
+        data = chapters_docx()
+        laps, place, word = "候选 1（同一参数多个取值）", "候选 2（与工程概况不符的用语）", "候选 3（与工程概况不符的用语）"
+
+        def candidates(parameters: dict) -> set[str]:
+            return {ref for ref in self.listed(self.run_tool(parameters, data=data)) if ref.startswith("候选")}
+
+        self.assertEqual(candidates({"topics": ["plan_overview"]}), {place, word})
+        self.assertEqual(candidates({"topics": ["plan_overview", "concrete_cover"]}), {place, word})
+        self.assertEqual(candidates({"topics": ["lap_anchorage"]}), {laps})  # 搭接长度 names the topic
+        self.assertEqual(candidates({"topics": ["concrete_cover"]}), set())
+        self.assertEqual(candidates({}), {laps, place, word})
+        self.assertEqual(candidates({"topics": ["concrete_cover", "plan_internal"]}), {laps, place, word})
+        self.assertEqual(candidates({"topics": ["concrete_cover"], "sections": ["3"]}), {laps})  # the part asked for
+        warnings = self.run_tool({"topics": ["concrete_cover"]}, data=data)["warnings"]
+        self.assertIn("方案内部另有 3 条候选与所查主题无关，未列出（在方案第 1、2.1、3.1 节）；审到这些章节时传 sections 再调。",
+                      warnings)
+        self.assertFalse([line for line in self.run_tool({"topics": ["plan_overview"]}, data=data)["warnings"]
+                          if "所查主题无关" in line and "第 1、" in line])
+        lap = finding(1, "受压搭接长度前后不一", "一处写不小于300mm，另一处写不小于200mm。", quote=LONGER, category="plan_internal")
+        paragraph = find_quote(plan_text_rows(parse_inbox_document_cached(inbox_document(data))), LONGER)[0].paragraph_id
+        self.store.append([{**lap, "plan_anchor": {**lap["plan_anchor"], "paragraph_id": paragraph}}])
+        self.assertIn("方案内部另有 2 条候选与所查主题无关，未列出（在方案第 1、2.1 节）；审到这些章节时传 sections 再调。",
+                      self.run_tool({"topics": ["concrete_cover"]}, data=data)["warnings"])
+
+    def test_a_candidate_bears_on_the_overview_or_the_topics_its_words_name(self) -> None:
+        def bears(kind: str, statement: str, *values: str) -> set[str]:
+            candidate = {"kind": kind, "statement": statement, "values": [{"value": value} for value in values]}
+            return set(_scan_items([candidate], [], "1")[0].bears)
+
+        self.assertEqual(bears(KIND_PLACEHOLDER, "方案中出现占位写法“某工程”（2 处）"), {"plan_overview"})
+        self.assertEqual(bears(KIND_OVERVIEW, "正文用了学校用语“校内”；工程概况写用途为“车间”"), {"plan_overview"})
+        self.assertEqual(bears(KIND_VALUES, "“强度等级”在不同段落写法不一", "C30", "C35"), {"concrete_grade"})
+        self.assertEqual(bears(KIND_VALUES, "“入模温度”的下限在不同段落写法不一", "不低于5°C", "不应低于10°C"), set())
+        self.assertEqual(bears(KIND_MAGNITUDE, "“Φ12@300钢筋上下各露250cm”中 250cm 合 2500mm"), set())
+
     def test_sections_keep_what_those_chapters_write_and_what_the_plan_never_writes(self) -> None:
         topics = ["concrete_cover", "seismic_values", "rebar_connection", "plan_internal"]
 
@@ -591,6 +628,20 @@ class MatchingRuleTests(unittest.TestCase):
         self.assertTrue(_recorded(general, [recorded_by("抗渗等级只写到外墙，其余部位未写", "图纸要求本工程P8。")]))
         self.assertTrue(_recorded(general, [recorded_by("抗渗等级P8只覆盖部分部位")]))
         self.assertFalse(_recorded(general, [recorded_by("顶板抗渗P8方案未写", "图纸要求P8。")]))  # one more member of it
+
+    def test_a_value_of_some_environment_classes_alone_is_recorded_with_that_reason(self) -> None:
+        slabs = requirement("保护层厚度", "I 15mm，IIa 20mm，IIb 25mm", "板、墙、壳、面形构件", verdict="plan_covers_subset",
+                            only=frozenset({"IIa"}))
+        table = "图纸01/20耐久性表按环境类别分档：板、墙、壳等面形构件一(Ⅰ)15mm、二a(Ⅱa)20mm、二b(Ⅱb)25mm。"
+        title = "板、墙、梁、柱保护层未按环境类别分档，只写了楼梯板20mm"
+        listing = recorded_by(title, table + "方案只在5.3.5写楼梯板保护层20mm，未分档。")
+        self.assertTrue(_recorded(replace(slabs, only=frozenset()), [listing]))  # no reason to give: recorded
+        self.assertFalse(_recorded(slabs, [listing]))
+        self.assertEqual(slabs.same_place, [title])
+        classes = recorded_by(title, "图纸按环境类别分档，一类环境15mm，二a类环境20mm，二b类环境25mm。方案只写了20mm。")
+        self.assertFalse(_recorded(slabs, [classes]))  # the classes listed, none tied to the plan's value
+        self.assertTrue(_recorded(slabs, [recorded_by(title, table + "方案楼梯板20mm仅对应二a类环境，一类、二b类的取值未写。")]))
+        self.assertTrue(_recorded(slabs, [recorded_by("保护层20mm只对应环境类别IIa", table)]))
 
     def test_a_title_with_another_grade_of_its_kind_is_about_another_requirement(self) -> None:
         general = requirement("抗渗等级", "P8", verdict="plan_covers_subset", written=(("电梯井",),), said=frozenset({"P8"}))

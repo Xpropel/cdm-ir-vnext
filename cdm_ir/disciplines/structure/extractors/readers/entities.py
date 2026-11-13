@@ -38,7 +38,7 @@ levels, marks) must bump it: it keys the sheet cache and goes into the revision 
 REBAR_SYMBOL_CODES = frozenset(range(130, 140))
 REBAR_GRADES = MappingProxyType({130: "HPB300", 131: "HRB335", 132: "HRB400", 133: "HRB500"})
 """Steel grade of a rebar glyph code (22G101 letters A B C D). 134–139 are rebar glyphs of no fixed grade."""
-SHEET_CACHE_LIMIT = 8
+SHEET_CACHE_LIMIT = 40  # a member tool's survey reads every sheet; below a project's sheet count each survey evicts what the next one needs
 
 
 def rebar_grade(code: int | None) -> str | None:

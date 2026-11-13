@@ -169,8 +169,8 @@ class AcceptPendingTests(unittest.TestCase):
             paged.update(self.keys(page))
             offset = page["data"].get("next_offset")
         self.assertEqual(paged, keys)
-        narrow = self.keys(self.pending(topics=["concrete_cover"], sections=["1.1"]))
-        self.assertEqual(narrow, {ref: key for ref, key in keys.items() if ref.startswith("concrete_cover")})
+        narrow = self.keys(self.pending(topics=["concrete_cover"], sections=["1.1"]))  # and the candidates written there
+        self.assertEqual(narrow, {ref: key for ref, key in keys.items() if ref.startswith(("concrete_cover", "候选"))})
         self.assertEqual(len(set(keys.values())), len(keys))
 
     def test_items_left_to_a_reader_unknown_keys_and_a_session_without_a_list_are_turned_away(self) -> None:
@@ -247,15 +247,27 @@ class AcceptPendingTests(unittest.TestCase):
                          ("外墙迎水面保护层没写", "high", "图纸要求外墙迎水面保护层50mm，方案只字未提。"))
         self.assertNotIn("concrete_cover 第 2 项", self.keys(self.pending(topics=["concrete_cover"])))
 
+    def test_an_item_the_caller_is_unsure_of_is_recorded_for_confirmation(self) -> None:
+        keys = self.keys(self.pending())
+        result = self.record(accept_pending=[{"key": keys["concrete_cover 第 2 项"], "needs_confirmation": True}])
+        self.assertEqual(result["status"], "ok", result)
+        [record] = self.stored()
+        self.assertEqual(record["category"], "needs_confirmation")
+        self.assertEqual(record["evidence"][0]["handles"], ["1A2"])
+        self.assertNotIn("concrete_cover 第 2 项", self.keys(self.pending()))
+
     def test_published_schema_and_l2(self) -> None:
         entry = REVIEW_FINDINGS_RECORD_INPUT["properties"]["accept_pending"]
         self.assertEqual(entry["items"]["required"], ["key"])
+        self.assertEqual(entry["items"]["properties"]["needs_confirmation"]["type"], "boolean")
         self.assertNotIn("maxItems", entry)
         for flow in ("review.findings.pending", "review.findings.record", "review.full_plan_against_drawings"):
             text = load_l2_hint(flow)
             self.assertIn("accept_pending", text, flow)
             self.assertIn("不必逐条重写", text, flow)
             self.assertIn("主题外的", text, flow)
+            self.assertIn("没读到反证就记", text, flow)
+            self.assertIn("needs_confirmation: true", text, flow)
             self.assertNotIn("说明理由", text, flow)
 
 
@@ -291,6 +303,15 @@ class WordingTests(unittest.TestCase):
         self.assertEqual(made["title"], "“出罐温度”的下限在不同段落写法不一：不低于10°C；控制在+15°C以上")
         self.assertEqual(made["reason"], statement)
         self.assertNotIn("evidence", [key for key, value in made.items() if value])
+        unsure = accepted(item("plan.consistency_scan", "candidate", {"statement": statement, "kind": "同一参数多个取值"},
+                               category="plan_internal", evidence=[]), unsure=True)
+        self.assertEqual(unsure["category"], "plan_internal")  # citing no drawing, it keeps its category
+
+    def test_an_unsure_item_citing_the_drawings_needs_confirmation(self) -> None:
+        member = {"name": "FB1", "member": "编号板（筏板）", "parameter": "板厚", "value": "600mm", "note": "", "plan_said": ""}
+        self.assertEqual(accepted(item(MEMBER_AGAINST_PLAN_ID, "not_mentioned", member), unsure=True)["category"],
+                         "needs_confirmation")
+        self.assertEqual(accepted(item(MEMBER_AGAINST_PLAN_ID, "not_mentioned", member))["category"], "missing_in_plan")
 
     def test_a_long_scope_keeps_the_title_within_its_limit(self) -> None:
         scope = "基础外墙、地下室底板、顶板、水池壁、电梯基坑侧壁、集水坑侧壁、后浇带两侧梁板；地下室、水池；非迎水面"
