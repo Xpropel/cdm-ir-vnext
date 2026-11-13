@@ -50,7 +50,9 @@ FAMILY_LABELS = {
 }
 LAYER_GROUPS = {"footing": "基础", "sump": "基础", "foundation_beam": "基础", "stair": "楼梯", "post_pour_strip": "后浇带"}
 VERIFICATION_LABELS = {"rule": "规则读取", "model_verified": "模型识别·代码已核对", "model_cross_sheet": "跨图已核对", "lead": "线索"}
-THIN_FAMILIES = ("slab", "raft")
+# Members of a floor system: they belong to the storey whose level they carry (a beam under the
+# 7.750 slab sits in storey 7.750 with that slab, not in the storey its depth hangs into).
+FLOOR_FAMILIES = ("slab", "raft", "beam", "wall_beam", "post_pour_strip")
 HANDLES_SHOWN = 12
 FOOTING_STEP_MM = 200
 # How a card issue is shown (docs/scene3d-assembly.md §2.6). ``member``: a problem of this member,
@@ -176,7 +178,7 @@ def scene_objects(
             continue
         missing = tuple(name for name, end in (("bottom_elevation", card.bottom), ("top_elevation", card.top)) if not end.resolved)
         status = "degraded" if missing else "evidenced"
-        storeys = vertical.storeys_of(z[0], z[1], thin=card.family in THIN_FAMILIES)
+        storeys = vertical.storeys_of(z[0], z[1], thin=card.family in FLOOR_FAMILIES)
         detached = frames.get(card.plan.frame_id)
         shown = display(card, assembly, formal_numbers or {})
         groups = tuple(fact for fact in card.source.facts if fact) or (card.component_id,)

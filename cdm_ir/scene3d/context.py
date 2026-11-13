@@ -404,9 +404,10 @@ class VerticalSystem:
         return tuple(out)
 
     def storeys_of(self, low: float, high: float, *, thin: bool = False) -> tuple[str, ...]:
-        """Storeys a member spans. A thin member (slab, raft) belongs to the storey whose level
-        its top sits on (the slab of level L is the floor of storey L); others to every storey
-        their range overlaps by more than a centimetre."""
+        """Storeys a member spans. A floor-system member (``thin``: slab, raft, beam) belongs to
+        the storey whose level its top sits on (the slab of level L and the beams under it are
+        the floor of storey L); others to every storey their range overlaps by more than a
+        centimetre."""
 
         storeys = self.storeys()
         if not storeys:

@@ -280,6 +280,10 @@ class ContextTest(unittest.TestCase):
         self.assertEqual([storey.storey_id for storey in vertical.storeys()], ["el-3.100", "el-0.050", "el4.150"])
         self.assertEqual(vertical.storeys_of(4.03, 4.15, thin=True), ("el4.150",))
         self.assertEqual(vertical.storeys_of(-0.05, 4.15), ("el-0.050",))
+        # a beam under the 4.150 floor, flush or 50 mm down, is in that floor's storey with its slab
+        self.assertEqual(vertical.storeys_of(3.35, 4.15, thin=True), ("el4.150",))
+        self.assertEqual(vertical.storeys_of(3.30, 4.10, thin=True), ("el4.150",))
+        self.assertEqual(vertical.storeys_of(3.35, 4.15), ("el-0.050",))
 
 
 class SourcesAndJunctionsTest(unittest.TestCase):
