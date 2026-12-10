@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import re
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from cdm_ir.disciplines.electrical.rules.annotation_kinds import (
     KIND_PANEL_MARK,

@@ -276,22 +276,26 @@ class TimeoutTests(unittest.TestCase):
 
 
 class DeepSeekFlashCatalogTests(unittest.TestCase):
-    def test_v41_flash_runs_on_the_native_route(self) -> None:
+    def test_v41_flash_runs_on_the_official_pi_ai_route(self) -> None:
         from cdm_ir.vnext.desktop_bridge.sessions import dsh_model_selection
 
         with mock.patch.dict(os.environ):
             os.environ.pop("DEEPSEEK_MODEL_MAP", None)
-            self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-official", "deepseek-flash"))
-            self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-official", "deepseek-v4-pro"))
+            # 官方直连路由自带 baseURL，provider 与 wire 模型 id 都用官方名字。
+            self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-v4-flash", "deepseek-flash"))
+            self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-v4-pro", "deepseek-v4-pro"))
 
     def test_a_gateway_gets_sessions_under_its_own_model_id(self) -> None:
         from cdm_ir.vnext.desktop_bridge.sessions import dsh_model_selection
 
+        # 旧路由（llm-deepseek 的 deepseek-official）经网关时按 DEEPSEEK_MODEL_MAP 换成网关的模型名。
+        with mock.patch.dict(os.environ, {"DEEPSEEK_MODEL_MAP": "deepseek-chat=gateway-chat-1017"}):
+            self.assertEqual(dsh_model_selection("deepseek-chat"), ("deepseek-official", "gateway-chat-1017"))
+        # 官方 pi-ai 路由直连 api.deepseek.com，不跟随网关改名。
         with mock.patch.dict(os.environ, {"DEEPSEEK_MODEL_MAP": "deepseek-flash=gateway-flash-1017"}):
-            self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-official", "gateway-flash-1017"))
-            self.assertEqual(dsh_model_selection("deepseek-v4-pro"), ("deepseek-official", "deepseek-v4-pro"))
+            self.assertEqual(dsh_model_selection("deepseek-v4-flash"), ("deepseek-v4-flash", "deepseek-flash"))
 
-    def test_a_gateway_is_probed_where_sessions_go(self) -> None:
+    def test_official_pi_ai_routes_are_probed_direct_and_legacy_routes_follow_the_gateway(self) -> None:
         from cdm_ir.vnext import provider_health
 
         seen = []
@@ -300,19 +304,25 @@ class DeepSeekFlashCatalogTests(unittest.TestCase):
             seen.append((base_url, model))
             return True, "ok"
 
-        target = {"id": "deepseek-v4-flash", "kind": "deepseek", "base_url": "https://api.deepseek.com",
+        native = {"id": "deepseek-v4-flash", "kind": "deepseek", "base_url": "https://api.deepseek.com",
                   "model": "deepseek-flash", "api_key_ref": "env:DEEPSEEK_API_KEY"}
+        legacy = {"id": "deepseek-chat", "kind": "deepseek", "base_url": "https://api.deepseek.com",
+                  "model": "deepseek-chat", "api_key_ref": "env:DEEPSEEK_API_KEY"}
         gateway = {"DEEPSEEK_BASE_URL": "https://gateway.example/v1",
-                   "DEEPSEEK_MODEL_MAP": "deepseek-flash=gateway-flash-1017"}
+                   "DEEPSEEK_MODEL_MAP": "deepseek-chat=gateway-chat-1017"}
         with mock.patch.object(provider_health, "resolve_probe_secret", return_value="sk-test"):
             with mock.patch.dict(os.environ, gateway):
-                self.assertTrue(provider_health.probe_target(target, http_probe=probe)["available"])
+                self.assertTrue(provider_health.probe_target(native, http_probe=probe)["available"])
+                provider_health.probe_target(legacy, http_probe=probe)
             with mock.patch.dict(os.environ):
                 for name in gateway:
                     os.environ.pop(name, None)
-                provider_health.probe_target(target, http_probe=probe)
-        self.assertEqual(seen, [("https://gateway.example/v1", "gateway-flash-1017"),
-                                ("https://api.deepseek.com", "deepseek-flash")])
+                provider_health.probe_target(native, http_probe=probe)
+        self.assertEqual(seen, [
+            ("https://api.deepseek.com", "deepseek-flash"),
+            ("https://gateway.example/v1", "gateway-chat-1017"),
+            ("https://api.deepseek.com", "deepseek-flash"),
+        ])
 
     def test_registry_row_names_the_wire_model(self) -> None:
         from cdm_ir.vnext.provider_registry import catalog_providers
@@ -357,8 +367,8 @@ class FakeDshHost:
         self.calls.append(("session.selectModel", session_id, provider, model))
         self.default = (provider, model)
         selected = {"provider": provider, "model": model}
-        if provider == "deepseek-official":
-            selected["reasoningEffort"] = "max"
+        if provider == "deepseek-v4-flash":
+            selected["reasoningEffort"] = "high"
         return {"selected": selected}
 
     def session_cancel(self, session_id) -> dict:
@@ -372,7 +382,7 @@ class FakeDshHost:
 
 class DshModelRouteTests(unittest.TestCase):
     QWEN = ("qwen38-max", "qwen3.8-max")
-    NATIVE = ("deepseek-official", "deepseek-flash")
+    NATIVE = ("deepseek-v4-flash", "deepseek-flash")
 
     def setUp(self) -> None:
         from cdm_ir.vnext.desktop_bridge.sessions import SessionHub
@@ -413,11 +423,11 @@ class DshModelRouteTests(unittest.TestCase):
             ("session.selectModel", "carrier-1", *self.NATIVE),
             ("session.cancel", "carrier-1"),
             ("workspace.archiveSession", "carrier-1"),
-            ("session.create", "desktop:demo:1", "default=deepseek-official/deepseek-flash"),
+            ("session.create", "desktop:demo:1", "default=deepseek-v4-flash/deepseek-flash"),
             ("session.selectModel", "desktop:demo:1", *self.NATIVE),
         ])
         self.assertEqual(session.dsh_model, self.NATIVE)
-        self.assertEqual(session.reasoning_effort, "max")
+        self.assertEqual(session.reasoning_effort, "high")
 
     def test_create_skips_the_carrier_when_the_default_already_matches(self) -> None:
         self.host.default = self.NATIVE
@@ -472,7 +482,7 @@ class DshModelRouteTests(unittest.TestCase):
             ("session.prompt", "desktop:demo:1"),
         ])
         self.assertEqual(self.host.calls[0], ("host.describe",))
-        self.assertEqual((reply["provider"], reply["reasoning_effort"]), ("deepseek-v4-flash", "max"))
+        self.assertEqual((reply["provider"], reply["reasoning_effort"]), ("deepseek-v4-flash", "high"))
 
     def test_restored_session_is_moved_off_the_logged_pi_ai_route(self) -> None:
         session = self.session(dsh_session_id="desktop:demo:1")
@@ -489,7 +499,7 @@ class DshModelRouteTests(unittest.TestCase):
         self.assertEqual([call[0] for call in self.host.calls], ["session.create"])
 
     def test_concurrent_creates_each_stamp_their_own_route(self) -> None:
-        host = RacingDshHost(self.root, ("deepseek-v4-flash", "deepseek-flash"))
+        host = RacingDshHost(self.root, ("bailian-deepseek", "deepseek-v4.1-flash"))
         self.hub._dsh_host = host
         sessions = {
             "a": self.session(session_id="desktop:demo:a"),
@@ -516,7 +526,7 @@ class DshModelRouteTests(unittest.TestCase):
             if call[0] == "session.create" and not call[1].startswith("carrier-")
         }
         self.assertEqual(stamped, {
-            "desktop:demo:a": "default=deepseek-official/deepseek-flash",
+            "desktop:demo:a": "default=deepseek-v4-flash/deepseek-flash",
             "desktop:demo:b": "default=qwen38-max/qwen3.8-max",
         })
 
@@ -532,7 +542,7 @@ class RacingDshHost(FakeDshHost):
     def session_select_model(self, session_id, provider, model, *, reasoning_effort=None) -> dict:
         value = super().session_select_model(session_id, provider, model, reasoning_effort=reasoning_effort)
         if session_id.startswith("carrier-"):
-            if provider == "deepseek-official":
+            if provider == "deepseek-v4-flash":
                 self.a_moved.set()
                 # Serialised creates never get here while A is inside; 0.3 s is the give-up.
                 self.b_moved.wait(0.3)

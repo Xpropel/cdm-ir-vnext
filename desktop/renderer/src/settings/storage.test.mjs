@@ -29,12 +29,12 @@ assert.doesNotMatch(timeoutField, /\b(?:15|180|600|900)\b/, "no literal bound in
 
 // v1 wrote its defaults (Qwen 3.8 Max, 180 s) into every save: read those as unset, keep real choices.
 const legacy = parseSettings({ v: 1, theme: "light", defaultProvider: "qwen38-max", timeoutSeconds: 180 });
-assert.equal(legacy.defaultProvider, "deepseek-v4-flash");
+assert.equal(legacy.defaultProvider, DEFAULT_SETTINGS.defaultProvider, "a saved v1 default falls back to the current default");
 assert.equal(legacy.timeoutSeconds, 900);
 assert.equal(legacy.theme, "light", "other fields survive the migration");
 assert.equal(legacy.v, SETTINGS_VERSION);
 const unversioned = parseSettings({ defaultProvider: "qwen38-max", timeoutSeconds: 180 });
-assert.equal(unversioned.defaultProvider, "deepseek-v4-flash", "unversioned is v1");
+assert.equal(unversioned.defaultProvider, DEFAULT_SETTINGS.defaultProvider, "unversioned is v1");
 assert.equal(unversioned.timeoutSeconds, 900, "unversioned is v1");
 assert.equal(parseSettings({ v: 1, timeoutSeconds: 300 }).timeoutSeconds, 300);
 assert.equal(parseSettings({ v: 1, timeoutSeconds: 600 }).timeoutSeconds, 600, "a v1 600 is a choice");
@@ -43,7 +43,7 @@ assert.equal(parseSettings({ defaultProvider: "qwen-flash" }).defaultProvider, "
 
 // v2 wrote its defaults (Qwen 3.8 Max, 600 s) into every save the same way.
 const v2Saved = parseSettings({ v: 2, theme: "light", fontSizeBase: 14, defaultProvider: "qwen38-max", timeoutSeconds: 600 });
-assert.equal(v2Saved.defaultProvider, "deepseek-v4-flash");
+assert.equal(v2Saved.defaultProvider, DEFAULT_SETTINGS.defaultProvider);
 assert.equal(v2Saved.timeoutSeconds, 900);
 assert.equal(v2Saved.theme, "light", "a theme change is what saved those defaults; it survives");
 assert.equal(v2Saved.fontSizeBase, 14);
@@ -60,10 +60,10 @@ assert.equal(parseSettings({ v: SETTINGS_VERSION, timeoutSeconds: 14 }).timeoutS
 assert.equal(parseSettings({ v: SETTINGS_VERSION, timeoutSeconds: 901 }).timeoutSeconds, 900, "above range: default");
 assert.equal(parseSettings({ v: SETTINGS_VERSION, timeoutSeconds: 450.5 }).timeoutSeconds, 900, "not an integer: default");
 
-// DeepSeek V4.1 Flash is the default model; a saved choice still wins.
-assert.equal(DEFAULT_SETTINGS.defaultProvider, "deepseek-v4-flash");
-assert.equal(parseSettings(null).defaultProvider, "deepseek-v4-flash");
+// DeepSeek V4.1 Flash over Bailian is the default model; a saved choice still wins.
+assert.equal(DEFAULT_SETTINGS.defaultProvider, "bailian-deepseek");
+assert.equal(parseSettings(null).defaultProvider, "bailian-deepseek");
 assert.equal(parseSettings({ v: SETTINGS_VERSION, defaultProvider: "qwen38-max" }).defaultProvider, "qwen38-max");
-assert.equal(parseSettings({ v: SETTINGS_VERSION, defaultProvider: "Not An Id!" }).defaultProvider, "deepseek-v4-flash");
+assert.equal(parseSettings({ v: SETTINGS_VERSION, defaultProvider: "Not An Id!" }).defaultProvider, "bailian-deepseek");
 
 console.log("storage.test.mjs passed");

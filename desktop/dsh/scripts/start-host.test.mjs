@@ -20,6 +20,14 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(SCRIPT_DIR, '..', '..', '..')
 const PROFILE = join(REPO_ROOT, 'desktop', 'dsh', 'profile', 'cdm-drawing')
 const VENDOR = join(REPO_ROOT, 'third_party', 'deepseek-harness')
+
+// The vendor tree is not tracked (see third_party/deepseek-harness.vendor.json): without it the
+// harness parsers this suite needs are simply absent, so report that instead of a module error.
+if (!existsSync(join(VENDOR, 'package.json'))) {
+  console.log('start-host.test.mjs: skipped — third_party/deepseek-harness is not restored; run bash tools/vendor_sync.sh')
+  process.exit(0)
+}
+
 const jsYaml = createRequire(join(VENDOR, 'package.json'))('js-yaml')
 const YAML = createRequire(join(VENDOR, 'packages', 'settings', 'settings-file', 'package.json'))('yaml')
 const SCHEMA = jsYaml.DEFAULT_SCHEMA.extend([

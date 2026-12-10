@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import socket
 import urllib.error
@@ -35,6 +36,25 @@ from cdm_ir.vnext.live_provider import (
 
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL_MAP_ENVIRONMENT_VARIABLE = "DEEPSEEK_MODEL_MAP"
+
+
+def deepseek_wire_model(model: str) -> str:
+    """The id ``model`` is sent as. A gateway that names DeepSeek's models its own way is mapped
+    in ``DEEPSEEK_MODEL_MAP`` (``"deepseek-flash=<gateway id>,..."``); everything on this side
+    (cache keys, records, ``VISION_MODELS``) keeps the DeepSeek name.
+
+    It lives here, not in ``cdm_ir.llm.settings``, so a deterministic module (the desktop bridge)
+    can map a wire model without importing the model side; ``cdm_ir.llm.settings`` re-exports it.
+    """
+
+    raw = os.environ.get(DEEPSEEK_MODEL_MAP_ENVIRONMENT_VARIABLE, "")
+    for pair in raw.split(","):
+        name, _, wire = pair.partition("=")
+        if name.strip() == model and wire.strip():
+            return wire.strip()
+    return model
+
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_TIMEOUT_SECONDS = 180.0
 INSUFFICIENT_BALANCE_MESSAGE = "模型额度不足或账号欠费，请充值或切换其他可用模型"

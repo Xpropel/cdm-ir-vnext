@@ -230,7 +230,7 @@ def parse_reasoning_effort(value: Any) -> str | None:
 
 
 def dsh_model_selection(provider: str) -> tuple[str, str]:
-    from cdm_ir.llm.settings import deepseek_wire_model
+    from cdm_ir.vnext.http_provider import deepseek_wire_model
 
     folded = str(provider or "").strip() or "scripted"
     if folded == "bailian-deepseek":

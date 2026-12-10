@@ -44,8 +44,9 @@ export const SETTINGS_VERSION = 3;
 export const TIMEOUT_MIN_SECONDS = 15;
 export const TIMEOUT_MAX_SECONDS = 900;
 
-export const PREFERRED_PROVIDER = "deepseek-v4-flash";
-const PREFERRED_PROVIDER_ORDER = ["deepseek-v4-flash", "bailian-deepseek", "deepseek-v4-pro"];
+// 2026-11-25 用户决策：对话默认走阿里云百炼的托管路由，官方直连路由作为次选保留。
+export const PREFERRED_PROVIDER = "bailian-deepseek";
+const PREFERRED_PROVIDER_ORDER = ["bailian-deepseek", "deepseek-v4-flash", "deepseek-v4-pro"];
 const QWEN_FALLBACK_ORDER = ["bailian-qwen", "qwen38-max", "qwen-flash", "qwen-plus", "qwen-turbo"];
 
 export type CdmSettings = {

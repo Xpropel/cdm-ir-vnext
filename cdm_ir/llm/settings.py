@@ -272,14 +272,15 @@ def resolve_http_key_ref(backend: str) -> str:
 def deepseek_wire_model(model: str) -> str:
     """The id ``model`` is sent as. A gateway that names DeepSeek's models its own way is mapped
     in ``DEEPSEEK_MODEL_MAP`` (``"deepseek-flash=<gateway id>,..."``); everything on this side
-    (cache keys, records, ``VISION_MODELS``) keeps the DeepSeek name."""
+    (cache keys, records, ``VISION_MODELS``) keeps the DeepSeek name.
 
-    raw = os.environ.get(DEEPSEEK_MODEL_MAP_ENVIRONMENT_VARIABLE, "")
-    for pair in raw.split(","):
-        name, _, wire = pair.partition("=")
-        if name.strip() == model and wire.strip():
-            return wire.strip()
-    return model
+    The mapping lives in ``cdm_ir.vnext.http_provider`` so the deterministic desktop bridge can
+    map a wire model without importing the model side; this keeps the compiler's import point."""
+
+    # Imported on use: cdm_ir.vnext imports cdm_ir.llm through cdm_ir.reading.
+    from cdm_ir.vnext.http_provider import deepseek_wire_model as wire_model
+
+    return wire_model(model)
 
 
 def resolve_http_transport(base_url: str, model: str) -> tuple[str, str]:
