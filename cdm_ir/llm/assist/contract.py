@@ -1107,7 +1107,7 @@ class SchemaTask:
 
     task_id: str = ""
     prompt_version: str = ""
-    answer_schema: Mapping[str, Any] = MappingProxyType({})
+    answer_schema: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     instructions: str = ""
     task_label: str | None = None
     rules: tuple[str, ...] = ()

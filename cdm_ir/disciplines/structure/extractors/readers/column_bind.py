@@ -56,7 +56,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
@@ -297,7 +297,9 @@ class CrossBinding:
     alias_conflicts: tuple[MarkAliasConflict, ...]
     named_levels: Mapping[str, NamedLevel]
     unused_rows: tuple[ScheduleRow, ...]
-    level_scopes: Mapping[str, Mapping[str, NamedLevel]] = MappingProxyType({})
+    level_scopes: Mapping[str, Mapping[str, NamedLevel]] = field(
+        default_factory=lambda: MappingProxyType({}),
+    )
 
     def binding_for(self, anchor: str, drawing_id: str | None = None) -> ColumnBinding | None:
         for binding in self.bindings:
