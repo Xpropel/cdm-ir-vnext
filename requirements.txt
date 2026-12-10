@@ -1,6 +1,6 @@
 # cdm-ir-compiler 第三方依赖清单（2026-08-14 建立）
-# requires-python >= 3.10 （dataclass slots 等特性；系统 python3.9 会 ImportError，
-# 本机请用 /opt/anaconda3/bin/python3）
+# requires-python >= 3.11 （dataclass(weakref_slot=True) 与 re._constants 均为 3.11 引入；
+# 3.10 及更早会在 import 阶段失败）
 # 说明：cdm_ir/ 识别主链仍以标准库实现为主；02/04 文档提到的 Shapely/NetworkX
 # 尚未在代码中实际引用，确认接入时再补录。下列绘图栈是 preview/（2D_shower 底图
 # 与叠层）的真实运行依赖，曾被漏登记，导致干净环境 import cdm_ir 直接失败。

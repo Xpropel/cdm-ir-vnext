@@ -141,7 +141,7 @@ Electron main  ──▶  DSH host（third_party/deepseek-harness，vendor 还�
 - `python -m unittest discover -s tests`：69 个测试文件，覆盖各层与桥接
 - `export-capabilities-dump.py --check`：桌面回退清单与权威注册表一致
 - `desktop` 的 `pnpm typecheck`：渲染端类型检查
-- CI 在 Python 3.10 / 3.12 / 3.13 上跑同一套冒烟
+- CI 在 Python 3.11 / 3.12 / 3.13 上跑同一套冒烟
 
 已知边界：提交包不含真实 DWG、解析结果与 YOLO 权重；LLM 语义环节默认使用确定性
 / 回放 provider，无凭据时全链仍可跑，语义层降级为 `not_requested` 或候选状态。

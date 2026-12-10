@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/Xpropel/cdm-ir-vnext/actions/workflows/ci.yml/badge.svg)](https://github.com/Xpropel/cdm-ir-vnext/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
 [![Node](https://img.shields.io/badge/node-22%2B-339933.svg)](desktop/package.json)
 
 </div>
@@ -66,7 +66,7 @@ flowchart LR
 
 ## 快速开始
 
-要求 **Python ≥ 3.10**（代码使用 `dataclass(slots=True)` 与 PEP 604 语法）。
+要求 **Python ≥ 3.11**（代码使用 `dataclass(weakref_slot=True)` 与 `re._constants`，二者均为 3.11 引入）。
 
 ```bash
 python -m pip install -r requirements.txt      # 或 pip install -e .
@@ -242,7 +242,7 @@ Layered L0–L8 artifacts are reconciled across two independent DWG parsers (Lib
 ObjectARX), and a single invariant holds throughout: **every conclusion must trace back
 to evidence; otherwise it degrades to a candidate instead of being invented.**
 
-- 325k lines of Python, 69 test modules, 51 capability facades, 30+ pipeline stages
+- 325k lines of Python (3.11+), 69 test modules, 51 capability facades, 30+ pipeline stages
 - LLM output is candidate-only: values must appear verbatim in the cited evidence
 - Runs fully offline with deterministic/replay providers; no credentials required
 

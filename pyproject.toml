@@ -7,7 +7,7 @@ name = "cdm-ir-vnext"
 version = "2.0.0a1"
 description = "Evidence-grounded construction drawing intelligence runtime"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
   "jsonschema>=4.20,<5",
   "ezdxf>=1.4.4,<2",
