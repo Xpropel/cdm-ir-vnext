@@ -186,7 +186,18 @@ void main() {
   }
 #endif
   if ((vFlags & 64) != 0) base = mix(base, vec3(0.97, 0.64, 0.16), uFindingTint * 0.75);
-  if ((vFlags & 16) != 0) base = mix(base, vec3(0.94, 0.25, 0.27), uFindingTint);
+  if ((vFlags & 16) != 0) {
+    int sev = (vStyle >> 3) & 3;
+    vec3 reviewTint = sev == 3 ? vec3(0.88, 0.16, 0.24)
+                    : sev == 2 ? vec3(0.92, 0.30, 0.23)
+                    : sev == 1 ? vec3(0.89, 0.69, 0.25)
+                    :            vec3(0.36, 0.60, 0.85);
+    float reviewWeight = sev == 3 ? 1.0
+                       : sev == 2 ? 0.92
+                       : sev == 1 ? 0.64
+                       :            0.54;
+    base = mix(base, reviewTint, uFindingTint * reviewWeight);
+  }
   if ((vFlags & 8) != 0) base = mix(base, vec3(0.30, 0.86, 0.76), 0.16 + 0.6 * (1.0 - vColor.a));
   if ((vFlags & 128) != 0) base = vec3(0.60, 0.65, 0.71);
   if ((vFlags & 4) != 0) base = mix(base, vec3(1.0), 0.25);
@@ -1330,7 +1341,13 @@ void main() { outColor = vec4(mix(uBottom, uTop, smoothstep(0.0, 1.0, vUv.y)), 1
         [[0, 0], [px, 0], [-px, 0], [0, py], [0, -py]].forEach((offset) => drawLines(runs, 2, 2, color, offset));
       };
       gl.disable(gl.DEPTH_TEST);
-      outline(frame.review, [0.98, 0.30, 0.32, 0.95], false);
+      if (Array.isArray(frame.reviewGroups)) {
+        frame.reviewGroups.forEach((group) => {
+          if (group && group.indices && group.indices.length) outline(group.indices, group.color, false);
+        });
+      } else {
+        outline(frame.review, [0.94, 0.33, 0.24, 0.94], false);
+      }
       if (frame.hover && frame.hover.length) {
         ensureObjectRanges();
         drawLines(objectRuns(frame.hover), 2, 2, frame.hoverColor || [1, 1, 1, 0.9], [0, 0]);

@@ -39,6 +39,9 @@ export type ProviderCatalogItem = {
   kind: ProviderKind;
   available: boolean;
   model?: string;
+  vendor_group?: string;
+  reasoning_efforts?: string[];
+  default_reasoning_effort?: string | null;
 };
 
 export type CustomProviderRecord = {
@@ -211,6 +214,7 @@ export type CreateSessionBody = {
   skill_ids?: string[];
   allowed_object_types?: string[];
   provider?: SessionProvider | "live";
+  reasoning_effort?: string | null;
   timeout_seconds?: number;
   import_ground?: boolean;
 };
@@ -221,6 +225,7 @@ export type SessionResult = {
   runtime_root: string;
   project_ref: string;
   provider: string;
+  reasoning_effort?: string | null;
   skill_ids: string[];
   status: "idle";
   timeout_seconds?: number;
@@ -229,6 +234,7 @@ export type SessionResult = {
 export type PostMessageBody = {
   text: string;
   provider?: SessionProvider;
+  reasoning_effort?: string | null;
   timeout_seconds?: number;
 };
 
@@ -1264,4 +1270,139 @@ export function crossCheckPlans(
     `/api/v1/projects/${encodeSeg(projectId)}/plans/cross_check`,
     { method: "POST", body: JSON.stringify(body) },
   );
+}
+
+export type PlanAnnotationItem = {
+  stored_name: string;
+  title: string;
+  size_bytes: number;
+  comment_count: number;
+  modified_at: string;
+  download_url: string;
+};
+
+export type PlanAnnotationsListResult = {
+  project_id: string;
+  items: PlanAnnotationItem[];
+  count: number;
+};
+
+export type PlanPreviewSegment = {
+  text: string;
+  bold: boolean;
+  comment_ids: string[];
+};
+
+export type PlanPreviewTableCell = {
+  col_span: number;
+  row_span: number;
+  paragraphs: { segments: PlanPreviewSegment[] }[];
+  images: { media_name: string; url: string; comment_ids: string[] }[];
+  comment_ids: string[];
+};
+
+export type PlanPreviewBlock =
+  | {
+      kind: "heading";
+      id: string;
+      level: number;
+      text: string;
+      segments: PlanPreviewSegment[];
+      comment_ids: string[];
+    }
+  | {
+      kind: "paragraph";
+      id: string;
+      segments: PlanPreviewSegment[];
+      comment_ids: string[];
+    }
+  | {
+      kind: "image";
+      id: string;
+      media_name: string;
+      url: string;
+      comment_ids: string[];
+    }
+  | {
+      kind: "table";
+      id: string;
+      rows: PlanPreviewTableCell[][];
+      comment_ids: string[];
+    };
+
+export type PlanPreviewTocItem = {
+  block_id: string;
+  level: number;
+  text: string;
+};
+
+export type PlanPreviewComment = {
+  id: string;
+  author: string;
+  date: string;
+  severity: "critical" | "high" | "medium" | "low" | null;
+  category: string | null;
+  text: string;
+  sheet_refs: string[];
+  block_id: string | null;
+};
+
+export type PlanPreviewDocument = {
+  source: "inbox" | "annotation" | string;
+  title: string;
+  filename: string;
+  download_url: string | null;
+  toc: PlanPreviewTocItem[];
+  blocks: PlanPreviewBlock[];
+  comments: PlanPreviewComment[];
+  counts: {
+    blocks: number;
+    toc: number;
+    comments: number;
+    images: number;
+    tables: number;
+  };
+};
+
+export type PlanPreviewTarget =
+  | { source: "inbox"; id: string; label: string }
+  | { source: "annotation"; name: string; label: string };
+
+export function listPlanAnnotations(projectId: string): Promise<PlanAnnotationsListResult> {
+  return api<PlanAnnotationsListResult>(
+    `/api/v1/projects/${encodeSeg(projectId)}/plan-annotations`,
+  );
+}
+
+export function deletePlanAnnotation(
+  projectId: string,
+  storedName: string,
+): Promise<{ project_id: string; stored_name: string; deleted: boolean }> {
+  return api<{ project_id: string; stored_name: string; deleted: boolean }>(
+    `/api/v1/projects/${encodeSeg(projectId)}/plan-annotations/${encodeSeg(storedName)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function getPlanPreview(
+  projectId: string,
+  target: PlanPreviewTarget,
+): Promise<PlanPreviewDocument> {
+  const qs =
+    target.source === "annotation"
+      ? query({ source: "annotation", name: target.name })
+      : query({ source: "inbox", id: target.id });
+  return api<PlanPreviewDocument>(
+    `/api/v1/projects/${encodeSeg(projectId)}/plans/preview${qs}`,
+  );
+}
+
+export function bridgeAbsoluteUrl(pathOrUrl: string): string {
+  if (pathOrUrl.startsWith("http://127.0.0.1") || pathOrUrl.startsWith("http://localhost")) {
+    assertLoopback(pathOrUrl);
+    return pathOrUrl;
+  }
+  const origin = getBridgeOrigin();
+  assertLoopback(origin);
+  return `${origin}${pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`}`;
 }

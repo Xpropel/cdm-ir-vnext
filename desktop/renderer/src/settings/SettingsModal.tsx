@@ -18,6 +18,7 @@ import {
   applyAvailableProviders,
   EMPTY_PROVIDERS_HINT,
   resetSettings,
+  setModelReasoningEffort,
   setSettingsOpen,
   updateSettings,
   useApp,
@@ -25,6 +26,7 @@ import {
 import {
   FONT_FAMILY_OPTIONS,
   FONT_SIZE_OPTIONS,
+  formatEffortLabel,
   exportSettingsJson,
   loadSettings,
   parseSettings,
@@ -32,6 +34,7 @@ import {
   TIMEOUT_MIN_SECONDS,
   type FontFamilyId,
   type FontSizeBase,
+  type ReasoningEffortSetting,
 } from "./storage";
 
 type SectionId = "appearance" | "model" | "about";
@@ -107,6 +110,8 @@ export function SettingsModal() {
     timeoutSeconds,
     provider,
     reasoningEffort,
+    preferredReasoningEffort,
+    reasoningEffortByProvider,
     defaultProvider,
     providers,
     health,
@@ -161,9 +166,13 @@ export function SettingsModal() {
   );
   const deepseekSlot = slots.find((item) => item.id === "deepseek");
   const modelOptions = availableProviders(catalog);
-  const selectedDefault = modelOptions.some((item) => item.id === defaultProvider)
-    ? defaultProvider
-    : "";
+  const selectedDefaultItem = modelOptions.find((item) => item.id === defaultProvider) ?? null;
+  const selectedDefault = selectedDefaultItem ? selectedDefaultItem.id : "";
+  const defaultEfforts = selectedDefaultItem?.reasoning_efforts ?? [];
+  const currentDefaultEffort =
+    (selectedDefault && reasoningEffortByProvider[selectedDefault]) ||
+    selectedDefaultItem?.default_reasoning_effort ||
+    preferredReasoningEffort;
   const builtinRows = modelOptions.filter((item) => item.kind !== "openai_compat");
 
   const refreshHealth = async (): Promise<void> => {
@@ -352,6 +361,30 @@ export function SettingsModal() {
                   </div>
                 </label>
                 {modelOptions.length === 0 ? <p className="cdm-note">{EMPTY_PROVIDERS_HINT}</p> : null}
+                {selectedDefault && defaultEfforts.length > 0 ? (
+                  <label className="cdm-field">
+                    <span>Thinking effort</span>
+                    <select
+                      value={
+                        defaultEfforts.includes(currentDefaultEffort)
+                          ? currentDefaultEffort
+                          : defaultEfforts[0]
+                      }
+                      onChange={(event) =>
+                        setModelReasoningEffort(
+                          selectedDefault,
+                          event.target.value as ReasoningEffortSetting,
+                        )
+                      }
+                    >
+                      {defaultEfforts.map((level) => (
+                        <option key={level} value={level}>
+                          {formatEffortLabel(level)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
                 <label className="cdm-field">
                   <span>超时（秒）</span>
                   <input
@@ -370,10 +403,10 @@ export function SettingsModal() {
                 </label>
                 <p className="cdm-note">下拉只列出探活通过的模型。当前会话模型：{provider}</p>
                 <p className="cdm-note">
-                  思考强度：
+                  内核当前生效思考强度：
                   {reasoningEffort && reasoningEffort.provider === provider
                     ? reasoningEffort.effort
-                    : "（发送消息后由对话内核报告）"}
+                    : "（发送消息后由对话内核确认；仅对支持思考档位的模型生效）"}
                 </p>
 
                 <section className="cdm-provider-block" aria-label="模型接口">

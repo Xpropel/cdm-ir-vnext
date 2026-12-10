@@ -50,7 +50,7 @@
           <label title="阴影、环境遮蔽、地面与天空；没有显卡时自动关闭"><input id="fx-toggle" type="checkbox" checked> 光影</label>
           <label><input id="edge-toggle" type="checkbox" checked> 边线</label>
           <label><input id="light-toggle" type="checkbox" checked> 光照</label>
-          <label title="审查问题的图钉与标签"><input id="finding-toggle" type="checkbox" checked> 问题标注</label>
+          <label title="按问题等级高亮对应构件，点击构件查看问题详情"><input id="finding-toggle" type="checkbox" checked> 问题标注</label>
           <label title="质检模式：显示场景组装问题（标高未解析等）的琥珀色圆点与着色"><input id="qa-toggle" type="checkbox"> 质检模式</label>
           <label title="地面轴线、轴号与楼层标高"><input id="grid-toggle" type="checkbox" checked> 轴网标高</label>
           <label><input id="context-toggle" type="checkbox" checked> 上下文</label>
@@ -131,7 +131,9 @@
           <h2>图例</h2>
           <div class="legend">
             <span><i class="swatch selected"></i>选中</span>
-            <span><i class="swatch review"></i>审查问题</span>
+            <span><i class="swatch review-high"></i>高危/严重</span>
+            <span><i class="swatch review-medium"></i>中等</span>
+            <span><i class="swatch review-low"></i>低危</span>
             <span><i class="swatch assembly"></i>组装问题</span>
             <span><i class="swatch lead"></i>线索（半透明）</span>
             <span><i class="swatch conflict"></i>冲突</span>

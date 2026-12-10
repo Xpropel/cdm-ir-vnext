@@ -657,6 +657,46 @@ def _image_anchors(parsed: Any) -> list[dict[str, Any]]:
     return anchors[:IMAGE_ANCHOR_LIMIT]
 
 
+def _supersede_same_turn_annotation_draft(
+    ann_dir: Path,
+    *,
+    context: Any,
+    inbox_entry_id: str,
+    stored_name: str,
+) -> None:
+    """Delete an obsolete earlier draft from the same turn+plan when the model revises its DOCX."""
+    import json
+
+    if context is None or not inbox_entry_id or not stored_name:
+        return
+    session_ref = str(getattr(context, "session_ref", "") or "").strip()
+    turn_id = str(getattr(context, "turn_id", "") or "").strip()
+    if not session_ref:
+        return
+    key = f"{session_ref}|{turn_id or 'turn-1'}|{inbox_entry_id}"
+    ledger_path = ann_dir / ".turn-drafts.json"
+    try:
+        ann_dir.mkdir(parents=True, exist_ok=True)
+        ledger: dict[str, str] = {}
+        if ledger_path.is_file():
+            loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ledger = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+        previous = ledger.get(key)
+        if previous and previous != stored_name:
+            prev_path = (ann_dir / previous).resolve()
+            if prev_path.parent == ann_dir.resolve() and prev_path.is_file():
+                prev_path.unlink(missing_ok=True)
+        ledger[key] = stored_name
+        # Cap ledger size to the most recent 64 entries
+        if len(ledger) > 64:
+            for old_key in list(ledger.keys())[:-64]:
+                ledger.pop(old_key, None)
+        ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        return
+
+
 def make_plan_annotation_executor(
     bound_index: Any | None,
     inbox: PlanInboxPort,
@@ -762,6 +802,14 @@ def make_plan_annotation_executor(
                     "所有批注都无法定位到原始方案，未生成空批注副本。",
                     details={"placements": placements[:20]},
                 )
+        # If the model revised/retried annotation for the same plan within the same turn,
+        # clean up the superseded intermediate draft so only the final version remains.
+        _supersede_same_turn_annotation_draft(
+            output_path.parent,
+            context=context,
+            inbox_entry_id=inbox_entry_id,
+            stored_name=stored_name,
+        )
         warnings = ["some_annotations_unmatched"] if unmatched_count else []
         refs = empty_refs()
         refs["artifacts"] = [artifact_ref]

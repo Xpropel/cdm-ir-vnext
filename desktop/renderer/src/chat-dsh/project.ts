@@ -3,7 +3,16 @@ import { parseToolEnvelope, resolveToolCardState, sheetNumbersFromEnvelope } fro
 
 export type DshEvent = DshSessionEvent;
 
-export type AssistantBlock = { kind: "text" | "reasoning"; text: string };
+export type AssistantBlock =
+  | { kind: "text"; text: string }
+  | { kind: "reasoning"; text: string; startedAtMs?: number; durationMs?: number };
+
+export type TurnTimingMeta = {
+  startMs: number | null;
+  endMs: number | null;
+  durationMs: number | null;
+  toolCount: number;
+};
 
 export type TranscriptItem =
   | { kind: "user"; key: string; turnId: string; text: string }
@@ -168,30 +177,71 @@ function compactBlocks(blocks: (AssistantBlock | undefined)[]): AssistantBlock[]
   return blocks.filter((block): block is AssistantBlock => block !== undefined);
 }
 
+function makeReasoningBlock(
+  text: string,
+  startedAtMs?: number,
+  durationMs?: number,
+): Extract<AssistantBlock, { kind: "reasoning" }> {
+  const block: Extract<AssistantBlock, { kind: "reasoning" }> = { kind: "reasoning", text };
+  if (typeof startedAtMs === "number") block.startedAtMs = startedAtMs;
+  if (typeof durationMs === "number") block.durationMs = durationMs;
+  return block;
+}
+
 function writeTextBlock(
   blocks: (AssistantBlock | undefined)[],
   kind: "text" | "reasoning",
   text: string,
   index: number | undefined,
+  eventTime?: number,
 ): void {
   if (typeof index === "number") {
     const previous = blocks[index];
-    blocks[index] = { kind, text: (previous?.kind === kind ? previous.text : "") + text };
+    if (kind === "reasoning") {
+      const startedAtMs =
+        previous?.kind === "reasoning" && typeof previous.startedAtMs === "number"
+          ? previous.startedAtMs
+          : eventTime;
+      const durationMs =
+        typeof startedAtMs === "number" && typeof eventTime === "number"
+          ? Math.max(0, eventTime - startedAtMs)
+          : previous?.kind === "reasoning"
+            ? previous.durationMs
+            : undefined;
+      blocks[index] = makeReasoningBlock(
+        (previous?.kind === "reasoning" ? previous.text : "") + text,
+        startedAtMs,
+        durationMs,
+      );
+    } else {
+      blocks[index] = { kind: "text", text: (previous?.kind === "text" ? previous.text : "") + text };
+    }
     return;
   }
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const previous = blocks[i];
     if (previous?.kind === kind) {
       previous.text += text;
+      if (previous.kind === "reasoning" && typeof eventTime === "number") {
+        if (typeof previous.startedAtMs !== "number") previous.startedAtMs = eventTime;
+        previous.durationMs = Math.max(0, eventTime - previous.startedAtMs);
+      }
       return;
     }
   }
-  blocks.push({ kind, text });
+  if (kind === "reasoning") {
+    blocks.push(
+      makeReasoningBlock(text, eventTime, typeof eventTime === "number" ? 0 : undefined),
+    );
+  } else {
+    blocks.push({ kind: "text", text });
+  }
 }
 
 function applyAssistantChunk(
   blocks: (AssistantBlock | undefined)[],
   chunk: Record<string, unknown>,
+  eventTime?: number,
 ): { callId: string; name: string; argsRaw: string } | null {
   const type = String(chunk.type ?? "");
   const index = typeof chunk.index === "number" ? chunk.index : undefined;
@@ -199,16 +249,19 @@ function applyAssistantChunk(
   if (type === "block-start") {
     const blockType = String(chunk.blockType ?? "");
     const at = index ?? blocks.length;
-    if (isReasoningKind(blockType)) blocks[at] = { kind: "reasoning", text: "" };
-    else if (blockType === "text") blocks[at] = { kind: "text", text: "" };
+    if (isReasoningKind(blockType)) {
+      blocks[at] = makeReasoningBlock("", eventTime, typeof eventTime === "number" ? 0 : undefined);
+    } else if (blockType === "text") {
+      blocks[at] = { kind: "text", text: "" };
+    }
     return null;
   }
   if (type === "text-delta" || type === "text") {
-    writeTextBlock(blocks, "text", text, index);
+    writeTextBlock(blocks, "text", text, index, eventTime);
     return null;
   }
   if (isReasoningKind(type.replace(/-delta$/, ""))) {
-    writeTextBlock(blocks, "reasoning", text, index);
+    writeTextBlock(blocks, "reasoning", text, index, eventTime);
     return null;
   }
   if (type === "tool-call-delta") {
@@ -222,8 +275,16 @@ function applyAssistantChunk(
     const blockType = String(block.type ?? block.kind ?? "");
     const at = index ?? blocks.length;
     if (isReasoningKind(blockType)) {
+      const prev = blocks[at];
+      const startedAtMs = prev?.kind === "reasoning" ? prev.startedAtMs : undefined;
+      const durationMs =
+        typeof startedAtMs === "number" && typeof eventTime === "number"
+          ? Math.max(0, eventTime - startedAtMs)
+          : prev?.kind === "reasoning"
+            ? prev.durationMs
+            : undefined;
       const thought = typeof block.text === "string" ? block.text : block.thinking;
-      blocks[at] = { kind: "reasoning", text: typeof thought === "string" ? thought : "" };
+      blocks[at] = makeReasoningBlock(typeof thought === "string" ? thought : "", startedAtMs, durationMs);
     } else if (blockType === "text") {
       blocks[at] = { kind: "text", text: typeof block.text === "string" ? block.text : "" };
     }
@@ -251,12 +312,42 @@ function assistantBlocksFromMessage(data: Record<string, unknown>): AssistantBlo
   return blocks;
 }
 
-function mergeAssistantBlocks(fromMessage: AssistantBlock[], fromPending: AssistantBlock[]): AssistantBlock[] {
+function mergeAssistantBlocks(
+  fromMessage: AssistantBlock[],
+  fromPending: AssistantBlock[],
+  messageTime?: number,
+): AssistantBlock[] {
+  const pendingReasoning = fromPending.filter(
+    (block): block is Extract<AssistantBlock, { kind: "reasoning" }> =>
+      block.kind === "reasoning" && Boolean(block.text.trim()),
+  );
+  const finalizeTiming = (
+    block: Extract<AssistantBlock, { kind: "reasoning" }>,
+    fallback?: Extract<AssistantBlock, { kind: "reasoning" }>,
+  ): Extract<AssistantBlock, { kind: "reasoning" }> => {
+    const startedAtMs = block.startedAtMs ?? fallback?.startedAtMs;
+    const durationMs =
+      block.durationMs && block.durationMs > 0
+        ? block.durationMs
+        : fallback?.durationMs && fallback.durationMs > 0
+          ? fallback.durationMs
+          : typeof startedAtMs === "number" && typeof messageTime === "number"
+            ? Math.max(0, messageTime - startedAtMs)
+            : fallback?.durationMs ?? block.durationMs;
+    return makeReasoningBlock(block.text, startedAtMs, durationMs);
+  };
+
   const hasReasoning = fromMessage.some((block) => block.kind === "reasoning" && block.text.trim());
-  if (hasReasoning) return fromMessage;
-  const pendingReasoning = fromPending.filter((block) => block.kind === "reasoning" && block.text.trim());
+  if (hasReasoning) {
+    let rIdx = 0;
+    return fromMessage.map((block) => {
+      if (block.kind !== "reasoning") return block;
+      const timing = pendingReasoning[rIdx++];
+      return finalizeTiming(block, timing);
+    });
+  }
   if (!pendingReasoning.length) return fromMessage;
-  return [...pendingReasoning, ...fromMessage];
+  return [...pendingReasoning.map((b) => finalizeTiming(b)), ...fromMessage];
 }
 
 function endInterrupted(data: Record<string, unknown>): boolean {
@@ -286,13 +377,27 @@ function readableTurnError(data: Record<string, unknown>): string {
   return combined || "模型调用失败";
 }
 
-export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]; running: boolean } {
+export function projectTranscript(events: DshEvent[]): {
+  items: TranscriptItem[];
+  running: boolean;
+  turnMeta: Record<string, TurnTimingMeta>;
+} {
   const items: TranscriptItem[] = [];
   const tools = new Map<string, Extract<TranscriptItem, { kind: "tool" }>>();
   const pending = new Map<string, (AssistantBlock | undefined)[]>();
   const finalized = new Set<string>();
   const interrupted = new Set<string>();
+  const turnTiming = new Map<string, { startMs: number | null; endMs: number | null; toolIds: Set<string> }>();
   let openTurns = 0;
+
+  const ensureTiming = (turnId: string) => {
+    let entry = turnTiming.get(turnId);
+    if (!entry) {
+      entry = { startMs: null, endMs: null, toolIds: new Set() };
+      turnTiming.set(turnId, entry);
+    }
+    return entry;
+  };
 
   const upsertTool = (
     callId: string,
@@ -300,6 +405,7 @@ export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]
     toolName: string,
     argsRaw: string,
   ): Extract<TranscriptItem, { kind: "tool" }> => {
+    ensureTiming(turnId).toolIds.add(callId);
     let card = tools.get(callId);
     if (!card) {
       card = {
@@ -325,6 +431,18 @@ export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]
     const kind = String(event.type ?? "");
     const data = asRecord(event.data);
     const turnId = turnIdOf(data);
+    const eventTime = typeof event.time === "number" && Number.isFinite(event.time) ? event.time : undefined;
+
+    if (eventTime !== undefined && (kind === "turn/start" || kind === "turn/end" || kind === "assistant/chunk" || kind === "assistant/message" || kind === "tool/call" || kind === "tool/result")) {
+      const tm = ensureTiming(turnId);
+      if (kind === "turn/start" || tm.startMs === null) {
+        if (kind === "turn/start" || eventTime < (tm.startMs ?? Infinity)) tm.startMs = eventTime;
+      }
+      if (kind === "turn/end" || tm.endMs === null || eventTime > tm.endMs) {
+        tm.endMs = eventTime;
+      }
+    }
+
     if (kind === "turn/start") openTurns += 1;
     if (kind === "turn/end") {
       if (openTurns) openTurns -= 1;
@@ -343,9 +461,11 @@ export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]
       if (isRuntimeContext(data)) continue;
       items.push({ kind: "user", key: `user:${turnId}:${items.length}`, turnId, text: textOf(data) });
     } else if (kind === "assistant/chunk") {
+      // Re-open streaming projection for subsequent steps within the same turn
+      finalized.delete(turnId);
       const chunk = asRecord(data.chunk);
       const current = pending.get(turnId) ?? [];
-      const toolDelta = applyAssistantChunk(current, chunk);
+      const toolDelta = applyAssistantChunk(current, chunk, eventTime);
       pending.set(turnId, current);
       if (toolDelta?.callId) {
         const card = upsertTool(toolDelta.callId, turnId, toolDelta.name, "");
@@ -355,7 +475,7 @@ export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]
       finalized.add(turnId);
       const fromPending = compactBlocks(pending.get(turnId) ?? []);
       pending.delete(turnId);
-      const blocks = mergeAssistantBlocks(assistantBlocksFromMessage(data), fromPending);
+      const blocks = mergeAssistantBlocks(assistantBlocksFromMessage(data), fromPending, eventTime);
       if (blocks.some((block) => block.text.trim())) {
         // A turn emits one assistant/message before a tool call and another
         // after it, so the key needs a position: on turnId alone React sees a
@@ -396,7 +516,20 @@ export function projectTranscript(events: DshEvent[]): { items: TranscriptItem[]
     });
   }
 
-  return { items, running: openTurns > 0 };
+  const turnMeta: Record<string, TurnTimingMeta> = {};
+  for (const [turnId, tm] of turnTiming.entries()) {
+    turnMeta[turnId] = {
+      startMs: tm.startMs,
+      endMs: tm.endMs,
+      durationMs:
+        tm.startMs !== null && tm.endMs !== null && tm.endMs >= tm.startMs
+          ? tm.endMs - tm.startMs
+          : null,
+      toolCount: tm.toolIds.size,
+    };
+  }
+
+  return { items, running: openTurns > 0, turnMeta };
 }
 
 /** Formal sheet numbers ("06/33") by drawing_id, as the session's review tool results state them. */

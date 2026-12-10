@@ -215,21 +215,39 @@ def env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().casefold() in {"1", "true", "yes", "on"}
 
 
+KNOWN_REASONING_EFFORTS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def parse_reasoning_effort(value: Any) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip().casefold()
+    if not raw or raw == "default":
+        return None
+    if raw in KNOWN_REASONING_EFFORTS:
+        return raw
+    raise BridgeError("bad_request", f"unsupported reasoning_effort: {value}")
+
+
 def dsh_model_selection(provider: str) -> tuple[str, str]:
     from cdm_ir.llm.settings import deepseek_wire_model
 
     folded = str(provider or "").strip() or "scripted"
+    if folded == "bailian-deepseek":
+        # 阿里云百炼托管路由；wire 模型 id 由 DEEPSEEK_MODEL_MAP 映射。
+        return "bailian-deepseek", deepseek_wire_model("deepseek-flash")
+    if folded == "bailian-qwen":
+        return "bailian-qwen", "qwen4-max"
     if folded == "deepseek-v4-flash":
-        # DeepSeek-V4.1-Flash（wire 模型 id deepseek-flash）走原生 llm-deepseek 路由：
-        # 它执行 max_tokens，默认思考强度由 cordis.patch.yml 定为 max。
-        # 经网关时模型 id 按 DEEPSEEK_MODEL_MAP 换成网关的名字（start-host 同步配置时同样换）。
-        return "deepseek-official", deepseek_wire_model("deepseek-flash")
+        # DeepSeek 官方 V4.1 Flash（llm-pi-ai 路由，直连 https://api.deepseek.com，支持 5 档思考强度）。
+        return "deepseek-v4-flash", "deepseek-flash"
+    if folded == "deepseek-v4-pro":
+        # DeepSeek 官方 V4 Pro（llm-pi-ai 路由，直连 https://api.deepseek.com，支持 5 档思考强度）。
+        return "deepseek-v4-pro", "deepseek-v4-pro"
     if folded == "deepseek-chat":
         return "deepseek-official", deepseek_wire_model("deepseek-chat")
     if folded == "deepseek-reasoner":
         return "deepseek-official", deepseek_wire_model("deepseek-reasoner")
-    if folded == "deepseek-v4-pro":
-        return "deepseek-official", deepseek_wire_model("deepseek-v4-pro")
     if folded in {"qwen3.8-max", "qwen"}:
         return "qwen38-max", "qwen3.8-max"
     from cdm_ir.vnext.http_provider import BUILTIN_QWEN_IDS, QWEN_WIRE_MODELS
@@ -453,7 +471,9 @@ class SessionState:
     agent_preset: str = AGENT_PRESET_DRAWING
     # Route last applied with selectModel, and the host process it was applied in.
     dsh_model: tuple[str, str] | None = None
+    dsh_reasoning_effort: str | None = None
     dsh_host_identity: str | None = None
+    requested_reasoning_effort: str | None = None
     reasoning_effort: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     cancel_pending: bool = False
@@ -1714,6 +1734,7 @@ class SessionHub:
             str(item) for item in (body.get("allowed_object_types") or _default_objects(disciplines))
         )
         provider_name = normalize_provider(body.get("provider") or "scripted")
+        requested_effort = parse_reasoning_effort(body.get("reasoning_effort"))
         timeout_seconds = parse_timeout_seconds(body.get("timeout_seconds")) or DEFAULT_SESSION_TIMEOUT
         agent_preset = resolve_agent_preset(body.get("agent_preset") or body.get("preset"))
         import_ground = bool(body.get("import_ground")) or env_flag("CDM_DESKTOP_IMPORT_GROUND")
@@ -1731,6 +1752,7 @@ class SessionHub:
                 skill_ids=stack.skill_ids,
                 allowed_object_types=objects,
                 provider=provider_name,
+                requested_reasoning_effort=requested_effort,
                 runtime_root=runtime.layout.root,
                 project_ref=runtime.project_ref,
                 timeout_seconds=timeout_seconds,
@@ -1792,6 +1814,8 @@ class SessionHub:
             raise BridgeError("bad_request", "text is required")
         if "provider" in payload and payload.get("provider") not in (None, ""):
             session.provider = normalize_provider(payload.get("provider"))
+        if "reasoning_effort" in payload:
+            session.requested_reasoning_effort = parse_reasoning_effort(payload.get("reasoning_effort"))
         if "timeout_seconds" in payload and payload.get("timeout_seconds") not in (None, ""):
             parsed = parse_timeout_seconds(payload.get("timeout_seconds"))
             if parsed is not None:
@@ -1943,18 +1967,34 @@ class SessionHub:
         """
 
         provider, model = dsh_model_selection(session.provider)
+        requested_effort = session.requested_reasoning_effort
         try:
             described = host.host_describe()
         except DshHostError:
             described = {}
-        if described.get("provider") == provider and described.get("model") == model:
+        if (
+            described.get("provider") == provider
+            and described.get("model") == model
+            and (requested_effort is None or described.get("reasoningEffort") == requested_effort)
+        ):
             return
         carrier_id = ""
         try:
             created = host.session_create(cwd=str(session.runtime_root), agent_preset=session.agent_preset)
             carrier_id = str(created.get("sessionId") or "")
             if carrier_id:
-                host.session_select_model(carrier_id, provider, model)
+                try:
+                    host.session_select_model(
+                        carrier_id,
+                        provider,
+                        model,
+                        reasoning_effort=requested_effort,
+                    )
+                except DshHostError:
+                    if requested_effort is not None:
+                        host.session_select_model(carrier_id, provider, model)
+                    else:
+                        raise
         except DshHostError as error:
             # The session's own selectModel below reports an unusable route.
             logger.warning("dsh default route not moved to %s/%s: %s", provider, model, error.message)
@@ -1969,11 +2009,21 @@ class SessionHub:
 
     def _select_dsh_model(self, host: DshHostClient, session: SessionState) -> None:
         provider, model = dsh_model_selection(session.provider)
-        value = host.session_select_model(session.dsh_session_id or session.session_id, provider, model)
+        requested_effort = session.requested_reasoning_effort
+        sid = session.dsh_session_id or session.session_id
+        try:
+            value = host.session_select_model(sid, provider, model, reasoning_effort=requested_effort)
+        except DshHostError:
+            # Fallback gracefully if a non-reasoning model (e.g. Qwen/Bailian) rejects reasoningEffort.
+            if requested_effort is not None:
+                value = host.session_select_model(sid, provider, model)
+            else:
+                raise
         selected = value.get("selected")
         effort = selected.get("reasoningEffort") if isinstance(selected, Mapping) else None
         session.reasoning_effort = str(effort) if effort else None
         session.dsh_model = (provider, model)
+        session.dsh_reasoning_effort = requested_effort
         session.dsh_host_identity = self._dsh_host_identity()
 
     def _sync_dsh_model(self, session: SessionState) -> None:
@@ -1989,11 +2039,15 @@ class SessionHub:
             return
         identity = self._dsh_host_identity()
         same_host = identity is not None and session.dsh_host_identity == identity
-        if same_host and session.dsh_model == dsh_model_selection(session.provider):
+        if (
+            same_host
+            and session.dsh_model == dsh_model_selection(session.provider)
+            and session.dsh_reasoning_effort == session.requested_reasoning_effort
+        ):
             return
         host = self.dsh_host()
         with self._dsh_model_lock:
-            if not same_host:
+            if not same_host or session.dsh_reasoning_effort != session.requested_reasoning_effort:
                 self._align_dsh_default(host, session)
             try:
                 self._select_dsh_model(host, session)

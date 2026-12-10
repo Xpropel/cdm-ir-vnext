@@ -68,7 +68,12 @@ export function DshChatPanel() {
           {hero && items.length === 0 ? (
             <div className="dsh-chat-hero">{t("placeholder.hero")}</div>
           ) : (
-            <DshTranscript key={sessionId ?? "empty"} items={items} running={running} />
+            <DshTranscript
+              key={sessionId ?? "empty"}
+              items={items}
+              turnMeta={projected.turnMeta}
+              running={running}
+            />
           )}
         </div>
         <div className={`${rootCss.composerSeat} dsh-chat-composer`} data-composer-seat="">

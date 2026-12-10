@@ -340,8 +340,13 @@ def probe_target(
             "reason": "missing_endpoint",
             "checked_at": checked_at,
         }
-    # Probe where the sessions actually go: a configured DeepSeek gateway takes the official URL.
-    endpoint, wire_model = resolve_http_transport(base_url, str(target.get("model") or ""))
+    # Direct DeepSeek official pi-ai routes talk straight to https://api.deepseek.com;
+    # only rewrite through DEEPSEEK_BASE_URL gateway for legacy/default routes.
+    if provider_id in {"deepseek-v4-flash", "deepseek-v4-pro"} and base_url.rstrip("/") == DEEPSEEK_BASE_URL:
+        endpoint, wire_model = base_url, str(target.get("model") or "")
+    else:
+        # Probe where the sessions actually go: a configured DeepSeek gateway takes the official URL.
+        endpoint, wire_model = resolve_http_transport(base_url, str(target.get("model") or ""))
     started = time.monotonic()
     probe = http_probe or probe_http
     ok, reason = probe(endpoint, secret, wire_model, timeout=timeout)

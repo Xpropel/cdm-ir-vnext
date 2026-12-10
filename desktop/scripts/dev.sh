@@ -94,6 +94,11 @@ export CADH_PREWARM="${CADH_PREWARM:-1}"
 # still runs it only when its settings/project.json turns it on. Export 0 to opt out.
 export CDM_IR_ASSIST="${CDM_IR_ASSIST:-1}"
 
+# 2026-11-25：工具内部的大模型调用统一走百炼的 DeepSeek V4.1 Flash。
+# 端点与密钥在 ~/.cdm-ir/endpoints.json / credentials.json（DEEPSEEK_BASE_URL 指向 DashScope）。
+export CDM_IR_LLM_BACKEND="${CDM_IR_LLM_BACKEND:-deepseek}"
+export CDM_IR_LLM_MODEL="${CDM_IR_LLM_MODEL:-deepseek-flash}"
+
 resolve_py() {
   if [[ -n "${CADH_PYTHON:-}" ]]; then
     printf '%s\n' "$CADH_PYTHON"

@@ -6,11 +6,11 @@ import {
   loadInbox,
   openUploadedPlan,
   setDrawerPane,
-  uploadPlan,
+  uploadInboxFile,
   useApp,
 } from "../state/store";
-import { FindingListPanel } from "./FindingListPanel";
 import { PlanPanel } from "./PlanPanel";
+import { useVerticalSplit } from "./useVerticalSplit";
 
 function FolderIcon() {
   return (
@@ -118,26 +118,9 @@ export function FileTreePanel() {
           >
             方案
           </button>
-          <button
-            type="button"
-            role="tab"
-            className="cdm-drawer-tab"
-            data-pane="findings"
-            data-active={drawerPane === "findings"}
-            aria-selected={drawerPane === "findings"}
-            onClick={() => setDrawerPane("findings")}
-          >
-            问题
-          </button>
         </div>
       </header>
-      {drawerPane === "plan" ? (
-        <PlanPanel />
-      ) : drawerPane === "findings" ? (
-        <FindingListPanel />
-      ) : (
-        <FileInboxAndSheets />
-      )}
+      {drawerPane === "plan" ? <PlanPanel /> : <FileInboxAndSheets />}
     </div>
   );
 }
@@ -146,7 +129,7 @@ function PlanUploadButton() {
   const { projectId, planUpload } = useApp();
   const inputRef = useRef<HTMLInputElement>(null);
   const label =
-    planUpload.status === "uploading" ? "上传中…" : planUpload.status === "processing" ? "入库中…" : "上传施工方案";
+    planUpload.status === "uploading" ? "上传中…" : planUpload.status === "processing" ? "入库中…" : "上传文件";
   return (
     <>
       <button
@@ -160,12 +143,12 @@ function PlanUploadButton() {
       <input
         ref={inputRef}
         type="file"
-        accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        accept=".dwg,.dxf,.docx,.pdf,.txt,.md,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         hidden
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = "";
-          if (file) void uploadPlan(file);
+          if (file) void uploadInboxFile(file);
         }}
       />
     </>
@@ -260,16 +243,25 @@ function FileInboxAndSheets() {
     }
   };
 
+  const { containerRef, topStyle, bottomStyle, separatorProps, separatorLineStyle } = useVerticalSplit({
+    initialRatio: 0.4,
+    minTop: 72,
+    minBottom: 96,
+    storageKey: "cdm.leftDrawer.filesSplit",
+  });
+
   return (
-    <>
-      <section
-        aria-label="文件"
-        style={{
-          flex: "4 1 0",
-          minHeight: 72,
-          overflow: "auto",
-        }}
-      >
+    <div
+      ref={containerRef}
+      style={{
+        flex: "1 1 0",
+        minHeight: 0,
+        display: "flex",
+        flexDirection: "column",
+        overflow: "hidden",
+      }}
+    >
+      <section aria-label="文件" style={topStyle}>
         <header className="cdm-panel-head">
           <span>文件</span>
           <PlanUploadButton />
@@ -288,23 +280,10 @@ function FileInboxAndSheets() {
           <InboxRow key={`${entry.entry_id || entry.stored_name}:${index}`} entry={entry} />
         ))}
       </section>
-      <div
-        role="separator"
-        style={{
-          flex: "0 0 auto",
-          height: 1,
-          margin: "4px 0 8px",
-          background: "var(--cdm-border)",
-        }}
-      />
-      <section
-        aria-label="图纸"
-        style={{
-          flex: "6 1 0",
-          minHeight: 96,
-          overflow: "auto",
-        }}
-      >
+      <div {...separatorProps}>
+        <div style={separatorLineStyle} />
+      </div>
+      <section aria-label="图纸" style={bottomStyle}>
         <header className="cdm-panel-head">图纸</header>
         {error ? <div className="cdm-error">{error}</div> : null}
         {projects.map((project) => {
@@ -351,6 +330,6 @@ function FileInboxAndSheets() {
           );
         })}
       </section>
-    </>
+    </div>
   );
 }

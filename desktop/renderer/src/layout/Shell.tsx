@@ -5,12 +5,14 @@ import { FileTreePanel } from "../display/FileTreePanel";
 import { InteractorBar } from "../display/InteractorBar";
 import { ModeSwitch } from "../display/ModeSwitch";
 import { Model3DTab } from "../display/Model3DTab";
+import { PlanDocDrawer } from "../display/PlanDocDrawer";
 import { SettingsModal } from "../settings/SettingsModal";
 import {
   cancelBoxDraft,
   clearActiveFinding,
   closeFocusedDrawer,
   closePane,
+  closePlanPreview,
   fillEmptySlot,
   focusDrawer,
   getState,
@@ -34,6 +36,12 @@ export function Shell() {
       if (event.key !== "Escape") return;
       if (getState().settingsOpen) return;
       if (cancelBoxDraft()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (getState().planPreviewTarget && !getState().planPreviewCollapsed) {
+        closePlanPreview();
         event.preventDefault();
         event.stopImmediatePropagation();
         return;
@@ -128,6 +136,7 @@ export function Shell() {
         >
           <FileTreePanel />
         </aside>
+        <PlanDocDrawer />
         <aside
           id="cdm-drawer-right"
           className="cdm-drawer cdm-drawer-right cdm-glass"

@@ -10,6 +10,7 @@ import {
   ensureSettings,
   loadEndpointEnvironment,
   mapModelIds,
+  migrateBailianSettingsText,
   migrateSettingsText,
   SETTINGS_MIGRATION_ID,
   SETTINGS_MIGRATIONS_FILE,
@@ -533,53 +534,47 @@ describe('ensureSettings on disk', () => {
 
 describe('cdm-drawing profile model settings', () => {
   const patch = parseProfile(readFileSync(join(PROFILE, 'cordis.patch.yml'), 'utf8'))
-  const NATIVE = { provider: 'deepseek-official', model: 'deepseek-flash', maxTokens: 131072 }
+  const BAILIAN = { provider: 'bailian-deepseek', model: 'deepseek-v4.1-flash', maxTokens: 131072 }
 
-  it('runs DeepSeek V4.1 Flash on the native adapter at effort max with a 128K cap and 1M context', () => {
-    assert.deepEqual(row(patch, 'agent-default-model').config, { provider: 'deepseek-official', model: 'deepseek-flash' })
-    const config = row(patch, 'llm-deepseek').config
-    assert.equal(config.reasoningEffort, 'max')
-    assert.equal(config.maxTokens, 131072)
-    assert.equal(config.defaultContextWindow, 1048576)
-    assert.equal(config.thinking, undefined)
-    assert.deepEqual(row(config.models, 'deepseek-flash'), {
-      id: 'deepseek-flash',
-      name: 'DeepSeek V4.1 Flash',
-      contextWindow: 1048576,
-      maxTokens: 131072,
-    })
-  })
-
-  it('points native web search at the canonical V4.1 Flash model id', () => {
-    assert.deepEqual(row(patch, 'web-search-deepseek').config, {
-      apiKeyEnv: 'DEEPSEEK_API_KEY',
-      model: 'deepseek-flash',
-      maxTokens: 131072,
-    })
+  it('pins the default model on Bailian and retires the native DeepSeek routes', () => {
+    assert.deepEqual(row(patch, 'agent-default-model').config, { provider: 'bailian-deepseek', model: 'deepseek-v4.1-flash' })
+    assert.equal(row(patch, 'llm-deepseek').disabled, true)
+    assert.equal(row(patch, 'web-search-deepseek').disabled, true)
   })
 
   for (const preset of ['drawing', 'drawing-axis']) {
     const plan = parseProfile(readFileSync(join(PROFILE, 'agent-presets', preset, 'agent.cordis.yml'), 'utf8'))
 
-    it(`${preset} preset caps compaction summaries on both DeepSeek routes`, () => {
+    it(`${preset} preset caps compaction summaries on the Bailian route`, () => {
       const compaction = row(row(plan, 'compaction').config, 'compaction-basic')
       assert.deepEqual(compaction.config, {
         modelPolicies: [
-          { provider: 'deepseek-official', model: 'deepseek-flash', maxTokens: 65536 },
-          { provider: 'deepseek-official', model: 'deepseek-v4-pro', maxTokens: 65536 },
+          { provider: 'bailian-deepseek', model: 'deepseek-v4.1-flash', maxTokens: 65536 },
         ],
       })
       const pruner = row(row(plan, 'compaction').config, 'tool-result-pruner')
       assert.deepEqual(pruner.config, { thresholdChars: 8192, headChars: 4096, tailChars: 1024 })
     })
 
-    it(`${preset} preset pins sub-agents to the native V4.1 Flash route`, () => {
+    it(`${preset} preset pins sub-agents to the Bailian V4.1 Flash route`, () => {
       const delegation = row(plan, 'delegation').config
       for (const id of ['tool-subagent', 'tool-subagent-fork']) {
-        assert.deepEqual(row(delegation, id).config.agentOptions, NATIVE, id)
+        assert.deepEqual(row(delegation, id).config.agentOptions, BAILIAN, id)
       }
     })
   }
+})
+
+describe('Bailian settings migration', () => {
+  it('collapses the old managed routes to exactly two Bailian models', () => {
+    const result = migrateBailianSettingsText(LIVE)
+    assert.equal(result.fatal, false)
+    assert.equal(result.changed, true)
+    const settings = parseSettings(result.text)
+    assert.deepEqual(Object.keys(settings['llm-pi-ai'].providers).sort(), ['bailian-deepseek', 'bailian-qwen'])
+    assert.deepEqual(settings['agent-default-model'], { provider: 'bailian-deepseek', model: 'deepseek-v4.1-flash' })
+    assert.equal(migrateBailianSettingsText(result.text).changed, false)
+  })
 })
 
 describe('a DeepSeek gateway', () => {

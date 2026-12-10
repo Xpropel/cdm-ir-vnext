@@ -29,7 +29,10 @@
 # 之后用 selectModel 选的路由。所以 preset 把 subagent / subagent_fork 固定到本路由，bridge 在
 # session.create 之前先把全局默认设成目标路由。未显式传强度的请求（子 agent、workflow、压缩摘要）
 # 都落到这里的 max。
+# 2026-11-25：全部对话改走百炼的两个托管路由（llm-pi-ai 的 bailian-deepseek / bailian-qwen），
+# 原生 llm-deepseek 路由退场；保留节点但禁用，旧会话日志仍可读。
 - id: llm-deepseek
+  disabled: true
   config:
     reasoningEffort: max
     maxTokens: 131072
@@ -46,13 +49,15 @@
 
 - id: agent-default-model
   config:
-    provider: deepseek-official
-    model: deepseek-flash
+    provider: bailian-deepseek
+    model: deepseek-v4.1-flash
 
 # web_search 走 DeepSeek Anthropic 端点的原生搜索（base 默认模型名 deepseek-v4-flash 是官方保留的旧名，
 # 同样由 V4.1 Flash 承接）。这个请求体不带 thinking / effort 字段，服务端按默认 high 思考；
 # 输出上限与 agent 路由一致，实际一次搜索约 600 token，tool-web 的 60 秒超时先于它生效。
+# 网页搜索仍依赖 DeepSeek 官方端点；百炼密钥不能用于该端点，先停用。
 - id: web-search-deepseek
+  disabled: true
   config:
     apiKeyEnv: DEEPSEEK_API_KEY
     model: deepseek-flash

@@ -365,3 +365,25 @@ test('every family has a concrete colour: a light grey with a faint hue of its o
   }
   assert.equal(seen.size, Card.FAMILIES.length, 'no two families share a concrete colour')
 })
+
+test('review finding severities normalize, rank, and pick distinct colours', () => {
+  assert.equal(Card.normalizeSeverity('critical'), 'critical')
+  assert.equal(Card.normalizeSeverity('P0'), 'critical')
+  assert.equal(Card.normalizeSeverity('high'), 'high')
+  assert.equal(Card.normalizeSeverity('major'), 'high')
+  assert.equal(Card.normalizeSeverity('medium'), 'medium')
+  assert.equal(Card.normalizeSeverity('low'), 'low')
+  assert.equal(Card.normalizeSeverity('minor'), 'low')
+  assert.equal(Card.normalizeSeverity(''), 'medium')
+  assert.equal(Card.normalizeSeverity('unknown'), 'medium')
+
+  const codes = Card.SEVERITIES.map((id) => Card.severityInfo(id).code)
+  assert.deepEqual(codes, [3, 2, 1, 0])
+  const colours = new Set(Card.SEVERITIES.map((id) => Card.severityInfo(id).color))
+  assert.equal(colours.size, 4, 'every severity tier has its own colour')
+
+  assert.equal(Card.highestSeverity([]), '')
+  assert.equal(Card.highestSeverity([{ severity: 'low' }, { severity: 'medium' }]), 'medium')
+  assert.equal(Card.highestSeverity([{ severity: 'medium' }, { severity: 'high' }, { severity: 'low' }]), 'high')
+  assert.equal(Card.highestSeverity([{ severity: 'high' }, { severity: 'critical' }]), 'critical')
+})

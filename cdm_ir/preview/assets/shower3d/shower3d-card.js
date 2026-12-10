@@ -72,6 +72,80 @@
     model_cross_sheet: { label: "跨图已核对", tone: "good" },
     lead: { label: "线索（未核对）", tone: "warn" }
   };
+  // Review finding severity tiers, ordered highest to lowest.
+  // `code` (0..3) is packed into bits 3..4 of the WebGL state texture's style byte.
+  const SEVERITIES = ["critical", "high", "medium", "low"];
+  const SEVERITY_INFO = {
+    critical: {
+      id: "critical",
+      code: 3,
+      label: "严重",
+      color: "#d91f36",
+      pill: "rgba(176, 22, 38, 0.94)",
+      shadow: "rgba(120, 12, 22, 0.42)",
+      outline: [0.92, 0.18, 0.26, 0.96]
+    },
+    high: {
+      id: "high",
+      code: 2,
+      label: "高",
+      color: "#e54832",
+      pill: "rgba(194, 48, 30, 0.94)",
+      shadow: "rgba(128, 26, 16, 0.38)",
+      outline: [0.94, 0.33, 0.24, 0.94]
+    },
+    medium: {
+      id: "medium",
+      code: 1,
+      label: "中",
+      color: "#cf8b14",
+      pill: "rgba(164, 108, 14, 0.92)",
+      shadow: "rgba(104, 68, 8, 0.34)",
+      outline: [0.84, 0.60, 0.14, 0.80]
+    },
+    low: {
+      id: "low",
+      code: 0,
+      label: "低",
+      color: "#467ec0",
+      pill: "rgba(46, 92, 148, 0.92)",
+      shadow: "rgba(24, 56, 94, 0.32)",
+      outline: [0.33, 0.57, 0.83, 0.76]
+    }
+  };
+  const SEVERITY_ALIAS = {
+    critical: "critical",
+    p0: "critical",
+    high: "high",
+    major: "high",
+    p1: "high",
+    medium: "medium",
+    moderate: "medium",
+    p2: "medium",
+    low: "low",
+    minor: "low",
+    info: "low",
+    p3: "low"
+  };
+
+  function normalizeSeverity(value) {
+    const folded = text(value).toLowerCase();
+    return SEVERITY_ALIAS[folded] || "medium";
+  }
+
+  function severityInfo(value) {
+    return SEVERITY_INFO[normalizeSeverity(value)];
+  }
+
+  function highestSeverity(findings) {
+    if (!Array.isArray(findings) || !findings.length) return "";
+    let best = null;
+    findings.forEach((item) => {
+      const info = severityInfo(item && typeof item === "object" ? item.severity : item);
+      if (!best || info.code > best.code) best = info;
+    });
+    return best ? best.id : "";
+  }
   const RELATION_LABELS = {
     supported_by: "支承于",
     frames_into: "搭接到",
@@ -478,9 +552,25 @@
   // The (drawing, CAD handle) pairs a member was read from, as keys for joining with findings.
   function sourceKeys(object) {
     const source = sourceOf(object);
+    const seen = new Set();
     const keys = [];
+    const push = (drawingId, handle) => {
+      const did = text(drawingId);
+      const h = text(handle);
+      if (!did || !h) return;
+      const key = sourceKey(did, h);
+      if (seen.has(key)) return;
+      seen.add(key);
+      keys.push(key);
+    };
     source.drawings.forEach((drawing) => {
-      source.handles.forEach((handle) => keys.push(sourceKey(drawing.drawing_id, handle)));
+      source.handles.forEach((handle) => push(drawing.drawing_id, handle));
+    });
+    source.corroborated_by.forEach((entry) => {
+      if (!isPlainObject(entry) || !text(entry.drawing_id)) return;
+      const cid = text(entry.drawing_id);
+      (Array.isArray(entry.handles) ? entry.handles : []).forEach((handle) => push(cid, handle));
+      source.handles.forEach((handle) => push(cid, handle));
     });
     return keys;
   }
@@ -678,6 +768,8 @@
     INDICATIVE_TAG,
     PART_ROLES,
     RELATION_LABELS,
+    SEVERITIES,
+    SEVERITY_INFO,
     VERIFICATION,
     anchorOf,
     cardCompleteness,
@@ -692,6 +784,7 @@
     groupInfo,
     groupOf,
     hexToRgb,
+    highestSeverity,
     indexFindings,
     indicativeOf,
     isLead,
@@ -699,9 +792,11 @@
     partsOf,
     matchesSearch,
     normalizeFinding,
+    normalizeSeverity,
     relationsOf,
     searchText,
     sectionOf,
+    severityInfo,
     sourceJump,
     sourceKey,
     sourceKeys,

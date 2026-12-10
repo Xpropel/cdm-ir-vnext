@@ -79,6 +79,7 @@ export function Model3DTab() {
     sceneBoxSelect,
     sceneSourceNote,
     findingIndex,
+    findingOverlayVisible,
     tab,
     drawingId,
     buildingMode,
@@ -115,7 +116,10 @@ export function Model3DTab() {
 
   /** The project's review findings, for the viewer to pin on the components they cite. */
   function postFindings(): void {
-    const marks = getState().findingIndex.groups.flatMap((group) => group.marks);
+    const snapshot = getState();
+    const marks = snapshot.findingOverlayVisible
+      ? snapshot.findingIndex.groups.flatMap((group) => group.marks)
+      : [];
     frameRef.current?.contentWindow?.postMessage(sceneFindingsMessage(marks), "*");
   }
 
@@ -186,7 +190,7 @@ export function Model3DTab() {
 
   useEffect(() => {
     if (sceneUrl) postFindings();
-  }, [findingIndex, sceneUrl]);
+  }, [findingIndex, findingOverlayVisible, sceneUrl]);
 
   useEffect(() => {
     // another scene loads into the frame: wait for its ready message

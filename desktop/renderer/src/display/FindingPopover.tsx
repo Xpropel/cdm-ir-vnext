@@ -29,7 +29,7 @@ export function FindingPopover({
   const evidence = mark.evidence.filter(
     (item) => item.handles.length || item.note || item.boxes.length || item.components.length,
   );
-  const canLocate = Boolean(mark.plan_quote || mark.plan_section);
+  const canLocate = Boolean(mark.plan_quote || mark.plan_section || mark.plan_title || mark.title);
   return (
     <div
       className="cdm-finding-popover"

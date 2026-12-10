@@ -70,7 +70,10 @@ const scenarios = {
     const sessionId = state().sessionId;
     backend.agentSays(sessionId, "正在读方案");
     await eventually(() => transcript().length === 2, "the first agent message arrives");
+    const beforeDrawingId = state().drawingId;
     await store.applyDisplayCommand({ request_id: "r1", action: "reveal_findings", project_id: "P1", drawing_id: "P1-B", items: [] });
+    assert.equal(state().drawingId, beforeDrawingId, "reveal_findings keeps the user on their current sheet");
+    assert.equal(state().findingOverlayVisible, true);
     await store.applyDisplayCommand({ request_id: "r2", action: "show_sheet", view_mode: "2d", project_id: "P1", drawing_id: "P1-C" });
     assert.deepEqual(backend.acks.map((ack) => `${ack.request_id}:${ack.status}`), ["r1:applied", "r2:applied"]);
     assert.equal(state().drawingId, "P1-C");

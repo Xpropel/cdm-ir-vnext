@@ -12,6 +12,32 @@ export type FontSizeBase = 12 | 13 | 14 | 16;
 
 export type SettingsProvider = string;
 
+export type ReasoningEffortSetting =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+const KNOWN_REASONING_EFFORTS: readonly ReasoningEffortSetting[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/** Official API effort labels (matching model /models effort.supported_levels). */
+export function formatEffortLabel(effort: string): string {
+  const folded = effort.trim().toLowerCase();
+  if (folded === "xhigh") return "x-high";
+  return folded;
+}
+
 export const SETTINGS_VERSION = 3;
 
 /** Session timeout bounds, the bridge's TIMEOUT_MIN / TIMEOUT_MAX (cdm_ir/vnext/desktop_bridge/sessions.py). */
@@ -19,7 +45,8 @@ export const TIMEOUT_MIN_SECONDS = 15;
 export const TIMEOUT_MAX_SECONDS = 900;
 
 export const PREFERRED_PROVIDER = "deepseek-v4-flash";
-const QWEN_FALLBACK_ORDER = ["qwen38-max", "qwen-flash", "qwen-plus", "qwen-turbo"];
+const PREFERRED_PROVIDER_ORDER = ["deepseek-v4-flash", "bailian-deepseek", "deepseek-v4-pro"];
+const QWEN_FALLBACK_ORDER = ["bailian-qwen", "qwen38-max", "qwen-flash", "qwen-plus", "qwen-turbo"];
 
 export type CdmSettings = {
   v: typeof SETTINGS_VERSION;
@@ -27,6 +54,8 @@ export type CdmSettings = {
   fontFamily: FontFamilyId;
   fontSizeBase: FontSizeBase;
   defaultProvider: SettingsProvider;
+  reasoningEffort: ReasoningEffortSetting;
+  reasoningEffortByProvider: Record<string, ReasoningEffortSetting>;
   timeoutSeconds: number;
 };
 
@@ -58,6 +87,8 @@ export const DEFAULT_SETTINGS: CdmSettings = {
   fontFamily: "system",
   fontSizeBase: 13,
   defaultProvider: PREFERRED_PROVIDER,
+  reasoningEffort: "high",
+  reasoningEffortByProvider: {},
   timeoutSeconds: TIMEOUT_MAX_SECONDS,
 };
 
@@ -71,7 +102,14 @@ const SAVED_DEFAULT_PROVIDER = "qwen38-max";
 const FONT_IDS = new Set<string>(FONT_FAMILY_OPTIONS.map((item) => item.id));
 const FONT_SIZES = new Set<number>(FONT_SIZE_OPTIONS.map((item) => item.px));
 const THEMES = new Set<string>(["dark", "light"]);
+const REASONING_EFFORT_IDS = new Set<string>(KNOWN_REASONING_EFFORTS);
 const PROVIDER_ID_RE = /^[a-z][a-z0-9-]{1,31}$/;
+
+export function parseReasoningEffort(value: unknown): ReasoningEffortSetting | null {
+  if (typeof value !== "string") return null;
+  const folded = value.trim().toLowerCase().replace(/^x-high$/, "xhigh");
+  return REASONING_EFFORT_IDS.has(folded) ? (folded as ReasoningEffortSetting) : null;
+}
 
 export function parseProviderId(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -107,6 +145,16 @@ export function parseSettings(raw: unknown): CdmSettings {
   const v2 = src.v === 2;
   const providerId = parseProviderId(src.defaultProvider);
   if (providerId && !((v1 || v2) && providerId === SAVED_DEFAULT_PROVIDER)) next.defaultProvider = providerId;
+  const effort = parseReasoningEffort(src.reasoningEffort);
+  if (effort) next.reasoningEffort = effort;
+  const rawByProvider = asRecord(src.reasoningEffortByProvider);
+  const byProvider: Record<string, ReasoningEffortSetting> = {};
+  for (const [k, v] of Object.entries(rawByProvider)) {
+    const pid = parseProviderId(k);
+    const parsedEffort = parseReasoningEffort(v);
+    if (pid && parsedEffort) byProvider[pid] = parsedEffort;
+  }
+  next.reasoningEffortByProvider = byProvider;
   if (typeof src.timeoutSeconds === "number" && Number.isInteger(src.timeoutSeconds)) {
     const savedDefault =
       (v1 && src.timeoutSeconds === V1_DEFAULT_TIMEOUT) || (v2 && src.timeoutSeconds === V2_DEFAULT_TIMEOUT);
@@ -133,7 +181,9 @@ export function pickPreferredProvider(
   const ids = new Set(available.map((item) => item.id));
   if (current && ids.has(current)) return current;
   if (fallbackDefault && ids.has(fallbackDefault)) return fallbackDefault;
-  if (ids.has(PREFERRED_PROVIDER)) return PREFERRED_PROVIDER;
+  for (const id of PREFERRED_PROVIDER_ORDER) {
+    if (ids.has(id)) return id;
+  }
   for (const id of QWEN_FALLBACK_ORDER) {
     if (ids.has(id)) return id;
   }

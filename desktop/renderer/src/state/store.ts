@@ -14,9 +14,12 @@ import {
   listSessions,
   listSheets,
   listPlans,
+  listPlanAnnotations,
+  deletePlanAnnotation,
   listPlanSections,
   listProjectDocuments,
   listReviewFindings,
+  getPlanPreview,
   searchPlans,
   crossCheckPlans,
   mediaUrl,
@@ -35,11 +38,16 @@ import {
   type InboxEntry,
   type InteractionMode,
   type InteractionTool,
+  type PlanAnnotationItem,
   type PlanCheckCounts,
   type PlanDocumentCard,
   type PlanFindingCard,
   type PlanFindingStatus,
   type PlanHitCard,
+  type PlanPreviewBlock,
+  type PlanPreviewComment,
+  type PlanPreviewDocument,
+  type PlanPreviewTarget,
   type PlanSectionCard,
   type ProviderCatalogItem,
   type ProjectSummary,
@@ -90,6 +98,7 @@ import {
   type FindingMark,
   type RevealedEntry,
 } from "../display/findingMarks";
+import { canonicalCapabilityId } from "../chat-dsh/envelopeView";
 import { sheetNumbersFromEvents } from "../chat-dsh/project";
 import { hitIndexAlignedWithRender, isHitIndexReady, pickPadWorldForZoom, queryPoint, type HitEntity, type HitIndexDocument } from "../display/hitQuery";
 import { activeObjectFromHit, withPickContext } from "../display/pickPayload";
@@ -128,6 +137,7 @@ import {
   type CdmSettings,
   type FontFamilyId,
   type FontSizeBase,
+  type ReasoningEffortSetting,
 } from "../settings/storage";
 
 export { pickPreferredProvider, PREFERRED_PROVIDER };
@@ -237,7 +247,7 @@ function mirrorsFromPane(pane: DisplayPane): Pick<AppState, PaneFieldKey> {
 }
 
 export type DisplayTab = "2d" | "3d";
-export type DrawerPane = "files" | "plan" | "findings";
+export type DrawerPane = "files" | "plan";
 /** One-shot "fit one of these frames" (best first); Canvas2D picks and applies it once its image is laid out. */
 export type ViewFocusRequest = { seq: number; drawingId: string; frames: FocusFrame[] };
 export type StoredFindingsEntry = {
@@ -261,6 +271,21 @@ export type PlanUploadState = {
 };
 export type DrawerId = "left" | "right";
 export type PlanCheckEmptyReason = "idle" | "no_doc" | "no_issues" | "insufficient";
+export type PlanPreviewFocusRequest = {
+  seq: number;
+  commentId?: string | null;
+  blockId?: string | null;
+  quote?: string | null;
+};
+
+export type PlanPreviewOpenOptions = {
+  focusCommentId?: string | null;
+  focusFirstComment?: boolean;
+  focusQuote?: string | null;
+  focusSection?: string | null;
+  focusTitle?: string | null;
+  focusReason?: string | null;
+};
 export type { InteractionMode, InteractionTool };
 export type BoxDraft = { first: { x: number; y: number } };
 export type SkillPresetId = "structure_axis" | "architecture_opening" | "qa_cite" | "display_pilot";
@@ -378,6 +403,11 @@ export type AppState = {
   provider: SessionProvider;
   /** Thinking effort the agent host reported when it last applied `provider`. */
   reasoningEffort: { provider: SessionProvider; effort: string } | null;
+  /** User-selected thinking tier fallback and per-model overrides (off / low / high / max ...). */
+  preferredReasoningEffort: ReasoningEffortSetting;
+  reasoningEffortByProvider: Record<string, ReasoningEffortSetting>;
+  /** Latest available providers returned by /api/v1/providers (including reasoning_efforts). */
+  providerCatalog: ProviderCatalogItem[];
   defaultProvider: SessionProvider;
   timeoutSeconds: number;
   fontFamily: FontFamilyId;
@@ -431,6 +461,16 @@ export type AppState = {
   planCheckFindings: PlanFindingCard[];
   planCheckCounts: PlanCheckCounts | null;
   planCheckEmptyReason: PlanCheckEmptyReason;
+  planAnnotations: PlanAnnotationItem[];
+  planAnnotationsLoading: boolean;
+  planAnnotationsError: string | null;
+  planPreviewTarget: PlanPreviewTarget | null;
+  planPreviewDoc: PlanPreviewDocument | null;
+  planPreviewLoading: boolean;
+  planPreviewError: string | null;
+  planPreviewActiveCommentId: string | null;
+  planPreviewCollapsed: boolean;
+  planPreviewFocusRequest: PlanPreviewFocusRequest | null;
   findingHighlights: HitEntity[];
   viewFocus: ViewFocusRequest | null;
   /** App-wide 问题标注 switch; marks themselves live per drawing below. */
@@ -499,6 +539,9 @@ let state: AppState = {
   sessionStatus: "idle",
   provider: DEFAULT_SETTINGS.defaultProvider,
   reasoningEffort: null,
+  preferredReasoningEffort: DEFAULT_SETTINGS.reasoningEffort,
+  reasoningEffortByProvider: {},
+  providerCatalog: [],
   defaultProvider: DEFAULT_SETTINGS.defaultProvider,
   timeoutSeconds: DEFAULT_SETTINGS.timeoutSeconds,
   fontFamily: "system",
@@ -551,9 +594,19 @@ let state: AppState = {
   planCheckFindings: [],
   planCheckCounts: null,
   planCheckEmptyReason: "idle",
+  planAnnotations: [],
+  planAnnotationsLoading: false,
+  planAnnotationsError: null,
+  planPreviewTarget: null,
+  planPreviewDoc: null,
+  planPreviewLoading: false,
+  planPreviewError: null,
+  planPreviewActiveCommentId: null,
+  planPreviewCollapsed: false,
+  planPreviewFocusRequest: null,
   findingHighlights: [],
   viewFocus: null,
-  findingOverlayVisible: true,
+  findingOverlayVisible: false,
   revealedFindings: {},
   storedFindings: {},
   findingIndex: EMPTY_FINDING_INDEX,
@@ -609,6 +662,166 @@ let uiLifecycleBound = false;
 let uiChannelReady = false;
 let shuttingDown = false;
 let bootPromise: Promise<void> | null = null;
+
+// Client-side caches for instant (<16ms) switching between annotated / prefetched sheets
+const HIT_INDEX_CACHE_MAX = 16;
+const DECODED_IMAGE_CACHE_MAX = 8;
+const regionsCache = new Map<string, RegionSummary[]>();
+const renderCache = new Map<string, RenderResult>();
+const hitIndexCache = new Map<string, HitIndexDocument>();
+type DecodedSheetEntry = {
+  blobUrl: string;
+  bitmap: ImageBitmap | null;
+  width: number;
+  height: number;
+};
+const decodedSheetCache = new Map<string, DecodedSheetEntry>();
+const decodeInFlight = new Map<string, Promise<DecodedSheetEntry | null>>();
+const decodedSheetListeners = new Map<string, Set<() => void>>();
+const prefetchInFlight = new Set<string>();
+
+function sheetCacheKey(
+  projectId: string,
+  drawingId: string,
+  kind: RenderKind,
+  regionId: string | null,
+  dpi: number,
+): string {
+  return `${projectId}|${drawingId}|${kind}|${kind === "working_set" ? (regionId ?? "") : ""}|${dpi}`;
+}
+
+function rememberHitIndex(key: string, doc: HitIndexDocument): void {
+  if (hitIndexCache.has(key)) hitIndexCache.delete(key);
+  hitIndexCache.set(key, doc);
+  while (hitIndexCache.size > HIT_INDEX_CACHE_MAX) {
+    const oldest = hitIndexCache.keys().next().value;
+    if (oldest !== undefined) hitIndexCache.delete(oldest);
+    else break;
+  }
+}
+
+function notifyDecodedSheetReady(absUrl: string): void {
+  const subs = decodedSheetListeners.get(absUrl);
+  if (!subs) return;
+  for (const cb of [...subs]) cb();
+}
+
+export function subscribeDecodedSheet(pngUrl: string | null | undefined, cb: () => void): () => void {
+  if (!pngUrl) return () => undefined;
+  const abs = mediaUrl(pngUrl);
+  let subs = decodedSheetListeners.get(abs);
+  if (!subs) {
+    subs = new Set();
+    decodedSheetListeners.set(abs, subs);
+  }
+  subs.add(cb);
+  return () => {
+    const setRef = decodedSheetListeners.get(abs);
+    if (!setRef) return;
+    setRef.delete(cb);
+    if (!setRef.size) decodedSheetListeners.delete(abs);
+  };
+}
+
+function rememberDecodedSheet(absUrl: string, entry: DecodedSheetEntry): void {
+  if (decodedSheetCache.has(absUrl)) decodedSheetCache.delete(absUrl);
+  decodedSheetCache.set(absUrl, entry);
+  while (decodedSheetCache.size > DECODED_IMAGE_CACHE_MAX) {
+    let victimKey: string | undefined;
+    for (const candidateKey of decodedSheetCache.keys()) {
+      const candidate = decodedSheetCache.get(candidateKey);
+      const stillShown = state.panes.some(
+        (pane) =>
+          (candidate && pane.pngSrc === candidate.blobUrl) ||
+          (pane.render?.png_url && mediaUrl(pane.render.png_url) === candidateKey),
+      );
+      if (!stillShown) {
+        victimKey = candidateKey;
+        break;
+      }
+    }
+    if (victimKey === undefined) break;
+    const evicted = decodedSheetCache.get(victimKey);
+    decodedSheetCache.delete(victimKey);
+    if (evicted) {
+      evicted.bitmap?.close();
+      URL.revokeObjectURL(evicted.blobUrl);
+    }
+  }
+}
+
+function touchDecodedSheet(absUrl: string): DecodedSheetEntry | null {
+  const hit = decodedSheetCache.get(absUrl);
+  if (!hit) return null;
+  decodedSheetCache.delete(absUrl);
+  decodedSheetCache.set(absUrl, hit);
+  return hit;
+}
+
+function cachedSheetSrc(pngUrl: string): string {
+  const abs = mediaUrl(pngUrl);
+  const hit = touchDecodedSheet(abs);
+  return hit ? hit.blobUrl : abs;
+}
+
+export function getDecodedSheetBitmap(pngUrl: string | null | undefined): ImageBitmap | null {
+  if (!pngUrl) return null;
+  const hit = touchDecodedSheet(mediaUrl(pngUrl));
+  return hit?.bitmap ?? null;
+}
+
+/**
+ * Downloads the sheet PNG once into memory and decodes it off the main thread
+ * into a persistent ImageBitmap (immune to Blink's 128MB ImageDecodeCache
+ * eviction), so Canvas2D can blit any prefetched sheet onto its viewport canvas
+ * in <2ms with zero re-decode or GPU layer allocation stall.
+ */
+export function ensureDecodedSheet(pngUrl: string): Promise<DecodedSheetEntry | null> {
+  const abs = mediaUrl(pngUrl);
+  const existing = touchDecodedSheet(abs);
+  if (existing) return Promise.resolve(existing);
+  const pending = decodeInFlight.get(abs);
+  if (pending) return pending;
+  if (typeof fetch !== "function" || typeof URL === "undefined") {
+    return Promise.resolve(null);
+  }
+  const task = (async (): Promise<DecodedSheetEntry | null> => {
+    try {
+      const resp = await fetch(abs);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      let bitmap: ImageBitmap | null = null;
+      let width = 0;
+      let height = 0;
+      if (typeof createImageBitmap === "function") {
+        try {
+          bitmap = await createImageBitmap(blob);
+          width = bitmap.width;
+          height = bitmap.height;
+        } catch {
+          bitmap = null;
+        }
+      }
+      const entry: DecodedSheetEntry = { blobUrl, bitmap, width, height };
+      rememberDecodedSheet(abs, entry);
+      notifyDecodedSheetReady(abs);
+      return entry;
+    } catch {
+      return null;
+    } finally {
+      decodeInFlight.delete(abs);
+    }
+  })();
+  decodeInFlight.set(abs, task);
+  return task;
+}
+
+function safeSheetSrc(resolvedUrl: string, previous: string | null, token: number): string {
+  // Never append query strings to blob: URLs — Chromium treats blob:...?r=N as 404.
+  if (resolvedUrl.startsWith("blob:")) return resolvedUrl;
+  return cacheBustIfSame(resolvedUrl, previous, token);
+}
 
 function emit(): void {
   for (const listener of listeners) listener();
@@ -797,12 +1010,25 @@ export function applyAvailableProviders(items: ProviderCatalogItem[]): void {
   const available = items.filter((item) => item.available !== false);
   const current = getState();
   const next = pickPreferredProvider(available, current.provider, current.defaultProvider);
-  const patch: Partial<AppState> = {};
+  const patch: Partial<AppState> = { providerCatalog: available };
   if (next && next !== current.provider) patch.provider = next;
   if (available.length && !available.some((item) => item.id === current.defaultProvider)) {
     patch.defaultProvider = next;
   }
-  if (Object.keys(patch).length) set(patch);
+  set(patch);
+}
+
+export function effectiveReasoningEffortFor(providerId: SessionProvider): string | undefined {
+  const item = state.providerCatalog.find((entry) => entry.id === providerId);
+  const supported = item?.reasoning_efforts;
+  if (!supported || supported.length === 0) return undefined;
+  const perModel = state.reasoningEffortByProvider[providerId];
+  if (perModel && supported.includes(perModel)) return perModel;
+  if (item?.default_reasoning_effort && supported.includes(item.default_reasoning_effort)) {
+    return item.default_reasoning_effort;
+  }
+  if (supported.includes(state.preferredReasoningEffort)) return state.preferredReasoningEffort;
+  return supported[0];
 }
 
 export function normalizeProvider(value: string | undefined | null): SessionProvider {
@@ -831,6 +1057,15 @@ export function toggleDrawer(id: DrawerId): void {
     set({
       leftDrawerOpen: open,
       drawerFocus: open ? "left" : state.rightDrawerOpen ? "right" : null,
+      ...(!open
+        ? {
+            planPreviewTarget: null,
+            planPreviewDoc: null,
+            planPreviewLoading: false,
+            planPreviewError: null,
+            planPreviewActiveCommentId: null,
+          }
+        : {}),
     });
     return;
   }
@@ -849,6 +1084,10 @@ export function focusDrawer(id: DrawerId): void {
 }
 
 export function closeFocusedDrawer(): boolean {
+  if (state.planPreviewTarget) {
+    closePlanPreview();
+    return true;
+  }
   const focus =
     state.drawerFocus ??
     (state.rightDrawerOpen ? "right" : state.leftDrawerOpen ? "left" : null);
@@ -873,6 +1112,19 @@ export function setProvider(provider: SessionProvider): void {
   set({ provider: normalizeProvider(provider) });
 }
 
+export function setPreferredReasoningEffort(effort: ReasoningEffortSetting): void {
+  updateSettings({ reasoningEffort: effort });
+}
+
+export function setModelReasoningEffort(
+  providerId: SessionProvider,
+  effort: ReasoningEffortSetting,
+): void {
+  const normalized = normalizeProvider(providerId);
+  const nextMap = { ...state.reasoningEffortByProvider, [normalized]: effort };
+  updateSettings({ reasoningEffort: effort, reasoningEffortByProvider: nextMap });
+}
+
 export function updateSettings(patch: Partial<CdmSettings>): void {
   const next: CdmSettings = { ...loadSettings(), ...patch, v: SETTINGS_VERSION };
   saveSettings(next);
@@ -886,6 +1138,8 @@ export function updateSettings(patch: Partial<CdmSettings>): void {
     fontSizeBase: next.fontSizeBase,
     timeoutSeconds: next.timeoutSeconds,
     defaultProvider: next.defaultProvider,
+    preferredReasoningEffort: next.reasoningEffort,
+    reasoningEffortByProvider: next.reasoningEffortByProvider,
     ...(patch.defaultProvider && !current.sessionId ? { provider: next.defaultProvider } : {}),
   });
 }
@@ -902,6 +1156,8 @@ export function resetSettings(): void {
     fontSizeBase: DEFAULT_SETTINGS.fontSizeBase,
     timeoutSeconds: DEFAULT_SETTINGS.timeoutSeconds,
     defaultProvider: DEFAULT_SETTINGS.defaultProvider,
+    preferredReasoningEffort: DEFAULT_SETTINGS.reasoningEffort,
+    reasoningEffortByProvider: DEFAULT_SETTINGS.reasoningEffortByProvider,
     provider: keepProvider ? getState().provider : DEFAULT_SETTINGS.defaultProvider,
   });
 }
@@ -1025,6 +1281,16 @@ export async function ensureHitIndex(token?: number, paneId?: string): Promise<v
     applyPanePatch(targetId, { hitIndex: null, hitIndexStatus: "unavailable" });
     return;
   }
+  const hKey = sheetCacheKey(projectId, drawingId, renderKind, regionId, 96);
+  const cached = hitIndexCache.get(hKey);
+  if (cached) {
+    const ready = isHitIndexReady(cached) && hitIndexAlignedWithRender(cached, pane.render);
+    applyPanePatch(targetId, {
+      hitIndex: cached,
+      hitIndexStatus: ready ? "ready" : "unavailable",
+    });
+    return;
+  }
   applyPanePatch(targetId, { hitIndexStatus: pane.hitIndexStatus ?? "pending" });
   try {
     const document = (await getHitIndex({
@@ -1034,6 +1300,7 @@ export async function ensureHitIndex(token?: number, paneId?: string): Promise<v
       regionId: renderKind === "working_set" ? regionId : null,
       dpi: 96,
     })) as HitIndexDocument;
+    rememberHitIndex(hKey, document);
     if (!generation.isCurrent(resolvedToken)) return;
     if (!viewMatches(getPane(targetId), { drawingId, kind: renderKind, regionId })) return;
     const ready = isHitIndexReady(document) && hitIndexAlignedWithRender(document, getPane(targetId).render);
@@ -1386,8 +1653,25 @@ async function tickPoll(sessionId: string, generation: number): Promise<void> {
       sessionStatus: result.status,
     });
     learnSheetNumbers(sheetNumbersFromEvents(result.dsh_events ?? []));
+    const touchedAnnotation = (result.dsh_events ?? []).some((ev) => {
+      const data = ev.data as Record<string, unknown> | undefined;
+      const cap = canonicalCapabilityId(String(data?.name ?? data?.toolName ?? ""));
+      return cap === "plan.annotate_review";
+    });
+    const touchedFindings = (result.dsh_events ?? []).some((ev) => {
+      const data = ev.data as Record<string, unknown> | undefined;
+      const cap = canonicalCapabilityId(String(data?.name ?? data?.toolName ?? ""));
+      return cap === "review.findings.record" || cap === "ui.reveal_findings";
+    });
+    if (touchedAnnotation || result.status !== "running") {
+      void loadPlanAnnotations();
+    }
+    if (touchedFindings) {
+      if (!state.findingOverlayVisible) set({ findingOverlayVisible: true });
+      void loadFindingIndex();
+    }
     if (result.status === "running") {
-      sessionPoll.schedule(sessionId, generation, () => void tickPoll(sessionId, generation), 250);
+      sessionPoll.schedule(sessionId, generation, () => void tickPoll(sessionId, generation), 60);
       return;
     }
     sessionPoll.release();
@@ -1522,7 +1806,6 @@ function scheduleViewportReport(): void {
   if (viewportReportTimer !== null) return;
   viewportReportTimer = window.setTimeout(() => {
     viewportReportTimer = null;
-    emit();
     void reportUiState();
   }, VIEWPORT_REPORT_MS);
 }
@@ -1548,9 +1831,13 @@ export function requestViewFit(paneId?: string): void {
   applyPanePatch(targetId, { viewFitSeq: getPane(targetId).viewFitSeq + 1 });
 }
 
-export function requestViewFocus(frames: FocusFrame[], paneId?: string): void {
+export function requestViewFocus(
+  frames: FocusFrame[],
+  paneId?: string,
+  drawingIdOverride?: string,
+): void {
   const targetId = resolvePaneId(paneId);
-  const drawingId = getPane(targetId).drawingId;
+  const drawingId = drawingIdOverride ?? getPane(targetId).drawingId;
   if (!drawingId || !frames.length) return;
   viewFocusSeq += 1;
   applyPanePatch(targetId, { viewFocus: { seq: viewFocusSeq, drawingId, frames } });
@@ -1879,8 +2166,44 @@ async function loadRender(args: {
   const targetId = resolvePaneId(args.paneId);
   const generation = paneGeneration(targetId);
   const token = generation.next();
+  const rKey = sheetCacheKey(args.projectId, args.drawingId, args.kind, args.regionId, 96);
+  const cachedRender = renderCache.get(rKey);
+  const cachedHit = hitIndexCache.get(rKey);
+
+  // Instant 1-frame swap when render metadata is already warm in memory
+  if (cachedRender) {
+    if (!viewMatches(getPane(targetId), args)) return;
+    const resolvedUrl = cachedSheetSrc(cachedRender.png_url);
+    if (!getDecodedSheetBitmap(cachedRender.png_url)) {
+      void ensureDecodedSheet(cachedRender.png_url);
+    }
+    const pngSrc = safeSheetSrc(resolvedUrl, getPane(targetId).pngSrc, token);
+    const hitReady = Boolean(
+      cachedHit && isHitIndexReady(cachedHit) && hitIndexAlignedWithRender(cachedHit, cachedRender),
+    );
+    const initRot: DisplayRotation =
+      cachedRender.pixel_size[1] > cachedRender.pixel_size[0] ? 90 : 0;
+    applyPanePatch(targetId, {
+      render: cachedRender,
+      pngSrc,
+      rendering: false,
+      hitIndex: cachedHit ?? null,
+      hitIndexStatus: cachedHit ? (hitReady ? "ready" : "unavailable") : (cachedRender.hit_index_status ?? "pending"),
+      displayRotation: initRot,
+      loadError: null,
+    });
+    if (targetId === state.activePaneId && state.loadError !== null) set({ loadError: null });
+    void ensureStoredFindings(args.drawingId, { projectId: args.projectId });
+    if (!cachedHit) {
+      void ensureHitIndex(token, targetId);
+    }
+    return;
+  }
+
   applyPanePatch(targetId, { rendering: true });
-  if (targetId === state.activePaneId) set({ loadError: null });
+  if (targetId === state.activePaneId && state.loadError !== null) set({ loadError: null });
+  // Kick off findings fetch in parallel with renderSheet instead of waiting serially
+  void ensureStoredFindings(args.drawingId, { projectId: args.projectId });
   try {
     const render = await renderSheet({
       projectId: args.projectId,
@@ -1889,20 +2212,28 @@ async function loadRender(args: {
       regionId: args.kind === "working_set" ? args.regionId : null,
       dpi: 96,
     });
+    renderCache.set(rKey, render);
+    const decoded = await ensureDecodedSheet(render.png_url);
     if (!generation.isCurrent(token)) return;
     if (!viewMatches(getPane(targetId), args)) return;
-    const pngSrc = cacheBustIfSame(mediaUrl(render.png_url), getPane(targetId).pngSrc, token);
+    const pngSrc = safeSheetSrc(decoded?.blobUrl ?? mediaUrl(render.png_url), getPane(targetId).pngSrc, token);
+    const readyHit = hitIndexCache.get(rKey) ?? null;
+    const hitReady = Boolean(
+      readyHit && isHitIndexReady(readyHit) && hitIndexAlignedWithRender(readyHit, render),
+    );
+    const initRot: DisplayRotation = render.pixel_size[1] > render.pixel_size[0] ? 90 : 0;
     applyPanePatch(targetId, {
       render,
       pngSrc,
       rendering: false,
-      hitIndex: null,
-      hitIndexStatus: render.hit_index_status ?? "pending",
-      displayRotation: 0,
+      hitIndex: readyHit,
+      hitIndexStatus: readyHit ? (hitReady ? "ready" : "unavailable") : (render.hit_index_status ?? "pending"),
+      displayRotation: initRot,
       loadError: null,
     });
-    void ensureStoredFindings(args.drawingId, { projectId: args.projectId });
-    await ensureHitIndex(token, targetId);
+    if (!readyHit) {
+      await ensureHitIndex(token, targetId);
+    }
   } catch (error) {
     if (!generation.isCurrent(token)) return;
     applyPanePatch(targetId, {
@@ -1913,6 +2244,93 @@ async function loadRender(args: {
       set({ loadError: error instanceof Error ? error.message : "render_failed" });
     }
   }
+}
+
+/**
+ * Quietly pre-warms render PNG, off-thread ImageBitmap, hit-index, regions and findings
+ * for a list of sheet drawing IDs (e.g. annotated sheets in a completed turn)
+ * so clicking any sheet link switches instantaneously without a loading pause.
+ */
+export function prefetchSheetViews(drawingIds: readonly string[]): void {
+  const projectId = state.projectId;
+  if (!projectId || !drawingIds.length) return;
+  const unique = [...new Set(drawingIds.map((id) => id.trim()).filter(Boolean))];
+  if (!unique.length) return;
+
+  const queue = unique.filter((did) => {
+    const rKey = sheetCacheKey(projectId, did, "sheet", null, 96);
+    const cachedRen = renderCache.get(rKey);
+    const decoded = cachedRen ? Boolean(getDecodedSheetBitmap(cachedRen.png_url)) : false;
+    return !prefetchInFlight.has(rKey) && (!cachedRen || !hitIndexCache.has(rKey) || !decoded);
+  });
+  if (!queue.length) return;
+
+  const runOne = async (drawingId: string): Promise<void> => {
+    const rKey = sheetCacheKey(projectId, drawingId, "sheet", null, 96);
+    if (prefetchInFlight.has(rKey)) return;
+    prefetchInFlight.add(rKey);
+    try {
+      if (getState().projectId !== projectId) return;
+      const regKey = `${projectId}|${drawingId}`;
+      const tasks: Promise<unknown>[] = [
+        ensureStoredFindings(drawingId, { projectId }),
+      ];
+      if (!regionsCache.has(regKey)) {
+        tasks.push(
+          listRegions(projectId, drawingId)
+            .then((res) => {
+              regionsCache.set(regKey, res.regions);
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (!renderCache.has(rKey)) {
+        tasks.push(
+          renderSheet({ projectId, drawingId, kind: "sheet", regionId: null, dpi: 96 })
+            .then((render) => {
+              renderCache.set(rKey, render);
+              return ensureDecodedSheet(render.png_url);
+            })
+            .catch(() => undefined),
+        );
+      } else {
+        const cached = renderCache.get(rKey);
+        if (cached) tasks.push(ensureDecodedSheet(cached.png_url));
+      }
+      if (!hitIndexCache.has(rKey)) {
+        tasks.push(
+          getHitIndex({ projectId, drawingId, kind: "sheet", regionId: null, dpi: 96 })
+            .then((doc) => {
+              rememberHitIndex(rKey, doc as HitIndexDocument);
+            })
+            .catch(() => undefined),
+        );
+      }
+      await Promise.all(tasks);
+    } finally {
+      prefetchInFlight.delete(rKey);
+    }
+  };
+
+  // Run at most 2 sheets concurrently so prefetch stays invisible to UI responsiveness
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < queue.length) {
+      const next = queue[cursor++];
+      if (getState().projectId !== projectId) return;
+      await runOne(next);
+    }
+  };
+  void Promise.all([worker(), worker()]);
+}
+
+export function prefetchSheetsByFormalNumbers(formalNumbers: readonly string[]): void {
+  const ids: string[] = [];
+  for (const num of formalNumbers) {
+    const did = resolveDrawingIdByFormalNumber(num);
+    if (did) ids.push(did);
+  }
+  if (ids.length) prefetchSheetViews(ids);
 }
 
 export async function bootstrap(): Promise<void> {
@@ -2121,13 +2539,16 @@ async function ensureSession(generation: number): Promise<string | null> {
   if (state.sessionId) return state.sessionId;
   const preset = SKILL_PRESETS[state.skillPreset];
   conversationProjectId = state.projectId;
+  const targetProvider = normalizeProvider(state.provider);
+  const effort = effectiveReasoningEffortFor(targetProvider);
   const created = await createSession({
     project_id: state.projectId,
     drawing_id: state.drawingId,
     region_id: sessionRegionId(state.renderKind, state.regionId),
     skill_ids: preset.skill_ids,
     allowed_object_types: preset.allowed_object_types,
-    provider: normalizeProvider(state.provider),
+    provider: targetProvider,
+    ...(effort ? { reasoning_effort: effort } : {}),
     timeout_seconds: state.timeoutSeconds,
     import_ground: false,
   });
@@ -2203,9 +2624,11 @@ export async function sendMessage(): Promise<void> {
     const sessionId = await ensureSession(generation);
     if (sessionId === null || generation !== sendGeneration) return;
     const provider = normalizeProvider(state.provider);
+    const effort = effectiveReasoningEffortFor(provider);
     const posted = await postMessage(sessionId, {
       text,
       provider,
+      ...(effort ? { reasoning_effort: effort } : {}),
       timeout_seconds: state.timeoutSeconds,
     });
     if (generation !== sendGeneration) {
@@ -2251,6 +2674,8 @@ export function hydrateTheme(): void {
     fontSizeBase: resolved.fontSizeBase,
     timeoutSeconds: resolved.timeoutSeconds,
     defaultProvider: resolved.defaultProvider,
+    preferredReasoningEffort: resolved.reasoningEffort,
+    reasoningEffortByProvider: resolved.reasoningEffortByProvider,
     provider: resolved.defaultProvider,
   });
 }
@@ -2286,11 +2711,90 @@ export async function activateWorkingSet(
 }
 
 export async function activateFullSheet(projectId: string, drawingId: string): Promise<void> {
-  set({ tab: "2d" });
-  await adoptProject(projectId);
+  if (projectId !== state.projectId) await adoptProject(projectId);
+  const targetId = state.activePaneId;
+  const rKey = sheetCacheKey(state.projectId, drawingId, "sheet", null, 96);
+  const cachedRender = renderCache.get(rKey);
+  const regKey = `${state.projectId}|${drawingId}`;
+  const cachedRegions = regionsCache.get(regKey);
+
+  // Fast atomic 1-commit path when the sheet render is already warm in memory
+  if (cachedRender) {
+    const generation = paneGeneration(targetId);
+    const token = generation.next();
+    applyConversationPolicy({ kind: "view" });
+    const cachedHit = hitIndexCache.get(rKey) ?? null;
+    const hitReady = Boolean(
+      cachedHit && isHitIndexReady(cachedHit) && hitIndexAlignedWithRender(cachedHit, cachedRender),
+    );
+    const resolvedUrl = cachedSheetSrc(cachedRender.png_url);
+    if (!getDecodedSheetBitmap(cachedRender.png_url)) {
+      void ensureDecodedSheet(cachedRender.png_url);
+    }
+    const pngSrc = safeSheetSrc(resolvedUrl, getPane(targetId).pngSrc, token);
+    const initRot: DisplayRotation =
+      cachedRender.pixel_size[1] > cachedRender.pixel_size[0] ? 90 : 0;
+    const panePatch: Partial<Omit<DisplayPane, "id">> = {
+      drawingId,
+      regions: cachedRegions ?? (drawingId === getPane(targetId).drawingId ? getPane(targetId).regions : []),
+      renderKind: "sheet",
+      regionId: null,
+      render: cachedRender,
+      pngSrc,
+      rendering: false,
+      hitIndex: cachedHit,
+      hitIndexStatus: cachedHit ? (hitReady ? "ready" : "unavailable") : (cachedRender.hit_index_status ?? "pending"),
+      displayRotation: initRot,
+      activeObject: null,
+      selectionRegion: null,
+      boxDraft: null,
+      hitHint: null,
+      findingHighlights: [],
+      loadError: null,
+    };
+    const panes = state.panes.map((pane) => (pane.id === targetId ? { ...pane, ...panePatch } : pane));
+    set({
+      tab: "2d",
+      ...(state.activeFinding?.paneId === targetId ? { activeFinding: null } : {}),
+      loadError: null,
+      ...panePatch,
+      panes,
+    } as Partial<AppState>);
+    writeLastCatalog();
+    if (!cachedRegions) {
+      void listRegions(state.projectId, drawingId)
+        .then((res) => {
+          regionsCache.set(regKey, res.regions);
+          if (getState().projectId === state.projectId && getPane(targetId).drawingId === drawingId) {
+            applyPanePatch(targetId, { regions: res.regions });
+          }
+        })
+        .catch(() => undefined);
+    }
+    void ensureStoredFindings(drawingId, { projectId: state.projectId });
+    if (!cachedHit) {
+      void ensureHitIndex(token, targetId);
+    }
+    void reportUiState();
+    return;
+  }
+
+  if (state.tab !== "2d") set({ tab: "2d" });
   if (drawingId !== state.drawingId) {
-    const regionsResult = await listRegions(state.projectId, drawingId);
-    set({ drawingId, regions: regionsResult.regions });
+    if (cachedRegions) {
+      set({ drawingId, regions: cachedRegions });
+    } else {
+      // Switch drawingId immediately and fetch regions in background so full-sheet render starts right away
+      set({ drawingId, regions: [] });
+      void listRegions(state.projectId, drawingId)
+        .then((res) => {
+          regionsCache.set(regKey, res.regions);
+          if (getState().projectId === state.projectId && getState().drawingId === drawingId) {
+            set({ regions: res.regions });
+          }
+        })
+        .catch(() => undefined);
+    }
   }
   await selectFullSheet();
 }
@@ -2371,19 +2875,31 @@ export async function startNewChat(): Promise<void> {
   abandonPendingSend();
   const generation = sendGeneration;
   conversationProjectId = state.projectId;
-  set({ sending: true, loadError: null, chatError: null, chatItems: [], dshEvents: [] });
+  set({
+    sending: true,
+    loadError: null,
+    chatError: null,
+    chatItems: [],
+    dshEvents: [],
+    findingOverlayVisible: false,
+    activeFinding: null,
+    revealedFindings: {},
+  });
   try {
     const preset = SKILL_PRESETS[state.skillPreset];
+    const targetProvider = normalizeProvider(state.provider);
+    const effort = effectiveReasoningEffortFor(targetProvider);
     const created = await createSession({
       project_id: state.projectId,
       drawing_id: state.drawingId,
-    region_id: sessionRegionId(state.renderKind, state.regionId),
-    skill_ids: preset.skill_ids,
-    allowed_object_types: preset.allowed_object_types,
-    provider: normalizeProvider(state.provider),
-    timeout_seconds: state.timeoutSeconds,
-    import_ground: false,
-  });
+      region_id: sessionRegionId(state.renderKind, state.regionId),
+      skill_ids: preset.skill_ids,
+      allowed_object_types: preset.allowed_object_types,
+      provider: targetProvider,
+      ...(effort ? { reasoning_effort: effort } : {}),
+      timeout_seconds: state.timeoutSeconds,
+      import_ground: false,
+    });
   if (generation !== sendGeneration) return;
   const provider = normalizeProvider(created.provider);
   set({
@@ -2631,12 +3147,533 @@ export function setDrawerPane(pane: DrawerPane): void {
     drawerPane: pane,
     leftDrawerOpen: true,
     drawerFocus: "left",
+    ...(pane !== "plan"
+      ? {
+          planPreviewTarget: null,
+          planPreviewDoc: null,
+          planPreviewLoading: false,
+          planPreviewError: null,
+          planPreviewActiveCommentId: null,
+        }
+      : {}),
   });
   if (pane === "plan" && state.projectId) {
     void loadPlanDocs(state.projectId);
-  } else if (pane === "findings") {
-    void loadFindingIndex();
+    void loadPlanAnnotations(state.projectId);
   }
+}
+
+let planPreviewRequestSeq = 0;
+let planPreviewFocusSeq = 0;
+
+function samePlanPreviewTarget(a: PlanPreviewTarget | null, b: PlanPreviewTarget | null): boolean {
+  if (!a || !b || a.source !== b.source) return false;
+  return a.source === "annotation"
+    ? b.source === "annotation" && a.name === b.name
+    : b.source === "inbox" && a.id === b.id;
+}
+
+function blockPlainText(block: PlanPreviewBlock): string {
+  if (block.kind === "heading") return block.text || block.segments.map((s) => s.text).join("");
+  if (block.kind === "paragraph") return block.segments.map((s) => s.text).join("");
+  if (block.kind === "table") {
+    return block.rows
+      .flatMap((row) => row.flatMap((cell) => cell.paragraphs.map((p) => p.segments.map((s) => s.text).join(""))))
+      .join(" ");
+  }
+  return block.media_name;
+}
+
+function extractMatchTokens(raw: string): string[] {
+  const s = (raw || "").trim();
+  if (!s) return [];
+  const tokens = new Set<string>();
+  // Engineering grades / elevations / sheet numbers / section numbers (e.g. C35, P8, 7.750, 01/33, 1.3)
+  const alnum = s.match(/[A-Za-z]{1,4}\d+(?:\.\d+)?|\d+\.\d+|\d+\/\d+/g) ?? [];
+  for (const tok of alnum) tokens.add(tok.toUpperCase());
+  // 2-char Chinese bigrams for engineering terms
+  const zhRuns = s.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of zhRuns) {
+    for (let i = 0; i < run.length - 1; i++) {
+      tokens.add(run.slice(i, i + 2));
+    }
+  }
+  return [...tokens];
+}
+
+function scoreOverlap(queryText: string, candidateText: string): number {
+  const q = queryText.replace(/\s+/g, "");
+  const c = candidateText.replace(/\s+/g, "");
+  if (!q || !c) return 0;
+  let score = 0;
+  if (q.length >= 4 && c.includes(q)) score += 30;
+  const qTokens = extractMatchTokens(queryText);
+  if (!qTokens.length) return score;
+  const cUpper = candidateText.toUpperCase();
+  for (const tok of qTokens) {
+    if (cUpper.includes(tok)) {
+      score += /^[A-Z]\d|\d\.\d|\d+\/\d+/.test(tok) ? 6 : 2;
+    }
+  }
+  return score;
+}
+
+function firstCommentInDocOrder(doc: PlanPreviewDocument): PlanPreviewComment | null {
+  if (!doc.comments.length) return null;
+  const blockOrder = new Map<string, number>();
+  doc.blocks.forEach((b, idx) => blockOrder.set(b.id, idx));
+  const sorted = [...doc.comments].sort((a, b) => {
+    const ai = a.block_id ? (blockOrder.get(a.block_id) ?? 1e9) : 1e9;
+    const bi = b.block_id ? (blockOrder.get(b.block_id) ?? 1e9) : 1e9;
+    return ai - bi;
+  });
+  return sorted[0] ?? doc.comments[0] ?? null;
+}
+
+function resolvePreviewFocus(
+  doc: PlanPreviewDocument,
+  options?: PlanPreviewOpenOptions,
+): { commentId: string | null; blockId: string | null; quote: string | null } {
+  if (options?.focusCommentId) {
+    const exact = doc.comments.find((c) => c.id === options.focusCommentId);
+    if (exact) return { commentId: exact.id, blockId: exact.block_id, quote: null };
+  }
+
+  const queryParts = [
+    options?.focusQuote ?? "",
+    options?.focusTitle ?? "",
+    options?.focusReason ?? "",
+    options?.focusSection ?? "",
+  ].filter(Boolean);
+  const queryCombined = queryParts.join(" ");
+
+  if (queryCombined) {
+    const blockTextById = new Map<string, string>();
+    for (const block of doc.blocks) blockTextById.set(block.id, blockPlainText(block));
+
+    if (doc.comments.length > 0) {
+      let bestComment: PlanPreviewComment | null = null;
+      let bestScore = 0;
+      for (const comment of doc.comments) {
+        const anchorText = comment.block_id ? (blockTextById.get(comment.block_id) ?? "") : "";
+        let score = scoreOverlap(queryCombined, `${comment.text} ${anchorText}`);
+        if (options?.focusQuote) {
+          score += scoreOverlap(options.focusQuote, `${comment.text} ${anchorText}`) * 2;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestComment = comment;
+        }
+      }
+      if (bestComment && bestScore > 0) {
+        return { commentId: bestComment.id, blockId: bestComment.block_id, quote: options?.focusQuote ?? null };
+      }
+    }
+
+    // Fallback: locate matching block in document body (for unannotated original plan or unmatched quote)
+    let bestBlock: PlanPreviewBlock | null = null;
+    let bestBlockScore = 0;
+    for (const block of doc.blocks) {
+      const text = blockTextById.get(block.id) ?? "";
+      let score = 0;
+      if (options?.focusQuote) score += scoreOverlap(options.focusQuote, text) * 2;
+      if (options?.focusSection) score += scoreOverlap(options.focusSection, text);
+      if (score > bestBlockScore) {
+        bestBlockScore = score;
+        bestBlock = block;
+      }
+    }
+    if (bestBlock && bestBlockScore > 0) {
+      return {
+        commentId: bestBlock.comment_ids[0] ?? null,
+        blockId: bestBlock.id,
+        quote: options?.focusQuote ?? null,
+      };
+    }
+  }
+
+  const shouldFocusFirst = options?.focusFirstComment ?? (doc.comments.length > 0);
+  if (shouldFocusFirst) {
+    const first = firstCommentInDocOrder(doc);
+    if (first) return { commentId: first.id, blockId: first.block_id, quote: null };
+  }
+
+  return { commentId: doc.comments[0]?.id ?? null, blockId: null, quote: null };
+}
+
+export async function loadPlanAnnotations(projectId = state.projectId): Promise<void> {
+  if (!projectId) {
+    set({
+      planAnnotations: [],
+      planAnnotationsLoading: false,
+      planAnnotationsError: null,
+    });
+    return;
+  }
+  set({ planAnnotationsLoading: true, planAnnotationsError: null });
+  try {
+    const result = await listPlanAnnotations(projectId);
+    if (getState().projectId !== projectId) return;
+    set({
+      planAnnotations: result.items ?? [],
+      planAnnotationsLoading: false,
+      planAnnotationsError: null,
+    });
+  } catch (error) {
+    if (getState().projectId !== projectId) return;
+    set({
+      planAnnotationsLoading: false,
+      planAnnotationsError: error instanceof Error ? error.message : "无法加载批注版方案",
+    });
+  }
+}
+
+export async function deletePlanAnnotationItem(storedName: string): Promise<boolean> {
+  const projectId = state.projectId;
+  if (!projectId || !storedName) return false;
+  try {
+    await deletePlanAnnotation(projectId, storedName);
+    if (getState().projectId !== projectId) return false;
+    const remaining = state.planAnnotations.filter((item) => item.stored_name !== storedName);
+    const closingCurrent =
+      state.planPreviewTarget?.source === "annotation" &&
+      state.planPreviewTarget.name === storedName;
+    set({
+      planAnnotations: remaining,
+      planAnnotationsError: null,
+      ...(closingCurrent
+        ? {
+            planPreviewTarget: null,
+            planPreviewDoc: null,
+            planPreviewLoading: false,
+            planPreviewError: null,
+            planPreviewActiveCommentId: null,
+            planPreviewCollapsed: false,
+            planPreviewFocusRequest: null,
+          }
+        : {}),
+    });
+    return true;
+  } catch (error) {
+    if (getState().projectId !== projectId) return false;
+    set({
+      planAnnotationsError: error instanceof Error ? error.message : "删除批注版方案失败",
+    });
+    return false;
+  }
+}
+
+export async function openPlanPreview(
+  target: PlanPreviewTarget,
+  options?: PlanPreviewOpenOptions,
+): Promise<void> {
+  const projectId = state.projectId;
+  if (!projectId) return;
+
+  // Reuse already-loaded document when targeting the same file
+  if (
+    samePlanPreviewTarget(state.planPreviewTarget, target) &&
+    state.planPreviewDoc &&
+    !state.planPreviewLoading
+  ) {
+    const resolved = resolvePreviewFocus(state.planPreviewDoc, options);
+    const seq = ++planPreviewFocusSeq;
+    set({
+      drawerPane: "plan",
+      leftDrawerOpen: true,
+      drawerFocus: "left",
+      planPreviewCollapsed: false,
+      planPreviewActiveCommentId: resolved.commentId ?? state.planPreviewActiveCommentId,
+      planPreviewFocusRequest:
+        resolved.commentId || resolved.blockId
+          ? { seq, commentId: resolved.commentId, blockId: resolved.blockId, quote: resolved.quote }
+          : state.planPreviewFocusRequest,
+    });
+    return;
+  }
+
+  const reqId = ++planPreviewRequestSeq;
+  set({
+    drawerPane: "plan",
+    leftDrawerOpen: true,
+    drawerFocus: "left",
+    planPreviewTarget: target,
+    planPreviewLoading: true,
+    planPreviewError: null,
+    planPreviewActiveCommentId: null,
+    planPreviewCollapsed: false,
+    planPreviewFocusRequest: null,
+    ...(target.source === "inbox" ? { planActiveEntryId: target.id } : {}),
+  });
+  try {
+    const doc = await getPlanPreview(projectId, target);
+    if (reqId !== planPreviewRequestSeq || getState().projectId !== projectId) return;
+    const resolved = resolvePreviewFocus(doc, options);
+    const seq = resolved.commentId || resolved.blockId ? ++planPreviewFocusSeq : 0;
+    set({
+      planPreviewDoc: doc,
+      planPreviewLoading: false,
+      planPreviewError: null,
+      planPreviewActiveCommentId: resolved.commentId,
+      planPreviewFocusRequest: seq
+        ? { seq, commentId: resolved.commentId, blockId: resolved.blockId, quote: resolved.quote }
+        : null,
+    });
+  } catch (error) {
+    if (reqId !== planPreviewRequestSeq || getState().projectId !== projectId) return;
+    set({
+      planPreviewDoc: null,
+      planPreviewLoading: false,
+      planPreviewError: error instanceof Error ? error.message : "无法加载方案文档预览",
+    });
+  }
+}
+
+export async function openAnnotatedPlanPreview(storedName: string, label?: string): Promise<void> {
+  const projectId = state.projectId;
+  if (!projectId || !storedName) return;
+  if (!state.planAnnotations.some((item) => item.stored_name === storedName)) {
+    void loadPlanAnnotations(projectId);
+  }
+  await openPlanPreview(
+    {
+      source: "annotation",
+      name: storedName,
+      label: label || storedName.replace(/\.docx$/i, ""),
+    },
+    { focusFirstComment: true },
+  );
+}
+
+export function closePlanPreview(): void {
+  planPreviewRequestSeq += 1;
+  set({
+    planPreviewTarget: null,
+    planPreviewDoc: null,
+    planPreviewLoading: false,
+    planPreviewError: null,
+    planPreviewActiveCommentId: null,
+    planPreviewCollapsed: false,
+    planPreviewFocusRequest: null,
+  });
+}
+
+export function setPlanPreviewCollapsed(collapsed: boolean): void {
+  if (!state.planPreviewTarget) return;
+  set({ planPreviewCollapsed: collapsed });
+}
+
+export function restorePlanPreview(): void {
+  if (!state.planPreviewTarget) return;
+  const activeId = state.planPreviewActiveCommentId;
+  const activeComment = activeId
+    ? state.planPreviewDoc?.comments.find((c) => c.id === activeId) ?? null
+    : null;
+  const seq = activeComment ? ++planPreviewFocusSeq : 0;
+  set({
+    drawerPane: "plan",
+    leftDrawerOpen: true,
+    drawerFocus: "left",
+    planPreviewCollapsed: false,
+    ...(seq && activeComment
+      ? { planPreviewFocusRequest: { seq, commentId: activeComment.id, blockId: activeComment.block_id } }
+      : {}),
+  });
+}
+
+export function setPlanPreviewActiveComment(commentId: string | null): void {
+  set({ planPreviewActiveCommentId: commentId });
+}
+
+function normalizeSheetNumber(raw: string): string {
+  const m = raw.trim().match(/^0*(\d+)\s*\/\s*0*(\d+)$/);
+  return m ? `${Number(m[1])}/${Number(m[2])}` : raw.trim();
+}
+
+function resolveDrawingIdByFormalNumber(formalNumber: string): string | null {
+  const wanted = normalizeSheetNumber(formalNumber);
+  for (const [drawingId, num] of Object.entries(state.sheetNumbers)) {
+    if (normalizeSheetNumber(num) === wanted) return drawingId;
+  }
+  for (const sheet of state.sheets) {
+    if (sheet.title_block_drawing_number && normalizeSheetNumber(sheet.title_block_drawing_number) === wanted) {
+      return sheet.drawing_id;
+    }
+  }
+  for (const group of state.findingIndex.groups) {
+    if (group.drawing_number && normalizeSheetNumber(group.drawing_number) === wanted) {
+      return group.drawing_id;
+    }
+  }
+  // Fallback: match common official-structure sheet titles when sheetNumbers hasn't learned this sheet yet
+  const titleHints: Record<string, string[]> = {
+    "1/33": ["结构施工图设计总说明"],
+    "2/33": ["结构常用构造大样图"],
+    "4/33": ["地下室工程结构设计总说明"],
+    "5/33": ["基础平面图"],
+    "6/33": ["水池处筏板基础底板配筋图"],
+  };
+  const hints = titleHints[wanted];
+  if (hints) {
+    const hit = state.sheets.find((sheet) => hints.some((h) => (sheet.title || "").includes(h)));
+    if (hit) return hit.drawing_id;
+  }
+  return null;
+}
+
+function findBestMarkForComment(marks: FindingMark[], commentText: string): FindingMark | null {
+  if (!marks.length) return null;
+  if (!commentText.trim() || marks.length === 1) return marks[0];
+  let best = marks[0];
+  let bestScore = -1;
+  for (const mark of marks) {
+    const candidate = `${mark.title || ""} ${mark.label || ""} ${mark.plan_quote || ""} ${mark.reason || ""}`;
+    const score = scoreOverlap(commentText, candidate);
+    if (score > bestScore) {
+      bestScore = score;
+      best = mark;
+    }
+  }
+  return best;
+}
+
+export async function openSheetByDrawingId(
+  drawingId: string,
+  options?: { revealFindings?: boolean },
+): Promise<boolean> {
+  const projectId = state.projectId;
+  const targetId = drawingId.trim();
+  if (!projectId || !targetId) return false;
+
+  const showFindings = options?.revealFindings !== false;
+  const targetPaneId = state.activePaneId;
+
+  // Pre-compute target viewFocus BEFORE activating the sheet when findings are already warm,
+  // tagging viewFocus explicitly with targetId so Canvas2D lands directly on the red boxes in 1 frame.
+  let preQueuedFocus = false;
+  let nextViewFocus: ViewFocusRequest | null = null;
+  if (showFindings) {
+    const warmMarks = marksForDrawing(targetId);
+    const warmBoxes = warmMarks.flatMap((mark) => mark.boxes);
+    const rKey = sheetCacheKey(projectId, targetId, "sheet", null, 96);
+    const warmView = hitIndexCache.get(rKey)?.view_xyxy ?? renderCache.get(rKey)?.world_xyxy ?? null;
+    if (warmBoxes.length > 0 && warmView) {
+      const preFocus = focusFrameForBoxes(warmBoxes, warmView);
+      if (preFocus) {
+        viewFocusSeq += 1;
+        nextViewFocus = { seq: viewFocusSeq, drawingId: targetId, frames: [preFocus] };
+        preQueuedFocus = true;
+      }
+    }
+  }
+
+  // Batch drawer collapse + finding overlay + pre-queued focus into a single store update
+  const panesWithFocus = nextViewFocus
+    ? state.panes.map((pane) => (pane.id === targetPaneId ? { ...pane, viewFocus: nextViewFocus } : pane))
+    : state.panes;
+  set({
+    ...(state.planPreviewTarget && !state.planPreviewCollapsed ? { planPreviewCollapsed: true } : {}),
+    ...(showFindings ? { findingOverlayVisible: true } : {}),
+    activeFinding: null,
+    loadError: null,
+    ...(nextViewFocus ? { viewFocus: nextViewFocus, panes: panesWithFocus } : {}),
+  });
+
+  let paneId: string;
+  try {
+    paneId = await showSheetForFinding({ projectId, drawingId: targetId, regionId: null, box: null });
+  } catch (error) {
+    set({ loadError: error instanceof Error ? error.message : "无法打开图纸" });
+    return false;
+  }
+  if (getState().projectId !== projectId) return false;
+
+  if (showFindings) {
+    if (!preQueuedFocus) {
+      await ensureStoredFindings(targetId);
+      if (getState().projectId !== projectId) return false;
+      const marks = marksForDrawing(targetId);
+      const allBoxes = marks.flatMap((mark) => mark.boxes);
+      if (allBoxes.length > 0) {
+        const focus = focusFrameForBoxes(allBoxes, worldFrame(paneId)?.view ?? null);
+        if (focus) requestViewFocus([focus], paneId, targetId);
+      }
+    }
+    void reportUiState();
+  }
+  return true;
+}
+
+export async function openSheetByFormalNumber(
+  formalNumber: string,
+  hint?: { commentId?: string; commentText?: string },
+): Promise<boolean> {
+  const projectId = state.projectId;
+  if (!projectId) return false;
+  const drawingId = resolveDrawingIdByFormalNumber(formalNumber);
+  if (!drawingId) return false;
+
+  const targetPaneId = state.activePaneId;
+  const warmMarks = marksForDrawing(drawingId);
+  const warmMatched = findBestMarkForComment(warmMarks, hint?.commentText ?? "");
+  const rKey = sheetCacheKey(projectId, drawingId, "sheet", null, 96);
+  const warmView = hitIndexCache.get(rKey)?.view_xyxy ?? renderCache.get(rKey)?.world_xyxy ?? null;
+  let nextViewFocus: ViewFocusRequest | null = null;
+  if (warmMatched && warmView) {
+    const preFocus = focusFrameForBoxes(warmMatched.boxes, warmView);
+    if (preFocus) {
+      viewFocusSeq += 1;
+      nextViewFocus = { seq: viewFocusSeq, drawingId, frames: [preFocus] };
+    }
+  }
+
+  // Collapse the floating Word preview drawer into a compact restore pill and pre-queue focus in one commit
+  const panesWithFocus = nextViewFocus
+    ? state.panes.map((pane) => (pane.id === targetPaneId ? { ...pane, viewFocus: nextViewFocus } : pane))
+    : state.panes;
+  set({
+    ...(state.planPreviewTarget
+      ? {
+          planPreviewCollapsed: true,
+          ...(hint?.commentId ? { planPreviewActiveCommentId: hint.commentId } : {}),
+        }
+      : {}),
+    findingOverlayVisible: true,
+    loadError: null,
+    ...(nextViewFocus ? { viewFocus: nextViewFocus, panes: panesWithFocus } : {}),
+  });
+
+  let paneId: string;
+  try {
+    paneId = await showSheetForFinding({ projectId, drawingId, regionId: null, box: null });
+  } catch (error) {
+    set({ loadError: error instanceof Error ? error.message : "无法打开图纸" });
+    return false;
+  }
+  if (getState().projectId !== projectId) return false;
+
+  if (warmMatched) {
+    set({ activeFinding: { drawingId, findingId: warmMatched.finding_id, paneId } });
+    if (!nextViewFocus) {
+      const focus = focusFrameForBoxes(warmMatched.boxes, worldFrame(paneId)?.view ?? null);
+      if (focus) requestViewFocus([focus], paneId, drawingId);
+    }
+    void reportUiState();
+    return true;
+  }
+
+  await ensureStoredFindings(drawingId);
+  if (getState().projectId !== projectId) return false;
+
+  const marks = marksForDrawing(drawingId);
+  const matched = findBestMarkForComment(marks, hint?.commentText ?? "");
+  if (matched) {
+    set({ activeFinding: { drawingId, findingId: matched.finding_id, paneId } });
+    const focus = focusFrameForBoxes(matched.boxes, worldFrame(paneId)?.view ?? null);
+    if (focus) requestViewFocus([focus], paneId, drawingId);
+    void reportUiState();
+  }
+  return true;
 }
 
 export async function loadPlanDocs(projectId = state.projectId): Promise<void> {
@@ -3034,19 +4071,21 @@ async function applyRevealFindings(command: DisplayCommand): Promise<string | nu
   const reveal = parsed.reveal;
   const projectId = reveal.project_id || state.projectId;
   if (!projectId) throw new DisplayCommandError("unknown_sheet");
-  // A reveal normally follows record_review_findings: every cached list is stale.
-  if (projectId === state.projectId) invalidateStoredFindings();
-  set({ loadError: null });
+  if (projectId === state.projectId) {
+    if (state.sheets.length > 0 && !state.sheets.some((sheet) => sheet.drawing_id === reveal.drawing_id)) {
+      throw new DisplayCommandError("unknown_sheet");
+    }
+    // A reveal normally follows record_review_findings: refresh cached lists in place
+    // without blanking marks on the sheet the user is currently viewing.
+    invalidateStoredFindings();
+  }
   const allBoxes = reveal.items.flatMap((item) => item.boxes);
-  const paneId = await showSheetForFinding({
-    projectId,
-    drawingId: reveal.drawing_id,
-    regionId: reveal.render_kind === "working_set" ? reveal.region_id : null,
-    box: reveal.focus_bbox ?? unionWorldBox(allBoxes),
-  });
-  const pane = getPane(paneId);
-  if (pane.drawingId !== reveal.drawing_id) throw new DisplayCommandError("unknown_sheet");
-  if (pane.loadError || !pane.render) throw new DisplayCommandError("sheet_render_failed");
+  // Keep the user's current canvas/3D view intact instead of jumping sheets mid-run.
+  // Marked sheets are surfaced as clickable links in 「本轮标注与产出」 and warmed silently below.
+  const matchingPane =
+    state.tab === "2d" && projectId === state.projectId
+      ? state.panes.find((pane) => pane.drawingId === reveal.drawing_id) ?? null
+      : null;
   set({
     revealedFindings: applyRevealMode(
       state.revealedFindings,
@@ -3059,18 +4098,21 @@ async function applyRevealFindings(command: DisplayCommand): Promise<string | nu
       reveal.overlay_mode,
     ),
     findingOverlayVisible: true,
-    activeFinding: null,
+    ...(matchingPane && state.activeFinding?.drawingId === reveal.drawing_id ? { activeFinding: null } : {}),
   });
   learnSheetNumbers({
     ...sheetNumbersOf(reveal.items),
     ...(reveal.drawing_number ? { [reveal.drawing_id]: reveal.drawing_number } : {}),
   });
-  void ensureStoredFindings(reveal.drawing_id);
-  if (state.findingIndex.status !== "idle") void loadFindingIndex();
-  const view = worldFrame(paneId)?.view ?? null;
-  requestViewFocus(revealFocusFrames(reveal.items, reveal.focus_finding_id, view, reveal.focus_bbox), paneId);
+  if (projectId === state.projectId) {
+    void ensureStoredFindings(reveal.drawing_id);
+    void loadFindingIndex();
+    prefetchSheetViews([reveal.drawing_id]);
+  }
   const drawable = allBoxes.length > 0;
-  return drawable && !hitIndexAlignedWithRender(pane.hitIndex, pane.render) ? "findings_unaligned" : null;
+  return matchingPane && drawable && !hitIndexAlignedWithRender(matchingPane.hitIndex, matchingPane.render)
+    ? "findings_unaligned"
+    : null;
 }
 
 function listedFinding(findingId: string, drawingId: string): FindingMark | null {
@@ -3193,18 +4235,58 @@ function resolvePlanSectionPath(label: string): string {
 }
 
 export async function focusFindingInPlan(
-  mark: Pick<FindingMark, "plan_quote" | "plan_section" | "inbox_entry_id">,
+  mark: Pick<FindingMark, "plan_quote" | "plan_section" | "plan_title" | "title" | "reason" | "inbox_entry_id">,
 ): Promise<void> {
   const projectId = state.projectId;
-  const entryId = mark.inbox_entry_id;
-  if (projectId && entryId && entryId !== state.planActiveEntryId) {
-    if (!state.planDocs.some((doc) => doc.inbox_entry_id === entryId)) await loadPlanDocs(projectId);
-    if (state.projectId !== projectId) return;
-    if (state.planDocs.some((doc) => doc.inbox_entry_id === entryId)) await selectPlanDocument(entryId);
+  if (!projectId) return;
+
+  if (!state.planAnnotations.length) {
+    await loadPlanAnnotations(projectId);
+    if (getState().projectId !== projectId) return;
   }
-  focusPlanQuote({
-    sectionPath: mark.plan_section ? resolvePlanSectionPath(mark.plan_section) : null,
-    quote: mark.plan_quote,
+
+  let target: PlanPreviewTarget | null = null;
+  if (state.planPreviewTarget?.source === "annotation") {
+    target = state.planPreviewTarget;
+  } else if (state.planAnnotations.length > 0) {
+    const latest = state.planAnnotations[0];
+    target = { source: "annotation", name: latest.stored_name, label: latest.title };
+  } else if (mark.inbox_entry_id) {
+    if (!state.planDocs.some((doc) => doc.inbox_entry_id === mark.inbox_entry_id)) {
+      await loadPlanDocs(projectId);
+      if (getState().projectId !== projectId) return;
+    }
+    const doc = state.planDocs.find((d) => d.inbox_entry_id === mark.inbox_entry_id);
+    target = {
+      source: "inbox",
+      id: mark.inbox_entry_id,
+      label: doc?.original_name || doc?.title || mark.plan_title || "施工方案",
+    };
+  } else {
+    if (!state.planDocs.length) {
+      await loadPlanDocs(projectId);
+      if (getState().projectId !== projectId) return;
+    }
+    const firstDoc = state.planDocs[0];
+    if (firstDoc) {
+      target = {
+        source: "inbox",
+        id: firstDoc.inbox_entry_id,
+        label: firstDoc.original_name || firstDoc.title || "施工方案",
+      };
+    }
+  }
+
+  if (!target) {
+    set({ drawerPane: "plan", leftDrawerOpen: true, drawerFocus: "left" });
+    return;
+  }
+
+  await openPlanPreview(target, {
+    focusQuote: mark.plan_quote,
+    focusSection: mark.plan_section,
+    focusTitle: mark.title,
+    focusReason: mark.reason,
   });
 }
 
@@ -3290,6 +4372,50 @@ async function readPlanIntake(projectId: string, entryId: string, name: string):
 }
 
 /** 文件 tab upload: inbox POST, then poll intake for about a minute. */
+export async function uploadInboxFile(file: File): Promise<void> {
+  if (/\.docx$/i.test(file.name)) {
+    await uploadPlan(file);
+    return;
+  }
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const token = ++planUploadSeq;
+  const name = file.name;
+  if (!/\.(dwg|dxf|pdf|txt|md)$/i.test(name)) {
+    set({
+      planUpload: {
+        status: "failed",
+        name,
+        entryId: null,
+        message: "支持 .dwg / .dxf / .docx / .pdf / .txt / .md",
+      },
+    });
+    return;
+  }
+  set({ planUpload: { status: "uploading", name, entryId: null, message: null } });
+  try {
+    const result = await uploadPlanDocument(projectId, file);
+    if (token !== planUploadSeq || state.projectId !== projectId) return;
+    set({
+      planUpload: {
+        status: "ingested",
+        name,
+        entryId: String(result.entry_id || "") || null,
+        message: null,
+      },
+    });
+    void loadInbox(projectId);
+  } catch (error) {
+    if (token !== planUploadSeq || state.projectId !== projectId) return;
+    const message = isRouteUnavailable(error)
+      ? "文件库暂不可用"
+      : error instanceof Error
+        ? error.message
+        : "上传失败";
+    set({ planUpload: { status: "failed", name, entryId: null, message } });
+  }
+}
+
 export async function uploadPlan(file: File): Promise<void> {
   const projectId = state.projectId;
   if (!projectId) return;

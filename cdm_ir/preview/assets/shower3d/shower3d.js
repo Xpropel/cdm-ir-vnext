@@ -697,6 +697,7 @@
       storeys: [],
       storeyIndex: 0,
       review: [],
+      reviewSeverity: "",
       assembly: [],
       bounds: null,
       assumed: false,
@@ -1584,13 +1585,17 @@
       if (id === state.selectedId) flags |= FLAG.SELECTED;
       if (multi && multi.has(id)) flags |= FLAG.MULTI;
       if (id === state.hoverId) flags |= FLAG.HOVER;
-      if (showFindings && record.review.length) flags |= FLAG.REVIEW;
+      let style = record.style;
+      if (showFindings && record.review.length) {
+        flags |= FLAG.REVIEW;
+        style |= (Card.severityInfo(record.reviewSeverity).code & 3) << 3;
+      }
       if (showAssembly && record.assembly.length) flags |= FLAG.ASSEMBLY;
       const at = record.index * 4;
       bytes[at] = flags;
       bytes[at + 1] = alpha;
       bytes[at + 2] = record.storeyIndex;
-      bytes[at + 3] = record.style;
+      bytes[at + 3] = style;
     });
     state.ghosts.forEach((record) => {
       const at = record.index * 4;
@@ -1899,31 +1904,41 @@
       const extra = (sceneLevel.get(id) || []).concat(hostLevel.get(id) || []);
       record.extraFindings = extra;
       const findings = Card.findingsOf(record.object, extra);
-      record.review = findings.filter((item) => item.kind === "review");
+      record.review = findings
+        .filter((item) => item.kind === "review")
+        .sort((a, b) => Card.severityInfo(b.severity).code - Card.severityInfo(a.severity).code);
+      record.reviewSeverity = Card.highestSeverity(record.review);
       record.assembly = findings.filter((item) => item.kind === "assembly");
     });
   }
 
   function renderFindingList() {
-    const rows = [];
+    const reviewRows = [];
+    const assemblyRows = [];
     let review = 0;
     let assembly = 0;
     state.allRecords.forEach((record) => {
       review += record.review.length;
       assembly += record.assembly.length;
-      record.review.forEach((finding) => rows.push({ record: record, finding: finding }));
+      record.review.forEach((finding) => reviewRows.push({ record: record, finding: finding }));
     });
-    state.allRecords.forEach((record) => record.assembly.forEach((finding) => rows.push({ record: record, finding: finding })));
+    reviewRows.sort((a, b) => Card.severityInfo(b.finding.severity).code - Card.severityInfo(a.finding.severity).code);
+    state.allRecords.forEach((record) => record.assembly.forEach((finding) => assemblyRows.push({ record: record, finding: finding })));
+    const rows = reviewRows.concat(assemblyRows);
     dom.findingCount.textContent = review || assembly ? `审查 ${review} · 组装 ${assembly}` : "";
     if (!rows.length) {
       dom.findingList.innerHTML = '<p class="empty">场景包没有问题引用；宿主可用 cdm-shower3d-findings 消息注入。</p>';
       return;
     }
     const shown = rows.slice(0, LIST_LIMIT);
-    dom.findingList.innerHTML = shown.map((row) =>
-      `<button type="button" class="finding-row ${row.finding.kind === "assembly" ? "assembly" : ""}" data-object-id="${attr(row.record.object.scene_object_id)}">
-        ${html(row.finding.title)}<small>${html(Card.titleOf(row.record.object))}${row.finding.code ? " · " + html(row.finding.code) : ""}${row.finding.severity ? " · " + html(row.finding.severity) : ""}</small></button>`
-    ).join("") + (rows.length > shown.length ? `<p class="empty">另有 ${rows.length - shown.length} 条未列出。</p>` : "");
+    dom.findingList.innerHTML = shown.map((row) => {
+      const isAssembly = row.finding.kind === "assembly";
+      const sev = isAssembly ? null : Card.severityInfo(row.finding.severity);
+      const sevAttr = sev ? ` data-severity="${attr(sev.id)}"` : "";
+      const sevText = sev ? " · " + html(sev.label) : (row.finding.severity ? " · " + html(row.finding.severity) : "");
+      return `<button type="button" class="finding-row ${isAssembly ? "assembly" : ""}"${sevAttr} data-object-id="${attr(row.record.object.scene_object_id)}">
+        ${html(row.finding.title)}<small>${html(Card.titleOf(row.record.object))}${row.finding.code ? " · " + html(row.finding.code) : ""}${sevText}</small></button>`;
+    }).join("") + (rows.length > shown.length ? `<p class="empty">另有 ${rows.length - shown.length} 条未列出。</p>` : "");
   }
 
   // ------------------------------------------------------------------ drawing
@@ -2031,12 +2046,23 @@
     syncStates();
     const selected = [];
     const review = [];
+    const reviewBySeverity = { low: [], medium: [], high: [], critical: [] };
     if (state.scene) {
       const chosen = state.byId.get(state.selectedId);
       if (chosen && state.visible.indexOf(chosen) >= 0) selected.push(chosen.index);
       if (state.multiIds) state.multiIds.forEach((id) => { const record = state.byId.get(id); if (record && record !== chosen) selected.push(record.index); });
-      if (dom.findingToggle.checked) state.visible.forEach((record) => { if (record.review.length && placed(record)) review.push(record.index); });
+      if (dom.findingToggle.checked) {
+        state.visible.forEach((record) => {
+          if (record.review.length && placed(record)) {
+            review.push(record.index);
+            reviewBySeverity[Card.severityInfo(record.reviewSeverity).id].push(record.index);
+          }
+        });
+      }
     }
+    const reviewGroups = ["low", "medium", "high", "critical"]
+      .filter((id) => reviewBySeverity[id].length)
+      .map((id) => ({ severity: id, indices: reviewBySeverity[id], color: Card.severityInfo(id).outline }));
     const sky = skyLook();
     const hovered = sky && state.hoverId && state.hoverId !== state.selectedId ? state.byId.get(state.hoverId) : null;
     state.gl.render({
@@ -2051,6 +2077,7 @@
       explode: explodeGap(),
       selected: selected,
       review: review,
+      reviewGroups: reviewGroups,
       look: sky ? "structural" : "classic",
       sunDir: sky ? SUN_STRUCTURAL : null,
       edgeAlpha: sky ? 0.5 : 1,
@@ -2099,77 +2126,31 @@
     }
   }
 
-  // Markers over members. A review finding is a red pin with its count and a short label; a
-  // click on it flies to the member and opens its card. An assembly issue (a level the builder
-  // could not resolve, say) is a small amber dot, drawn in the quality-check mode only, so that
-  // hundreds of them do not bury the model or the review findings.
+  // Markers over members. Review findings highlight their 3D members directly (colour tint and
+  // outline) without floating exclamation pins or text tags; clicking any member opens its card.
+  // An assembly issue (a level the builder could not resolve, say) stays as a small amber dot in
+  // the quality-check mode only.
   function drawPins(reviewOnly) {
     state.pins = [];
     if (!dom.findingToggle.checked) return;
     const dots = !reviewOnly && qaMode();
-    const marked = state.visible.filter((record) => record.bounds && (record.review.length || dots && record.assembly.length) && placed(record) && !fadedOut(record));
+    if (!dots) return;
+    const marked = state.visible.filter((record) => record.bounds && record.assembly.length && placed(record) && !fadedOut(record));
     if (!marked.length) return;
-    marked.sort((a, b) => b.review.length - a.review.length);
     const clip = activeClip();
-    const labels = [];
-    const size = viewSize();
-    // Review pins are drawn last so that they stay on top and are picked first.
     marked.slice(0, PIN_LIMIT).reverse().forEach((record) => {
       const bounds = displayBounds(record);
       const top = [(bounds.min[0] + bounds.max[0]) / 2, (bounds.min[1] + bounds.max[1]) / 2, bounds.max[2]];
       if (clip && [0, 1, 2].some((axis) => top[axis] < clip.min[axis] || top[axis] > clip.max[axis])) return;
       const point = project(top);
-      const review = record.review.length > 0;
       const x = point[0];
       ctx.save();
-      if (!review) {
-        ctx.fillStyle = COLORS.assembly;
-        ctx.strokeStyle = "rgba(11, 17, 27, 0.85)";
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.arc(x, point[1], 3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        ctx.restore();
-        state.pins.push({ x: x, y: point[1], r: 3, record: record, kind: "assembly" });
-        return;
-      }
-      const y = point[1] - 16;
-      ctx.strokeStyle = COLORS.review;
-      ctx.fillStyle = COLORS.review;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath(); ctx.moveTo(point[0], point[1]); ctx.lineTo(x, y + 6); ctx.stroke();
-      ctx.beginPath(); ctx.arc(point[0], point[1], 2.2, 0, Math.PI * 2); ctx.fill();
-      // the soft glow under the pin is a blur: not where the page is composited in software
-      if (state.gl && state.gl.info.effects) {
-        ctx.shadowColor = "rgba(120, 10, 14, .45)";
-        ctx.shadowBlur = 6;
-      }
-      ctx.beginPath(); ctx.arc(x, y, 8, 0, Math.PI * 2); ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "#fff";
-      ctx.stroke();
-      ctx.fillStyle = "#fff";
-      ctx.font = "700 10px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(record.review.length > 1 ? String(Math.min(record.review.length, 9)) : "!", x, y + 0.5);
-      // The label beside the pin: left out where it would cover another one. It takes no clicks.
-      if (!reviewOnly && x > -40 && x < size[0] + 40 && y > -20 && y < size[1] + 20) {
-        const text = pinLabel(record);
-        ctx.font = "600 11px system-ui, 'PingFang SC', sans-serif";
-        const width = Math.ceil(ctx.measureText(text).width) + 14;
-        const box = [x + 11, y - 10, width, 20];
-        if (text && !labels.some((other) => box[0] < other[0] + other[2] + 3 && other[0] < box[0] + box[2] + 3 && box[1] < other[1] + other[3] + 2 && other[1] < box[1] + box[3] + 2)) {
-          labels.push(box);
-          ctx.fillStyle = "rgba(190, 28, 34, .94)";
-          roundRect(box[0], box[1], box[2], box[3], 5);
-          ctx.fill();
-          ctx.fillStyle = "#fff";
-          ctx.textAlign = "left";
-          ctx.fillText(text, box[0] + 7, y + 0.5);
-        }
-      }
+      ctx.fillStyle = COLORS.assembly;
+      ctx.strokeStyle = "rgba(11, 17, 27, 0.85)";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(x, point[1], 3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       ctx.restore();
-      state.pins.push({ x: x, y: y, r: 8, record: record, kind: "review" });
+      state.pins.push({ x: x, y: point[1], r: 3, record: record, kind: "assembly" });
     });
   }
 
@@ -2591,7 +2572,10 @@
     }
     if (model.verification) chips.push(`<span class="card-chip ${attr(model.verification.tone)}">${html(model.verification.label)}</span>`);
     else chips.push('<span class="card-chip">核对状态未提供</span>');
-    if (model.review_findings.length) chips.push(`<span class="card-chip danger">审查问题 ${model.review_findings.length}</span>`);
+    if (model.review_findings.length) {
+      const topSev = Card.highestSeverity(model.review_findings);
+      chips.push(`<span class="card-chip" data-severity="${attr(topSev)}">审查问题 ${model.review_findings.length}</span>`);
+    }
     if (model.assembly_issues.length) chips.push(`<span class="card-chip warn">组装问题 ${model.assembly_issues.length}</span>`);
     if (record.assumed) chips.push('<span class="card-chip warn">缺标高·按假定层高画</span>');
 
@@ -2619,12 +2603,19 @@
       ? `<span class="handle-list">${source.handles.map((handle) => `<code>${html(handle)}</code>`).join("")}</span>${source.handles_total > source.handles.length ? `<small>共 ${source.handles_total} 个句柄</small>` : ""}`
       : "—";
 
-    const findings = model.review_findings.concat(model.assembly_issues).map((finding) =>
-      `<div class="finding-item ${finding.kind === "assembly" ? "assembly" : ""}">${html(finding.title)}<small>${finding.kind === "assembly" ? "组装问题" : "审查问题"}${finding.code ? " · " + html(finding.code) : ""}${finding.severity ? " · " + html(finding.severity) : ""}${finding.status ? " · " + html(finding.status) : ""}</small>${
+    const sortedReview = model.review_findings
+      .slice()
+      .sort((a, b) => Card.severityInfo(b.severity).code - Card.severityInfo(a.severity).code);
+    const findings = sortedReview.concat(model.assembly_issues).map((finding) => {
+      const isAssembly = finding.kind === "assembly";
+      const sev = isAssembly ? null : Card.severityInfo(finding.severity);
+      const sevAttr = sev ? ` data-severity="${attr(sev.id)}"` : "";
+      const sevText = sev ? " · " + html(sev.label) : (finding.severity ? " · " + html(finding.severity) : "");
+      return `<div class="finding-item ${isAssembly ? "assembly" : ""}"${sevAttr}>${html(finding.title)}<small>${isAssembly ? "组装问题" : "审查问题"}${finding.code ? " · " + html(finding.code) : ""}${sevText}${finding.status ? " · " + html(finding.status) : ""}</small>${
         finding.kind === "review" && finding.drawing_id
           ? `<button type="button" class="link-chip" data-open-finding="${attr(finding.id)}" data-finding-drawing="${attr(finding.drawing_id)}" title="在二维图纸中打开这条审查问题">在图纸中查看 ↗</button>`
-          : ""}</div>`
-    ).join("") || '<p class="empty">没有关联的审查问题。</p>';
+          : ""}</div>`;
+    }).join("") || '<p class="empty">没有关联的审查问题。</p>';
 
     const status = model.status;
     const statusRows = [
@@ -2647,6 +2638,7 @@
       ["Solid", object.solid_id], ["来源事实", source.facts.join("、")], ["读取工具", source.tool]
     ].filter((row) => row[1]).map((row) => `<dt>${html(row[0])}</dt><dd>${html(row[1])}</dd>`).join("");
 
+    const findingsSection = `<section class="card-group" data-group="findings" data-field="review_findings" data-present="${model.review_findings.length ? 1 : 0}"><h3>相关审查问题</h3>${findings}</section>`;
     dom.selectionCard.innerHTML = `
       <div class="card-chips">${chips.join("")}</div>
       ${banner}
@@ -2655,13 +2647,14 @@
         <button type="button" data-action="focus">聚焦</button>
         <button type="button" data-action="isolate">${state.isolateIds ? "取消隔离" : "隔离"}</button>
       </div>
+      ${model.review_findings.length ? findingsSection : ""}
       <section class="card-group" data-group="params"><h3>构件参数</h3><dl class="card-fields">${fieldRows}</dl></section>
       <section class="card-group" data-group="relations"><h3>关系</h3>${relations ? `<dl class="card-fields" data-field="relations" data-present="1">${relations}</dl>` : '<p class="empty" data-field="relations" data-present="0">场景包未给出与其它构件的关系。</p>'}</section>
       <section class="card-group" data-group="source"><h3>来源图与句柄</h3><dl class="card-fields">
         <dt>来源图</dt><dd data-field="source_drawings" data-present="${source.drawings.length ? 1 : 0}">${drawings}</dd>
         <dt>句柄</dt><dd class="${source.handles.length ? "" : "missing"}" data-field="handles" data-present="${source.handles.length ? 1 : 0}">${handles}</dd>
       </dl></section>
-      <section class="card-group" data-group="findings" data-field="review_findings" data-present="${model.review_findings.length ? 1 : 0}"><h3>相关审查问题</h3>${findings}</section>
+      ${model.review_findings.length ? "" : findingsSection}
       <section class="card-group" data-group="status"><h3>核对状态</h3><dl class="card-fields">${statusRows}</dl></section>
       ${dimensions ? `<section class="card-group"><h3>尺寸</h3>${dimensions}</section>` : ""}
       <section class="card-group"><h3>标识</h3><dl class="card-fields">${ids}</dl>
@@ -3458,12 +3451,13 @@
     dom.tourCaption.hidden = false;
   }
 
-  // The member the tour ends on: one with a review finding, the raft before any other.
+  // The member the tour ends on: highest-severity review finding first, the raft before any other.
   function tourTarget() {
     const flagged = state.records.filter((record) => !record.context && record.drawable && record.bounds && record.review.length);
     if (!flagged.length) return null;
     const rank = (record) => (record.family === "raft" ? 0 : record.group === "foundation" ? 1 : 2);
-    return flagged.slice().sort((a, b) => rank(a) - rank(b) || b.review.length - a.review.length || a.index - b.index)[0];
+    const sev = (record) => Card.severityInfo(record.reviewSeverity).code;
+    return flagged.slice().sort((a, b) => sev(b) - sev(a) || rank(a) - rank(b) || b.review.length - a.review.length || a.index - b.index)[0];
   }
 
   // The guided tour on one clock: the building grows, the camera goes round it, the storeys
@@ -3966,8 +3960,8 @@
       const at = record.index * 4;
       const bytes = state.stateBytes;
       return state.mode === "webgl2" && bytes
-        ? { shown: shown, flags: bytes[at], alpha: bytes[at + 1], style: bytes[at + 3], indicative: Boolean(bytes[at + 3] & 1), depth_rank: (bytes[at + 3] >> 1) & 3 }
-        : { shown: shown, flags: null, alpha: record.indicative ? INDICATIVE_ALPHA : 255, style: record.style, indicative: Boolean(record.indicative), depth_rank: record.depthRank };
+        ? { shown: shown, flags: bytes[at], alpha: bytes[at + 1], style: bytes[at + 3], indicative: Boolean(bytes[at + 3] & 1), depth_rank: (bytes[at + 3] >> 1) & 3, review_severity: record.reviewSeverity || null }
+        : { shown: shown, flags: null, alpha: record.indicative ? INDICATIVE_ALPHA : 255, style: record.style, indicative: Boolean(record.indicative), depth_rank: record.depthRank, review_severity: record.reviewSeverity || null };
     },
     viewInset: () => viewInset(),
     // Bounds of what shows, projected to client pixels: where a fitted view put the model.

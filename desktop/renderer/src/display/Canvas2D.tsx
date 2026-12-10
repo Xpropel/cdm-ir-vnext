@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
   chooseFocusViewport,
   clientToWorld,
@@ -32,8 +32,10 @@ import {
   boxClickAtClient,
   clearActiveFinding,
   cycleDisplayRotation,
+  ensureDecodedSheet,
   focusFindingInPlan,
   formatCanvasSelection,
+  getDecodedSheetBitmap,
   initDisplayRotationFromPixels,
   MAX_ZOOM,
   MIN_ZOOM,
@@ -44,6 +46,7 @@ import {
   settleViewFocus,
   setViewport,
   sheetNumberFor,
+  subscribeDecodedSheet,
   useApp,
 } from "../state/store";
 
@@ -161,10 +164,13 @@ export function Canvas2D({ paneId }: { paneId: string }) {
   const wrapSizeRef = useRef({ w: 0, h: 0 });
   const skipFitFromHiddenRef = useRef(false);
   const imgRef = useRef<HTMLImageElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const rotationRef = useRef(displayRotation);
   rotationRef.current = displayRotation;
+  const naturalRef = useRef({ w: 0, h: 0 });
+  const lastPlacedKeyRef = useRef<string>("");
   const idleTimer = useRef<number | null>(null);
   const spacePan = useRef(false);
   const [zoom, setZoom] = useState(1);
@@ -173,6 +179,20 @@ export function Canvas2D({ paneId }: { paneId: string }) {
   const [hudIdle, setHudIdle] = useState(false);
   const [draftPointer, setDraftPointer] = useState<{ x: number; y: number } | null>(null);
   const [natural, setNatural] = useState({ w: 0, h: 0 });
+  const [wrapSize, setWrapSize] = useState({ w: 0, h: 0 });
+  const [, setBitmapTick] = useState(0);
+
+  const renderPngUrl = render?.png_url ?? null;
+  const sheetBitmap = getDecodedSheetBitmap(renderPngUrl);
+
+  // Subscribe so cold sheets seamlessly promote to the zero-stall GPU ImageBitmap canvas once decoded
+  useEffect(() => {
+    if (!renderPngUrl || getDecodedSheetBitmap(renderPngUrl)) return;
+    const unsub = subscribeDecodedSheet(renderPngUrl, () => setBitmapTick((v) => v + 1));
+    void ensureDecodedSheet(renderPngUrl);
+    return unsub;
+  }, [renderPngUrl]);
+
   const drag = useRef<{
     x: number;
     y: number;
@@ -212,11 +232,63 @@ export function Canvas2D({ paneId }: { paneId: string }) {
     });
   };
 
-  useEffect(() => {
-    commitZoom(1);
-    commitPan({ x: 0, y: 0 });
-    setNatural({ w: 0, h: 0 });
-  }, [pngSrc]);
+  // Synchronously place the viewport on a new sheet BEFORE the browser paints (zero zoom=1 flash / double jump)
+  const applyInitialViewport = (width: number, height: number): void => {
+    if (!width || !height) return;
+    const rotation = initialRotationForPixels(width, height);
+    naturalRef.current = { w: width, h: height };
+    setNatural({ w: width, h: height });
+    initDisplayRotationFromPixels(width, height, paneId);
+    const wrap = wrapRef.current;
+    const pendingFocus = viewFocus && viewFocus.drawingId === drawingId ? viewFocus : null;
+    const vb = hitIndexAlignedWithRender(hitIndex, render, { w: width, h: height })
+      ? hitIndex?.view_xyxy
+      : (render?.world_xyxy ?? null);
+    const px: [number, number] = [width, height];
+    if (pendingFocus && wrap?.clientWidth && wrap.clientHeight && vb) {
+      const chosen = chooseFocusViewport(pendingFocus.frames, vb, px, rotation, visibleCanvasRect(wrap), {
+        marginPx: FOCUS_MARGIN_PX,
+        maxZoom: FOCUS_MAX_ZOOM,
+        minZoom: MIN_ZOOM,
+        minVisibleFraction: FOCUS_MIN_SHEET_FRACTION,
+        floorZoom: containZoom(px, rotation, wrap.clientWidth, wrap.clientHeight),
+      });
+      if (chosen) {
+        commitZoom(chosen.viewport.zoom);
+        commitPan({ x: chosen.viewport.pan_x, y: chosen.viewport.pan_y });
+        settleViewFocus(pendingFocus.seq, paneId);
+        return;
+      }
+    }
+    fitContain(rotation, width, height);
+  };
+
+  const sheetPlaceKey = `${drawingId}|${renderPngUrl ?? ""}|${pngSrc ?? ""}`;
+  useLayoutEffect(() => {
+    if (!pngSrc) {
+      naturalRef.current = { w: 0, h: 0 };
+      lastPlacedKeyRef.current = "";
+      setNatural({ w: 0, h: 0 });
+      return;
+    }
+    const bmp = getDecodedSheetBitmap(renderPngUrl);
+    if (bmp && bmp.width > 0 && bmp.height > 0) {
+      lastPlacedKeyRef.current = sheetPlaceKey;
+      applyInitialViewport(bmp.width, bmp.height);
+      return;
+    }
+    const px = render?.pixel_size;
+    if (px && px[0] > 0 && px[1] > 0) {
+      lastPlacedKeyRef.current = sheetPlaceKey;
+      applyInitialViewport(px[0], px[1]);
+      return;
+    }
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      lastPlacedKeyRef.current = sheetPlaceKey;
+      applyInitialViewport(img.naturalWidth, img.naturalHeight);
+    }
+  }, [sheetPlaceKey]);
 
   useEffect(() => {
     pokeHud();
@@ -233,10 +305,14 @@ export function Canvas2D({ paneId }: { paneId: string }) {
       if (frame) cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         const box = wrapRef.current;
-        const img = imgRef.current;
-        if (!box || !img?.naturalWidth) return;
+        const nat = naturalRef.current;
+        const dimW = nat.w || imgRef.current?.naturalWidth || 0;
+        const dimH = nat.h || imgRef.current?.naturalHeight || 0;
+        if (!box) return;
         const w = box.clientWidth;
         const h = box.clientHeight;
+        setWrapSize((prevSize) => (prevSize.w === w && prevSize.h === h ? prevSize : { w, h }));
+        if (!dimW || !dimH) return;
         if (w === 0 || h === 0) {
           skipFitFromHiddenRef.current = true;
           wrapSizeRef.current = { w, h };
@@ -248,7 +324,7 @@ export function Canvas2D({ paneId }: { paneId: string }) {
           skipFitFromHiddenRef.current = false;
           return;
         }
-        fitContain(rotationRef.current, img.naturalWidth, img.naturalHeight);
+        fitContain(rotationRef.current, dimW, dimH);
       });
     });
     observer.observe(wrap);
@@ -373,12 +449,17 @@ export function Canvas2D({ paneId }: { paneId: string }) {
   const onImageLoad = () => {
     const img = imgRef.current;
     if (!img || !img.naturalWidth) return;
-    const width = img.naturalWidth;
-    const height = img.naturalHeight;
-    const rotation = initialRotationForPixels(width, height);
-    setNatural({ w: width, h: height });
-    initDisplayRotationFromPixels(width, height, paneId);
-    fitContain(rotation, width, height);
+    // Skip duplicate layout if useLayoutEffect already placed this exact sheet via bitmap or pixel_size
+    if (
+      lastPlacedKeyRef.current === sheetPlaceKey &&
+      naturalRef.current.w === img.naturalWidth &&
+      naturalRef.current.h === img.naturalHeight &&
+      !viewFocus
+    ) {
+      return;
+    }
+    lastPlacedKeyRef.current = sheetPlaceKey;
+    applyInitialViewport(img.naturalWidth, img.naturalHeight);
   };
 
   const prevRotation = useRef(displayRotation);
@@ -386,9 +467,10 @@ export function Canvas2D({ paneId }: { paneId: string }) {
     if (prevRotation.current === displayRotation) return;
     const previous = prevRotation.current;
     prevRotation.current = displayRotation;
-    const img = imgRef.current;
-    if (!img?.naturalWidth) return;
-    const size: [number, number] = [img.naturalWidth, img.naturalHeight];
+    const dimW = naturalRef.current.w || imgRef.current?.naturalWidth || 0;
+    const dimH = naturalRef.current.h || imgRef.current?.naturalHeight || 0;
+    if (!dimW || !dimH) return;
+    const size: [number, number] = [dimW, dimH];
     const [ow, oh] = displayedPixelSize(size, previous);
     const [nw, nh] = displayedPixelSize(size, displayRotation);
     const z = zoomRef.current;
@@ -399,9 +481,10 @@ export function Canvas2D({ paneId }: { paneId: string }) {
 
   useEffect(() => {
     if (!viewFitSeq) return;
-    const img = imgRef.current;
-    if (!img?.naturalWidth) return;
-    fitContain(displayRotation, img.naturalWidth, img.naturalHeight);
+    const dimW = naturalRef.current.w || imgRef.current?.naturalWidth || 0;
+    const dimH = naturalRef.current.h || imgRef.current?.naturalHeight || 0;
+    if (!dimW || !dimH) return;
+    fitContain(displayRotation, dimW, dimH);
   }, [viewFitSeq]);
 
   const onRotate = () => {
@@ -499,9 +582,40 @@ export function Canvas2D({ paneId }: { paneId: string }) {
     if (hit) selectFindingMark(hit.finding_id, paneId);
     else if (activeMark) clearActiveFinding();
   };
-  const stageW = natural.w || pixels?.[0] || 0;
-  const stageH = natural.h || pixels?.[1] || 0;
+  const stageW = natural.w || sheetBitmap?.width || pixels?.[0] || 0;
+  const stageH = natural.h || sheetBitmap?.height || pixels?.[1] || 0;
   const [dispW, dispH] = stageW ? displayedPixelSize([stageW, stageH], displayRotation) : [0, 0];
+
+  // Blit pre-decoded ImageBitmap directly onto a single viewport-sized GPU canvas synchronously before paint
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    const wrap = wrapRef.current;
+    if (!canvas || !wrap || !sheetBitmap || !stageW || !stageH || tab !== "2d") return;
+    const w = wrap.clientWidth;
+    const h = wrap.clientHeight;
+    if (!w || !h) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.max(1, Math.round(w * dpr));
+    const targetH = Math.max(1, Math.round(h * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.translate(pan.x, pan.y);
+    ctx.scale(zoom, zoom);
+    ctx.translate(dispW / 2, dispH / 2);
+    if (displayRotation) {
+      ctx.rotate((displayRotation * Math.PI) / 180);
+    }
+    ctx.drawImage(sheetBitmap, -stageW / 2, -stageH / 2, stageW, stageH);
+  }, [sheetBitmap, pan.x, pan.y, zoom, displayRotation, stageW, stageH, dispW, dispH, wrapSize.w, wrapSize.h, tab]);
   const highlightSources =
     findingHighlights.length > 0
       ? findingHighlights
@@ -597,41 +711,53 @@ export function Canvas2D({ paneId }: { paneId: string }) {
       onPointerCancel={onPointerUp}
     >
       {pngSrc ? (
-        <div
-          className="cdm-canvas-stage-layer"
-          style={{
-            width: dispW || undefined,
-            height: dispH || undefined,
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-          }}
-        >
-          <img
-            ref={imgRef}
-            className="cdm-canvas-stage"
-            src={pngSrc}
-            alt={`${render?.drawing_id ?? "sheet"} preview`}
-            onLoad={onImageLoad}
-            style={
-              stageW
-                ? {
-                    width: stageW,
-                    height: stageH,
-                    left: (dispW - stageW) / 2,
-                    top: (dispH - stageH) / 2,
-                    transform: `rotate(${displayRotation}deg)`,
-                  }
-                : undefined
-            }
-          />
-          {highlightBoxes.map((box) => (
-            <div
-              key={box.key}
-              className="cdm-hit-overlay"
-              data-finding="true"
-              style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
+        <>
+          {sheetBitmap ? (
+            <canvas
+              ref={canvasRef}
+              className="cdm-canvas-stage-canvas"
+              aria-label={`${render?.drawing_id ?? "sheet"} preview`}
             />
-          ))}
-        </div>
+          ) : null}
+          <div
+            className="cdm-canvas-stage-layer"
+            style={{
+              width: dispW || undefined,
+              height: dispH || undefined,
+              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+            }}
+          >
+            {!sheetBitmap ? (
+              <img
+                ref={imgRef}
+                className="cdm-canvas-stage"
+                src={pngSrc}
+                decoding="async"
+                alt={`${render?.drawing_id ?? "sheet"} preview`}
+                onLoad={onImageLoad}
+                style={
+                  stageW
+                    ? {
+                        width: stageW,
+                        height: stageH,
+                        left: (dispW - stageW) / 2,
+                        top: (dispH - stageH) / 2,
+                        transform: `rotate(${displayRotation}deg)`,
+                      }
+                    : undefined
+                }
+              />
+            ) : null}
+            {highlightBoxes.map((box) => (
+              <div
+                key={box.key}
+                className="cdm-hit-overlay"
+                data-finding="true"
+                style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
+              />
+            ))}
+          </div>
+        </>
       ) : (
         <div className="cdm-canvas-empty cdm-overlay">
           {pane?.loadError || (isActive ? loadError : null) || "尚未选图"}

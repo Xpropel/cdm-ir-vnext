@@ -80,11 +80,8 @@
       name: '@deepseek-ai/dsh-compaction-basic'
       config:
         modelPolicies:
-          - provider: deepseek-official
-            model: deepseek-flash
-            maxTokens: 65536
-          - provider: deepseek-official
-            model: deepseek-v4-pro
+          - provider: bailian-deepseek
+            model: deepseek-v4.1-flash
             maxTokens: 65536
 
     - id: command-compact
@@ -117,8 +114,8 @@
         toolName: subagent
         backgroundMode: continuable
         agentOptions:
-          provider: deepseek-official
-          model: deepseek-flash
+          provider: bailian-deepseek
+          model: deepseek-v4.1-flash
           maxTokens: 131072
 
     - id: tool-subagent-fork
@@ -128,8 +125,8 @@
         toolName: subagent_fork
         backgroundMode: continuable
         agentOptions:
-          provider: deepseek-official
-          model: deepseek-flash
+          provider: bailian-deepseek
+          model: deepseek-v4.1-flash
           maxTokens: 131072
 
     - id: tool-subagent-codex

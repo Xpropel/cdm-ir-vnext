@@ -634,6 +634,131 @@ class BridgeApp:
             "plan.cross_check", _object(body), index=index, scope=scope,
         )
 
+    def _list_plan_annotations(self, project_id: str) -> dict[str, Any]:
+        from cdm_ir.plan.preview import list_plan_annotations
+
+        check_token(project_id, kind="project_id")
+        project_root = (self.projects_root / project_id).resolve()
+        items = list_plan_annotations(project_root, project_id)
+        return {"project_id": project_id, "items": items, "count": len(items)}
+
+    def _delete_plan_annotation(self, project_id: str, stored_name: str) -> dict[str, Any]:
+        check_token(project_id, kind="project_id")
+        filename = stored_name.strip()
+        if (
+            not filename
+            or not filename.casefold().endswith(".docx")
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+        ):
+            raise BridgeError("bad_request", "无效的批注版方案文件名")
+        artifact_root = (
+            self.projects_root / project_id / "artifacts" / "plan-annotations"
+        ).resolve()
+        artifact = (artifact_root / filename).resolve()
+        if artifact.parent != artifact_root or not artifact.is_file():
+            raise BridgeError("not_found", "未找到对应的批注版施工方案")
+        artifact.unlink()
+        return {"project_id": project_id, "stored_name": filename, "deleted": True}
+
+    def _resolve_plan_docx(
+        self,
+        project_id: str,
+        source: str,
+        entry_id: str,
+        stored_name: str,
+    ) -> tuple[bytes, str, str, str | None]:
+        from urllib.parse import quote
+
+        check_token(project_id, kind="project_id")
+        kind = source.strip().lower()
+        if kind == "annotation":
+            filename = stored_name.strip()
+            if (
+                not filename
+                or not filename.casefold().endswith(".docx")
+                or "/" in filename
+                or "\\" in filename
+                or ".." in filename
+            ):
+                raise BridgeError("not_found", "批注方案文件不是有效的 DOCX")
+            artifact_root = (
+                self.projects_root / project_id / "artifacts" / "plan-annotations"
+            ).resolve()
+            artifact = (artifact_root / filename).resolve()
+            if artifact.parent != artifact_root or not artifact.is_file():
+                raise BridgeError("not_found", "未找到对应的批注版施工方案")
+            download_url = (
+                f"/api/v1/projects/{quote(project_id, safe='')}"
+                f"/artifacts/plan-annotations/{quote(filename, safe='')}"
+            )
+            return artifact.read_bytes(), Path(filename).stem, filename, download_url
+        if kind == "inbox":
+            eid = entry_id.strip()
+            if not eid:
+                raise BridgeError("bad_request", "缺少方案 entry_id")
+            runtime = self.hub.runtime(project_id)
+            document = runtime.plan_inbox().get_document(eid)
+            if document is None or document.suffix.casefold() != ".docx":
+                raise BridgeError("not_found", "仅支持预览已入库的 DOCX 施工方案")
+            filename = document.original_name or document.stored_name or f"{eid}.docx"
+            title = Path(filename).stem
+            download_url = (
+                f"/api/v1/projects/{quote(project_id, safe='')}"
+                f"/plans/download?source=inbox&id={quote(eid, safe='')}"
+            )
+            return document.data, title, filename, download_url
+        raise BridgeError("bad_request", "source 必须是 inbox 或 annotation")
+
+    def _plan_preview(self, project_id: str, query: Mapping[str, list[str]]) -> dict[str, Any]:
+        from urllib.parse import quote
+        from cdm_ir.plan.preview import parse_docx_preview
+
+        source = _q(query, "source") or "inbox"
+        entry_id = _q(query, "id")
+        stored_name = _q(query, "name")
+        data, title, filename, download_url = self._resolve_plan_docx(
+            project_id, source, entry_id, stored_name,
+        )
+        qs = (
+            f"source=annotation&name={quote(stored_name, safe='')}"
+            if source.strip().lower() == "annotation"
+            else f"source=inbox&id={quote(entry_id, safe='')}"
+        )
+        base = f"/api/v1/projects/{quote(project_id, safe='')}/plans/preview-media"
+
+        def media_url_for(media_name: str) -> str:
+            return f"{base}/{quote(media_name, safe='')}?{qs}"
+
+        try:
+            return parse_docx_preview(
+                data,
+                media_url_for=media_url_for,
+                title=title,
+                filename=filename,
+                source=source.strip().lower(),
+                download_url=download_url,
+            )
+        except ValueError as exc:
+            raise BridgeError("bad_request", str(exc)) from exc
+
+    def _plan_preview_media(
+        self, project_id: str, media_name: str, query: Mapping[str, list[str]],
+    ) -> tuple[bytes, str]:
+        from cdm_ir.plan.preview import read_docx_media
+
+        source = _q(query, "source") or "inbox"
+        entry_id = _q(query, "id")
+        stored_name = _q(query, "name")
+        data, _title, _filename, _dl = self._resolve_plan_docx(
+            project_id, source, entry_id, stored_name,
+        )
+        media = read_docx_media(data, media_name)
+        if media is None:
+            raise BridgeError("not_found", "未找到文档内嵌图片")
+        return media
+
     def dispatch(
         self,
         method: str,
@@ -802,6 +927,45 @@ class BridgeApp:
             return 200, {"ok": True, "result": self._register_inbox(parts[1], body)}, "application/json"
         if method == "GET" and len(parts) == 3 and parts[0] == "projects" and parts[2] == "plans":
             return 200, {"ok": True, "result": self._list_plans(parts[1])}, "application/json"
+        if method == "GET" and len(parts) == 3 and parts[0] == "projects" and parts[2] == "plan-annotations":
+            return 200, {"ok": True, "result": self._list_plan_annotations(parts[1])}, "application/json"
+        if method == "DELETE" and len(parts) == 4 and parts[0] == "projects" and parts[2] == "plan-annotations":
+            return 200, {"ok": True, "result": self._delete_plan_annotation(parts[1], parts[3])}, "application/json"
+        if (
+            method == "GET"
+            and len(parts) == 4
+            and parts[0] == "projects"
+            and parts[2] == "plans"
+            and parts[3] == "preview"
+        ):
+            return 200, {"ok": True, "result": self._plan_preview(parts[1], query)}, "application/json"
+        if (
+            method == "GET"
+            and len(parts) == 4
+            and parts[0] == "projects"
+            and parts[2] == "plans"
+            and parts[3] == "download"
+        ):
+            data, _title, _filename, _dl = self._resolve_plan_docx(
+                parts[1],
+                _q(query, "source") or "inbox",
+                _q(query, "id"),
+                _q(query, "name"),
+            )
+            return (
+                200,
+                data,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        if (
+            method == "GET"
+            and len(parts) == 5
+            and parts[0] == "projects"
+            and parts[2] == "plans"
+            and parts[3] == "preview-media"
+        ):
+            raw_bytes, ctype = self._plan_preview_media(parts[1], parts[4], query)
+            return 200, raw_bytes, ctype
         if (
             method == "GET"
             and len(parts) == 5
@@ -1130,6 +1294,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("X-Request-Id", request_id)
+                if content_type.startswith("image/"):
+                    self.send_header("Cache-Control", "public, max-age=3600, immutable")
                 if content_type.startswith("text/javascript") or content_type.startswith(
                     "text/html"
                 ):

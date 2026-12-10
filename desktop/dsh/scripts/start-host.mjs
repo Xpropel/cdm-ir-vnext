@@ -54,23 +54,63 @@ const QWEN_PROVIDERS = [
   { id: 'qwen-turbo', displayName: 'Qwen Turbo (DashScope)', model: 'qwen-turbo', contextWindow: 131072, maxTokens: 8192, apiKeyEnv: 'DASHSCOPE_API_KEY', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
 ]
 
-// DeepSeek 官方 OpenAI 兼容端点：模型 id "deepseek-flash" 即 DeepSeek-V4.1-Flash。
-// Cadh 会话跑在原生 llm-deepseek 路由 deepseek-official 上（cordis.patch.yml）。这条 pi-ai 路由
-// 只是旧会话日志里记的路由，也是桥模型目录里 provider id deepseek-v4-flash 的来源：pi-ai 对
-// deepseek.com 发 max_completion_tokens，DeepSeek 不执行，maxTokens 在这里只是能力声明。
-const DEEPSEEK_PROVIDERS = [
+// DeepSeek 官方 OpenAI 兼容端点：同时提供 DeepSeek V4.1 Flash（模型 id: deepseek-flash）
+// 与 DeepSeek V4 Pro（模型 id: deepseek-v4-pro），思考档位严格对齐官方 GET /models 的
+// effort.supported_levels（low / high / max）及关闭思考（off）。
+export const DEEPSEEK_OFFICIAL_BASE_URL = 'https://api.deepseek.com'
+export const DEEPSEEK_OFFICIAL_PROVIDERS = [
   {
     id: 'deepseek-v4-flash',
-    displayName: 'DeepSeek V4.1 Flash（旧路由）',
+    displayName: 'DeepSeek V4.1 Flash',
     model: 'deepseek-flash',
     contextWindow: 1048576,
     maxTokens: 131072,
-    reasoning: 'max',
-    reasoningEfforts: { off: null, high: 'high', max: 'max' },
+    input: ['text', 'image'],
+    reasoning: 'high',
+    reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
     apiKeyEnv: 'DEEPSEEK_API_KEY',
-    baseURL: 'https://api.deepseek.com',
+    baseURL: DEEPSEEK_OFFICIAL_BASE_URL,
+  },
+  {
+    id: 'deepseek-v4-pro',
+    displayName: 'DeepSeek V4 Pro',
+    model: 'deepseek-v4-pro',
+    contextWindow: 1048576,
+    maxTokens: 131072,
+    input: ['text'],
+    reasoning: 'high',
+    reasoningEfforts: { off: null, low: 'low', high: 'high', max: 'max' },
+    apiKeyEnv: 'DEEPSEEK_API_KEY',
+    baseURL: DEEPSEEK_OFFICIAL_BASE_URL,
   },
 ]
+const DEEPSEEK_PROVIDERS = DEEPSEEK_OFFICIAL_PROVIDERS
+
+// 阿里云百炼（DashScope OpenAI 兼容端点），与官方端点并存以便随时对比切换。
+export const BAILIAN_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+export const BAILIAN_PROVIDERS = [
+  {
+    id: 'bailian-deepseek',
+    displayName: 'DeepSeek V4.1 Flash',
+    model: 'deepseek-v4.1-flash',
+    contextWindow: 1048576,
+    maxTokens: 131072,
+    apiKeyEnv: 'DASHSCOPE_API_KEY',
+    baseURL: BAILIAN_BASE_URL,
+  },
+  {
+    id: 'bailian-qwen',
+    displayName: 'Qwen4 Max',
+    model: 'qwen4-max',
+    contextWindow: 262144,
+    maxTokens: 32768,
+    apiKeyEnv: 'DASHSCOPE_API_KEY',
+    baseURL: BAILIAN_BASE_URL,
+  },
+]
+export const MANAGED_CHAT_PROVIDERS = [...DEEPSEEK_OFFICIAL_PROVIDERS, ...BAILIAN_PROVIDERS]
+export const DEFAULT_CHAT_MODEL = { provider: 'deepseek-v4-flash', model: 'deepseek-flash' }
+const LEGACY_MANAGED_PROVIDER_IDS = ['qwen38-max', 'qwen-flash', 'qwen-plus', 'qwen-turbo']
 
 const LLM_PROVIDERS = [...QWEN_PROVIDERS, ...DEEPSEEK_PROVIDERS]
 
@@ -86,6 +126,7 @@ function providerSection(item) {
       name: item.model,
       contextWindow: item.contextWindow,
       maxTokens: item.maxTokens,
+      ...item.input === undefined ? {} : { input: [...item.input] },
       ...item.reasoningEfforts === undefined ? {} : { reasoningEfforts: { ...item.reasoningEfforts } },
     }],
   }
@@ -238,6 +279,130 @@ export function migrateSettingsText(current, { migrated = false } = {}) {
   if (crlf) text = text.replace(/\r?\n/g, '\r\n')
   if (bom) text = `\uFEFF${text}`
   return { text, changed: text !== current, fatal: false, problems, edits }
+}
+
+/**
+ * 2026-11-25：把 settings.yaml 收敛到百炼的两个托管模型。
+ * 每次启动都幂等执行：旧的 ensureSettings 仍会补回历史托管路由，这一步再把它们清掉并统一默认模型。
+ * @param {string | null} current
+ * @returns {{ text: string, changed: boolean, fatal: boolean, problems: string[], edits: string[] }}
+ */
+export function migrateBailianSettingsText(current) {
+  const YAML = yamlLib()
+  if (current === null) {
+    const text = new YAML.Document(freshSettings()).toString()
+    const result = migrateBailianSettingsText(text)
+    return { ...result, changed: true, edits: ['create', ...result.edits] }
+  }
+  const bom = current.startsWith('\uFEFF')
+  const body = bom ? current.slice(1) : current
+  const crlf = body.includes('\r\n')
+  const doc = YAML.parseDocument(body, { prettyErrors: true })
+  const unchanged = (problems, fatal) => ({ text: current, changed: false, fatal, problems, edits: [] })
+  if (doc.errors.length > 0) return unchanged([`settings.yaml 不是合法 YAML（${describeYamlErrors(doc.errors)}），百炼模型配置未应用`], true)
+  if (doc.contents !== null && !YAML.isMap(doc.contents)) return unchanged(['settings.yaml 的根不是映射，百炼模型配置未应用'], true)
+  if (doc.contents === null) doc.contents = doc.createNode({})
+  const root = doc.contents
+  const problems = []
+  const edits = []
+  const isAbsent = (node) => node === undefined || (YAML.isScalar(node) && node.value === null)
+  let providers
+  const piAi = root.get('llm-pi-ai', true)
+  if (isAbsent(piAi)) {
+    root.set('llm-pi-ai', doc.createNode({ providers: {} }))
+    edits.push('llm-pi-ai')
+  } else if (!YAML.isMap(piAi)) {
+    problems.push('llm-pi-ai 不是映射，百炼模型路由未补')
+  }
+  const section = root.get('llm-pi-ai', true)
+  if (YAML.isMap(section)) {
+    const found = section.get('providers', true)
+    if (isAbsent(found)) {
+      section.set('providers', doc.createNode({}))
+      edits.push('llm-pi-ai.providers')
+    } else if (!YAML.isMap(found)) {
+      problems.push('llm-pi-ai.providers 不是映射，百炼模型路由未补')
+    }
+    providers = YAML.isMap(section.get('providers', true)) ? section.get('providers', true) : undefined
+  }
+  for (const id of LEGACY_MANAGED_PROVIDER_IDS) {
+    if (providers?.has(id)) {
+      providers.delete(id)
+      edits.push(`llm-pi-ai.providers.${id}`)
+    }
+  }
+  for (const item of MANAGED_CHAT_PROVIDERS) {
+    if (providers === undefined) continue
+    const wanted = providerSection(item)
+    const existing = providers.get(item.id, true)
+    if (!YAML.isMap(existing) || JSON.stringify(existing.toJSON()) !== JSON.stringify(wanted)) {
+      providers.set(item.id, doc.createNode(wanted))
+      edits.push(`llm-pi-ai.providers.${item.id}`)
+    }
+  }
+  for (const [name, value] of Object.entries(MANAGED_SECTIONS)) {
+    if (root.has(name)) continue
+    root.set(name, doc.createNode(value))
+    edits.push(name)
+  }
+  const selected = root.get('agent-default-model', true)
+  if (!YAML.isMap(selected)) {
+    root.set('agent-default-model', doc.createNode({ ...DEFAULT_CHAT_MODEL }))
+    edits.push('agent-default-model')
+  } else {
+    if (selected.get('provider') !== DEFAULT_CHAT_MODEL.provider) {
+      selected.set('provider', DEFAULT_CHAT_MODEL.provider)
+      edits.push('agent-default-model.provider')
+    }
+    if (selected.get('model') !== DEFAULT_CHAT_MODEL.model) {
+      selected.set('model', DEFAULT_CHAT_MODEL.model)
+      edits.push('agent-default-model.model')
+    }
+    if (selected.has('reasoningEffort')) {
+      selected.delete('reasoningEffort')
+      edits.push('agent-default-model.reasoningEffort')
+    }
+  }
+  if (edits.length === 0) return { text: current, changed: false, fatal: false, problems, edits }
+  let text = doc.toString()
+  if (crlf) text = text.replace(/\r?\n/g, '\r\n')
+  if (bom) text = `\uFEFF${text}`
+  return { text, changed: text !== current, fatal: false, problems, edits }
+}
+
+/**
+ * 把上述迁移幂等地落到 <home>/settings.yaml。只在需要改写时加锁；首次改写保留一份备份。
+ */
+export async function ensureBailianSettings(home = DSH_HOME) {
+  const path = join(home, 'settings.yaml')
+  const outside = migrateBailianSettingsText(existsSync(path) ? readFileSync(path, 'utf8') : null)
+  for (const problem of outside.problems) console.warn(`Cadh settings: ${path}: ${problem}`)
+  if (outside.fatal || !outside.changed) return outside
+  const { withFileLock, writeFileAtomic } = await import(
+    pathToFileURL(join(VENDOR, 'packages', 'util', 'atomic-write', 'lib', 'index.js')).href
+  )
+  try {
+    return await withFileLock(path, async () => {
+      const now = existsSync(path) ? readFileSync(path, 'utf8') : null
+      const plan = migrateBailianSettingsText(now)
+      if (plan.fatal || !plan.changed) return plan
+      const backup = `${path}.bailian-20261125.bak`
+      if (now !== null && now.trim() !== '' && !existsSync(backup)) {
+        copyFileSync(path, backup, fsConstants.COPYFILE_EXCL)
+        chmodSync(backup, 0o600)
+      }
+      await writeFileAtomic(path, plan.text, { mode: 0o600, dirMode: 0o700 })
+      console.log(`Cadh settings: ${path}: ${plan.edits.join(', ')}`)
+      return plan
+    })
+  } catch (error) {
+    if (!(error instanceof Error) || !LOCK_TIMEOUT.test(error.message)) throw error
+    return {
+      ...outside,
+      fatal: true,
+      problems: [...outside.problems, 'settings.yaml 写锁被占用，百炼模型配置未应用；确认没有对话内核在运行后删除该 .lock 再启动'],
+    }
+  }
 }
 
 function readMigrations(path) {
@@ -576,6 +741,8 @@ async function start() {
   syncProfile()
   const settings = await ensureSettings()
   if (settings.fatal) throw new Error(`Cadh 对话内核未启动：${settings.problems.join('；')}`)
+  const bailian = await ensureBailianSettings()
+  if (bailian.fatal) throw new Error(`Cadh 对话内核未启动：${bailian.problems.join('；')}`)
   const dashscope = credentialKey('dashscope', 'DASHSCOPE_API_KEY')
   const deepseek = credentialKey('deepseek', 'DEEPSEEK_API_KEY')
   const { bin } = findDshBin()
