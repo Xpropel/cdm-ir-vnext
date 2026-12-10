@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import struct
 import tempfile
 import unittest
@@ -62,8 +63,9 @@ PROJECT_REF = "project:plan-search"
 SCOPE = RecordScope(project_ref=PROJECT_REF)
 ENTRY_ID = "inbox:reference:5ea7c0de5ea7c0de"
 REAL_ENTRY_ID = "inbox:reference:793e43a0987e9adf"
+# 真实施工方案不进仓库：把路径放进 CDM_IR_TEST_REAL_PLAN 才会执行这些用例。
 REAL_PLANS = (
-    Path("/Users/a/Desktop/研创/混凝土工程施工方案.docx"),
+    Path(os.environ["CDM_IR_TEST_REAL_PLAN"]) if os.environ.get("CDM_IR_TEST_REAL_PLAN") else Path("/nonexistent"),
     REPO_ROOT / ".runtime" / "desktop-projects" / "official-structure" / "inbox" / "references" / "file.docx",
 )
 ADMIXTURE = "6) 掺合料。基础筏板属大体积混凝土,需添加粉煤灰的掺量约为15%-20%。"

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,8 +51,9 @@ SCOPE = RecordScope(project_ref=PROJECT_REF)
 ENTRY_ID = "inbox:reference:5ec710115ec71011"
 W_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 ADMIXTURE = "6) 掺合料。基础筏板属大体积混凝土,需添加粉煤灰的掺量约为15%-20%。"
+# 真实施工方案不进仓库：把路径放进 CDM_IR_TEST_REAL_PLAN 才会执行这些用例。
 REAL_PLANS = (
-    Path("/Users/a/Desktop/研创/混凝土工程施工方案.docx"),
+    Path(os.environ["CDM_IR_TEST_REAL_PLAN"]) if os.environ.get("CDM_IR_TEST_REAL_PLAN") else Path("/nonexistent"),
     REPO_ROOT / ".runtime" / "desktop-projects" / "official-structure" / "inbox" / "references" / "file.docx",
 )
 TOC_ENTRIES = (
