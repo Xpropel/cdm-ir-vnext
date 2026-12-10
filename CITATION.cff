@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+title: "CDM-IR vNext: an evidence-grounded construction drawing compilation runtime"
+message: >-
+  If you use this software in academic work, please cite it using the metadata below.
+type: software
+authors:
+  - name: "CDM-IR vNext contributors"
+repository-code: "https://github.com/Xpropel/cdm-ir-vnext"
+url: "https://github.com/Xpropel/cdm-ir-vnext"
+license: MIT
+version: "2.0.0-alpha.1"
+date-released: "2026-12-11"
+abstract: >-
+  CDM-IR vNext compiles construction drawings into traceable structured knowledge.
+  It runs a layered pipeline (L0 artifacts through L8 context) that turns DWG
+  binaries and plan documents into evidence-backed assertions, a building model,
+  geometry and review findings, where every conclusion can be traced back to a
+  source record on a specific sheet.
+keywords:
+  - construction drawings
+  - CAD
+  - DWG
+  - building information
+  - drawing understanding
+  - evidence grounding
+  - plan review
+  - large language models

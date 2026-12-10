@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题
+    url: https://github.com/Xpropel/cdm-ir-vnext/security/advisories/new
+    about: 请通过私密渠道报告漏洞，不要开公开 issue。
+  - name: 使用问题与讨论
+    url: https://github.com/Xpropel/cdm-ir-vnext/discussions
+    about: 安装、配置、图纸接入等问题请走 Discussions。

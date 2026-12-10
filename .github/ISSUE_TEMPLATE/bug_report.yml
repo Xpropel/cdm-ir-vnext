@@ -1,0 +1,58 @@
+name: Bug 报告
+description: 报告一个可复现的缺陷
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请**不要**在 issue 中粘贴真实图纸、真实项目名、API Key 或个人信息。
+        安全问题请走 [SECURITY.md](../blob/main/SECURITY.md) 的私密渠道。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 实际行为与你预期的行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 尽量给出可落地的最小命令序列。
+      placeholder: |
+        1. python -m cdm_ir run --only L0_artifacts ...
+        2. 观察到 ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交号
+      placeholder: "main @ abc1234，或 v2.0.0-alpha.1"
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 环境
+      placeholder: "macOS 15 / Python 3.12 / Node 22"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: 请先脱敏（路径、项目名、密钥、图纸内容）。
+      render: shell
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 涉及的层（L0–L8）、是否只在特定图种出现等。
